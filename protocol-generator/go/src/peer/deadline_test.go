@@ -42,7 +42,7 @@ var rhRemote, _ = MakeIdentity(fixedSeed(0x7E))
 func rhAnswer(req Envelope, status uint64) []byte {
 	id, _ := req.Root.Text("request_id")
 	signer := &transportIO{signer: &rhRemote}
-	resp, _ := FrameOfEnvelope(signer.sealResponse(NewEnvelope(MakeResponse(id, status, mustEntity("primitive/any", emptyMap()))), req.Root.Hash))
+	resp, _ := FrameOfEnvelope(signer.sealResponse(NewEnvelope(MakeResponse(id, status, mustEntity("primitive/any", emptyMap()))), req.Name()))
 	return resp
 }
 

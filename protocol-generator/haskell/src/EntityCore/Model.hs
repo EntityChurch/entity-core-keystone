@@ -33,18 +33,23 @@ module EntityCore.Model
   , envelopeToCbor
   , envelopeOfCbor
   , includedGet
+  , envelopeName
     -- * Misc
   , hexOf
   ) where
 
 import Control.DeepSeq (NFData (..))
+import Crypto.Hash (Digest, SHA256, hash)
+import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import Data.List (sortOn)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word64)
 import Numeric (showHex)
 
+import EntityCore.Codec.CBOR (encode)
 import EntityCore.Codec.Error (CodecError (..))
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Codec.Varint (varintDecode)
@@ -174,27 +179,75 @@ instance NFData Envelope where
 includedGet :: Envelope -> ByteString -> Maybe Entity
 includedGet env h = lookup h (envIncluded env)
 
+-- | The wire map. Carried-request DRAFT 7 (F121): @included@ is present only when it
+-- has entries — @{root}@ and @{root, included: {}}@ are two envelopes with one name,
+-- so a receiver refuses the second, and this encoder never writes it.
 envelopeToCbor :: Envelope -> Value
 envelopeToCbor env =
   let inc = map (\(k, e) -> (VBytes k, entityToCbor e)) (envIncluded env)
    in VMap
-        [ (VText "root", entityToCbor (envRoot env))
-        , (VText "included", VMap inc)
-        ]
+        ( (VText "root", entityToCbor (envRoot env))
+            : [(VText "included", VMap inc) | not (null inc)]
+        )
 
+-- | The receive boundary's envelope parse (§3.1; carried-request DRAFT 7 §3.1, §3a,
+-- §6.3 @put@ step 1). Every failure here is refused before admission and the
+-- refusal names NO @request@: each is something anyone on the path can make from an
+-- honest request. In order:
+--
+-- 1. __The wire wrapper is closed (F121).__ The envelope map holds @root@ and, when
+--    it has entries, @included@, and nothing else; every entity map DIRECTLY in it
+--    (the root, each @included@ value) holds exactly @type@, @data@, @content_hash@.
+--    A key count on map heads, never a pass over content, and never applied below
+--    the wrapper: an envelope or entity held in @data@ is content, open as content.
+--    -> @400 invalid_request@.
+-- 2. __Each is a @core/entity@:__ a non-empty text @type@, @data@, and a
+--    @content_hash@ byte string (F119: a root with no @content_hash@ is not an
+--    entity, never run). -> @400 invalid_request@.
+-- 3. __The hash's format (the DRAFT 7 width rule),__ for every @content_hash@ and
+--    every @included@ key: one that does not decode as a @system/hash@ (empty, a
+--    truncated varint, the format prefix with no digest) -> @400 invalid_request@; a
+--    code this peer does not run, reserved or unallocated, WHATEVER ITS LENGTH ->
+--    @400 unsupported_content_hash_format@ (a reserved code's width in §1.2 is an
+--    earmark, not a fact); a code it runs (0x00) at the wrong total length ->
+--    @400 invalid_request@.
+-- 4. __Binding:__ a @content_hash@ that is not the hash recomputed over
+--    @{type, data}@, or an @included@ key that is not its entity's hash ->
+--    @400 hash_mismatch@.
+--
+-- Only an envelope that passes all four is named ('envelopeName').
 envelopeOfCbor :: Value -> Either CodecError Envelope
 envelopeOfCbor c = do
-  root <- case mapGet c "root" of
-    Just r -> entityOfCbor r
-    Nothing -> Left (Unsupported "envelope: missing root")
-  included <- case mapGet c "included" of
-    Just (VMap kvs) -> mapM parseIncluded kvs
-    Nothing -> Right []
-    Just _ -> Left (Unsupported "envelope: included not a map")
+  (rootC, incKvs) <- wrapper c
+  root <- wireEntity rootC
+  included <- mapM parseIncluded incKvs
   Right (Envelope root included)
   where
+    invalid = Left . Unsupported
+    wrapper (VMap kvs) = do
+      let keys = [k | (VText k, _) <- kvs]
+      if length keys /= length kvs || any (`notElem` ["root", "included"]) keys
+        then invalid "envelope: a key the wire wrapper does not define (F121)"
+        else Right ()
+      rootC <- maybe (invalid "envelope: missing root") Right (lookup (VText "root") kvs)
+      incKvs <- case lookup (VText "included") kvs of
+        Nothing -> Right []
+        Just (VMap []) -> invalid "envelope: included present with no entries (DRAFT 7)"
+        Just (VMap ikvs) -> Right ikvs
+        Just _ -> invalid "envelope: included not a map"
+      entityShape rootC
+      mapM_ (entityShape . snd) incKvs
+      Right (rootC, incKvs)
+    wrapper _ = invalid "envelope: not a map"
+    entityShape (VMap kvs)
+      | length kvs == 3
+      , all (\k -> lookup (VText k) kvs /= Nothing) ["type", "data", "content_hash"] =
+          Right ()
+    entityShape (VMap _) = invalid "envelope: an entity map holds a key beside type, data, content_hash, or lacks one (F121, F119)"
+    entityShape _ = invalid "envelope: an entity is not a map"
     parseIncluded (VBytes h, v) = do
-      e <- entityOfCbor v
+      hashForm h
+      e <- wireEntity v
       -- §3.1: included content_hash MUST match the map key. §5.2a pins the
       -- disposition for refusing it at the decode boundary to 400 hash_mismatch
       -- [MUST] (0.8.2.24 N4/N5) — see 'HashMismatch'. This answered
@@ -202,7 +255,51 @@ envelopeOfCbor c = do
       if h /= entHash e
         then Left (HashMismatch "envelope: included key != entity content_hash")
         else Right (h, e)
-    parseIncluded _ = Left (Unsupported "envelope: included key not a byte string")
+    parseIncluded _ = invalid "envelope: included key not a byte string"
+
+-- | One entity of the wire wrapper, after 'envelopeOfCbor''s shape check: the
+-- @core/entity@ test, the width rule on its @content_hash@, then 'entityOfCbor'
+-- (which recomputes and binds).
+wireEntity :: Value -> Either CodecError Entity
+wireEntity c = do
+  case mapGet c "type" of
+    Just (VText t) | not (T.null t) -> Right ()
+    _ -> Left (Unsupported "entity: type absent, not text, or empty")
+  case mapGet c "content_hash" of
+    Just (VBytes h) -> hashForm h
+    _ -> Left (Unsupported "entity: content_hash absent or not a byte string (F119)")
+  entityOfCbor c
+
+-- | The DRAFT 7 width rule (§6.3 @put@ step 1, §1.2) on one @system/hash@. A length
+-- is checked only against a code this peer runs.
+hashForm :: ByteString -> Either CodecError ()
+hashForm h = case varintDecode h of
+  Left _ -> Left (Unsupported "hash: does not decode (empty or truncated varint)")
+  Right (_, digest) | BS.null digest -> Left (Unsupported "hash: empty digest")
+  Right (code, digest)
+    | code /= 0x00 -> Left (UnsupportedHashFormat code)
+    | BS.length digest /= 32 -> Left (Unsupported "hash: wrong length for ecfv1-sha256")
+    | otherwise -> Right ()
+
+-- | Carried-request DRAFT 6/7 §3a: the envelope's NAME, carried as @request@ by a
+-- response to it and matched by the caller.
+--
+-- @0x00 ‖ SHA-256(ECF([root.content_hash, k_1 … k_n]))@: an ECF array of the
+-- root's content hash, then every @included@ key in ECF §1.3 order (encoded length
+-- first, then bytewise). It reuses the hashes the envelope carries, so it costs one
+-- SHA-256 over a few dozen bytes per entity and never a second pass over content.
+-- A responder computes it only over an envelope 'envelopeOfCbor' accepted, where
+-- every listed hash binds and the wrapper carries nothing else: then one name is one
+-- envelope. One function, used by the caller and the responder.
+envelopeName :: Envelope -> ByteString
+envelopeName env =
+  let keys = dedupe (sortOn (\k -> let b = encode (VBytes k) in (BS.length b, b)) (map fst (envIncluded env)))
+      preimage = encode (VArray (VBytes (entHash (envRoot env)) : map VBytes keys))
+   in BS.cons 0x00 (BA.convert (hash preimage :: Digest SHA256))
+  where
+    dedupe (a : b : r) | a == b = dedupe (b : r)
+    dedupe (a : r) = a : dedupe r
+    dedupe [] = []
 
 -- | Lowercase hex of a byte string (path keys; §3.5 invariant pointer).
 hexOf :: ByteString -> Text

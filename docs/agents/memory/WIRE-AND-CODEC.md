@@ -644,3 +644,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   **The method that found it:** after the oracle is green, drive the same bytes at every seat and diff the answers.
   The oracle asserts what its author thought of; the diff asserts nothing and still finds the disagreement.
   `tools/spike/f117-probe.py` on `spike/plain` is the instance.
+- **"No honest sender writes it" is a claim about every sender's ENCODER, and ours wrote it (2026-10-16, F122).**
+  Carried DRAFT 7 refuses `{root, included: {}}` on the premise that every request carries a signature in
+  `included`. `renew` has no author and nothing to include, the landed ECF §5.3 makes `included` optional, and both
+  spike peers' encoders wrote `included: {}` on every envelope with no entries, so the receiver-side rule we had
+  just built deadlocked our own `renew` (`TestChannelLoopback` hung to the 10-minute timeout). go's caller writes
+  `{root}`. **Before building a refusal of a form "no honest peer sends", grep your own encoder for that form, and
+  enumerate the operation classes (authored, unauthored, carried) rather than reasoning from the common one.**
+  **Enforcement point:** `TestAnEnvelopeWithNoEntriesHasNoIncluded` (Go spike) with plant P9 in
+  `tools/spike/k29/go-plants.py`; owed on M1 with the carry. To read another seat's bytes, a transparent `plain`
+  relay logs its frames (`tools/spike/k29/relay.py`): a pass on a row that sends the form is not evidence of them.

@@ -669,3 +669,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   ~31 GB free) and a planted suite printed NOTHING, which go's runner read as SURVIVED. Fixed there: a run with no
   `ok`/`FAIL` line is `NO RESULT`. **So the rule is three outcomes plus one: caught · survived · build-failed ·
   no-result, and only a run that printed a verdict line may be scored.**
+- **Plant the BEHAVIOUR, not one line of it: a defence two layers deep survives a one-layer plant (2026-10-16).**
+  Planting "F119 admitted" by relaxing only the closed-wrapper shape check left the row green, because the width
+  rule's form check refuses a missing `content_hash` too. That green did not mean the row was blind; it meant the
+  plant did not reproduce the defect. Re-planted with both layers removed (the DRAFT 4 behaviour), it turned red.
+  **When a plant survives, first establish that the planted tree still has the defect**: drive the shape at the
+  planted build before scoring the row. **Enforcement point:** the combo plant P7 + P7b in
+  `tools/spike/k29/go-plants.py`. Candidate: the runner prints the planted build's answer beside the verdict.
+- **A known-answer pair the right and the wrong algorithm agree on cannot catch the wrong one (2026-10-16).** go's
+  key-order test pairs a 33-byte `0x00` key with a 49-byte `0x01` key; length-first and raw-bytewise sort them
+  alike, so a raw sort passes. Haskell's N2 went red only once its short key started `0x02`; the Go spike's pair is
+  `0x00 0xff…` (33 B) vs `0x00 0x00…` (49 B). **For an ordering or canonicalisation KAT, choose inputs on which the
+  plausible wrong implementations DISAGREE with the right one, and prove it by planting each.** **Enforcement
+  point:** plant P4 (Go, `go-plants.py`) and P2 (Haskell) on `spike/plain`.

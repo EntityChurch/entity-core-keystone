@@ -85,7 +85,7 @@ func runCheck(address string) int {
 	renew := cc.ConnectEnvelope("renew")
 	if resp, ok, _ := cc.SendWithin(renew, 10*time.Second); ok {
 		s, _ := statusCode(resp)
-		r.row("renew_response_signed", s == 200 && cc.ResponseVerifies(resp, renew.Root.Hash), fmt.Sprintf("status=%d", s))
+		r.row("renew_response_signed", s == 200 && cc.ResponseVerifies(resp, renew.Name()), fmt.Sprintf("status=%d", s))
 	} else {
 		r.row("renew_response_signed", false, "no verified response")
 	}
@@ -100,7 +100,7 @@ func runCheck(address string) int {
 			return 0, "no verified response", false
 		}
 		s, c := statusCode(resp)
-		return s, c, cc.ResponseVerifies(resp, env.Root.Hash)
+		return s, c, cc.ResponseVerifies(resp, env.Name())
 	}
 	now := uint64(time.Now().UnixMilli())
 	later := now + 60000
@@ -168,7 +168,7 @@ func runCheck(address string) int {
 					return
 				}
 				s, _ := statusCode(resp)
-				got[i] = fmt.Sprintf("%d/own=%v", s, cc.ResponseVerifies(resp, env.Root.Hash))
+				got[i] = fmt.Sprintf("%d/own=%v", s, cc.ResponseVerifies(resp, env.Name()))
 			}(i, env)
 		}
 		wg.Wait()

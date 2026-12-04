@@ -69,6 +69,14 @@ func TestPlainSessionLoopback(t *testing.T) {
 
 // K-2 at the responder, every binding: a proof whose declarations is not the hash of
 // the authenticate it arrived with — or that has none — is 401 authentication_failed.
+// absentStatus: a K-1/K-2 field's absence fails only where enforced() (FoldTrigger).
+func absentStatus(ch string) uint64 {
+	if enforced(ch) {
+		return 401
+	}
+	return 200
+}
+
 func TestK2ResponderRefusesOtherDeclarations(t *testing.T) {
 	for _, ch := range threeChannels {
 		p, err := NewPeer(fixedSeed(0x70))
@@ -87,7 +95,7 @@ func TestK2ResponderRefusesOtherDeclarations(t *testing.T) {
 		}{
 			{"control: the authenticate's own hash", func(a Entity) []byte { return a.Hash }, 200},
 			{"another authenticate's hash", func(a Entity) []byte { return authEntity(authFields(me), "key_types").Hash }, 401},
-			{"absent", func(a Entity) []byte { return nil }, 401},
+			{"absent", func(a Entity) []byte { return nil }, absentStatus(ch)},
 		} {
 			w := rawSessionOn(t, ch, ln.Addr().String(), p.LocalPeer())
 			auth := authEntity(authFields(me))
@@ -115,9 +123,8 @@ func TestK2ResponderRefusesOtherDeclarations(t *testing.T) {
 	}
 }
 
-// §3a, every binding: every response the peer sends names the request it answers and
-// carries the responder's signature over its root, a pre-admission refusal included
-// (F117: by the refused root's hash).
+// §3a, every binding: every response the peer sends names the envelope it answers and
+// carries the responder's signature over its root (DRAFT 6: the envelope's name).
 func TestEveryResponseIsSignedAndNamesItsRequest(t *testing.T) {
 	for _, ch := range threeChannels {
 		p, ln := sessPeerOn(t, ch, 0x72)
@@ -139,23 +146,24 @@ func TestEveryResponseIsSignedAndNamesItsRequest(t *testing.T) {
 		}
 		auth := authEntity(authFields(me))
 		exec := MakeExecute("auth", "system/protocol/connect", "authenticate", auth)
-		f := frameOf(t, Envelope{Root: exec, Included: proofIncludedOn(ch, me, me.PeerID(), "initiator", w.sc.Binding(), auth.Hash)})
+		authEnv := Envelope{Root: exec, Included: proofIncludedOn(ch, me, me.PeerID(), "initiator", w.sc.Binding(), auth.Hash)}
+		f := frameOf(t, authEnv)
 		_, _ = w.Write(append(lenPrefix(f), f...))
-		check("authenticate", readEnvOn(t, w), exec.Hash)
+		check("authenticate", readEnvOn(t, w), authEnv.Name())
 		ren := NewEnvelope(MakeExecute("r1", "system/protocol/connect", "renew", EmptyParams()))
 		f = frameOf(t, ren)
 		_, _ = w.Write(append(lenPrefix(f), f...))
-		check("renew", readEnvOn(t, w), ren.Root.Hash)
+		check("renew", readEnvOn(t, w), ren.Name())
 		bad := NewEnvelope(MakeExecute("r2", "/"+p.LocalPeer()+"/system/tree", "get", EmptyParams()))
 		f = frameOf(t, bad)
 		_, _ = w.Write(append(lenPrefix(f), f...))
-		check("a 401 refusal", readEnvOn(t, w), bad.Root.Hash)
-		// F117 (carried DRAFT 4 §3a): a third root type is a hashed entity, so its
-		// refusal names that hash (DRAFT 3 named none).
+		check("a 401 refusal", readEnvOn(t, w), bad.Name())
+		// A third root type passed the receive boundary, so its refusal names the
+		// envelope (DRAFT 6 §3a).
 		oddRoot := mustEntity("primitive/any", cbor.NewMap(cbor.Entry("request_id", cbor.Text("r3"))))
 		odd := frameOf(t, NewEnvelope(oddRoot))
 		_, _ = w.Write(append(lenPrefix(odd), odd...))
-		check("a root that is no EXECUTE", readEnvOn(t, w), oddRoot.Hash)
+		check("a root that is no EXECUTE", readEnvOn(t, w), NewEnvelope(oddRoot).Name())
 		_ = w.Close()
 		ln.Close()
 	}
@@ -182,29 +190,50 @@ func sessPeerOn(t *testing.T, ch string, seed byte, opts ...Option) (*Peer, *Lis
 func TestCallerDiscardsUnverifiedResponses(t *testing.T) {
 	other, _ := MakeIdentity(fixedSeed(0x74))
 	for _, row := range []struct {
-		what   string
-		answer func(req Envelope) []byte
-		accept bool
+		what        string
+		answer      func(req Envelope) []byte
+		accept      bool
+		undecodable bool
 	}{
-		{"control: signed, naming the request", func(req Envelope) []byte { return rhAnswer(req, 200) }, true},
+		{"control: signed, naming the request", func(req Envelope) []byte { return rhAnswer(req, 200) }, true, false},
 		{"unsigned", func(req Envelope) []byte {
 			id, _ := req.Root.Text("request_id")
-			b, _ := FrameOfEnvelope((&transportIO{}).sealResponse(NewEnvelope(MakeResponse(id, 200, EmptyParams())), req.Root.Hash))
+			b, _ := FrameOfEnvelope((&transportIO{}).sealResponse(NewEnvelope(MakeResponse(id, 200, EmptyParams())), req.Name()))
 			return b
-		}, false},
+		}, false, false},
 		{"signed by another key", func(req Envelope) []byte {
 			id, _ := req.Root.Text("request_id")
-			b, _ := FrameOfEnvelope((&transportIO{signer: &other}).sealResponse(NewEnvelope(MakeResponse(id, 200, EmptyParams())), req.Root.Hash))
+			b, _ := FrameOfEnvelope((&transportIO{signer: &other}).sealResponse(NewEnvelope(MakeResponse(id, 200, EmptyParams())), req.Name()))
 			return b
-		}, false},
+		}, false, false},
 		{"names another request", func(req Envelope) []byte {
 			return rhAnswer(NewEnvelope(MakeExecute(func() string { id, _ := req.Root.Text("request_id"); return id }(), "x", "y", EmptyParams())), 200)
-		}, false},
+		}, false, false},
 		{"names no request", func(req Envelope) []byte {
 			id, _ := req.Root.Text("request_id")
 			b, _ := FrameOfEnvelope((&transportIO{signer: &rhRemote}).sealResponse(NewEnvelope(MakeResponse(id, 200, EmptyParams())), nil))
 			return b
-		}, false},
+		}, false, false},
+		// DRAFT 6 §3a: no response is matched by request_id alone (DRAFT 4's id-only arm).
+		{"a signed refusal with no request", func(req Envelope) []byte {
+			id, _ := req.Root.Text("request_id")
+			b, _ := FrameOfEnvelope((&transportIO{signer: &rhRemote}).sealResponse(NewEnvelope(MakeResponse(id, 400, ErrorResult("invalid_request", ""))), nil))
+			return b
+		}, false, false},
+		// F120: what a DRAFT 3–5 responder writes for a broken copy of this request,
+		// which shares its root.
+		{"names the root's hash", func(req Envelope) []byte {
+			id, _ := req.Root.Text("request_id")
+			b, _ := FrameOfEnvelope((&transportIO{signer: &rhRemote}).sealResponse(NewEnvelope(MakeResponse(id, 401, ErrorResult("authentication_failed", ""))), req.Root.Hash))
+			return b
+		}, false, false},
+		// DRAFT 7 §3.1: a caller discards a response whose wrapper is not closed.
+		{"an extra key in the response's envelope map", func(req Envelope) []byte {
+			v, _ := cbor.Decode(rhAnswer(req, 200))
+			v = cbor.NewMap(append(append([]cbor.Pair(nil), v.Map...), cbor.Entry("zz", cbor.Uint(1)))...)
+			b, _ := cbor.Encode(v)
+			return b
+		}, false, true},
 	} {
 		tio, remote := rhPipe(t)
 		go func() {
@@ -223,7 +252,9 @@ func TestCallerDiscardsUnverifiedResponses(t *testing.T) {
 		if !row.accept && !timedOut {
 			t.Errorf("%s: accepted, want discarded and the request timed out", row.what)
 		}
-		if !row.accept && DiscardedResponses.Load() == before {
+		// A frame that fails the receive boundary never reaches routing, so it is
+		// discarded by the decode path and not counted there (the count is a SHOULD).
+		if !row.accept && !row.undecodable && DiscardedResponses.Load() == before {
 			t.Errorf("%s: not counted as discarded", row.what)
 		}
 	}
@@ -381,7 +412,7 @@ func TestCarriedRequestRules(t *testing.T) {
 				defer wg.Done()
 				r, ok, _ := f.cc.SendWithin(env, 5*time.Second)
 				if ok {
-					if req, _ := r.Root.Bytes("request"); bytes.Equal(req, env.Root.Hash) {
+					if req, _ := r.Root.Bytes("request"); bytes.Equal(req, env.Name()) {
 						got[i] = ResponseStatus(r)
 					}
 				}
@@ -440,7 +471,7 @@ func TestF108StoredAnswerIsAcceptedForAnIdenticalResend(t *testing.T) {
 		{"identical resend: the stored 503 is accepted (the gap)", rhRequest("rq-f108"), true},
 		{"fix (a), resend under a new request_id: the stored 503 is discarded", rhRequest("rq-f108-2"), false},
 	} {
-		if !bytes.Equal(row.resend.Root.Hash, req.Root.Hash) && row.accept {
+		if !bytes.Equal(row.resend.Name(), req.Name()) && row.accept {
 			t.Fatalf("%s: the resend's hash differs; the row does not test F108", row.what)
 		}
 		tio, remote := rhPipe(t)

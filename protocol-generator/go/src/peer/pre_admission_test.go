@@ -114,7 +114,7 @@ func TestDecodeBoundaryCauseSplit(t *testing.T) {
 	misKeyed := cbor.NewMap(
 		cbor.Entry("root", root.ToCbor()),
 		cbor.Pair{Key: cbor.Text("included"), Val: cbor.NewMap(
-			cbor.Pair{Key: cbor.Bytes(bytes.Repeat([]byte{0x11}, 33)), Val: good.ToCbor()})},
+			cbor.Pair{Key: cbor.Bytes(append([]byte{0x00}, bytes.Repeat([]byte{0x11}, 32)...)), Val: good.ToCbor()})},
 	)
 	if _, err := EnvelopeOfCbor(misKeyed); err != ErrHashMismatch {
 		t.Errorf("mis-keyed included: expected ErrHashMismatch, got %v", err)

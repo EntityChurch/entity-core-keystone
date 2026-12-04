@@ -321,7 +321,9 @@ spec = do
       either
         (preAdmissionRefusal . Right)
         (const (0 :: Int, "decoded" :: Text))
-        (envelopeOfCbor (envelopeWithIncludedKey (VBytes "not-this-entitys-content-hash")))
+        -- DRAFT 7: a WELL-FORMED 0x00 key that does not bind; a key under a code we do
+        -- not run is unsupported_content_hash_format, the width rule's arm.
+        (envelopeOfCbor (envelopeWithIncludedKey (VBytes (BS.cons 0x00 (BS.replicate 32 0xab)))))
         `shouldBe` (400, "hash_mismatch")
 
     it "a correctly-keyed `included` entry still decodes (THE FIXTURE CONTROL)" $

@@ -63,6 +63,8 @@ module EntityCore.Transport
   , sessionEnded
   , pendingCount
   , socketStream
+  , legacyArm
+  , bareResponse
   ) where
 
 import Control.Concurrent (forkIO)
@@ -86,7 +88,8 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Timeout (timeout)
 
-import EntityCore.Model (Entity (..), Envelope (..), bytesField, entityOfCbor, field, textField, uintField)
+import EntityCore.Codec.Value (Value (..))
+import EntityCore.Model (Entity (..), Envelope (..), entityOfCbor, envelopeName, field, textField, uintField)
 import EntityCore.Peer
   ( ChannelKind (..)
   , Conn (..)
@@ -98,6 +101,8 @@ import EntityCore.Peer
   , authDeadlineMs
   , dispatch
   , drainDeadlineMs
+  , enforcedWith
+  , foldTrigger
   , initiatorAuthenticate
   , isAuthenticate
   , internalErrorResponse
@@ -108,7 +113,6 @@ import EntityCore.Peer
   , recordConnection
   , registerPreAuth
   , responseAcceptable
-  , responseSignedBy
   , signResponseEnv
   , releasePreAuth
   , responderFirstFrame
@@ -117,7 +121,7 @@ import EntityCore.Peer
 import EntityCore.Session hiding (Stream (..))
 import qualified EntityCore.Session as S
 import qualified EntityCore.Tls13 as Tls
-import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, executeMistyped, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, refusedRootHash, salvageRequestId)
+import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, executeMistyped, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, salvageRequestId)
 
 -- ── the byte stream under the session ────────────────────────────────────────
 
@@ -154,11 +158,14 @@ data ConnIO = ConnIO
   , ioBye :: IO ()
     -- ^ the binding's own clean close, once both CLOSEs crossed (@tls13@: TLS
     -- close_notify; @ecs@: nothing)
-  , ioPending :: TVar (Map ByteString (Text, TVar (Maybe Reply)))
-    -- ^ keyed by the outstanding request's CONTENT HASH (§3a: a response is
-    -- correlated by @request@, so two authors' equal @request_id@s are told apart),
-    -- each with its @request_id@ for the id-only match of a refusal naming no
-    -- @request@ (carried-request DRAFT 3 §3a, F114)
+  , ioPending :: TVar (Map ByteString (TVar (Maybe Reply)))
+    -- ^ keyed by the outstanding request's NAME ('envelopeName', carried-request
+    -- DRAFT 6/7 §3a: a response is accepted only by @request@, so two authors'
+    -- equal @request_id@s are told apart, and nothing matches by @request_id@)
+  , ioPendingIds :: TVar (Map Text ByteString)
+    -- ^ request_id → name of each outstanding request: ONLY for the fold trigger's
+    -- legacy arm (a bare response from a seat without §3a, heard on a secure binding
+    -- until the fold; 'enforced')
   , ioEnded :: TVar Bool
     -- ^ the transport is gone
   , ioInflight :: TVar Int
@@ -171,7 +178,7 @@ data ConnIO = ConnIO
 
 makeConnIO :: Peer -> Conn -> ChannelKind -> Channel -> Socket -> IO () -> IO ConnIO
 makeConnIO peer conn kind ch sock bye =
-  ConnIO peer conn kind ch sock bye <$> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO 0 <*> newTVarIO False <*> newTVarIO False
+  ConnIO peer conn kind ch sock bye <$> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO 0 <*> newTVarIO False <*> newTVarIO False
 
 {-# NOINLINE dbgEnabled #-}
 dbgEnabled :: Bool
@@ -238,45 +245,58 @@ discardPlain ch = go
 routeResponse :: ConnIO -> Envelope -> IO ()
 routeResponse cio env = do
   mremote <- readIORef (connRemote (ioConn cio))
-  verdict <- case mremote of
-    Nothing -> pure (Left "no authenticated session peer")
-    Just remote -> responseAcceptable (remotePeerEntity remote) env
-  let root = envRoot env
+  legacy <-
+    if legacyArm foldTrigger (ioKind cio) env
+      then do
+        -- Emit first, enforce second ('foldTrigger'): a response with neither a
+        -- signature nor @request@, from a seat that has not built §3a, is heard by
+        -- its request_id on a secure binding until the fold. One carrying either is
+        -- held to both, below.
+        ids <- readTVarIO (ioPendingIds cio)
+        pure (textField (envRoot env) "request_id" >>= (`Map.lookup` ids))
+      else pure Nothing
+  verdict <- case (legacy, mremote) of
+    (Just h, _) -> pure (Right h)
+    (Nothing, Nothing) -> pure (Left "no authenticated session peer")
+    (Nothing, Just remote) -> responseAcceptable (remotePeerEntity remote) env
   case verdict of
+    -- §3a: only for an envelope this caller sent AND has not had answered — the
+    -- first accepted answer fills the slot; a second naming it is discarded.
     Right h -> atomically $ do
       m <- readTVar (ioPending cio)
       case Map.lookup h m of
-        Just (_, slot) -> writeTVar slot (Just (RReply env))
+        Just slot -> readTVar slot >>= maybe (writeTVar slot (Just (RReply env))) (const (pure ()))
         Nothing -> pure ()
-    Left why
-      -- Carried-request DRAFT 4 §3a (F114, F117): a refusal naming no @request@ (no
-      -- hash of its root could be computed at the responder) is matched by @request_id@ alone — only on
-      -- a session, only signed by the session's peer, only a refusal, and only when
-      -- exactly one request outstanding here carries that @request_id@. It then
-      -- means not admitted. Otherwise it is information only.
-      | Nothing <- bytesField root "request"
-      , Just rid <- textField root "request_id"
-      , not (T.null rid)
-      , maybe False (>= 400) (uintField root "status")
-      , Just remote <- mremote -> do
-          signed <- responseSignedBy (remotePeerEntity remote) env
-          matched <-
-            if not signed
-              then pure False
-              else atomically $ do
-                m <- readTVar (ioPending cio)
-                case [slot | (r, slot) <- Map.elems m, r == rid] of
-                  [slot] -> writeTVar slot (Just (RReply env)) >> pure True
-                  _ -> pure False
-          unless matched (dbg ("response discarded: " ++ why ++ "; no single request_id match"))
-      | otherwise -> dbg ("response discarded: " ++ why)
+    Left why ->
+      -- Carried-request DRAFT 6 §3a: a response with no @request@ ends nothing,
+      -- signed or not, refusal or not (the DRAFT 3/4 request_id-only match is
+      -- withdrawn: a request_id is bound to nothing the responder judged). It is
+      -- information only, and discarded.
+      dbg ("response discarded: " ++ why)
+
+-- | The fold trigger's legacy arm: a bare response, on a binding where absence is
+-- not enforced, is heard by its request_id (emit first, enforce second).
+legacyArm :: Bool -> ChannelKind -> Envelope -> Bool
+legacyArm trig k env = bareResponse env && not (enforcedWith trig k)
+
+-- | Neither a @request@ nor any @system/signature@ over the root: what a seat that
+-- has not built §3a writes.
+bareResponse :: Envelope -> Bool
+bareResponse env =
+  field (envRoot env) "request" == Nothing
+    && not
+      (any (\(_, e) -> entType e == "system/signature" && bytesFieldT e "target" == Just (entHash (envRoot env))) (envIncluded env))
+  where
+    bytesFieldT e k = case field e k of
+      Just (VBytes b) -> Just b
+      _ -> Nothing
 
 -- | Resolve every outstanding request with @r@ (the other end's CLOSE: not
 -- admitted; the transport's end: broken).
 resolveAll :: ConnIO -> Reply -> STM ()
 resolveAll cio r = do
   m <- readTVar (ioPending cio)
-  mapM_ (\(_, slot) -> readTVar slot >>= maybe (writeTVar slot (Just r)) (const (pure ()))) (Map.elems m)
+  mapM_ (\slot -> readTVar slot >>= maybe (writeTVar slot (Just r)) (const (pure ()))) (Map.elems m)
 
 -- | §6.13(b) outbound primitive: register a reply slot, send, then wait for the
 -- reader to fill it, the session to end, or THIS request's deadline (§6.11(c) —
@@ -287,10 +307,12 @@ outboundWithin cio mdeadline request = do
   if peerClosed
     then pure OutNotAdmitted
     else do
-      let requestHash = entHash (envRoot request)
-          requestId = fromMaybe "" (textField (envRoot request) "request_id")
+      let requestHash = envelopeName request
       slot <- newTVarIO Nothing
-      atomically $ modifyTVar' (ioPending cio) (Map.insert requestHash (requestId, slot))
+      let rid = fromMaybe "" (textField (envRoot request) "request_id")
+      atomically $ do
+        modifyTVar' (ioPending cio) (Map.insert requestHash slot)
+        modifyTVar' (ioPendingIds cio) (Map.insert rid requestHash)
       sent <- writeEnvelope cio request
       result <-
         if not sent
@@ -311,7 +333,9 @@ outboundWithin cio mdeadline request = do
                   Nothing -> retry
                   Just t -> readTVar t >>= check >> pure OutTimedOut
             atomically (awaitReply `orElse` awaitExpiry)
-      atomically $ modifyTVar' (ioPending cio) (Map.delete requestHash)
+      atomically $ do
+        modifyTVar' (ioPending cio) (Map.delete requestHash)
+        modifyTVar' (ioPendingIds cio) (Map.update (\h -> if h == requestHash then Nothing else Just h) rid)
       pure result
 
 -- | The transport is gone: wake every waiter.
@@ -321,9 +345,10 @@ markEnded cio = atomically $ do
   resolveAll cio RBroken
 
 -- | §4.11: the coded EXECUTE_RESPONSE for a frame refused before admission. An
--- empty @request_id@ is the best-effort uncorrelated form. Signed (§3a); it names
--- its @request@ wherever the root's hash can be computed ('refusedRootHash', F117);
--- a root nobody can hash names its @request_id@ alone.
+-- empty @request_id@ is the best-effort uncorrelated form. Signed (§3a). @mreq@ is
+-- the envelope's name when the envelope passed the receive boundary, and 'Nothing'
+-- for every refusal at or before it (carried-request DRAFT 6/7 §3a: such a refusal
+-- names no @request@ and ends nothing; it may carry a request_id it read).
 refusePreAdmission :: ConnIO -> Maybe ByteString -> Text -> Int -> Text -> IO ()
 refusePreAdmission cio mreq requestId status code = do
   env <- signResponseEnv (ioPeer cio) mreq (Envelope (makeResponse requestId status (errorResult Nothing code)) [])
@@ -408,7 +433,7 @@ readLoop cio onExecute = loop
         dbg ("envelopeOfFrame FAIL: " ++ show e)
         let (status, code) = preAdmissionRefusal (Right e)
         sent <- closeSent ch
-        unless sent $ refusePreAdmission cio (refusedRootHash payload) (fromMaybe "" (salvageRequestId payload)) status code
+        unless sent $ refusePreAdmission cio Nothing (fromMaybe "" (salvageRequestId payload)) status code
       Right env
         | entType (envRoot env) == "system/protocol/execute/response" -> routeResponse cio env
         | otherwise -> do
@@ -419,12 +444,13 @@ readLoop cio onExecute = loop
               then dbg "EXECUTE after this side's CLOSE: discarded, not admitted"
               else
                 if executeMistyped (envRoot env)
-                  -- Carried-request DRAFT 4 §3 / §3a (F110, F117): structure before
-                  -- the signature; a root whose fields do not type as an EXECUTE is
-                  -- refused before admission, named by its hash and its request_id.
-                  then refusePreAdmission cio (Just (entHash (envRoot env))) rid 400 "invalid_request"
+                  -- Carried-request §3 / §3a (F110; DRAFT 6/7): structure before the
+                  -- signature; a root whose fields do not type as an EXECUTE is refused
+                  -- before admission. Its envelope passed the boundary, so the refusal
+                  -- names it.
+                  then refusePreAdmission cio (Just (envelopeName env)) rid 400 "invalid_request"
                 else if closing && entType (envRoot env) == "system/protocol/execute"
-                  then refusePreAdmission cio (Just (entHash (envRoot env))) rid 503 "session_closing"
+                  then refusePreAdmission cio (Just (envelopeName env)) rid 503 "session_closing"
                   else do
                     atomically $ modifyTVar' (ioInflight cio) (+ 1)
                     void (forkIO (onExecute env `finally` atomically (modifyTVar' (ioInflight cio) (subtract 1))))
@@ -439,7 +465,7 @@ executeWith peer conn cio env = do
         Right r -> r
         Left _ -> internalErrorResponse env
   case out of
-    Just r -> signResponseEnv peer (Just (entHash (envRoot env))) r >>= void . writeEnvelope cio
+    Just r -> signResponseEnv peer (Just (envelopeName env)) r >>= void . writeEnvelope cio
     Nothing -> pure ()
 
 -- | Run an established session to its end, then release the socket. A close in
@@ -585,9 +611,9 @@ serveConnectionOn serve peer sock = do
         FrOk payload -> case envelopeOfFrame payload of
           Right env
             | isAuthenticate peer (envRoot env) && executeMistyped (envRoot env) -> do
-                -- authenticate's place, its fields mistyped (DRAFT 4 §3a, F117):
-                -- refused before admission, named by its hash, then drain and close
-                refusePreAdmission cio (Just (entHash (envRoot env))) (fromMaybe "" (textField (envRoot env) "request_id")) 400 "invalid_request"
+                -- authenticate's place, its fields mistyped: refused before
+                -- admission, named by its envelope (DRAFT 6/7 §3a), then drain and close
+                refusePreAdmission cio (Just (envelopeName env)) (fromMaybe "" (textField (envRoot env) "request_id")) 400 "invalid_request"
                 pure (Just (conn, cio, False))
             | isAuthenticate peer (envRoot env) -> do
                 executeWith peer conn cio env
@@ -601,7 +627,7 @@ serveConnectionOn serve peer sock = do
             -- In authenticate's place and refused before admission: the
             -- cause's code (§4.11 reaches authenticate), then drain and close.
             let (status, code) = preAdmissionRefusal (Right e)
-            refusePreAdmission cio (refusedRootHash payload) (fromMaybe "" (salvageRequestId payload)) status code
+            refusePreAdmission cio Nothing (fromMaybe "" (salvageRequestId payload)) status code
             pure (Just (conn, cio, False))
         _ -> dbg "no frame after the first frame" >> pure Nothing
     discardUntilEnd cio = do
@@ -645,7 +671,7 @@ data Dialed = Dialed
   , dAuthResponse :: Envelope
     -- ^ the accepted authenticate response (§3a: signed, naming the request)
   , dAuthRequest :: ByteString
-    -- ^ the content hash of the authenticate EXECUTE it answered
+    -- ^ the name ('envelopeName') of the authenticate envelope it answered
   , dHello :: Entity
     -- ^ the responder's hello as it arrived (its declarations: @once_max_ms@, …)
   }
@@ -739,7 +765,7 @@ dialSessionVia b peer host port target = do
               -- §3.13 / close-out B C-2: the entry lives as long as its session —
               -- the initiator's is removed when the session ends, however it ends.
               _ <- forkIO (atomically (readTVar (ioEnded cio) >>= check) >> recordConnection peer conn session "" False)
-              pure (Right (Dialed conn (ConnIOHandle cio) remote ((\g -> (g, envIncluded env)) <$> result) env (entHash (envRoot auth)) hello))
+              pure (Right (Dialed conn (ConnIOHandle cio) remote ((\g -> (g, envIncluded env)) <$> result) env (envelopeName auth) hello))
           | otherwise -> do
               beginClose cio
               pure (Left ("authenticate refused: " ++ show (uintField (envRoot env) "status")))

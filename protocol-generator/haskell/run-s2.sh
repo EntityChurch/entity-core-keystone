@@ -235,7 +235,7 @@ run() {
 #         bound row replaced by "none at boot" (C-2), (N1) 401 not_session_author
 #         -> 401 authentication_failed (C-14); GrantDispatchSpec's echo grant rows
 #         and Rev14Spec B1/B2/B4 onto the tree (echo no longer has a grant).
-#   833 = spike/plain (2026-10-15; branch only, never dev): +28 PlainSpec (K-2 both ends x 3
+#   833 = spike/plain (2026-10-15; carried onto dev by K-29-1): +28 PlainSpec (K-2 both ends x 3
 #         bindings 6, plain exchange 5, §3a discards 6, CLOSE per binding 2, expires_at /
 #         once order 9), +2 ConnectOrderSpec K-2 rows, +3 Tls13Spec rows (the K-1 and
 #         loopback loops gain plain). Re-pointed, not added: SessionPeerSpec (A1) and the
@@ -250,7 +250,17 @@ run() {
 #         with and without content_hash, is named by its request_id alone). U1 inverted
 #         in place: the mistyped root is now named by its hash.
 #   843 = + OutRequestIdSpec F108 row (two connections' first request_ids differ).
-FLOOR="${HS_TEST_FLOOR:-843}"
+#   863 = spike/plain K-29-2 (carried-request DRAFT 7): F117Spec's 3 rows withdrawn with
+#         DRAFT 4's predicate; +20 Draft7Spec (N1-N4 the name's vector, order, no-included
+#         form, encoder; R1-R2, B1 the responder names the envelope, the broken copy;
+#         W1-W4 the closed wrapper; F119, H1-H5, L1-L3 the no-name refusals and the
+#         width rule); +3 PlainSpec (U5 root-hash name discarded, U6 open response
+#         wrapper discarded, U7 its antecedent). U2 inverted in place: no id-only match.
+#   877 = K-29-1, the M1 carry: spike/plain merged onto dev (dev's SessionPeerSpec K0-K2 kept), +5
+#         PlainSpec T1-T5 (the fold trigger, F113: emit first, enforce second; plants FT1-FT3).
+#         Absence rows inverted in place on ecs/tls13: ConnectOrderSpec (K-2) absent -> 200,
+#         PlainSpec K2-R / K2-I by 'enforced'.
+FLOOR="${HS_TEST_FLOOR:-877}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

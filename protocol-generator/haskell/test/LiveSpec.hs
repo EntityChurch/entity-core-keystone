@@ -162,7 +162,7 @@ answer who sock mreq = case mreq of
   Nothing -> pure ()
   Just req ->
     let rid = fromMaybe "" (textField (envRoot req) "request_id")
-        root = withFields (makeResponse rid 200 (makeEntity "primitive/any" (VMap [(VText "ping", VUInt 1)]))) [(VText "request", VBytes (entHash (envRoot req)))]
+        root = withFields (makeResponse rid 200 (makeEntity "primitive/any" (VMap [(VText "ping", VUInt 1)]))) [(VText "request", VBytes (envelopeName req))]
         sgn = signEntity who root
      in sendEnv sock (Envelope root [(entHash sgn, sgn)])
 
@@ -207,7 +207,7 @@ withSeam act = do
       sendEnv w first
       g <- readFrameT bound w
       case g of
-        GotEnv env -> signResponseEnv remotePeer (Just (entHash (envRoot env))) (Envelope (makeResponse (fromMaybe "" (textField (envRoot env) "request_id")) 200 (makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (BS.replicate 33 0))]))) []) >>= sendEnv w
+        GotEnv env -> signResponseEnv remotePeer (Just (envelopeName env)) (Envelope (makeResponse (fromMaybe "" (textField (envRoot env) "request_id")) 200 (makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (BS.replicate 33 0))]))) []) >>= sendEnv w
         _ -> pure ()
       putMVar accepted w
     d <- dialSession p "127.0.0.1" port (DialPeer (peerLocal remotePeer))

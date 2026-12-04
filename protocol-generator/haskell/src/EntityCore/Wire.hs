@@ -15,7 +15,6 @@ module EntityCore.Wire
   , parseFrameLength
   , envelopeOfFrame
   , salvageRequestId
-  , refusedRootHash
   , executeMistyped
     -- * §4.11 pre-admission refusals (0.8.2.25)
   , FramingRefusal (..)
@@ -38,18 +37,16 @@ import qualified Data.Text as T
 import EntityCore.Codec.CBOR (decode, decodeSalvage, encode)
 import EntityCore.Codec.Error (CodecError (..))
 import EntityCore.Codec.Value (Value (..))
-import EntityCore.Codec.Varint (varintDecode)
-import EntityCore.ContentHash (entityContentHash)
 import EntityCore.Model
 
 -- | Carried-request DRAFT 4 §3 / §3a (F110, F114, F117): an EXECUTE root that
 -- decoded as an entity but whose fields do not type as an EXECUTE — a member the
 -- type declares, present with another type. Structure is the order's first step
--- after the address gate (400, before the signature's 401). Such a root is still a
--- hashed entity, so its signed 400 names that hash as @request@ and carries its
--- @request_id@ if it reads as text (F117; DRAFT 3 named the id alone, go's
--- withdrawn reading 1). An ABSENT member is not judged here; dispatch refuses what
--- its absence breaks, as before.
+-- after the address gate (400, before the signature's 401). Such an envelope has
+-- passed the receive boundary (every hash binds, the wrapper is closed), so its
+-- signed 400 names it as @request@ (carried-request DRAFT 6/7 §3a, 'envelopeName')
+-- and carries its @request_id@. An ABSENT member is not judged here; dispatch
+-- refuses what its absence breaks, as before.
 executeMistyped :: Entity -> Bool
 executeMistyped e =
   entType e == "system/protocol/execute"
@@ -112,27 +109,6 @@ salvageRequestId payload = case decodeSalvage payload of
     case rid of
       VText t -> Just t
       _ -> Nothing
-
--- | Carried-request DRAFT 4 §3a (F117): the name a pre-admission refusal gives the
--- root it refuses — the hash RECOMPUTED over the root's @{type, data}@ as received,
--- under its format, whatever it is refused for (its encoding, its hash, fields that
--- do not type as an EXECUTE, a missing member). Never the carried @content_hash@,
--- which may be why the frame was refused. 'Nothing' when no hash can be computed:
--- no text @type@, no @data@, or a @content_hash@ under a format this peer does not
--- run; the refusal then names its @request_id@ alone, where one was read. The root
--- is read by the salvage pass and only hashed, never made an 'Entity' or stored.
-refusedRootHash :: ByteString -> Maybe ByteString
-refusedRootHash payload = case decodeSalvage payload of
-  Left _ -> Nothing
-  Right v -> do
-    root <- mapGet v "root"
-    typ <- case mapGet root "type" of
-      Just (VText t) -> Just t
-      _ -> Nothing
-    dat <- mapGet root "data"
-    case mapGet root "content_hash" of
-      Just (VBytes h) | Right (code, _) <- varintDecode h, code /= 0x00 -> Nothing
-      _ -> Just (entityContentHash typ dat)
 
 -- | §4.11's pre-admission refusal causes (0.8.2.25) that arise BELOW the decoder —
 -- at the framing layer, where there is no 'CodecError' to carry them because no

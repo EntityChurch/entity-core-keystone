@@ -16,8 +16,11 @@
 package peer
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"sort"
 
 	entitycore "github.com/entity-core/entity-core-protocol-go"
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
@@ -211,46 +214,6 @@ func EntityOfCbor(m cbor.Value) (Entity, error) {
 	return e, nil
 }
 
-// refusedRootHash is carried-request DRAFT 4 §3a (F117): the name a pre-admission
-// refusal gives the root it refuses. It is the hash RECOMPUTED over the root's {type,
-// data} as received, under its format, whatever the root is refused for — its
-// encoding, its hash, fields that do not type as an EXECUTE, a missing member. It is
-// never read off the carried content_hash, which may be why the frame was refused.
-// nil when no hash can be computed: no text `type`, no `data`, a content_hash under a
-// format we do not run, or data with no ECF encoding (a tag). The refusal then names
-// its request_id alone, where one was read.
-//
-// The root is read with the salvage decoder and only hashed: it is never made an
-// Entity, stored, forwarded or interpreted (cbor.DecodeSalvage's contract).
-func refusedRootHash(payload []byte) []byte {
-	v, err := cbor.DecodeSalvage(payload)
-	if err != nil {
-		return nil
-	}
-	rootV, ok := MapField(untag(v), "root")
-	if rootV = untag(rootV); !ok || rootV.Kind != cbor.KindMap {
-		return nil
-	}
-	typV, ok := MapField(rootV, "type")
-	if typV = untag(typV); !ok || typV.Kind != cbor.KindText {
-		return nil
-	}
-	data, ok := MapField(rootV, "data")
-	if !ok {
-		return nil
-	}
-	if carried, ok := MapField(rootV, "content_hash"); ok && carried.Kind == cbor.KindBytes {
-		if code, _, err := entitycore.DecodeHashFormat(carried.Bytes); err == nil && code != 0x00 {
-			return nil // §1.2: not a format we can compute
-		}
-	}
-	h, err := entitycore.Entity{Type: typV.Text, Data: data}.ContentHash(entitycore.FormatECFv1SHA256)
-	if err != nil {
-		return nil
-	}
-	return h
-}
-
 // ── envelope (§3.1) ─────────────────────────────────────────────────────────
 
 // Included is the envelope's included-entity set, keyed by content_hash (hex).
@@ -291,46 +254,170 @@ func (env Envelope) ToCbor() cbor.Value {
 		}
 		inc = append(inc, cbor.Pair{Key: cbor.Bytes(raw), Val: e.ToCbor()})
 	}
+	// DRAFT 7 (§3.1, F121): `included` is present only when it has entries. An
+	// envelope with none is {root} alone — a session operation with no author, the one
+	// honest request that carries nothing in `included`.
+	if len(inc) == 0 {
+		return cbor.NewMap(cbor.Entry("root", env.Root.ToCbor()))
+	}
 	return cbor.NewMap(
 		cbor.Entry("root", env.Root.ToCbor()),
 		cbor.Pair{Key: cbor.Text("included"), Val: cbor.NewMap(inc...)},
 	)
 }
 
-// EnvelopeOfCbor parses a wire envelope map, validating that each included
-// entity's content_hash equals its map key (§3.1).
+// EnvelopeOfCbor parses a FRAME's envelope map: the receive boundary short of the
+// whole-frame canonical decode, which cbor.Decode has already done. It refuses, in
+// carried-request DRAFT 7's order:
+//
+//   - a wrapper that is not closed (§3.1, F121): the envelope map holds `root` and,
+//     only when it has entries, `included`, and nothing else; every entity map directly
+//     in it holds `type`, `data` and `content_hash`, and nothing else → ErrBadEntity
+//     (400 invalid_request). A key count on map heads, never a pass over content;
+//   - a root that is not a core/entity (put step 1; F119: no content_hash) → ErrBadEntity;
+//   - a content_hash or `included` key that is not a well-formed system/hash →
+//     ErrBadEntity; one under a format we do not run, whatever its width →
+//     ErrUnsupportedHashFormat (put step 1, DRAFT 7);
+//   - a hash that does not bind, or an entry not filed under its own hash →
+//     ErrHashMismatch (§1.8, §5.2a).
+//
+// What passes is an envelope the name identifies (§3a): see Envelope.Name. A
+// system/envelope or core/entity held inside `data` is content and is never parsed
+// here; it stays open (§2.10).
 func EnvelopeOfCbor(m cbor.Value) (Envelope, error) {
-	rootC, ok := MapField(m, "root")
-	if !ok || rootC.Kind != cbor.KindMap {
+	if m.Kind != cbor.KindMap {
 		return Envelope{}, ErrBadEntity
+	}
+	rootC, hasRoot := MapField(m, "root")
+	incC, hasInc := MapField(m, "included")
+	if !hasRoot || len(m.Map) != 1+boolInt(hasInc) || !wireEntityShape(rootC) {
+		return Envelope{}, ErrBadEntity
+	}
+	if hasInc && (incC.Kind != cbor.KindMap || len(incC.Map) == 0) {
+		return Envelope{}, ErrBadEntity // included is present only with entries
+	}
+	for _, pair := range incC.Map {
+		if pair.Key.Kind != cbor.KindBytes || !wireEntityShape(pair.Val) {
+			return Envelope{}, ErrBadEntity
+		}
+	}
+	// Every listed hash is well-formed and under a format we run, before any binds.
+	if err := hashForm(mustField(rootC, "content_hash")); err != nil {
+		return Envelope{}, err
+	}
+	for _, pair := range incC.Map {
+		if err := hashForm(pair.Key); err != nil {
+			return Envelope{}, err
+		}
+		if err := hashForm(mustField(pair.Val, "content_hash")); err != nil {
+			return Envelope{}, err
+		}
 	}
 	root, err := EntityOfCbor(rootC)
 	if err != nil {
 		return Envelope{}, err
 	}
-	included := make(Included)
-	if incC, ok := MapField(m, "included"); ok && incC.Kind == cbor.KindMap {
-		for _, pair := range incC.Map {
-			if pair.Key.Kind != cbor.KindBytes {
-				return Envelope{}, ErrBadEntity
-			}
-			e, err := EntityOfCbor(pair.Val)
-			if err != nil {
-				return Envelope{}, err
-			}
-			if !bytesEqual(pair.Key.Bytes, e.Hash) {
-				// §3.1 key != content_hash — §1.8's resolution-integrity
-				// obligation, mechanism (a) "bind the key": reject the entry
-				// whose key is not content_hash({type, data}) of the entity
-				// under it, which fails the envelope closed at ONE site.
-				// §5.2a's code for this arm is hash_mismatch, not the
-				// structural invalid_request beside it.
-				return Envelope{}, ErrHashMismatch
-			}
-			included.Add(e)
+	included := make(Included, len(incC.Map))
+	for _, pair := range incC.Map {
+		e, err := EntityOfCbor(pair.Val)
+		if err != nil {
+			return Envelope{}, err
 		}
+		if !bytesEqual(pair.Key.Bytes, e.Hash) {
+			// §3.1 key != content_hash — §1.8's resolution-integrity obligation,
+			// mechanism (a) "bind the key". §5.2a's code is hash_mismatch.
+			return Envelope{}, ErrHashMismatch
+		}
+		included.Add(e)
 	}
 	return Envelope{Root: root, Included: included}, nil
+}
+
+// wireEntityShape: an entity map directly in a frame's envelope holds exactly `type`
+// (non-empty text), `data` and `content_hash` (a byte string) — §3.1's closed wrapper
+// (F121) and core/entity's test (put step 1). Nothing else is read.
+func wireEntityShape(v cbor.Value) bool {
+	if v.Kind != cbor.KindMap || len(v.Map) != 3 {
+		return false
+	}
+	t, okT := MapField(v, "type")
+	_, okD := MapField(v, "data")
+	h, okH := MapField(v, "content_hash")
+	return okT && t.Kind == cbor.KindText && t.Text != "" && okD && okH && h.Kind == cbor.KindBytes
+}
+
+// hashForm is put step 1's well-formedness of a system/hash, with DRAFT 7's width
+// sentence: a value that does not decode (empty, a truncated varint, a format with an
+// empty digest) → ErrBadEntity; a code we do not run, reserved or unallocated, →
+// ErrUnsupportedHashFormat whatever its length (a reserved code's width is an earmark);
+// a code we run at the wrong length → ErrBadEntity.
+func hashForm(v cbor.Value) error {
+	if v.Kind != cbor.KindBytes {
+		return ErrBadEntity
+	}
+	code, n, err := entitycore.DecodeHashFormat(v.Bytes)
+	if err != nil || n >= len(v.Bytes) {
+		return ErrBadEntity
+	}
+	if code != entitycore.FormatECFv1SHA256 {
+		return ErrUnsupportedHashFormat
+	}
+	if len(v.Bytes) != n+sha256.Size {
+		return ErrBadEntity
+	}
+	return nil
+}
+
+func mustField(m cbor.Value, key string) cbor.Value {
+	v, _ := MapField(m, key)
+	return v
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// Name is carried-request DRAFT 6/7 §3a's name of an envelope, the value of a
+// response's `request`: SHA-256 over the ECF array [root.content_hash, every
+// `included` key in ECF §1.3 order (encoded length first, then bytewise)], as a
+// system/hash under 0x00. It reuses the hashes the envelope carries — no pass over
+// content. A responder issues it only for an envelope EnvelopeOfFrame accepted, where
+// every listed hash binds and the encoding is canonical; one function for the caller
+// (over the envelope it writes) and the responder (over the envelope it received).
+func (env Envelope) Name() []byte {
+	pre := env.namePreimage()
+	if pre == nil {
+		return nil
+	}
+	sum := sha256.Sum256(pre)
+	return append([]byte{0x00}, sum[:]...)
+}
+
+// namePreimage is the ECF array Name hashes (exposed to the known-answer test).
+func (env Envelope) namePreimage() []byte {
+	keys := make([][]byte, 0, len(env.Included))
+	for _, e := range env.Included {
+		keys = append(keys, e.Hash)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) < len(keys[j])
+		}
+		return bytes.Compare(keys[i], keys[j]) < 0
+	})
+	items := make([]cbor.Value, 0, 1+len(keys))
+	items = append(items, cbor.Bytes(env.Root.Hash))
+	for _, k := range keys {
+		items = append(items, cbor.Bytes(k))
+	}
+	pre, err := cbor.Encode(cbor.Value{Kind: cbor.KindArray, Array: items})
+	if err != nil {
+		return nil
+	}
+	return pre
 }
 
 // ── small helpers ───────────────────────────────────────────────────────────

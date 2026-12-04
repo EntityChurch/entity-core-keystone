@@ -70,7 +70,7 @@ func dialProbe(address string) int {
 		cc.Abort()
 		return fail("renew: no verified response (connection_broken or recv_timeout)")
 	}
-	if !cc.ResponseVerifies(r, renew.Root.Hash) {
+	if !cc.ResponseVerifies(r, renew.Name()) {
 		cc.Abort()
 		return fail("renew: the response does not verify (section 3a)")
 	}
@@ -133,6 +133,7 @@ func main() {
 	benchC := flag.Int("c", 1, "-bench: concurrency")
 	benchSeed := flag.Int("bench-seed", 0, "server: seed a listing directory with this many children (-bench -op list)")
 	victim := flag.String("mitm-victim", "", "SPIKE plain: one-shot client: MODE,ADDRESS — the exchange a plain-mitm mode needs")
+	attack := flag.String("attack", "", "SPIKE K-29-3: one-shot client: write mutated copies of an honest request to ADDRESS and report what each was named")
 	flag.Parse()
 
 	peer.SignResponses = *signResponses
@@ -148,6 +149,9 @@ func main() {
 	}
 	if *victim != "" {
 		os.Exit(runVictim(*victim))
+	}
+	if *attack != "" {
+		os.Exit(runAttack(*attack))
 	}
 	if *channel != "ecs" && *channel != "tls13" && *channel != "plain" {
 		fmt.Fprintln(os.Stderr, "host: -channel must be ecs, tls13 or plain")

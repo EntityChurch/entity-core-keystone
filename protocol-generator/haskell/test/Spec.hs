@@ -52,7 +52,7 @@ import qualified SessionPeerSpec
 import qualified LiveSessionSpec
 import qualified Tls13Spec
 import qualified PlainSpec
-import qualified F117Spec
+import qualified Draft7Spec
 import qualified TypeRegistrySpec
 
 main :: IO ()
@@ -108,4 +108,4 @@ main = hspec $ do
   LiveSessionSpec.spec
   Tls13Spec.spec
   PlainSpec.spec
-  F117Spec.spec
+  Draft7Spec.spec

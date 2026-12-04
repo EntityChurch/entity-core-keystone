@@ -91,6 +91,9 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   coordinator.** `CENSUS_IGNORE_HOLDERS=1` exists and is the wrong instrument here — it overrides the
   detector, not the race.
 
+  *2026-10-16, the same race in another shape, not bitten:* a coordinator and its build agent ran containers over one
+  `/tmp` worktree, each mounting it `:Z`. Any container that SHARES a mount with another runs with
+  `--security-opt label=disable` (as `run-s4.sh`'s header already does), never `:Z`.
 - **"FLAKY" AND "LOAD" ARE NOT DIAGNOSES — THEY ARE THE NAMES WE GIVE A RACE WE HAVE NOT LOOKED
   FOR YET. RE-RUN N TIMES AND COUNT.** RATIFIED 2026-09-01 (`zig`), and it is the sharpest process
   failure this repo has recorded because the wrong explanation was *written into a commit message*
@@ -576,8 +579,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   new skip is the harness's until shown otherwise. **Enforcement point:** none yet beyond the driver itself (the
   spike's `tools/spike/k16-cell.sh` provisions the key). A candidate: a census helper that refuses to start a peer
   without `--name`.
-- **Under `--profile core` or `-category`, go's live stream prints FAIL for rows the summary files as SKIP
-  (2026-10-16, `af4c572`).** `connectivity.keepalive_ping_pong` prints `FAIL` in every cell; the JSON files it as
-  `SKIP outside --profile core` (NETWORK extension), and under `-category` it is absent from the JSON entirely.
-  **Read a row's verdict from the JSON `severity`, and read the stream for what the JSON omits** (starved
-  categories, `NEVER RAN`). Reported to go in our `-16-a` §5.4.
+- **go's live stream prints rows the summary never counts — a `-category` run's connectivity PREFLIGHT, and the
+  nested connectivity runs inside `concurrency.t2_2_connection_churn` / `origination.reference_ready`
+  (2026-10-16, `af4c572`, `6e7e2f8`).** `connectivity.keepalive_ping_pong` prints `FAIL` at a peer without NETWORK
+  keepalive (both spike peers) and `PASS` at go's own peer, which is why go could not reproduce it; the JSON files
+  the real row as `SKIP outside --profile core`, and under `-category` omits it entirely. *This entry used to blame
+  `--profile core` and `-category` themselves; the cause is the preflight and the nested runs, which apply neither
+  the profile nor the summary.* **Read a row's verdict from the JSON `severity`, and read the stream for what the
+  JSON omits** (starved categories, `NEVER RAN`). Reproduction: `tools/spike/k29/gf4-cell.sh` on `spike/plain`;
+  reported in our `-16-b` §7. **Enforcement point:** none at ours; the fix is go's reporter.

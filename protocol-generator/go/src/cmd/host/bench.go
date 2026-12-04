@@ -57,7 +57,7 @@ func runBench(address, op string, n, c int) int {
 	if !ok || peer.ResponseStatus(pr) != 200 {
 		return fail("probe request not answered 200 (is the server seeded / open?)")
 	}
-	signed := cc.ResponseVerifies(pr, probe.Root.Hash)
+	signed := cc.ResponseVerifies(pr, probe.Name())
 	entries := uint64(1)
 	if res, ok := peer.ResponseResult(pr); ok && op == "list" {
 		entries, _ = res.Uint("count")

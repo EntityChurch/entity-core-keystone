@@ -15,10 +15,12 @@
 --   * What CLOSE proves — on @plain@ an outstanding request ends outcome-unknown
 --     (connection_broken); on @ecs@ it was not admitted.
 --   * Carried-request DRAFT 2 — expires_at / once refusals in the spike's order.
---   * Carried-request DRAFT 3 §3a (F114) — a root whose fields do not type as an
---     EXECUTE is refused before the signature, signed, with its request_id and no
---     request; the caller matches such a refusal by request_id alone, only when
---     signed by the session's peer, only at status >= 400.
+--   * Carried-request DRAFT 6/7 §3a — a root whose fields do not type as an
+--     EXECUTE is refused before the signature, signed, with its request_id, and
+--     named by its envelope's name; the caller accepts a response only when it names
+--     an envelope outstanding here: one naming no request (signed or not, refusal or
+--     not), one naming the ROOT's hash, and one whose wire wrapper is open are all
+--     discarded. The DRAFT 3/4 request_id-only match is gone.
 --
 -- PLANTS (each must redden a named example):
 --   drop the K-2 check at the responder           → "(K2-R …)"
@@ -27,7 +29,9 @@
 --   resolve outstanding requests as not admitted on a plain CLOSE → "(C1)"
 --   evaluate once before authorization            → "(O4)"
 --   drop the mistyped-root check at the responder  → "(U1 …)"
---   drop the request_id-only match at the caller   → "(U1 …)", "(U2)"
+--   put the request_id-only match back            → "(U2)"
+--   the caller keys an outstanding call on its root hash (DRAFT 3-5) → "(U5)", "(S6)"
+--   drop the closed-wrapper check (the caller's decode)  → "(U6)"
 module PlainSpec (spec) where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
@@ -48,7 +52,8 @@ import EntityCore.SeedPolicy (SeedPolicy (..))
 import EntityCore.Session (Channel, PlainRead (..), newChannel, newClearChannel, plainBindingValue, plainResponder, readPlain, releaseOps, responderHandshake, sendCloseMsg, sendFrameBytes)
 import EntityCore.Transport
 import qualified EntityCore.Tls13 as Tls
-import EntityCore.Wire (envelopeOfFrame, frameOfEnvelope, makeConnectExecute, makeExecute, makeResponse, parseFrameLength)
+import EntityCore.Codec.CBOR (encode)
+import EntityCore.Wire (envelopeOfFrame, frameHeader, frameOfEnvelope, makeConnectExecute, makeExecute, makeResponse, parseFrameLength)
 import PeerHarness (H (..), capFor, grantOf, newH, relPath, seedIdentity, testBinding)
 
 -- ── helpers ──────────────────────────────────────────────────────────────────
@@ -143,7 +148,7 @@ scripted p chan ls andThen = do
           writeIORef (connBinding conn) h
           writeIORef (connChannel conn) chan
           resp <- dispatch p conn auth
-          mapM_ (\out -> signResponseEnv p (Just (entHash (envRoot auth))) out >>= writeEnv ch) resp
+          mapM_ (\out -> signResponseEnv p (Just (envelopeName auth)) out >>= writeEnv ch) resp
           andThen ch
           -- Hold the socket past every caller deadline the rows use (1.5 s): once this
           -- thread ends nothing references `sock`, and its finalizer may close it under
@@ -224,7 +229,8 @@ spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried reque
                 -- the genuine proof and its signature out, the bare proof and its signature in
                 noDecl = env {envIncluded = [(k, e) | (k, e) <- envIncluded env, entType e /= "system/protocol/connect/session-proof", bytesField e "target" `notElem` proofHashes] ++ [(entHash bare, bare), (entHash bareSig, bareSig)]}
             run altered `shouldReturn` (401, Just "authentication_failed")
-            run noDecl `shouldReturn` (401, Just "authentication_failed")
+            -- absence fails only where enforced (the fold trigger; plain always)
+            fst <$> run noDecl `shouldReturn` (if enforced chan then 401 else 200)
             fst <$> run env `shouldReturn` 200
           it ("(K2-I " ++ show chan ++ ") the initiator: a hello altered under its proof, or a proof with no declarations, fails §4.7") $ do
             h <- newH False
@@ -239,7 +245,7 @@ spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried reque
                 noDecl = env {envIncluded = [(k, e) | (k, e) <- envIncluded env, entType e == "system/peer"] ++ [(entHash bare, bare), (entHash bareSig, bareSig)]}
                 verdict = either Left (const (Right ())) . verifyResponderFrame chan testBinding (Just pid)
             verdict altered `shouldSatisfy` either (const True) (const False)
-            verdict noDecl `shouldSatisfy` either (const True) (const False)
+            verdict noDecl `shouldSatisfy` either (const (enforced chan)) (const (not (enforced chan)))
             verdict env `shouldBe` Right ()
       )
       [ChanEcs, ChanTls13, ChanPlain]
@@ -276,11 +282,11 @@ spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried reque
           r <- outcomeWith ChanPlain (\p ch req -> writeEnv ch (build p req) >> pure ())
           label r `shouldBe` "timed out"
         selfSig p root = signEntity (peerIdentity p) root
-    discarded "(S1) no signature" $ \_ req -> forged req (Just (entHash (envRoot req))) []
+    discarded "(S1) no signature" $ \_ req -> forged req (Just (envelopeName req)) []
     discarded "(S2) a signature by another key" $ \_ req ->
-      let e = forged req (Just (entHash (envRoot req))) [] in e {envIncluded = [let s = signEntity other (envRoot e) in (entHash s, s)]}
+      let e = forged req (Just (envelopeName req)) [] in e {envIncluded = [let s = signEntity other (envRoot e) in (entHash s, s)]}
     discarded "(S3) a signature that does not verify" $ \p req ->
-      let e = forged req (Just (entHash (envRoot req))) []
+      let e = forged req (Just (envelopeName req)) []
           s = selfSig p (envRoot e)
           bad = setField "signature" (VBytes (BS.replicate 64 0)) s
        in e {envIncluded = [(entHash bad, bad)]}
@@ -290,15 +296,43 @@ spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried reque
       let e = forged req Nothing [] in e {envIncluded = [let s = selfSig p (envRoot e) in (entHash s, s)]}
     it "(S6) after a forged one, the responder's genuine response is accepted" $ within $ do
       r <- outcomeWith ChanPlain $ \p ch req -> do
-        _ <- writeEnv ch (forged req (Just (entHash (envRoot req))) [])
-        genuine <- signResponseEnv p (Just (entHash (envRoot req))) (forged req Nothing [])
+        _ <- writeEnv ch (forged req (Just (envelopeName req)) [])
+        genuine <- signResponseEnv p (Just (envelopeName req)) (forged req Nothing [])
         writeEnv ch genuine >> pure ()
       take 5 (label r) `shouldBe` "reply"
 
-  describe "carried-request DRAFT 4 §3a (F114, F117): a root that does not type as an EXECUTE" $ do
+  -- The fold trigger (F113; channel DRAFT 4 §3/§10, carried-request §3a: emit first,
+  -- enforce second). OFF on dev: over a secure binding a BARE response (neither a
+  -- signature nor @request@) is heard by its request_id, and a proof without K-1/K-2
+  -- is accepted; over plain both are refused; with the trigger ON, refused everywhere.
+  -- PLANTS: FT1 'enforcedWith' always True -> (T1), (T5 off); FT2 it ignores the
+  -- trigger -> (T4), (T5 on); FT3 it treats plain as secure -> (T2), (T5 plain).
+  describe "the fold trigger (F113): emit first, enforce second" $ do
+    let bare req = forged req Nothing []
+    it "(T1) ecs, trigger off: a bare response is heard by its request_id" $ within $ do
+      r <- outcomeWith ChanEcs (\_ ch req -> writeEnv ch (bare req) >> pure ())
+      take 5 (label r) `shouldBe` "reply"
+    it "(T2) plain: a bare response is discarded" $ within $ do
+      r <- outcomeWith ChanPlain (\_ ch req -> writeEnv ch (bare req) >> pure ())
+      label r `shouldBe` "timed out"
+    it "(T3) ecs, trigger off: a named unsigned response is held to both, discarded" $ within $ do
+      r <- outcomeWith ChanEcs (\_ ch req -> writeEnv ch (forged req (Just (envelopeName req)) []) >> pure ())
+      label r `shouldBe` "timed out"
+    it "(T4) the routing decision, by trigger and binding" $ do
+      let e = bare (Envelope (makeConnectExecute "t4" "renew" (makeEntity "primitive/any" (VMap []))) [])
+      [legacyArm t k e | t <- [False, True], k <- [ChanEcs, ChanTls13, ChanPlain]]
+        `shouldBe` [True, True, False, False, False, False]
+    it "(T5) a proof without channel/declarations, by trigger and binding" $ do
+      let pr = makeEntity "system/protocol/connect/session-proof" (VMap [(VText "role", VText "initiator")])
+          decl = makeEntity "primitive/any" (VMap [])
+      [ (proofNamesThisChannelWith t k pr, proofCoversDeclarationsWith t k pr decl)
+        | t <- [False, True], k <- [ChanEcs, ChanTls13, ChanPlain] ]
+        `shouldBe` [(True, True), (True, True), (False, False), (False, False), (False, False), (False, False)]
+
+  describe "carried-request DRAFT 6/7 §3a: a root that does not type as an EXECUTE, and the caller's name test" $ do
     mapM_
       ( \(name, serveM, bnd) ->
-          it ("(U1 " ++ name ++ ") unsigned, operation an integer -> a signed 400 with its request_id, named by its hash") $ within $ do
+          it ("(U1 " ++ name ++ ") unsigned, operation an integer -> a signed 400 with its request_id, named by its envelope") $ within $ do
             server <- peerOf 0x96
             client <- peerOf 0x97
             serve <- serveM
@@ -318,7 +352,7 @@ spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried reque
                 OutReply e -> do
                   answer (Just e) `shouldBe` (400, Just "invalid_request")
                   textField (envRoot e) "request_id" `shouldBe` Just "u-mistyped"
-                  bytesField (envRoot e) "request" `shouldBe` Just (entHash bad)
+                  bytesField (envRoot e) "request" `shouldBe` Just (envelopeName (Envelope bad []))
                   responseSignedBy (remotePeerEntity (dRemote d)) e `shouldReturn` True
                 other -> expectationFailure ("want a reply, got " ++ label other)
       )
@@ -326,16 +360,34 @@ spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried reque
       , ("plain", pure ServePlain, BindPlain)
       , ("tls13", ServeTls13 Tls.defaultTlsOpts <$> Tls.newServerCred, BindTls13 Tls.defaultTlsOpts)
       ]
-    let idOnly name status signer want = it name $ within $ do
+    let signedBare name status signer want = it name $ within $ do
           r <- outcomeWith ChanPlain $ \p ch req -> do
             let rid = maybe "" id (textField (envRoot req) "request_id")
                 root = makeResponse rid status (makeEntity "primitive/any" (VMap []))
                 s = signEntity (maybe (peerIdentity p) id signer) root
             writeEnv ch (Envelope root [(entHash s, s)]) >> pure ()
           take (length want) (label r) `shouldBe` want
-    idOnly "(U2) a signed 400 naming no request, its request_id outstanding once -> the answer (not admitted)" 400 Nothing "reply"
-    idOnly "(U3) the same signed by another key -> discarded, timed out" 400 (Just (seedIdentity 0x99)) "timed out"
-    idOnly "(U4) a signed 200 naming no request -> discarded, timed out (only a refusal matches by id)" 200 Nothing "timed out"
+    signedBare "(U2) a signed 400 naming no request, its request_id outstanding once -> discarded, timed out (no id-only match)" 400 Nothing "timed out"
+    signedBare "(U3) the same signed by another key -> discarded, timed out" 400 (Just (seedIdentity 0x99)) "timed out"
+    signedBare "(U4) a signed 200 naming no request -> discarded, timed out" 200 Nothing "timed out"
+    it "(U5) a validly signed response naming the request's ROOT hash (DRAFT 3-5) -> discarded, timed out" $ within $ do
+      r <- outcomeWith ChanPlain $ \p ch req -> do
+        genuine <- signResponseEnv p (Just (entHash (envRoot req))) (forged req Nothing [])
+        writeEnv ch genuine >> pure ()
+      label r `shouldBe` "timed out"
+    it "(U6) a genuine signed response with an extra key in its wire wrapper (F121) -> discarded, timed out" $ within $ do
+      r <- outcomeWith ChanPlain $ \p ch req -> do
+        genuine <- signResponseEnv p (Just (envelopeName req)) (forged req Nothing [])
+        let payload = case envelopeToCbor genuine of
+              VMap kvs -> encode (VMap (kvs ++ [(VText "zz", VUInt 1)]))
+              v -> encode v
+        sendFrameBytes ch (frameHeader (BS.length payload) <> payload) >> pure ()
+      label r `shouldBe` "timed out"
+    it "(U7) antecedent: the same genuine response with a closed wrapper -> accepted" $ within $ do
+      r <- outcomeWith ChanPlain $ \p ch req -> do
+        genuine <- signResponseEnv p (Just (envelopeName req)) (forged req Nothing [])
+        writeEnv ch genuine >> pure ()
+      take 5 (label r) `shouldBe` "reply"
 
   describe "what a received CLOSE proves (channel DRAFT 3 §3)" $ do
     it "(C1) plain: a request outstanding at the other end's CLOSE is outcome-unknown (connection_broken)" $ within $ do

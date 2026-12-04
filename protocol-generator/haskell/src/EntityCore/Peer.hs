@@ -23,6 +23,11 @@ module EntityCore.Peer
   , ChannelKind (..)
   , channelName
   , chanSecure
+  , foldTrigger
+  , enforced
+  , enforcedWith
+  , proofNamesThisChannelWith
+  , proofCoversDeclarationsWith
     -- * §3a every response signed (spike: carried-request DRAFT 2)
   , signResponsesRef
   , verifyResponsesRef
@@ -238,10 +243,10 @@ withFields e extra = case entData e of
   VMap kvs -> makeEntity (entType e) (VMap (kvs ++ extra))
   _ -> e
 
--- | §3a: every EXECUTE_RESPONSE carries @request@ (the content hash of the EXECUTE
--- it answers; absent only on §4.11's uncorrelated refusal, or on a pre-admission
--- refusal whose frame never became an entity) and is signed by its responder: a
--- @system/signature@ over the response root's content hash, in @included@.
+-- | §3a: every EXECUTE_RESPONSE carries @request@ (carried-request DRAFT 6/7: the
+-- NAME of the envelope it answers, 'envelopeName'; absent on every refusal at or
+-- before the receive boundary, which names nothing) and is signed by its responder:
+-- a @system/signature@ over the response root's content hash, in @included@.
 signResponseEnv :: Peer -> Maybe ByteString -> Envelope -> IO Envelope
 signResponseEnv p mreq (Envelope root inc) = do
   let root' = maybe root (\h -> withFields root [(VText "request", VBytes h)]) mreq
@@ -266,8 +271,7 @@ responseAcceptable responder env = do
 
 -- | §3a's signature half alone: a @system/signature@ over the response root's
 -- content hash by @responder@, in @included@, that verifies ('True' with caller
--- verification off). The @request_id@-only match of a refusal that names no
--- @request@ (carried-request DRAFT 3 §3a, F114) needs it without the @request@ test.
+-- verification off).
 responseSignedBy :: Entity -> Envelope -> IO Bool
 responseSignedBy responder env = do
   verify <- readIORef verifyResponsesRef
@@ -457,12 +461,12 @@ matchPolicyEntry p now identityHash mPeerId = do
     )
 
 -- | Is a policy entry live at @now@ (§6.2 Mints at a caller's request, rule 3)? Its own
--- @expires_at@ by S-8's predicate (@now < expires_at + S@), and — when it carries a
--- @parent@ — that link's validity and S-7's @is_revoked@ over it, against DURABLE
--- state (the store and the marker set; @configure@ persisted the chain, B5). A
--- parent that does not resolve is revoked. §5.5 chain linkage is NOT run across
--- @parent@: the entry is not a link. The token-shaped seed is the peer's own and
--- has neither field.
+-- @expires_at@ by S-8's predicate (@now < expires_at + S@), and — when it carries
+-- @minted_under@ (S-15 rule 3's link, so named by B C-10) — that token's validity and
+-- S-7's @is_revoked@ over it, against DURABLE state (the store and the marker set;
+-- @configure@ persisted the chain, B5). One that does not resolve is revoked. §5.5
+-- chain linkage is NOT run across @minted_under@: the entry is not a link. The
+-- token-shaped seed is the peer's own and has neither field.
 entryLive :: Peer -> Word64 -> Entity -> IO Bool
 entryLive p now e
   | entType e /= "system/capability/policy-entry" = pure True
@@ -471,12 +475,12 @@ entryLive p now e
       tree <- Store.snapshotTreeMember (peerStore p)
       let revoked h = tree (Cap.revocationMarkerPath (peerLocal p) h)
           selfOk = Cap.validityAt now e == Cap.Valid
-          parentOk = case bytesField e "parent" of
+          underOk = case bytesField e "minted_under" of
             Nothing -> True
             Just ph -> case resolve ph of
               Nothing -> False
               Just par -> Cap.validityAt now par == Cap.Valid && not (Cap.isRevoked revoked resolve par)
-      pure (selfOk && parentOk)
+      pure (selfOk && underOk)
 
 -- | The matched entry's @expires_at@ (an absolute timestamp, B3).
 policyEntryExpiry :: Entity -> Maybe Word64
@@ -511,7 +515,13 @@ mintToken p granteeHash parent grants = do
 -- including @v == created_at@, which §5.6 rule 2 requires for @ttl_ms == 0@ and
 -- which means "already expired at every observable instant", not "unbounded".
 mintTokenAt :: Peer -> Word64 -> ByteString -> Maybe ByteString -> Maybe Word64 -> [Value] -> (Entity, Entity)
-mintTokenAt p createdAt granteeHash parent expiresAt grants =
+mintTokenAt = mintTokenLinked "parent"
+
+-- | 'mintTokenAt' naming its link field: @"parent"@ for a §5.5 chain link, or
+-- @"minted_under"@ for S-15 rule 3's link from a grant minted at a caller's request
+-- to the caller's token (core post-0.8.3.25 B C-10: never a chain link).
+mintTokenLinked :: Text -> Peer -> Word64 -> ByteString -> Maybe ByteString -> Maybe Word64 -> [Value] -> (Entity, Entity)
+mintTokenLinked linkField p createdAt granteeHash parent expiresAt grants =
   let dat =
         VMap
           ( [ (VText "granter", VBytes (idIdentityHash (peerIdentity p)))
@@ -520,7 +530,7 @@ mintTokenAt p createdAt granteeHash parent expiresAt grants =
             , (VText "created_at", VUInt createdAt)
             ]
               ++ maybe [] (\e -> [(VText "expires_at", VUInt e)]) expiresAt
-              ++ maybe [] (\ph -> [(VText "parent", VBytes ph)]) parent
+              ++ maybe [] (\ph -> [(VText linkField, VBytes ph)]) parent
           )
       token = makeEntity "system/capability/token" dat
       sgn = signEntity (peerIdentity p) token
@@ -758,10 +768,8 @@ connectHandler p conn exec included = do
             , textField pr "role" == Just "initiator"
             , textField pr "peer_id" == Just claimed
             , maybe False (\b -> not (BS.null binding) && b == binding) (bytesField pr "binding")
-            , textField pr "channel" == Just (channelName chan)
-              -- K-2: declarations = the content hash of THIS authenticate's
-              -- params (recomputed); absent is a failed proof (spike §1)
-            , bytesField pr "declarations" == Just (entHash (makeEntity (entType auth) (entData auth)))
+            , proofNamesThisChannel chan pr
+            , proofCoversDeclarations chan pr auth
             ]
       if null proofs then Left (errOc 401 "authentication_failed") else Right ()
       -- §4.6 step 2, proof of possession: a signature whose target is the proof's
@@ -808,6 +816,45 @@ sessionProof p role chan declarations binding =
               ]
           )
    in (proof, signEntity (peerIdentity p) proof)
+
+-- | The fold trigger (F113; channel DRAFT 4 §3/§10, carried-request §3a: emit first,
+-- enforce second; go A-79). OFF on dev until the fold: over a SECURE binding a proof
+-- without K-1 @channel@ / K-2 @declarations@ is accepted, and a response with neither
+-- a signature nor @request@ is heard by its request_id. A field that IS present is
+-- held to its rule always; over @plain@ everything is enforced from the first build.
+foldTrigger :: Bool
+foldTrigger = False
+
+-- | Absence is a failure on this binding.
+enforced :: ChannelKind -> Bool
+enforced = enforcedWith foldTrigger
+
+-- | 'enforced' with the trigger given (tests drive both arms).
+enforcedWith :: Bool -> ChannelKind -> Bool
+enforcedWith trig chan = trig || not (chanSecure chan)
+
+-- | K-1 at a verifier: a proof naming a binding other than the one this session runs
+-- is a failed proof; its absence fails only where 'enforced'.
+proofNamesThisChannel :: ChannelKind -> Entity -> Bool
+proofNamesThisChannel = proofNamesThisChannelWith foldTrigger
+
+proofNamesThisChannelWith :: Bool -> ChannelKind -> Entity -> Bool
+proofNamesThisChannelWith trig chan pr = case field pr "channel" of
+  Nothing -> not (enforcedWith trig chan)
+  Just (VText c) -> c == channelName chan
+  Just _ -> False
+
+-- | K-2 at a verifier: a proof whose @declarations@ is not the content hash of the
+-- declaration it arrived with (recomputed from its @{type, data}@, §4.6 Hardening)
+-- is a failed proof. Absence fails only where 'enforced', as for K-1.
+proofCoversDeclarations :: ChannelKind -> Entity -> Entity -> Bool
+proofCoversDeclarations = proofCoversDeclarationsWith foldTrigger
+
+proofCoversDeclarationsWith :: Bool -> ChannelKind -> Entity -> Entity -> Bool
+proofCoversDeclarationsWith trig chan pr decl = case field pr "declarations" of
+  Nothing -> not (enforcedWith trig chan)
+  Just (VBytes d) -> d == entHash (makeEntity (entType decl) (entData decl))
+  Just _ -> False
 
 -- | The responder's first frame (§4.1, §4.4): root its @hello@ (§3.8, with
 -- @skew_ms@, §5.5), @included@ its @system/peer@, its session proof (role
@@ -871,10 +918,10 @@ verifyResponderFrame chan binding dialed env = do
   -- the binding this session runs
   req "proof role is not responder" (textField proof "role" == Just "responder")
   req "proof binding is not this session's h" (bytesField proof "binding" == Just binding)
-  req "proof channel is not this session's binding" (textField proof "channel" == Just (channelName chan))
-  -- (5′) K-2: declarations = the content hash of the hello it arrived with
-  -- (recomputed); absent fails too (spike §1)
-  req "proof declarations are not this hello's hash" (bytesField proof "declarations" == Just (entHash (makeEntity (entType root) (entData root))))
+  -- K-1 / K-2 (channel proposal §3): the proof names this binding and covers the
+  -- hello it arrived with; absence fails only where 'enforced' (the fold trigger)
+  req "proof names another channel" (proofNamesThisChannel chan proof)
+  req "proof does not cover the hello's declarations" (proofCoversDeclarations chan proof root)
   -- (6) a signature by that system/peer over the proof, verifying against its key
   let sigOk s =
         entType s == "system/signature"
@@ -1715,14 +1762,15 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
                  else do
                   let path = "/" <> peerLocal p <> "/system/capability/policy/" <> pp
                       -- B3 (S-15 rules 2-3): the PEER sets expires_at (the presented
-                      -- capability's; none if it has none) and parent (its content
-                      -- hash). Values the caller supplied are not kept.
+                      -- capability's; none if it has none) and minted_under (its
+                      -- content hash; B C-10's name for rule 3's link). Values the
+                      -- caller supplied are not kept, @parent@ included.
                       kept = case entData prm of
-                        VMap kvs -> [kv | kv@(k, _) <- kvs, k /= VText "expires_at", k /= VText "parent"]
+                        VMap kvs -> [kv | kv@(k, _) <- kvs, k `notElem` [VText "expires_at", VText "minted_under", VText "parent"]]
                         _ -> []
                       bound =
                         [(VText "expires_at", VUInt ex) | Just ex <- [callerCap >>= (`uintField` "expires_at")]]
-                          ++ [(VText "parent", VBytes (entHash c)) | Just c <- [callerCap]]
+                          ++ [(VText "minted_under", VBytes (entHash c)) | Just c <- [callerCap]]
                       entry = makeEntity (entType prm) (VMap (kept ++ bound))
                   plan <- persistPlan p resolve included callerCap
                   if not (all (ownCovers p ownGrant) (path : map fst (ppSigs plan)))
@@ -1878,9 +1926,10 @@ registerHandler p resolve ownGrant included callerCap exec = case registerPatter
             else if not (mintOutlivesNow t callerCap)
             then pure (errOc 403 "capability_expired")
             else do
-            -- rules 2-3: expires_at and parent from the presented capability.
+            -- rules 2-3: expires_at and minted_under (B C-10) from the presented
+            -- capability.
             let (token, sgn) =
-                  mintTokenAt p t (idIdentityHash (peerIdentity p)) (entHash <$> callerCap)
+                  mintTokenLinked "minted_under" p t (idIdentityHash (peerIdentity p)) (entHash <$> callerCap)
                     (callerCap >>= (`uintField` "expires_at")) grantScope
                 writes =
                   [ absPath pattern
@@ -2244,7 +2293,8 @@ serveBound p pattern = do
 -- dispatch MUST return 403 @permission_denied@ (§3.3)" — the 'Left' code, never a
 -- fallback to the caller's capability.
 --
--- §6.2 Mints at a caller's request, rule 3 (0.8.3.26): a grant carrying @parent@
+-- §6.2 Mints at a caller's request, rule 3 (0.8.3.26; the link named @minted_under@ by
+-- core post-0.8.3.25 B C-10, where the landed text says @parent@): a grant carrying it
 -- was minted at a caller's request, and "dispatch reading a handler's grant —
 -- checks that link's validity and revocation (§5.1, §5.5). Revoking the caller's
 -- token revokes what it minted." So beyond §6.8's four checks such a grant fails
@@ -2270,13 +2320,14 @@ validateOwnGrant p now resolve revoked pattern = do
                     && verifySignature sgn (idPeerEntity (peerIdentity p))
                 Nothing -> False
               valid e = Cap.validityAt now e == Cap.Valid
-              -- rule 3: the parent resolves, is valid now, and is_revoked over the
-              -- grant (walking parent) does not hold. An unresolvable parent fails.
-              parentOk = case bytesField g "parent" of
+              -- rule 3: minted_under (B C-10) resolves, is valid now, and is_revoked
+              -- holds over neither the grant nor that token's chain. An unresolvable
+              -- one fails.
+              parentOk = case bytesField g "minted_under" of
                 Nothing -> True
                 Just ph -> case resolve ph of
                   Nothing -> False
-                  Just par -> valid par && not (Cap.isRevoked revoked resolve g)
+                  Just par -> valid par && not (Cap.isRevoked revoked resolve g) && not (Cap.isRevoked revoked resolve par)
           pure $
             if sigOk && valid g && parentOk
               then Right g

@@ -199,7 +199,7 @@ scriptedResponder p chan proofChan ls andThen = do
           writeIORef (connChannel conn) chan
           resp <- dispatch p conn auth
           -- §3a (spike): every response is signed and names its request
-          mapM_ (\out -> signResponseEnv p (Just (entHash (envRoot auth))) out >>= writeEnv (rCh raw)) resp
+          mapM_ (\out -> signResponseEnv p (Just (envelopeName auth)) out >>= writeEnv (rCh raw)) resp
           andThen raw
 
 spec :: Spec

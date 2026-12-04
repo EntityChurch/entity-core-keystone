@@ -55,7 +55,7 @@ import qualified Data.Text as T
 
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
-import EntityCore.Model (Entity (..), Envelope (..), bytesField, entityOfCbor, field, makeEntity, textField, uintField)
+import EntityCore.Model (Entity (..), Envelope (..), bytesField, entityOfCbor, envelopeName, field, makeEntity, textField, uintField)
 import EntityCore.Peer (Conn (..), DialTarget (..), OutboundResult (..), Peer (..), Remote (..), channelName, createPeer, responseAcceptable, signResponsesRef, verifyResponsesRef, withFields)
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import qualified EntityCore.Tls13 as Tls
@@ -218,7 +218,7 @@ dialProbe addr = do
               Nothing -> pure False
               Just env -> do
                 v <- responseAcceptable (remotePeerEntity (dRemote d)) env
-                pure (v == Right (entHash renew))
+                pure (v == Right (envelopeName (Envelope renew [])))
             clean <- closeSessionClean (dHandle d)
             pure $ case resp >>= \env -> uintField (envRoot env) "status" of
               Nothing -> Left "connect:renew: no response"
@@ -329,7 +329,7 @@ checkMode addr = do
                   OutReply e -> do
                     v <- verified e
                     pure $ case v of
-                      Right rq | rq == entHash (envRoot env) -> Right (statusCode e)
+                      Right rq | rq == envelopeName env -> Right (statusCode e)
                       Right _ -> Left "the response names another request"
                       Left why -> Left why
                   OutTimedOut -> pure (Left "no response (recv_timeout)")
@@ -341,7 +341,7 @@ checkMode addr = do
                 Left why -> report False name why
           report True "k1k2_responder_proof" ("channel=" ++ T.unpack (channelName chan) ++ "; the dial verified channel and declarations = hash(hello) (absence or mismatch ends the dial)")
           av <- verified (dAuthResponse d)
-          report (av == Right (dAuthRequest d)) "authenticate_response_signed" (either id (const "request = hash(authenticate), responder signature valid") av)
+          report (av == Right (dAuthRequest d)) "authenticate_response_signed" (either id (const "request = the authenticate envelope's name, responder signature valid") av)
           let renew = Envelope (makeConnectExecute "chk-renew" "renew" (makeEntity "primitive/any" (VMap []))) []
           rr <- exchange renew
           expect "renew_response_signed" ((== 200) . fst) rr
