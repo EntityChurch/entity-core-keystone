@@ -69,6 +69,11 @@ module EntityCore.Capability
     -- * §5.1 / §6.2 revocation (post-0.8.3.25 S-7: every link)
   , isRevoked
   , collectChain
+    -- * core post-0.8.3.33-A DRAFT 1 item 1: the minted_under walk
+  , maxChainDepth
+  , WalkFail (..)
+  , walkMintedUnder
+  , walkedLive
   , revocationMarkerPath
     -- * §5.5 PR-3 as revision 11 keeps it: the leaf grantee matched first
   , wellFormedHash
@@ -107,7 +112,7 @@ module EntityCore.Capability
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -992,17 +997,28 @@ noRev = Rev (const False)
 -- | What a chain verdict is judged against: the local peer's peer-id (landed §5.5
 -- M6 compares a multi-granter root's verified signers with it), the validity clock
 -- @F@, and the revocation state.
+--
+-- Core post-0.8.3.33-A DRAFT 1 item 1 adds what §5.2 step 3's @minted_under@ test
+-- reads: the local identity HASH (arch ruling P4: the stored-authority test is a
+-- plain hash comparison with it, nothing more), whether a capability is HELD in
+-- this peer's durable state ('EntityCore.Store.held': bound, or retained by a bound
+-- owner; a capability carried only in the request's @included@ is not), and a
+-- resolver over DURABLE state alone (the content store, never @included@), through
+-- which the walk resolves a held capability's chain.
 data VCtx = VCtx
   { vcLocal :: Text
   , vcNow :: Word64
   , vcRev :: Rev
+  , vcLocalHash :: ByteString
+  , vcHeld :: ByteString -> Bool
+  , vcDurable :: Resolver
   }
 
 -- | A context for callers that hold no tree state (unit tests, the old pure API):
--- no revocations, and the local hash found among the resolvable @system/peer@
--- entities of the bundle.
+-- no revocations, no local identity hash and nothing held, so every presented
+-- link carrying @minted_under@ is refused, exactly as before the draft.
 pureCtx :: Text -> Word64 -> [(ByteString, Entity)] -> VCtx
-pureCtx localPeer nowMs _included = VCtx localPeer nowMs noRev
+pureCtx localPeer nowMs _included = VCtx localPeer nowMs noRev BS.empty (const False) (const Nothing)
 
 -- | §3.6 M3 structure of a multi-signature root — root-only; a real quorum
 -- (n ≥ 2); a usable threshold (2 ≤ threshold ≤ n); distinct signers. (Revision 12
@@ -1256,12 +1272,19 @@ checkDelegationCaveats f parent child depth =
                     _ -> True
                in depthOk && ttlOk
 
+-- | §4.10(b)'s declared chain-depth bound: a chain is over-deep when the index of
+-- its deepest link (0 = the presented leaf) exceeds this, i.e. past 65 links.
+-- 'collectChain', 'chainExceedsDepth' and the @minted_under@ walk
+-- ('walkMintedUnder') read this one number with the one comparison.
+maxChainDepth :: Int
+maxChainDepth = 64
+
 -- | §5.5 walk to root via parent hashes. Left on too-deep / unreachable.
 collectChain :: Resolver -> Entity -> Either Text [Entity]
 collectChain resolve = go (0 :: Int) []
   where
     go depth acc current
-      | depth > 64 = Left "ChainTooDeep"
+      | depth > maxChainDepth = Left "ChainTooDeep"
       | otherwise =
           let acc' = current : acc
            in case bytesField current "parent" of
@@ -1281,7 +1304,7 @@ chainExceedsDepth :: Resolver -> Entity -> Bool
 chainExceedsDepth resolve = go (0 :: Int)
   where
     go depth current
-      | depth > 64 = True
+      | depth > maxChainDepth = True
       | otherwise = case bytesField current "parent" of
           Nothing -> False -- root reached within bound
           Just ph -> case resolve ph of
@@ -1330,7 +1353,78 @@ data ChainVerdict
   | ChainExpired
   | ChainNotYetValid
   | ChainRevoked
+  | ChainTooDeep -- ^ the @minted_under@ walk took the chain past §4.10(b): 400
   deriving (Eq, Show)
+
+-- | Why the @minted_under@ walk refused (core post-0.8.3.33-A DRAFT 1 item 1). Both
+-- are CHAIN-STEP refusals in §5.2's order.
+data WalkFail
+  = WalkDenied -- ^ 403 capability_denied
+  | WalkTooDeep -- ^ 400 chain_depth_exceeded
+  deriving (Eq, Show)
+
+-- | Core post-0.8.3.33-A DRAFT 1 item 1, §5.2 step 3's loop. For every link
+-- carrying @minted_under@, the presented chain's and, recursively, every walked
+-- chain's:
+--
+--   1. its @grantee@ is the local identity hash: stored authority is never
+--      presented -> 'WalkDenied';
+--   2. its @granter@ is not the local identity hash (a multi-granter is not one):
+--      a third-party mint is judged only at its granter -> 'WalkDenied';
+--   3. the capability its @minted_under@ names is not HELD in durable state
+--      ('vcHeld') -> 'WalkDenied';
+--   4. otherwise that capability's chain is resolved from DURABLE state
+--      ('vcDurable') and walked in turn, each distinct @minted_under@ hash once.
+--      Links counted = the presented chain's + every walked chain's, against
+--      'maxChainDepth' by 'chainExceedsDepth''s comparison -> 'WalkTooDeep'. A held
+--      capability whose chain does not resolve from durable state is not held
+--      either -> 'WalkDenied'.
+--
+-- @presented@ is the number of links already counted. Answers the WALKED links
+-- (never the presented ones), which JOIN the validity pass and the revocation
+-- pass. Signatures and linkage of walked links are not re-judged (arch ruling P3:
+-- "validity" is §5.5's time predicate and §5.1's markers only).
+walkMintedUnder :: VCtx -> Int -> [Entity] -> Either WalkFail [Entity]
+walkMintedUnder ctx presented = go [] [] presented
+  where
+    local = vcLocalHash ctx
+    go _ acc _ [] = Right (reverse acc)
+    go visited acc count (l : rest) = case field l "minted_under" of
+      Nothing -> go visited acc count rest
+      Just mu
+        | bytesField l "grantee" == Just local -> Left WalkDenied
+        | BS.null local || bytesField l "granter" /= Just local -> Left WalkDenied
+        | otherwise -> case mu of
+            VBytes h
+              | h `elem` visited -> go visited acc count rest
+              | not (vcHeld ctx h) -> Left WalkDenied
+              | otherwise -> case vcDurable ctx h of
+                  Nothing -> Left WalkDenied
+                  Just c -> case collectChain (vcDurable ctx) c of
+                    Left "ChainTooDeep" -> Left WalkTooDeep
+                    Left _ -> Left WalkDenied
+                    Right ch ->
+                      let count' = count + length ch
+                       in if count' - 1 > maxChainDepth
+                            then Left WalkTooDeep
+                            else go (h : visited) (reverse ch ++ acc) count' (rest ++ ch)
+            _ -> Left WalkDenied
+
+-- | The rest of the draft's walk for a STORED authority's reader (a handler's grant
+-- at dispatch, a policy entry at a mint). The reader judges the @minted_under@
+-- capability @par@ itself; this judges what @par@ was minted under in turn,
+-- recursively, for validity and markers. @par@'s own chain is collected through the
+-- reader's resolver (as its 'isRevoked' already reads it); everything below is
+-- walked from durable state. True when there is nothing to walk, so a grant minted
+-- under an ordinary token reads exactly as before.
+walkedLive :: VCtx -> Resolver -> Entity -> Bool
+walkedLive ctx resolve par = case collectChain resolve par of
+  Left _ -> False
+  Right ch -> case walkMintedUnder ctx (length ch) ch of
+    Left _ -> False
+    Right walked ->
+      all ((== Valid) . validityAt (vcNow ctx)) walked
+        && not (any (rvMarked (vcRev ctx) . entHash) walked)
 
 verifyChain :: VCtx -> Text -> Resolver -> [(ByteString, Entity)] -> Entity -> ChainVerdict
 verifyChain ctx rootPeer resolve included capability =
@@ -1395,15 +1489,17 @@ verifyChain ctx rootPeer resolve included capability =
                     -- S-13 (rev 3): a restriction this peer cannot read denies — on
                     -- every link, including the presented one, which has no child.
                     caveatsOk = delegationCaveatsReadable current
-                    -- Core post-0.8.3.25 B C-10 (ruled): a presented capability that
-                    -- carries @minted_under@ is refused, 403 capability_denied (§5.2
-                    -- step 3). @minted_under@ marks a grant minted at a caller's
-                    -- request -- the handler's own dispatch authority, its grantee this
-                    -- peer -- which is never presented. Every link: a stored grant
-                    -- reached as an ancestor is presented as much as the leaf.
-                    notMintedUnder = isNothing (field current "minted_under")
-                 in (granteeUnres, sigOk && caveatsOk && linkOk && notMintedUnder)
+                 in (granteeUnres, sigOk && caveatsOk && linkOk)
           results = zipWith step [0 ..] chain
+          -- Core post-0.8.3.33-A DRAFT 1 item 1 (§5.2 step 3). Until this draft
+          -- (B C-10) any link carrying @minted_under@ was refused outright. Stored
+          -- authority (grantee = this peer) still is, and so is a third-party mint
+          -- whose granter is not this peer or whose @minted_under@ this peer does not
+          -- hold; otherwise what it was minted under is walked ('walkMintedUnder'),
+          -- and the walked links JOIN the validity and revocation passes below.
+          walk = walkMintedUnder ctx n chain
+          walked = either (const []) id walk
+          allLinks = chain ++ walked
           -- S-8: the one validity predicate on every link, leaf first. CAP-6a: a
           -- present but unrepresentable temporal field is malformed — a Deny.
           -- G-2 (rev 7, built in the M1 round): a DELEGATED link future-dated past
@@ -1417,12 +1513,16 @@ verifyChain ctx rootPeer resolve included capability =
                   , not (notFutureDated (vcNow ctx) l) ->
                       NotYetValid
                 v -> v
-            | l <- chain
+            | l <- allLinks
             ]
           firstInvalid = case filter (/= Valid) validity of
             (x : _) -> Just x
             [] -> Nothing
-          revoked = isRevoked (rvMarked (vcRev ctx)) resolve capability
+          -- Revocation of every link, presented AND walked (each walked chain was
+          -- resolved whole from durable state, so its markers are read link by link).
+          revoked =
+            isRevoked (rvMarked (vcRev ctx)) resolve capability
+              || any (rvMarked (vcRev ctx) . entHash) walked
        in if not rootOk
             then ChainDenied
             else
@@ -1431,11 +1531,14 @@ verifyChain ctx rootPeer resolve included capability =
                 else
                   if not (all snd results)
                     then ChainDenied
-                    else case firstInvalid of
-                      Just Unrepresentable -> ChainDenied
-                      Just Expired -> ChainExpired
-                      Just NotYetValid -> ChainNotYetValid
-                      _ -> if revoked then ChainRevoked else ChainOk
+                    else case walk of
+                      Left WalkDenied -> ChainDenied
+                      Left WalkTooDeep -> ChainTooDeep
+                      Right _ -> case firstInvalid of
+                        Just Unrepresentable -> ChainDenied
+                        Just Expired -> ChainExpired
+                        Just NotYetValid -> ChainNotYetValid
+                        _ -> if revoked then ChainRevoked else ChainOk
 
 -- | §5.1 @is_revoked@ as post-0.8.3.25 rev 3 S-7 restates it (caller supplies the
 -- membership predicate over @system/capability/revocations/{hash_hex}@): a chain is
@@ -1520,6 +1623,8 @@ verifyRequest ctx resolve env =
                                   case verifyChain ctx (vcLocal ctx) resolve included capability of
                                     ChainUnresolvable -> ReqUnresolvable
                                     ChainDenied -> ReqAuthzDeny
+                                    -- §4.10(b), reached through the minted_under walk.
+                                    ChainTooDeep -> ReqChainTooDeep
                                     -- S-5's one order: chain, scope, validity, revocation.
                                     -- Validity / revocation are DEFERRED past
                                     -- check_permission, validity first.

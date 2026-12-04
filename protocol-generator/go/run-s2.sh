@@ -263,7 +263,13 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        TestKC13OutboundRefusedTargetIsInvalidPath (item 1, §5.2 extract_peer through
 #        dispatch_path, NO_PEER), TestKC13RemovalRows, TestKC13PutPathBeforeCASAtTheHandler,
 #        TestKC13PutPreconditionBeforeBindingTest (item 2, §6.3 put order). Five plants, each red.
-FLOOR="${GO_TEST_FLOOR:-380}"
+#  400 = core draft POST-0.8.3.33-A DRAFT 1 items 1–2 (2026-11-12): + eleven in
+#        peer/post833a_test.go — K-1…K-7, K-10, the joined validity-then-revocation order,
+#        the wire chain-step position, `held` absent on authenticate/renew + the grant type
+#        hash; six plants each red. (389 at the tip before it — the floor had not been
+#        raised from 380 with the intervening rounds.) Re-pinned in place, not added: the
+#        system/capability/grant digest in type_registry_test.go (+ `held`).
+FLOOR="${GO_TEST_FLOOR:-400}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

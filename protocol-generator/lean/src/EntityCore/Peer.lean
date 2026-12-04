@@ -593,6 +593,83 @@ def parentValid (peer : Peer) (ph : ByteArray) (now : UInt64) : IO Bool := do
     | .valid => pure !(← isRevoked peer durableEnv p)
     | _ => pure false
 
+/-- Why the `minted_under` walk refused: at the chain step (403 `capability_denied`), or past
+§4.10(b)'s bound over the whole walk (400 `chain_depth_exceeded`). -/
+inductive WalkErr | deny | tooDeep
+  deriving BEq
+
+/-- §5.2 step 3 for a presented chain, post-0.8.3.33-A DRAFT 1 item 1 (core draft, not yet
+folded). For each presented link that carries `minted_under`, `Capability.mintedUnderGate`:
+stored authority (grantee = this peer) → deny; a granter that is not this peer → deny; a
+`minted_under` this peer does not HOLD in durable state (`Store.held`: bound at a path, or
+retained for a bound owner — a capability carried only in `included`, or merely present in the
+content store, is not held) → deny. Otherwise the named capability's chain is resolved from
+DURABLE state (`durableEnv`, never `included`) and every `minted_under` on THOSE links is
+followed in turn (each distinct hash once; a walked link's `minted_under` must be held too, our
+reading — the draft states the held test for the presented link only). The presented links plus
+every walked link count against §4.10(b) (`Capability.linksExceedDepth`). Answers the walked
+links, for step 4's joined validity and revocation passes. Walked links' signatures are NOT
+re-verified (arch P3: validity is §5.5's time predicate and §5.1's markers only); a walked link
+whose temporal fields are unrepresentable (CAP-6a) or whose chain does not resolve in durable
+state is refused here, as a presented one is.
+
+BEFORE (0.8.3.27 B C-10 through 0.8.3.32): ANY presented link carrying `minted_under` → 403.
+
+Termination is by FUEL: every step pops one DISTINCT hash and adds its chain (≥ 1 link), so
+`MAX_CHAIN_LINKS + 1` steps exceed the bound whatever the presented chain; running out with
+work left is `tooDeep`, which is exact. -/
+def mintedUnderWalk (peer : Peer) (presented : List Entity) : IO (Except WalkErr (List Entity)) := do
+  let localId := peer.identity.identityHash
+  let mut pending : List ByteArray := []
+  for l in presented do
+    if let some m := bytesField l "minted_under" then
+      let held ← EntityCore.Store.held peer.store m
+      match EntityCore.Capability.mintedUnderGate localId (bytesField l "grantee") (bytesField l "granter") held with
+      | .walk => if !pending.any (baEq · m) then pending := pending ++ [m]
+      | _ => return .error .deny
+  go (EntityCore.Capability.MAX_CHAIN_LINKS + 1) pending [] [] presented.length
+where
+  go : Nat → List ByteArray → List ByteArray → List Entity → Nat → IO (Except WalkErr (List Entity))
+  | _, [], _, walked, _ => pure (.ok walked)
+  | 0, _ :: _, _, _, _ => pure (.error .tooDeep)
+  | fuel + 1, m :: rest, visited, walked, total => do
+    match ← EntityCore.Store.getByHash peer.store m with
+    | none => pure (.error .deny)
+    | some c =>
+      match ← collectChain peer durableEnv c with
+      | .error .tooDeep => pure (.error .tooDeep)
+      | .error .unreachable => pure (.error .deny)
+      | .ok chain =>
+        let total := total + chain.length
+        if EntityCore.Capability.linksExceedDepth total then return .error .tooDeep
+        if !chain.all EntityCore.Capability.temporalFieldsRepresentable then return .error .deny
+        let visited := m :: visited
+        let mut queue := rest
+        for l in chain do
+          if let some m' := bytesField l "minted_under" then
+            if !(← EntityCore.Store.held peer.store m') then return .error .deny
+            if !(visited.any (baEq · m') || queue.any (baEq · m')) then queue := queue ++ [m']
+        go fuel queue visited (walked ++ chain) total
+
+/-- §5.2 step 4's joined passes over the presented outcome `o` and the WALKED links, at the
+one evaluation timestamp `now`: validity of every link (presented and walked) first
+(`Capability.joinValidity`), then revocation of every link — the presented chain through the
+request's view (`isRevoked`), each walked link by its marker (it was resolved from durable
+state, so every link of every walked chain is in `walked`). Not a nested per-chain verify. -/
+inductive Step4 | allow | expired | notYetValid | revoked
+  deriving BEq
+
+def joinedStep4 (peer : Peer) (env : Envelope) (cap : Entity) (o : EntityCore.Capability.ChainOutcome)
+    (walked : List Entity) (now : UInt64) : IO Step4 := do
+  match EntityCore.Capability.joinValidity o (walked.map (EntityCore.Capability.linkValidity · now)) with
+  | .expired => pure .expired
+  | .notYetValid => pure .notYetValid
+  | _ =>
+    if ← isRevoked peer env cap then return .revoked
+    for l in walked do
+      if ← revocationMarkerExists peer l.hash then return .revoked
+    pure .allow
+
 /-- `keep`'s identity, key-type and bytes checks (b–d below), in that order, shared by the
 peer's own keep (`keepCore`) and a remote caller's (`signatureHandler`, 0.8.3.32). Answers the
 signature and identity entities as carried, the target, and the signer's peer_id. -/
@@ -839,13 +916,13 @@ def authenticateExec (env : Envelope) : Option ByteArray :=
       if signatureVerifies env exec.hash a author then some a else none
 
 /-- The §5.5 verdict with S-6's validity codes, on a collected chain rooted at THIS peer. -/
-def chainOutcomeOf (peer : Peer) (env : Envelope) (chain : List Entity) :
+def chainOutcomeOf (peer : Peer) (env : Envelope) (chain : List Entity) (now? : Option UInt64 := none) :
     IO EntityCore.Capability.ChainOutcome := do
   let links ← chain.mapM (resolveLink peer env)
   let auth ← match chain.getLast? with
     | some root => rootAuthorityOf peer env root
     | none => pure (.single false)
-  let now ← EntityCore.Net.nowMs ()
+  let now ← match now? with | some t => pure t | none => EntityCore.Net.nowMs ()
   pure (EntityCore.Capability.classifyChain { links, rootAuthority := auth } peer.localPeer now)
 
 /-- A well-formed, non-zero `system/hash` (§1.2): a format-code varint this peer can
@@ -885,23 +962,30 @@ def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
           | .error .tooDeep => pure .chainTooDeep         -- §4.10(b) → 400
           | .error .unreachable => pure .authzDeny        -- broken chain → 403
           | .ok chain =>
-            -- B C-10 (ruled): a presented capability that carries `minted_under` — on any
-            -- link of the presented chain — is refused 403 capability_denied. S-15's
-            -- `minted_under` marks a grant minted at a caller's request (the handler's own
-            -- dispatch authority, grantee = this peer); it is never a bearer credential.
-            if chain.any (fun l => (bytesField l "minted_under").isSome) then return .authzDeny
-            match ← chainOutcomeOf peer env chain with
+            -- §5.2 step 3, post-0.8.3.33-A DRAFT 1 item 1 (`mintedUnderWalk`): a link carrying
+            -- `minted_under` is refused 403 capability_denied when it is stored authority, when
+            -- its granter is not this peer, or when what it names is not held here; otherwise
+            -- the named capability's chain is walked, and the whole walk counts against
+            -- §4.10(b) (400). BEFORE (B C-10, 0.8.3.27–.32): ANY such link → 403.
+            match ← mintedUnderWalk peer chain with
+            | .error .tooDeep => pure .chainTooDeep
+            | .error .deny => pure .authzDeny
+            | .ok walked =>
+            let now ← EntityCore.Net.nowMs ()   -- the one evaluation timestamp `t`
+            match ← chainOutcomeOf peer env chain (some now) with
             | .unresolvableGrantee => pure .unresolvableGrantee   -- §5.5 401 carve-out
             | .deny => pure .authzDeny
             | o =>
-              -- §5.2: grantee == author (the chain step), then expiry, then revocation.
+              -- §5.2: grantee == author (the chain step), then validity of EVERY link —
+              -- presented and walked — then revocation of every link (`joinedStep4`).
               let granteeOk := match bytesField cap "grantee", authorH with
                 | some g, some a => baEq g a | _, _ => false
               if !granteeOk then pure .authzDeny
-              else if o == .expired then pure .expired
-              else if o == .notYetValid then pure .notYetValid
-              else if ← isRevoked peer env cap then pure .revoked
-              else pure .allow
+              else match ← joinedStep4 peer env cap o walked now with
+                | .expired => pure .expired
+                | .notYetValid => pure .notYetValid
+                | .revoked => pure .revoked
+                | .allow => pure .allow
 
 -- ── §6.13(b) handler-facing outbound dispatch ─────────────────────────────────
 
@@ -1169,16 +1253,43 @@ def handshakeMint (peer : Peer) (granteeHash : ByteArray) (grants : List Value)
     (ttl : Option UInt64) (entryExpiry : Option UInt64 := none) : IO (Entity × Entity) := do
   handshakeMintAt peer (← EntityCore.Net.nowMs ()) granteeHash grants ttl entryExpiry
 
+/-- §4.4 `held`'s declared maximum (§4.10; post-0.8.3.33-A DRAFT 1 item 2): at most this many
+held grants are listed on one `authenticate` or `renew`. -/
+def MAX_HELD : Nat := 64
+
+/-- The HELD GRANTS for `grantee` (post-0.8.3.33-A DRAFT 1 item 2, §4.4: *"a peer that holds
+third-party mints MUST be able to enumerate them by grantee"*): every third-party mint this peer
+holds whose grantee it is, unexpired and unrevoked — each as (token, its signature by this peer).
+Always empty here: this peer hosts no extension, and every core mint at a caller's request
+(`register`'s handler grant, `configure`'s policy entry) is stored authority, never a third-party mint. -/
+def heldGrantsFor (_peer : Peer) (_grantee : ByteArray) : IO (List (Entity × Entity)) := pure []
+
+/-- The `held` member and what it carries in `included`, from the held grants: never a revoked
+or expired one (checked again here, at `now`), the `MAX_HELD` most recently minted (by
+`created_at`), and NOTHING when the set is empty — *"an empty `held` is written as absent"*. -/
+def heldEmission (peer : Peer) (held : List (Entity × Entity)) (now : UInt64) :
+    IO (List (Value × Value) × List (ByteArray × Entity)) := do
+  let live ← held.filterM (fun (t, _) => do
+    pure (EntityCore.Capability.temporalOk t now && !(← revocationMarkerExists peer t.hash)))
+  let newest := (live.toArray.qsort (fun a b =>
+    (uintField a.1 "created_at").getD 0 > (uintField b.1 "created_at").getD 0)).toList.take MAX_HELD
+  if newest.isEmpty then return ([], [])
+  pure ([(.text "held", .array (newest.map (fun (t, _) => .bytes t.hash)))],
+        newest.flatMap (fun (t, sg) => [(t.hash, t), (sg.hash, sg)]))
+
 /-- The grant the granter delivers to `remotePeer` now (§4.2, §4.4): floor ∪ the matched
 policy entry, minted with that entry's lifetime — one function for `authenticate` and
-`renew`, so the two cannot drift. -/
+`renew`, so the two cannot drift. Post-0.8.3.33-A DRAFT 1 item 2: plus its held grants for that
+identity (`heldGrantsFor`, `heldEmission`), each token and its signature in `included` beside
+this peer's identity (their granter). -/
 def currentGrant (peer : Peer) (remotePeer : Entity) (remotePeerId : String) : IO Outcome := do
   let (grants, ttl, entryExp) ← deriveSeedGrantsTtl peer remotePeer remotePeerId
   let (token, sgn) ← handshakeMint peer remotePeer.hash grants ttl entryExp
-  let grantResult := make "system/capability/grant" (.map [(.text "token", .bytes token.hash)])
-  pure (ok grantResult [ (token.hash, token),
-                         (peer.identity.identityHash, peer.identity.peerEntity),
-                         (sgn.hash, sgn) ])
+  let (heldKv, heldInc) ← heldEmission peer (← heldGrantsFor peer remotePeer.hash) (← EntityCore.Net.nowMs ())
+  let grantResult := make "system/capability/grant" (.map ([(.text "token", .bytes token.hash)] ++ heldKv))
+  pure (ok grantResult ([ (token.hash, token),
+                          (peer.identity.identityHash, peer.identity.peerEntity),
+                          (sgn.hash, sgn) ] ++ heldInc))
 
 /-- `authenticate` at the responder (§4.6, §4.7, 0.8.3.26): §4.7's refusal order steps
 3–7 (step 1 is the pre-admission layer's, step 2 `connectHandler`'s), then §4.6 steps
@@ -2509,6 +2620,12 @@ def targetMintedPeersRelaxation (peer : Peer) (env : Envelope) (targetPeer : Str
   else match ← collectChain peer env cred with
   | .error _ => pure none
   | .ok chain => do
+      -- §5.2 step 3's `minted_under` walk (post-0.8.3.33-A DRAFT 1 item 1), at this site too:
+      -- a credential minted by the TARGET carrying `minted_under` has a granter that is not
+      -- this peer, so it relaxes nothing; any refusal of the walk relaxes nothing.
+      match ← mintedUnderWalk peer chain with
+      | .error _ => pure none
+      | .ok walked =>
       let links ← chain.mapM (resolveLink peer env)
       let auth ← match chain.getLast? with
         | some root => rootAuthorityOf peer env root targetPeer
@@ -2517,7 +2634,8 @@ def targetMintedPeersRelaxation (peer : Peer) (env : Envelope) (targetPeer : Str
       match EntityCore.Capability.verifyChainRootedAt { links, rootAuthority := auth }
               peer.localPeer now (frameIsLocal := false) with
       | .allow =>
-          if ← isRevoked peer env cred then pure none
+          -- step 4 joined: every walked link valid and unrevoked, and the presented chain unrevoked
+          if (← joinedStep4 peer env cred .allow walked now) != .allow then pure none
           else
             -- The LEAF grantee must be this peer.
             let granteeLocal ← match bytesField cred "grantee" with

@@ -922,6 +922,9 @@ public actor Peer {
             // link, so `is_revoked` does not walk across it on its own.
             if await revocationMarkerExists(gh) { return nil }
             if await isRevoked(cap: parent, capHash: parentHash, snapshot: [:]) { return nil }
+            // Draft post-0.8.3.33-A item 1: a third-party mint on that chain ends with what IT
+            // was minted under, recursively — the same walk dispatch runs at the chain step.
+            guard await mintedUnderBeyondIsLive(parentHash, now: now) else { return nil }
             return g
         }
         if let nb = g.data.uintAt("not_before"), now < nb { return nil }
@@ -1064,28 +1067,168 @@ public actor Peer {
         let snapshot = await chainSnapshot(of: cap, included: env.included)
         view = snapshot
         let resolver: Capability.Resolver = { h in snapshot[HashKey(h)] }
-        // B C-10 (§5.2 step 3, one row in §5.2a): a presented capability that carries
-        // `minted_under` — at ANY link of the presented chain — is a grant minted at a caller's
-        // request, which is the minting peer's dispatch authority and never presented.
-        if (Capability.collectChain(cap, resolve: resolver) ?? [cap]).contains(where: {
-            $0.data.mapValue("minted_under") != nil }) { return .authzDeny(code: "capability_denied") }
+        // §5.2 step 3 for a link carrying `minted_under` (core post-0.8.3.33-A DRAFT 1 item 1):
+        // stored authority is refused, a third-party mint is judged only at its granter and only
+        // while this peer holds what it was minted under, and that capability's chain — and
+        // recursively every `minted_under` on it — is walked from durable state as links of their
+        // own (`walkMintedUnder`). Every refusal here is a CHAIN-STEP refusal, emitted before
+        // resource admission, handler resolution and scope. BEFORE (B C-10, 0.8.3.27 to
+        // 0.8.3.32): ANY presented link carrying `minted_under` was 403 capability_denied.
+        let presentedChain = Capability.collectChain(cap, resolve: resolver) ?? [cap]
+        let walk = await mintedUnderChainStep(presentedChain)
+        if let refusal = walk.refusal { return refusal }
         // §4.10(b) resource bound: a chain exceeding max depth is rejected as 400
         // chain_depth_exceeded (structural excess) BEFORE the per-link authz walk —
         // distinct from 403 capability_denied. Arch v7.75 ruling: 400 lets the caller
-        // distinguish "shorten your chain" from "you lack the capability".
+        // distinguish "shorten your chain" from "you lack the capability". The walked links
+        // count against the same bound (`walkMintedUnder`'s budget, draft item 1).
         if Capability.chainExceedsDepth(cap, resolve: resolver) { return .chainTooDeep }
+        // ONE evaluation timestamp `t` for every link, presented and walked (draft item 1).
+        let t = nowMillis()
         // A K-of-N root counts the constituent signatures that verify (landed §5.5 M4);
         // the rev-11 "belongs to an unrevoked key" term is deleted with S-9.
         let outcome = Capability.verifyChainDetailed(
-            cap, included: env.included, localPeerID: localPeerID, now: nowMillis(),
+            cap, included: env.included, localPeerID: localPeerID, now: t,
             resolve: resolver, granterPeerID: { [self] c in granterPeerIDFrom(c, snapshot: snapshot) })
         // The chain's per-link unresolvable-grantee (§5.5, 401) — the leaf's is the
         // author's own, which did not resolve.
         guard outcome.verdict == .allow else { return outcome.verdict }
+        // JOINED, not nested (draft item 1, its Q2): the walked links join step 4's two passes —
+        // validity of EVERY link, presented then walked, and only then revocation of every link.
+        // Walked links' signatures are not re-verified (arch P3: §5.5's time predicate and §5.1's
+        // markers only).
         deferred.validity = outcome.validity
+        if deferred.validity == .valid { deferred.validity = walk.validity(at: t) }
         // §5.1 is_revoked (S-7): a marker on ANY link, or a link that does not resolve.
-        deferred.revoked = await isRevoked(cap: cap, capHash: capHash, snapshot: snapshot)
+        var revoked = await isRevoked(cap: cap, capHash: capHash, snapshot: snapshot)
+        if !revoked { revoked = await walkRevoked(walk) }
+        deferred.revoked = revoked
         return .allow
+    }
+
+    // MARK: - Third-party mints (core post-0.8.3.33-A DRAFT 1 item 1)
+
+    /// What walking the `minted_under` capabilities of a chain found: every walked link (each a
+    /// link of its own, judged by step 4's predicates), whether one did not resolve from durable
+    /// state (read as revoked, as `isRevoked` reads an unresolvable link), and a chain-step
+    /// refusal if one was reached.
+    struct MintedUnderWalk {
+        var links: [(hash: [UInt8], entity: Entity)] = []
+        var unresolved = false
+        var refusal: Verdict? = nil
+
+        /// §5.5's one validity predicate over every walked link, at `t`; the first failing one.
+        func validity(at t: UInt64) -> Capability.Validity {
+            for l in links {
+                let v = Capability.linkValidity(l.entity, now: t)
+                if v != .valid { return v }
+            }
+            return .valid
+        }
+    }
+
+    /// §4.10(b)'s chain-depth bound expressed in LINKS: `chainExceedsDepth` (maxDepth 64) admits
+    /// a chain of at most 65 links (it counts parent hops), so the walk's total — the presented
+    /// chain's links plus every walked chain's — is held to the same 65.
+    static let maxChainLinks = 64 + 1
+
+    /// §5.2 step 3's loop over the PRESENTED chain (draft item 1), for each link carrying
+    /// `minted_under`, in the draft's order: (1) grantee is this peer → stored authority, never
+    /// presented; (2) granter is not this peer's identity hash (a multi-granter is not) → a
+    /// third-party mint is judged only at its granter; (3) what it names is not held in this
+    /// peer's DURABLE state (`walkMintedUnder`; a capability carried only in `included` does not
+    /// count). Each 403 `capability_denied`. Then (4) the walk, bounded with the presented links.
+    /// Arch P4: the stored-authority test is a plain hash comparison with the local identity hash.
+    func mintedUnderChainStep(_ chain: [Entity]) async -> MintedUnderWalk {
+        let local = identity.identityHash
+        var roots: [[UInt8]] = []
+        for link in chain {
+            guard let v = link.data.mapValue("minted_under") else { continue }
+            guard let mu = v.bytesValue else {           // present and not a hash: refused, never ignored
+                return MintedUnderWalk(refusal: .authzDeny(code: "capability_denied"))
+            }
+            if let grantee = link.data.bytesAt("grantee"), grantee.elementsEqual(local) {
+                return MintedUnderWalk(refusal: .authzDeny(code: "capability_denied"))   // (1)
+            }
+            guard let granter = link.data.bytesAt("granter"), granter.elementsEqual(local) else {
+                return MintedUnderWalk(refusal: .authzDeny(code: "capability_denied"))   // (2)
+            }
+            roots.append(mu)
+        }
+        guard !roots.isEmpty else { return MintedUnderWalk() }
+        return await walkMintedUnder(roots, budget: Peer.maxChainLinks - chain.count)
+    }
+
+    /// Walk each `minted_under` capability's chain FROM DURABLE STATE, following `parent` to the
+    /// root and, recursively, every `minted_under` a walked link carries — each distinct
+    /// `minted_under` hash visited once. Every `minted_under` reached, the roots included, must be
+    /// HELD (`Store.held`: bound at a path, or retained by an owner still bound — what
+    /// `persistAuthority` keeps for `register`'s grant and `configure`'s entry; content-store
+    /// presence alone is not held) else 403 `capability_denied`. More than `budget` walked links
+    /// is 400 `chain_depth_exceeded`. A link that does not resolve, or a cycle, is `unresolved`.
+    func walkMintedUnder(_ roots: [[UInt8]], budget: Int) async -> MintedUnderWalk {
+        var w = MintedUnderWalk()
+        var queue = roots
+        var visited = Set<HashKey>()
+        while !queue.isEmpty {
+            let h = queue.removeFirst()
+            guard visited.insert(HashKey(h)).inserted else { continue }
+            guard await store.held(h) else {                                       // (3)
+                w.refusal = .authzDeny(code: "capability_denied"); return w
+            }
+            var current = await store.getByHash(h)
+            var currentHash = h
+            var seen = Set<HashKey>()
+            while true {
+                guard let link = current, seen.insert(HashKey(currentHash)).inserted else {
+                    w.unresolved = true; break                                     // unresolvable, or a cycle
+                }
+                w.links.append((currentHash, link))
+                if w.links.count > budget { w.refusal = .chainTooDeep; return w }  // (4) §4.10(b)
+                if let v = link.data.mapValue("minted_under") {
+                    guard let m = v.bytesValue else { w.refusal = .authzDeny(code: "capability_denied"); return w }
+                    queue.append(m)
+                }
+                guard let p = link.data.bytesAt("parent") else { break }           // root
+                currentHash = p
+                current = await store.getByHash(p)
+            }
+        }
+        return w
+    }
+
+    /// §5.1 over the walked links: a marker on any of them, or one that did not resolve.
+    func walkRevoked(_ w: MintedUnderWalk) async -> Bool {
+        if w.unresolved { return true }
+        for l in w.links {
+            if await revocationMarkerExists(l.hash) { return true }
+        }
+        return false
+    }
+
+    /// For a STORED reader of `minted_under` (a handler's grant, a policy entry): whether the
+    /// chain of the capability it names carries a third-party mint, and if so whether every
+    /// capability reached through that mint's `minted_under` is held, valid at `t` and
+    /// unrevoked (draft item 1: "recursively through any minted_under it carries"). The named
+    /// capability's own chain is still judged by the reader (`linkValidity`, `isRevoked`).
+    func mintedUnderBeyondIsLive(_ h: [UInt8], now t: UInt64) async -> Bool {
+        var roots: [[UInt8]] = []
+        var current = await store.getByHash(h)
+        var count = 0
+        while let link = current {
+            count += 1
+            if count > Peer.maxChainLinks { return false }                  // §4.10(b): fail closed
+            if let v = link.data.mapValue("minted_under") {
+                guard let m = v.bytesValue else { return false }
+                roots.append(m)
+            }
+            guard let p = link.data.bytesAt("parent") else { break }
+            current = await store.getByHash(p)
+        }
+        guard !roots.isEmpty else { return true }
+        let w = await walkMintedUnder(roots, budget: Peer.maxChainLinks - count)
+        guard w.refusal == nil, w.validity(at: t) == .valid else { return false }
+        return !(await walkRevoked(w))
     }
 
     /// The presented capability's chain, pre-resolved into a sync snapshot — the

@@ -102,7 +102,11 @@ echo "── proofs (EntityCoreProofs: build + axiom grading) ──"
 # (D-4: the receive boundary's verdict is invariant under every permutation of `included`),
 # `authorSigned_perm` (D-5: so is the author-signature test) and `authorSigned_extra` (D-5's
 # security half: adding any entry never turns a verifying author signature into none).
-PROOF_FLOOR="${PROOF_FLOOR:-}"; [ -n "$PROOF_FLOOR" ] || PROOF_FLOOR=51
+# 51 → 56 on 2026-11-12 (core draft post-0.8.3.33-A DRAFT 1 item 1): CapabilityProofs —
+# `mintedUnderGate_storedAuthority`, `mintedUnderGate_foreign_granter_never_walks`,
+# `mintedUnderGate_walk_iff` (the chain step's three refusals), `joinValidity_walked_expired`
+# (step 4 joined, not nested) and `linksExceedDepth_iff` (the walk's bound is §4.10(b)'s).
+PROOF_FLOOR="${PROOF_FLOOR:-}"; [ -n "$PROOF_FLOOR" ] || PROOF_FLOOR=56
 proof_log=$(mktemp)
 lake build EntityCoreProofs >"$proof_log" 2>&1 || {
   echo "run-s2: ERROR EntityCoreProofs failed to build" >&2; cat "$proof_log" >&2; rm -f "$proof_log"; exit 1; }

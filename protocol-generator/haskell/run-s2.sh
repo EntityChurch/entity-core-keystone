@@ -345,7 +345,13 @@ run() {
 #         not in the floor. Re-pointed, not added: PostCSpec KP1-KP3, KP5, KP6, KP9, KP10 ask
 #         the peer's OWN keep (ownKeep); KP3's carried-target row and KP4 the remote road
 #         (KP4: keep grant alone 200 -> 403, keep + get P -> 200). Seven plants, each red.
-FLOOR="${HS_TEST_FLOOR:-1077}"
+#   1094 = 2026-11-12, core post-0.8.3.33-A DRAFT 1 items 1 and 2, +17 Post33ASpec: K-1..K-7,
+#         K-10, J-1 (the minted_under walk: stored authority, granter, held, recursion,
+#         depth, the joined validity-then-revocation order), W-1 (a handler grant ends with
+#         what its third-party mint was minted under), H-1..H-3 (held absent on authenticate
+#         and renew; the grant type's oracle hash). Four plants (granter, held, walked
+#         revocation, nested order), each red on its named rows only.
+FLOOR="${HS_TEST_FLOOR:-1094}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

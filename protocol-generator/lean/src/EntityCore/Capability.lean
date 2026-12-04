@@ -892,6 +892,47 @@ chain reports `400 chain_depth_exceeded`, distinct from a `403` authz denial
 truncates the resolved chain there, and the walk denies it (403). -/
 def chainExceedsDepth (rc : ResolvedChain) : Bool := rc.links.length > 65
 
+/-- §4.10(b)'s bound as a LINK COUNT: the same `> 65` comparison `chainExceedsDepth` makes
+(and `Peer.collectChain`'s `depth > 64`, depth 0‥64), applied to a total — the presented
+chain's links plus every link the `minted_under` walk adds (post-0.8.3.33-A DRAFT 1 item 1:
+*"The whole walk counts against the chain-depth bound (§4.10(b))"*). -/
+def MAX_CHAIN_LINKS : Nat := 65
+
+def linksExceedDepth (total : Nat) : Bool := total > MAX_CHAIN_LINKS
+
+/-- What §5.2 step 3 (post-0.8.3.33-A DRAFT 1 item 1) answers for ONE presented link that
+carries `minted_under`, in the draft's order:
+1. its grantee is the verifying peer — **stored authority**, never presented → deny;
+2. its granter is not the verifying peer (a multi-granter is not: `granter` is then no
+   `system/hash`) — a third-party mint is judged only at its granter → deny;
+3. the capability `minted_under` names is not held in this peer's DURABLE store → deny;
+4. otherwise the named capability's chain is walked (validity and revocation, step 4).
+Both identity tests are a plain hash comparison with the local identity hash (arch P4). -/
+inductive MintedUnderGate where
+  | storedAuthority
+  | foreignGranter
+  | notHeld
+  | walk
+  deriving DecidableEq, Repr, Inhabited
+
+def mintedUnderGate (localId : ByteArray) (grantee granter : Option ByteArray) (held : Bool) :
+    MintedUnderGate :=
+  if (grantee.map (baEq · localId)).getD false then .storedAuthority
+  else if !((granter.map (baEq · localId)).getD false) then .foreignGranter
+  else if !held then .notHeld
+  else .walk
+
+/-- §5.2 step 4 over the JOINED link set (post-0.8.3.33-A DRAFT 1 item 1): the presented
+chain's outcome `o` (already past the chain step, so `allow`, `expired` or `notYetValid`)
+joined with the validity of every WALKED link, at the same `t`. One pass over every link,
+presented and walked, exactly as `classifyChain` reads one chain: an expired link anywhere
+→ `expired`, else a not-yet-valid one → `notYetValid`. Revocation is judged only after this,
+over every link, presented and walked (the shell's revocation pass). -/
+def joinValidity (o : ChainOutcome) (walked : List Validity) : ChainOutcome :=
+  if o == .expired || walked.contains .expired then .expired
+  else if o == .notYetValid || walked.contains .notYetValid then .notYetValid
+  else o
+
 -- ── §5.2 dispatch-authz gate (the v7.73 §3.2.3 boundary) ─────────────────────
 
 def firstSegment (uri : String) : String :=

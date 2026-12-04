@@ -314,3 +314,21 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   six seats. **Enforcement point:** every example input in a builder brief cites the spec sentence that makes it the
   example (or says "not ruled — record what you do"), and each such input gets a probe row, so a wrong example shows
   up as a split rather than as a silent cohort choice. F157 is the routed half.
+
+- **AN ISOLATED AGENT WORKTREE STARTS AT THE RELEASE CUT, NOT AT `dev` (2026-11-12).** Five M1 build agents, each
+  given `isolation: worktree`, all found their branch at `548f703b` (`release: cut 0.8.3`), 470 commits behind
+  `dev`, with no `v0.8.3.32` snapshot. All five noticed because the brief named a snapshot path, and fast-forwarded
+  to `dev`'s tip before editing. A brief that names no path would have had an agent build against the 0.8.3 tree
+  and report green. **Every agent brief that uses a worktree says: verify `git merge-base HEAD dev` is `dev`'s tip,
+  else fast-forward before the first edit.** Then check each returned commit's parent before merging (`git
+  rev-parse <c>~1`). **Enforcement point:** the parent check at merge time; none at the worktree's creation.
+
+- **A COHORT BUILT FROM ONE TEXT SPLITS WHERE THE TEXT IS SILENT, AND THE SPLIT IS THE REVIEW'S EVIDENCE (2026-11-12).**
+  The core draft `POST-0.8.3.33-A` was built on all five M1 peers from one brief carrying our own readings. They
+  still landed on two answers for each of three inputs: the code for a walked link that does not resolve, whether
+  clauses 1–2 run on walked links, and whether rule 3's readers follow the walk. All three are unobservable at a
+  core-only peer, so the census was `0F` throughout. The third became F223, a revocation gap. **Build the cohort
+  before finalizing a draft review, ask each porter to list what it had to choose, and tabulate the choices across
+  peers.** A split means the draft is silent. Do not harmonize before the ruling: building our guess five times
+  only hides the evidence. **Enforcement point:** the brief's "list every choice the draft did not settle" line,
+  and the packet's per-peer split table (`ROUTING-2026-11-12-a` §4).

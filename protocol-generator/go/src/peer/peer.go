@@ -245,8 +245,11 @@ func (p *Peer) mintTokenAt(createdAt uint64, granteeHash []byte, grants cbor.Val
 
 // mintTokenMintedUnder mints a grant at a caller's request (S-15 rules 2–3): its link
 // to the caller's presented token is `minted_under`, never §5.5's `parent` (core
-// post-0.8.3.25 B C-10, ruled). Such a grant is the handler's own dispatch authority
-// and is never presented: verifyCapabilityChainRootedAt refuses any link carrying it.
+// post-0.8.3.25 B C-10, ruled). Every grant this peer mints so is STORED AUTHORITY
+// (grantee = this peer: register's handler grant, configure's entry), never presented:
+// verifyCapabilityChainRootedAt refuses a presented link carrying `minted_under` whose
+// grantee is this peer (core draft POST-0.8.3.33-A item 1, mintedUnderLinkStep). This
+// peer makes no third-party mint.
 func (p *Peer) mintTokenMintedUnder(createdAt uint64, granteeHash []byte, grants cbor.Value, mintedUnder []byte, expiresAt *uint64) (token, sig Entity) {
 	return p.mintTokenLinked(createdAt, granteeHash, grants, "minted_under", mintedUnder, expiresAt)
 }

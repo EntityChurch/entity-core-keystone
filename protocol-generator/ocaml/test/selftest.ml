@@ -799,6 +799,11 @@ let () =
      a get of the one path P it names, signs as the author, and is held only at P.
      test/m1_v32.ml. *)
   M1_v32.v32 ~check;
+  (* Core draft PROPOSAL-POST-0.8.3.33-A DRAFT 1 items 1 and 2 (2026-11-12): a third-party
+     mint is judged at its granter and ends with what it was minted under (§5.2 step 3,
+     the walk joining the validity and revocation passes); the grant type carries `held`,
+     absent at authenticate and renew. test/m1_post33a.ml. *)
+  M1_post33a.post33a ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1020,8 +1025,13 @@ let () =
      2579 = 2514 + 65 (2026-11-09, core 0.8.3.32 X-12 and X-2; test/m1_v32.ml 63, m1_c5
        C5-AUTH +2). Re-pointed, count unchanged: every other C5 / C6 keep row to the
        peer's OWN keep road (Peer.signature_keep_own). See run-s2.sh.
+     2618 = 2579 + 39 (2026-11-12, core draft PROPOSAL-POST-0.8.3.33-A DRAFT 1 items 1 and 2;
+       test/m1_post33a.ml): K-1..K-10 shapes, the joined validity/revocation order, the
+       chain-step position, retention, `held` absent and bounded, the grant type's digest.
+       Nothing re-pointed (C-10's rows still hold: their minted_under is not held). See
+       run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 2579 in
+  let floor = 2618 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

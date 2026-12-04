@@ -596,3 +596,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   and it is now F152. **Enforcement point:** `tools/amend-probe/run.py` writes `splits.tsv` and prints every
   disagreeing row at the end of a run. A report accounts for each of them: a ruling, an implemented-set
   difference, or a finding. Replayed on the 2026-10-17 matrix, it lists the row.
+
+- **A ROW THAT GOES PASS → SKIP ON A RE-PIN WAS MEASURING NOTHING BEFORE (2026-11-12).** Our pinned `942 · 0F` (go
+  `b66e7eb`) carried four `signature_keep_*` rows as PASS at all five M1 peers. Their old message said so in plain
+  text: *"the target hosts no compute install (404) … the row is required only of a peer that hosts COMPUTE"*, a
+  pass scored on a 404. go's G-K-09a-1 fix (gate on the claimed profile, never on a setup 404; GUIDE-CONFORMANCE §8
+  S1) turned them into SKIPs at `e4ca216`, and the P column fell by 5 with no peer change. Nothing in our gates
+  looks at a PASS's message, and a falling P with an unchanged F reads like noise. **When comparing two censuses,
+  diff the per-row `severity`, not the summary**, and account for every PASS → SKIP as a coverage claim retracted.
+  **Enforcement point:** none yet. Candidate: a census-to-census diff in `run-cohort-census.sh` that prints every
+  row whose severity changed, the way `amend-probe` prints `splits.tsv`.

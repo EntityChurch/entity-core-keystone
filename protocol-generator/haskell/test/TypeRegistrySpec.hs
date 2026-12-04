@@ -104,6 +104,11 @@ aheadOfCorpus =
     ( "system/signature"
     , (Just "a15f82c83279a6a982d236b4c848f62ba5af6e25f2379fa9b769eafd18047024", "7f2fdbed6e49e3fc43fa9081f8305fa9245028d769a5fba629b514d9d262001c")
     )
+  , -- core post-0.8.3.33-A DRAFT 1 item 2: + held (array_of system/hash, optional).
+    -- Ours is the oracle's own render (its type_system_capability_grant_match WARN).
+    ( "system/capability/grant"
+    , (Just "fbfe941a08e468872bdb6fa88cd546dffca04381f3e2b87b4b101b3585f3a4f3", "83ebcd4122542ae9f17fe448b4c2f0134a958b5b05142cac1d3c0e2e077eae78")
+    )
   , -- spike/plain §3a: + request (system/hash, optional)
     ( "system/protocol/execute/response"
     , (Just "abb33f5811fef22c2e8baeb96108374c2c38ccef80136814cbe5e004071a4eb5", "10774acea7b3ebfe17766bcbb8b30f3e2ddfdec3a617f5bff964cebc2f2b3d02")

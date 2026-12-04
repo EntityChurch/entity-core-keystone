@@ -248,6 +248,9 @@ public enum TypeRegistry {
         // capability (12)
         TypeDef(name: "system/capability/grant", fields: [
             ("token", ref("system/hash")),
+            // Core post-0.8.3.33-A DRAFT 1 item 2: the authenticated identity's held grants
+            // (third-party mints this peer holds for it). Written only when non-empty.
+            ("held", opt(arrayOf(ref("system/hash")))),
         ]),
         TypeDef(name: "system/capability/grant-entry", fields: [
             ("handlers", ref("system/capability/path-scope")),

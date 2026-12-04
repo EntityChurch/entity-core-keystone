@@ -6,6 +6,10 @@ package peer
 // positive control.
 //
 // PLANT: drop the minted_under refusal in verifyCapabilityChainRootedAt → TestC10.
+//
+// Core draft POST-0.8.3.33-A item 1 (2026-11-12): the outright refusal is now three
+// clauses and a walk (post833a_test.go). This row still holds — its token's minted_under
+// is 33 random bytes, which this peer does not hold — so it is refused by clause 3.
 
 import (
 	"testing"

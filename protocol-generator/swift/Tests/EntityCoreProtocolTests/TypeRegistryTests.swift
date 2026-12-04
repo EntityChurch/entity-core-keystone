@@ -68,6 +68,9 @@ final class TypeRegistryTests: XCTestCase {
         "system/protocol/connect/session-proof",
         "system/protocol/execute", "system/protocol/execute/response",
         "system/signature",
+        // Core post-0.8.3.33-A DRAFT 1 item 2: `held` (optional array of system/hash). Pinned at
+        // the oracle's render in ThirdPartyMintTests.testGrantTypeCarriesHeld.
+        "system/capability/grant",
     ]
 
     /// This peer's render of the two carried-request types (NOT corpus vectors). K-29-1 AL-7:

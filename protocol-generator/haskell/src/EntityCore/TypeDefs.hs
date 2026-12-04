@@ -293,8 +293,11 @@ allTypes =
       ]
 
     -- capability (12)
+    -- core post-0.8.3.33-A DRAFT 1 item 2: + held, the identity's held grants
   , def "system/capability/grant" `withFields`
-      [ ("token", fref "system/hash") ]
+      [ ("token", fref "system/hash")
+      , ("held", opt (farray (fref "system/hash")))
+      ]
   , def "system/capability/grant-entry" `withFields`
       [ ("handlers", fref "system/capability/path-scope")
       , ("operations", fref "system/capability/id-scope")

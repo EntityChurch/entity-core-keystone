@@ -81,7 +81,12 @@ let overrides =
        system/signature (corpus a15f82c8... -> 7f2fdbed...). Hand method, Python cbor2
        canonical, outside this codec: the corpus data bytes decoded (reproducing a15f82c8...
        first), `algorithm` deleted, re-encoded and hashed as {data, type: "system/type"}. *)
-    ("system/signature", "7f2fdbed6e49e3fc43fa9081f8305fa9245028d769a5fba629b514d9d262001c") ]
+    ("system/signature", "7f2fdbed6e49e3fc43fa9081f8305fa9245028d769a5fba629b514d9d262001c");
+    (* PROPOSAL-POST-0.8.3.33-A DRAFT 1 item 2 (2026-11-12): system/capability/grant gains
+       `held: {array_of: {type_ref: "system/hash"}, optional: true}`. The digest is the
+       ORACLE'S render (its type_system_capability_grant_match WARN against our previous
+       render, as relayed for this build), not a hand computation. *)
+    ("system/capability/grant", "83ebcd4122542ae9f17fe448b4c2f0134a958b5b05142cac1d3c0e2e077eae78") ]
 
 let () =
   let diag = Sys.argv.(1) in

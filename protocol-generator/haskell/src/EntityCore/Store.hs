@@ -39,6 +39,7 @@ module EntityCore.Store
   , unbindIfBound
   , retain
   , held
+  , snapshotHeld
   , hashAt
   , getAt
   , listing
@@ -258,6 +259,16 @@ held st h = atomically $ do
   bound <- boundSet st
   owners <- Map.findWithDefault Set.empty h <$> readTVar (stRetained st)
   pure (Set.member h bound || any (`Set.member` bound) (Set.toList owners))
+
+-- | 'held' over a one-time atomic snapshot (tree and retentions read in one
+-- transaction), for a pure verdict: core post-0.8.3.33-A DRAFT 1 item 1's "the
+-- capability it names MUST be held by the verifying peer".
+snapshotHeld :: Store -> IO (ByteString -> Bool)
+snapshotHeld st = atomically $ do
+  bound <- boundSet st
+  retained <- readTVar (stRetained st)
+  pure $ \h ->
+    Set.member h bound || any (`Set.member` bound) (Set.toList (Map.findWithDefault Set.empty h retained))
 
 hashAt :: Store -> Text -> IO (Maybe ByteString)
 hashAt st path = Map.lookup path <$> readTVarIO (stTree st)
