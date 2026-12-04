@@ -24,6 +24,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A REPRODUCTION IS A MEASUREMENT SETUP, NOT A COMMAND — and if the probe script is not kept, the rate cannot be re-measured, only re-argued
 - NEW COVERAGE THAT TURNS A PEER RED IS THE COVERAGE WORKING — MEASURE THE BEFORE AND AFTER RATES BEFORE CALLING IT ANYTHING
 - TWO MEASUREMENTS AT ONCE IS ONE MEASUREMENT AND SOME WRECKAGE — AND ITS FAILURES LOOK LIKE PEER DEFECTS
+- A CANDIDATE `F` THAT IS IDENTICAL ON ALL FIVE M1 PEERS IS FIRST A QUESTION ABOUT THE ROW
 - `output/scratch/census/` is NOT scoped to the last run — stale per-peer JSONs from earlier censuses sit beside the fresh ones
 
 ---
@@ -538,3 +539,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   shape existed since the initial release on go, haskell and lean (register `F92`). **Re-running until green would
   have published it.** Enforcement point: a FAIL that does not reproduce is traced from its own message before any
   re-run is banked, and the fix ships with a test that reproduces it on demand (here, 64×500 concurrent allocations).
+
+- **A CANDIDATE `F` THAT IS IDENTICAL ON ALL FIVE M1 PEERS IS FIRST A QUESTION ABOUT THE ROW** (2026-10-11). Against
+  go's rev-12 oracle (`check_set_digest` `509af851…`) all five M1 peers failed the same five `security` rows. Not one
+  was a peer defect: two require `revoke` to answer with the marker (landed gives `revoke` no `output_type`), two need
+  `attestation`/`query` extensions, one needs a `--publish-root` flag that is in no text. The sixth, swift-only `F` was
+  the real defect (`register-result` missing `grant`). **Mechanism:** five independent builds failing identically
+  means they agree with each other; it says nothing about agreeing with the row. **Do:** for an all-peer `F`, read
+  what the row *needs* (its probe's preconditions, not its verdict) and find each need in the landed text before
+  touching a peer; a peer-specific `F` is where to look for a peer bug. Routed as go G-A11. **Enforcement point:
+  none yet — a candidate**; the census tooling reports counts, not cross-peer identity of failure sets.

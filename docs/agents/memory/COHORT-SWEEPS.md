@@ -16,6 +16,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - THIRD OCCURRENCE, AND IT IS A MEASUREMENT RATHER THAN A SELECTOR — A COHORT GREP KEYED ON `<peer>/src/` EXAMINES 41 OF 46, AND THE FIVE IT CANNOT SEE ARE THE FIVE WITH AN IDIOMATIC SOURCE ROOT
 - A READ-LOOP FIX IS NOT INHERITED BY A PEER THAT REIMPLEMENTS THE READ LOOP — and depending on the crate that holds the fix looks exactly like inheriting it
 - A CORRECTIVE PASS SCOPED BY FILE TYPE MISSES WHATEVER TYPE IS NOT ON THE LIST — the `run-origination-core.sh` retirement sweep
+- A BRIEF THAT SAYS "FOLLOW THE TEXT" GIVES NO INSTRUCTION WHEN THE TEXT DISAGREES WITH ITSELF — one builder of five picks the other clause and the cohort splits
 
 ---
 
@@ -193,3 +194,15 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   file type and the type list is the thing that goes stale**; grep the tree with no type filter, then
   subtract what is deliberate. The per-peer `status/` reports and the matrix's dated rows still name
   the script and are correct as written.
+
+- **A BRIEF THAT SAYS "FOLLOW THE TEXT" GIVES NO INSTRUCTION WHEN THE TEXT DISAGREES WITH ITSELF** (2026-10-11,
+  revision-12 M1 round). The brief told five parallel builders *"if the text contradicts this brief, follow the text"*.
+  Landed §6.3 (`check_path_permission` in the local frame) and §5.5a's third surface (a handler-internal re-check in
+  the granter's frame) contradict each other. go, haskell and ocaml followed §6.3 and reported the leak as a spec
+  finding; swift followed §5.5a and fixed it — so M1 split on one rule, and the split was visible only because each
+  report was read in full. **swift has diverged on the §5.5a frame before** (the 2026-08-21 entry above), so this is
+  the same rule twice. **Mechanism:** "follow the text" presumes the text is one voice. **Do:** a brief says *"if two
+  clauses of the text disagree, stop on that item, do not choose, and report both clauses"*, and the coordinator
+  diffs the builders' reports for any behaviour one peer changed that the others did not. **Enforcement point: none
+  yet — a candidate.** The 10-11 brief (`output/scratch/rev12-m1-brief.md`) is gitignored, and there is no committed
+  brief template to put the sentence in. Promote it on a second split.
