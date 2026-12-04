@@ -28,6 +28,14 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 334 -> 339 (2026-10-11, the rev-11 fix-up F1-F3): Rev11Tests +5 —
+# testF1EntryNarrowerThanTheCallersTokenBoundsTheRequest, testF1EntryTTLCapsTheMintedLifetime,
+# testF1NoEntryUnchangedEmptyEntryRefuses (request applies the matched policy entry, landed
+# section 6.2 steps 2-4), testF2CarriedRevocationOfAKeyWithALiveSessionIsBound (a live
+# session is an S-9 dependency), testF3AuthenticateWritesNothingAboutTheRemote. Red first:
+# 14 failures in 5 tests. Changed in place: BindingTests' canonical-handshake row (no tree
+# binding), testB3A (F2 makes its authored-request half kept), OneForm Ru and
+# ConstraintAllowance mint rows run with no policy entry (the caller cap the only bound).
 # LOWERED 337 -> 334 (2026-10-11, the rev-11 M1 round: landed 0.8.3.25 plus what keystone's
 # revision-11 analysis keeps). -20 DELETED with the code they tested (a removal deletes its
 # tests): Rev56Tests 9 (testS6WithdrawalKilledRootIsCapabilityRevoked,
@@ -163,7 +171,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-334}"
+FLOOR="${SWIFT_TEST_FLOOR:-339}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

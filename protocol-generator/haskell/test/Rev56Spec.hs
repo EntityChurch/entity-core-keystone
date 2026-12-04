@@ -41,7 +41,7 @@ import qualified EntityCore.Capability as Cap
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Conn (..), Peer (..), createPeer, dispatch, newConn)
+import EntityCore.Peer (Conn (..), Peer (..), createPeer, dispatch, forgetSession, newConn)
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import qualified EntityCore.Store as Store
 import EntityCore.Wire (makeExecute)
@@ -422,15 +422,38 @@ spec = describe "post-0.8.3.25 revisions 5 + 6, as the M1 round leaves them: val
 
   -- ── (5) ───────────────────────────────────────────────────────────────────
   describe "(5) S-9 peer key revocation (B3: enforced for the carrying request; kept while something here depends on the key)" $ do
-    it "[RED M1] carried by ANOTHER peer, for a key nothing here depends on: NOT kept — the key's later authenticate is 200" $ do
+    -- F2 (2026-10-11): a LIVE SESSION is a dependency too, so this row's key now
+    -- closes its session before the carry (it asserted "not kept" with k's session
+    -- still live — exactly the case F2 reverses; that case is the next row).
+    it "[RED M1] carried by ANOTHER peer, for a key nothing here depends on (its session closed): NOT kept — the key's later authenticate is 200" $ do
       h <- newH True
       c1 <- newConn
       handshake h c1 k `shouldReturn` (200, Nothing)
+      forgetSession (hPeer h) c1
       let (rv, sg) = peerRevocation k k
       carry h [rv, sg, idPeerEntity k] `shouldReturn` (200, Nothing)
       getAt h (peerRevPath h k) >>= (`shouldSatisfy` isNothing)
       c2 <- newConn
       handshake h c2 k `shouldReturn` (200, Nothing)
+
+    it "[RED F2] carried by ANOTHER peer for a key with a LIVE SESSION here (nothing else depends on it): kept, the session ends, its next request is refused and its next authenticate is 401 peer_revoked" $ do
+      h <- newH True
+      c1 <- newConn
+      closed <- newIORef False
+      writeIORef (connClose c1) (writeIORef closed True)
+      handshake h c1 k `shouldReturn` (200, Nothing)
+      let kt = tok (hOwner h) k Nothing [echoGrant] [(VText "created_at", VUInt 1)]
+          kb = [signEntity (hOwner h) kt]
+      sc <$> callOn h c1 k kt kb "system/validate/echo" "echo" ping Nothing `shouldReturn` (200, Nothing)
+      let (rv, sg) = peerRevocation k k
+      carry h [rv, sg, idPeerEntity k] `shouldReturn` (200, Nothing)
+      Just b <- getAt h (peerRevPath h k)
+      entHash b `shouldBe` entHash rv
+      readIORef closed `shouldReturn` True
+      r <- callOn h c1 k kt kb "system/validate/echo" "echo" ping Nothing
+      rStatus r `shouldNotBe` 200
+      c2 <- newConn
+      handshake h c2 k `shouldReturn` (401, Just "peer_revoked")
 
     it "carried in the key's OWN authenticate: 401 peer_revoked, whether or not it is kept" $ do
       h <- newH True
@@ -518,6 +541,7 @@ spec = describe "post-0.8.3.25 revisions 5 + 6, as the M1 round leaves them: val
       -- floor only: y authenticated (floor), nothing stored names it
       cy <- newConn
       handshake h cy y `shouldReturn` (200, Nothing)
+      forgetSession (hPeer h) cy -- F2: a live session would be a dependency
       let (ry, sy) = peerRevocation y y
       carry h [ry, sy, idPeerEntity y] `shouldReturn` (200, Nothing)
       getAt h (peerRevPath h y) >>= (`shouldSatisfy` isNothing)

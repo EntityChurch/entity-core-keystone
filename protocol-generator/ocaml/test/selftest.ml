@@ -713,6 +713,9 @@ let () =
   (* M1 back to landed text plus what keystone's revision-11 analysis keeps (2026-10-11):
      D1-D8 deleted and asserted gone, B1-B6 built. *)
   M1_rev11.rev11 ~check;
+  (* The fix-up after the revision-11 round (2026-10-11): F1 request is bounded by the
+     matched policy entry (grants and ttl_ms); F2 a live session is an S-9 dependency. *)
+  M1_fix11.fix11 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -825,8 +828,15 @@ let () =
      rows, R-o, S10y, L6, K4/K5/K9/K10/K12/K13/K18, M1/M2.
      Red first: "selftest: 50 of 1398 FAILED" (m1_rev11 against the revision-6 tree; its two
      granter_frame rows were added after, as the function did not exist).
+     1339 = 1306 + 33 (2026-10-11, the revision-11 fix-up; test/m1_fix11.ml): F1 24
+     (capability:request bounded by the matched policy entry -- grants and ttl_ms; no
+     entry, an empty entry, default, hex/Base58 precedence, MIN_DEFINED rules 2-3), F2 9
+     (a live session is an S-9 dependency). Re-pointed, count unchanged: K4-K6, K10/K12
+     (m1_rev56) and B3's K/chain rows (m1_rev11) to F2; R-u (6), R-CA, Q-2 and m1_qr's
+     wire mint (R1, V1a, X5c) to no matched entry (M1_rules.no_policy).
+     Red first: "selftest: 15 of 1339 FAILED".
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1306 in
+  let floor = 1339 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

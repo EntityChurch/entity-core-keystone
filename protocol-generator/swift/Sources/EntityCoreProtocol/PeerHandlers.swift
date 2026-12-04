@@ -256,8 +256,13 @@ extension Peer {
         session.remotePeerID = canonical
         session.remotePeerEntity = remotePeer.entity
         session.established = true
-        await store.putEntity(remotePeer.entity)
-        await store.bind(path: "/" + canonical + "/system/peer/" + Hex.encode(remotePeer.hash), remotePeer.entity)
+        // Connection-time state is PRIVATE (rev 9, kept by keystone; fix-up F3): a
+        // connection binds nothing in the tree and persists nothing — the remote's
+        // `system/peer` lives in the session above and nowhere else. Its readers take it
+        // from the request's view (the author's entity travels in `included`) or from a
+        // live session (`sessionPeerEntity`), and refuse when neither has it.
+        // BEFORE (2026-10-11): `store.putEntity(remotePeer)` and a bind at
+        // `/{remote}/system/peer/{hex}` — every connecting identity left a durable record.
 
         // §4.4 / §6.9a.2: mint the initial capability from the seed policy
         // (UNION discovery floor + matched policy entry per v7.62 §8).
@@ -313,10 +318,11 @@ extension Peer {
 
     /// The policy entry the handshake consults (landed §4.4 / §6.2 baseline surface, the
     /// v7.64 dual-form lookup): exact by identity-hash hex, then by Base58 peer-id, then
-    /// `default`. `nil` = none (the floor only).
-    func matchedPolicyEntry(identityHashHex: String, peerID: String) async -> Entity? {
+    /// `default`. `nil` = none (the floor only). Also `request`'s step 2 (F1); there a
+    /// caller whose peer-id is not derivable here (`nil`) matches by hex, then `default`.
+    func matchedPolicyEntry(identityHashHex: String, peerID: String?) async -> Entity? {
         let prefix = "/" + localPeerID + "/system/capability/policy/"
-        for key in [identityHashHex, peerID, "default"] {
+        for key in [identityHashHex, peerID, "default"].compactMap({ $0 }) {
             if let e = await store.getAt(path: prefix + key) { return e }
         }
         return nil

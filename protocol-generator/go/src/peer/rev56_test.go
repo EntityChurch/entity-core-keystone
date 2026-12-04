@@ -330,7 +330,8 @@ func TestRev56PeerRevocationEnforcedOnEveryLink(t *testing.T) {
 }
 
 // The wire: another peer carries the key's revocation — persisted, and the key's live
-// session ended, only once something here depends on the key (revision 11).
+// session ended, only while something here depends on the key (revision 11), a live
+// session with it included (the rev-11 fix-up).
 func TestRev56PeerRevocationWire(t *testing.T) {
 	responder, err := NewPeer(fixedSeed(0xB0))
 	if err != nil {
@@ -377,24 +378,31 @@ func TestRev56PeerRevocationWire(t *testing.T) {
 	}
 	rv, sg := r56Revocation(k, k)
 
-	// Revision 11: nothing on the responder depends on K, so B's carrying K's revocation
-	// persists nothing — K's session and its next authenticate are untouched (the
-	// revocation denied K only inside B's request, which K did not author).
-	carry(b, bc, rv, sg, k.PeerEntity())
-	if r, ok := floorGet(kc, k); !ok || ResponseStatus(r) != 200 {
-		t.Error("a revocation nothing here depends on ended K's session")
+	// No dependency: K's session has closed and nothing here names K, so B's carrying
+	// K's revocation persists nothing (it denied K only inside B's request, which K did
+	// not author) and K authenticates again.
+	// BEFORE (until the rev-11 fix-up, 2026-10-11): this arm ran with K's session OPEN
+	// and asserted it stayed served — S-9's retention sentence lacked its live-session
+	// term. A live session is now a dependency (F2), so the dependency-free arm needs
+	// the session gone first.
+	kc.Close()
+	for gone := time.Now().Add(2 * time.Second); responder.hasLiveSession(k.IdentityHash()); {
+		if time.Now().After(gone) {
+			t.Fatal("antecedent: K's closed session is still tracked")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if c2, err := dial(k); err != nil {
-		t.Errorf("K's authenticate after an unpersisted revocation: %v, want 200", err)
-	} else {
-		c2.Close()
+	carry(b, bc, rv, sg, k.PeerEntity())
+	if _, ok := responder.store.GetAt(peerRevocationPath(responder.LocalPeer(), k.IdentityHash())); ok {
+		t.Error("a revocation nothing here depends on was persisted")
+	}
+	kc, err = dial(k)
+	if err != nil {
+		t.Fatalf("K's authenticate after an unpersisted revocation: %v, want 200", err)
 	}
 
-	// Once something here depends on K (a policy entry naming it), the same carried
-	// revocation is persisted: K's live session ends, and its next authenticate is 401.
-	responder.store.Bind("/"+responder.LocalPeer()+"/system/capability/policy/"+k.PeerID(),
-		mustEntity("system/capability/policy-entry", cbor.NewMap(
-			cbor.Entry("peer_pattern", cbor.Text(k.PeerID())), cbor.Entry("grants", valList()))))
+	// K's live session is a dependency: the same carried revocation is persisted, K's
+	// session ends, and its next authenticate is 401.
 	carry(b, bc, rv, sg, k.PeerEntity())
 	deadline := time.Now().Add(2 * time.Second)
 	served := true

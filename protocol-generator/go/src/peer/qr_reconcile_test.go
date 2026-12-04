@@ -96,7 +96,7 @@ func (f *qrFix) mint(op string, grants *cbor.Value) (uint64, string) {
 	switch op {
 	case "configure":
 		typ = "system/capability/policy-entry"
-		pairs = append(pairs, cbor.Entry("peer_pattern", cbor.Text("default")))
+		pairs = append(pairs, cbor.Entry("peer_pattern", cbor.Text(parkedPattern())))
 	case "request":
 		typ = "system/capability/request"
 	case "delegate":

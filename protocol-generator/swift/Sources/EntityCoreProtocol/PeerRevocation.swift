@@ -10,8 +10,9 @@
 //   except a K-of-N root, where its signature stops counting toward threshold.
 //
 //   RETENTION — "a peer keeps a key's revocation as long as anything here depends on that
-//   key: a policy or deny entry naming it, a bound statement it signed, or a STORED chain
-//   naming it. One that cancels nothing here is not kept." A lookup by key, not a
+//   key: a policy or deny entry naming it, a bound statement it signed, a STORED chain
+//   naming it, or a LIVE SESSION with it. One that cancels nothing here is not kept."
+//   (The live-session term was missing until the 2026-10-11 fix-up, F2.) A lookup by key, not a
 //   judgement about who anyone is. Kept = bound at `system/peer/revocations/{hex(peer)}`,
 //   and binding it ends every live session of that key.
 //
@@ -80,6 +81,7 @@ extension Peer {
         guard rev.type == "system/peer/revocation", let peer = rev.data.bytesAt("peer"),
               let rh = try? Entity(type: rev.type, data: rev.data).computeContentHash() else { return nil }
         var keyEntity = included[HashKey(peer)]
+        if keyEntity == nil { keyEntity = sessionPeerEntity(peer) }
         if keyEntity == nil { keyEntity = await store.getByHash(peer) }
         guard let key = keyEntity, key.type == "system/peer",
               let kh = try? Entity(type: key.type, data: key.data).computeContentHash(), kh.elementsEqual(peer)
@@ -116,12 +118,15 @@ extension Peer {
         return out
     }
 
-    /// S-9 retention, one sentence: something HERE depends on `peer` — a policy entry
+    /// S-9 retention, one sentence: something HERE depends on `peer` — a live session with
+    /// it (F2; binding then ends that session), a policy entry
     /// naming it (by identity-hash hex or by peer-id), a deny entry naming it, a statement
     /// it signed BOUND here (a signature at its §3.5 slot), or a STORED chain naming it (a
     /// `system/capability/token` bound in this peer's tree whose granter, grantee or
     /// K-of-N signer is the key). Presence in the content store is not "stored".
     func dependsOnKey(_ peer: [UInt8], key: Entity) async -> Bool {
+        // F2 (P-11): a live session with the key is a dependency.
+        if hasLiveSession(with: peer) { return true }
         if await denyEntry(peer) != nil { return true }
         let policy = "/" + localPeerID + "/system/capability/policy/"
         if await store.isBound(path: policy + Hex.encode(peer)) { return true }

@@ -57,6 +57,7 @@ func caToken(g cbor.Value) Entity {
 func (f rgFixture) mintUnderGrant(parent Entity, child cbor.Value) (uint64, string) {
 	params := mustEntity("system/capability/request", cbor.NewMap(cbor.Entry("grants", valList(child))))
 	exec := MakeExecute("ca", "system/capability", "request", params, withAuthor(f.p.identity.IdentityHash()))
+	noPolicyCeiling(f.p)
 	out := capabilityHandler{f.p}.handleOp("request",
 		&dispatchCtx{exec: exec, callerCap: parent, hasCap: true, included: make(Included)})
 	code := ""

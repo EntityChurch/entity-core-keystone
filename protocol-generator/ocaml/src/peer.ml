@@ -137,15 +137,23 @@ let seed_entry_grants (t : t) (e : Model.entity) : Cbor.t list =
   else if String.equal e.typ "system/capability/policy-entry" then grants_of ()
   else []
 
-(* §6.2's resolution: exact-match-or-default -- hex, then Base58, then `default`. *)
-let matched_policy_entry (t : t) ~(remote_peer : Model.entity) ~(remote_peer_id : string) : Model.entity option =
+(* §6.2's resolution: exact-match-or-default -- hex, then Base58, then `default`. The ONE
+   matcher: the handshake (§6.9a) and `capability:request` (§6.2 steps 2-4, F1 of the
+   revision-11 fix-up) both call it. *)
+let matched_policy_entry (t : t) ~(remote_hash : string) ~(remote_peer_id : string option) : Model.entity option =
   let base = "/" ^ t.local_peer ^ "/system/capability/policy/" in
-  match Store.get_at t.store ~path:(base ^ Model.hex remote_peer.hash) with
+  match Store.get_at t.store ~path:(base ^ Model.hex remote_hash) with
   | Some e -> Some e
   | None -> (
-      match Store.get_at t.store ~path:(base ^ remote_peer_id) with
+      match Option.bind remote_peer_id (fun pid -> Store.get_at t.store ~path:(base ^ pid)) with
       | Some e -> Some e
       | None -> Store.get_at t.store ~path:(base ^ "default"))
+
+(* The matched entry's (grants, ttl_ms): a policy-entry's scope template and its
+   duration, or a (signature-verified) seed token's grants with no duration. *)
+let policy_entry_bound (t : t) (e : Model.entity) : Cbor.t list * int64 option =
+  ( seed_entry_grants t e,
+    if String.equal e.Model.typ "system/capability/policy-entry" then Model.uint_field e "ttl_ms" else None )
 
 (* §6.9a authenticate-time derivation: the matched entry's scope UNIONed with the §4.4
    discovery floor (v7.62 §8), and -- B2 (S-7, restated by revision 11) -- the LIFETIME
@@ -155,14 +163,9 @@ let matched_policy_entry (t : t) ~(remote_peer : Model.entity) ~(remote_peer_id 
    unrepresentable sum contributes no bound). No `ttl_ms`, or no entry matched (the floor
    alone) -> no expires_at: the floor's forced expiry is NOT built. *)
 let derive_seed_grants (t : t) ~(remote_peer : Model.entity) ~(remote_peer_id : string) : Cbor.t list * int64 option =
-  let entry = matched_policy_entry t ~remote_peer ~remote_peer_id in
+  let entry = matched_policy_entry t ~remote_hash:remote_peer.Model.hash ~remote_peer_id:(Some remote_peer_id) in
   let floor = discovery_floor () in
-  let policy_grants = match entry with None -> [] | Some e -> seed_entry_grants t e in
-  let ttl =
-    match entry with
-    | Some e when String.equal e.Model.typ "system/capability/policy-entry" -> Model.uint_field e "ttl_ms"
-    | _ -> None
-  in
+  let policy_grants, ttl = match entry with None -> ([], None) | Some e -> policy_entry_bound t e in
   ((if policy_grants = [] then floor else floor @ policy_grants), ttl)
 
 let now_ms () = Int64.of_float (Unix.gettimeofday () *. 1000.)
@@ -271,7 +274,8 @@ let outbound_dispatch (t : t) (conn : conn) ~(uri : string) ~(operation : string
 
    RETENTION, one sentence: a carried revocation is PERSISTED only while something here
    depends on the key -- a policy or deny entry naming it, a bound statement it signed,
-   or a STORED chain naming it ([depends_on_key]). Otherwise it is not kept: carrying
+   a STORED chain naming it, or a LIVE SESSION with it ([depends_on_key]; the session
+   term added 2026-10-11, F2). Otherwise it is not kept: carrying
    persists nothing. A `tree:put` at system/peer/revocations/ is an ordinary authorized
    write, with verify-before-bind (the tree handler).
 
@@ -367,7 +371,11 @@ let link_names_key (link : Model.entity) (ph : string) : bool =
    durable state, never the request's view. *)
 let depends_on_key (t : t) (ph : string) (pe : Model.entity) : bool =
   let base = "/" ^ t.local_peer ^ "/system/capability/policy/" in
-  Store.get_at t.store ~path:(base ^ Model.hex ph) <> None
+  (* F2 (2026-10-11): ... OR A LIVE SESSION WITH IT -- the retention sentence's fourth
+     term. Without it a key whose only tie here is a session was denied for the one
+     request that carried its revocation while its session ran on (P-11). *)
+  Mutex.protect t.sess_mu (fun () -> Hashtbl.mem t.sessions ph)
+  || Store.get_at t.store ~path:(base ^ Model.hex ph) <> None
   || (match Identity.peer_id_of pe with Some pid -> Store.get_at t.store ~path:(base ^ pid) <> None | None -> false)
   || (match Store.get_at t.store ~path:(Capability.peer_deny_path ~local_peer:t.local_peer ph) with
       | Some d -> String.equal d.Model.typ "system/peer/deny" && Model.bytes_field d "peer" = Some ph
@@ -1138,8 +1146,7 @@ let mint_readability_refusal (grants : Cbor.t list) : outcome option =
    test `request`, `delegate` and -- S-15 (revision 11) -- `register` and `configure`
    apply. The capability-handler surface, not the dispatch chain walk: kept on the
    local frame (child = parent = local). An empty [grants] is trivially within. *)
-let within_caller (t : t) (cap : Model.entity) (grants : Cbor.t list) : bool =
-  let parent_grants = Capability.grants_of_token cap in
+let within_grants (t : t) (parent_grants : Capability.grant list) (grants : Cbor.t list) : bool =
   List.for_all
     (fun cg ->
       let c = Capability.parse_grant cg in
@@ -1148,11 +1155,19 @@ let within_caller (t : t) (cap : Model.entity) (grants : Cbor.t list) : bool =
         parent_grants)
     grants
 
+let within_caller (t : t) (cap : Model.entity) (grants : Cbor.t list) : bool =
+  within_grants t (Capability.grants_of_token cap) grants
+
 (* mint a token for [grantee_hash], bounded as a subset of the caller's
    authenticated cap (§6.2 subset-validation), returning the grant result. It is the
    one mint path of `request` and `delegate`, so §3.6 rule 1's `peers` refusal sits
    here, BEFORE the subset check: a minted capability carries only peer-ids. *)
-let mint_bounded (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(req_grants : (Cbor.t list, outcome) result)
+(* [?policy] is §6.2 request step 3's second bound and step 4's `policy_entry.ttl_ms`
+   term: the MATCHED entry's (grants, ttl_ms) when an entry matched, absent when none
+   did ("step 3 only enforces bounds that exist"). An entry with grants [] refuses every
+   non-empty request (CAP-2's ceiling reading). `delegate` passes none. *)
+let mint_bounded (t : t) ?(included = []) ?(policy : (Cbor.t list * int64 option) option)
+    ~(caller_cap : Model.entity option) ~(req_grants : (Cbor.t list, outcome) result)
     ?(req_ttl_ms : int64 option) ~(grantee_hash : string) ?parent () : outcome =
   match req_grants with
   | Error refusal -> refusal
@@ -1163,7 +1178,12 @@ let mint_bounded (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
   match mint_peers_refusal req_grants with
   | Some refusal -> refusal
   | None ->
-  let bounded = match caller_cap with None -> false | Some cap -> within_caller t cap req_grants in
+  let bounded =
+    (match caller_cap with None -> false | Some cap -> within_caller t cap req_grants)
+    && (match policy with None -> true | Some (entry_grants, _) ->
+        (* an unreadable stored grant bounds nothing (it covers no request), as on a token *)
+        within_grants t (List.filter_map (fun g -> if Capability.grant_readable g then Some (Capability.parse_grant g) else None) entry_grants) req_grants)
+  in
   if not bounded then err 403 "scope_exceeds_authority"
   else begin
     (* §5.6 MIN_DEFINED temporal ceiling (CAP-5 / CAP-6). Sample created_at ONCE
@@ -1185,7 +1205,8 @@ let mint_bounded (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
     in
     let caller_expiry = Option.bind caller_cap (fun c -> Model.uint_field c "expires_at") in
     let req_expiry = Option.bind req_ttl_ms (fun ttl -> Capability.add_ttl created ttl) in
-    let expires_at = Capability.min_defined [ parent_expiry; caller_expiry; req_expiry ] in
+    let entry_expiry = Option.bind (Option.bind policy snd) (fun ttl -> Capability.add_ttl created ttl) in
+    let expires_at = Capability.min_defined [ parent_expiry; caller_expiry; entry_expiry; req_expiry ] in
     let token, sgn = mint_token t ~grantee_hash ?parent ~created_at:created ?expires_at ~grants:req_grants () in
     let grant_result =
       Model.make ~typ:"system/capability/grant" (Cbor.Map [ (Cbor.Text "token", Cbor.Bytes token.hash) ])
@@ -1221,7 +1242,14 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
       match author with
       | None -> err 403 "capability_denied"
       | Some grantee_hash ->
-          mint_bounded t ~caller_cap ~req_grants:(req_grants_of params)
+          (* F1: the entry matched for the caller's identity -- the handshake's matcher.
+             The Base58 form is read off the author's system/peer through the request's
+             view (verify_request already resolved it to check the signature). *)
+          let remote_peer_id = Option.bind (Capability.resolve included t.store grantee_hash) Identity.peer_id_of in
+          let policy =
+            Option.map (policy_entry_bound t) (matched_policy_entry t ~remote_hash:grantee_hash ~remote_peer_id)
+          in
+          mint_bounded t ?policy ~caller_cap ~req_grants:(req_grants_of params)
             ?req_ttl_ms:(req_ttl_of params) ~grantee_hash ())
   | "delegate" -> (
       (* parent MUST be present and non-zero (v7.62 §9), checked before the

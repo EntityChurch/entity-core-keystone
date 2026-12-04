@@ -418,16 +418,20 @@ let b3 ~check =
   let own, owns = Peer.mint_token p ~grantee_hash:(h k) ~grants:wide () in
   row ~check "B3 a request K authors carrying K's revocation -> 403 peer_revoked"
     (wire p kc ~by:k ~cap_h:own.Model.hash ([ own; owns; l.Identity.peer_entity ] @ carried)) pr403;
-  row ~check "B3 ... the next request without it is served (not persisted)"
-    (wire p kc ~by:k ~cap_h:own.Model.hash [ own; owns; l.Identity.peer_entity ]) ok200;
+  (* F2 (2026-10-11): K's live session is a dependency, so carrying it bound it. *)
+  row ~check "B3 ... K had a live session here, so it was BOUND: the next request without it -> 403 peer_revoked"
+    (wire p kc ~by:k ~cap_h:own.Model.hash [ own; owns; l.Identity.peer_entity ]) pr403;
+  (* The carried-chain rows use G, a granter with no session here (F2). *)
+  let g = Identity.of_seed (String.make 32 '\xb7') in
+  let grv, grvs = rev_of g in
   let c = Identity.of_seed (String.make 32 '\xaa') in
   let cc = establish p c in
-  let root, rs = tok l (h k) in
-  let leaf, ls = tok ~parent:root k (h c) in
-  let chain = [ root; rs; leaf; ls; l.Identity.peer_entity; k.Identity.peer_entity ] in
-  row ~check "B3 a carried chain with a link K granted, carrying K's revocation -> 403 capability_revoked"
-    (wire p cc ~by:c ~cap_h:leaf.Model.hash (chain @ [ krv; krvs ])) revoked;
-  check "B3 ... a chain that is CARRIED (not stored) does not persist the revocation" (at p (rev_path p k) = None);
+  let root, rs = tok l (h g) in
+  let leaf, ls = tok ~parent:root g (h c) in
+  let chain = [ root; rs; leaf; ls; l.Identity.peer_entity; g.Identity.peer_entity ] in
+  row ~check "B3 a carried chain with a link G granted, carrying G's revocation -> 403 capability_revoked"
+    (wire p cc ~by:c ~cap_h:leaf.Model.hash (chain @ [ grv; grvs ])) revoked;
+  check "B3 ... a chain that is CARRIED (not stored) does not persist the revocation" (at p (rev_path p g) = None);
   row ~check "B3 ... and the same chain without it is served" (wire p cc ~by:c ~cap_h:leaf.Model.hash chain) ok200;
   let o = Identity.of_seed (String.make 32 '\xab') in
   let oc = establish p o in

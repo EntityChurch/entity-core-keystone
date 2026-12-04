@@ -150,6 +150,7 @@ let params_for op ?(pp = "default") (grants_field : Cbor.t option) =
 (* request / configure over the wire on [p]; (status, code) and whether the policy
    entry for [pp] is stored afterwards (configure). *)
 let mint_wire (p : Peer.t) port op ?pp grants_field =
+  if op = "request" then no_policy p;
   let cap, sg = cap_for p mint_caller_grants in
   wire port (signed ~cap ~bundle:[ sg ] p "system/capability" op (params_for op ?pp grants_field))
 

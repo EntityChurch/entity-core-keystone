@@ -72,6 +72,7 @@ import EntityCore.Model
 import EntityCore.PeerId (PeerIdParts (..), derivePeerId, formatPeerId, inDeclaredForm)
 import EntityCore.Wire (makeExecute)
 
+import PeerHarness (dropPolicyEntries)
 import WireHarness
 
 -- ── fixtures, built with the peer's own encoders ─────────────────────────────
@@ -144,7 +145,8 @@ mintOn sock who op g =
 type Row = (String, Value, Answer -> Bool, String)
 
 driveOp :: Text -> [Row] -> IO [String]
-driveOp op rs = withListeningPeer $ \_ port -> withConn port $ \sock -> do
+driveOp op rs = withListeningPeer $ \p port -> withConn port $ \sock -> do
+  dropPolicyEntries p -- F1: the caller's bound is these rows' subject, not the policy ceiling
   let who = if op == "delegate" then peerOwner else helloIdentity
   hs <- wireHandshakeAs who sock
   got <- mapM (\(n, g, want, wantS) -> (\a -> (n, a, want a, wantS)) <$> mintOn sock who op g) rs

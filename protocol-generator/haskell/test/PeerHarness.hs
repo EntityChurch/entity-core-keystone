@@ -23,6 +23,7 @@ module PeerHarness
   , bindAt
   , unbindAt
   , registerApp
+  , dropPolicyEntries
   ) where
 
 import qualified Data.ByteString as BS
@@ -157,3 +158,15 @@ registerApp h name extra = do
     call h [grantOf ["system/handler"] ["register"] ["*", "/*/*"]] "system/handler" "register" req
       (Just (treeGetResource ["system/handler/app/" <> name] []))
   pure (rStatus r)
+
+-- | Unbind every policy entry (the owner's seed and @default@), so that NO entry
+-- matches any caller. F1 (2026-10-11): @capability:request@ is bounded by the
+-- matched entry, and "step 3 only enforces bounds that exist" — fixtures whose
+-- subject is the CALLER's bound (readability, attenuation typing, peer-id forms)
+-- drop the entries so the policy ceiling (the default discovery floor, or the
+-- owner's own-namespace seed) does not decide their row.
+dropPolicyEntries :: Peer -> IO ()
+dropPolicyEntries p = do
+  let st = peerStore p
+  bs <- Store.bindingsUnder st ("/" <> peerLocal p <> "/system/capability/policy/")
+  mapM_ (Store.unbind st . fst) bs

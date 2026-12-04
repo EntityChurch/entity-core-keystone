@@ -107,7 +107,11 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        max_delegation_ttl caveat, refused under it, child_ttl from min(created_at,
 #        F + S), future-dated created_at refused, parent created_at not compared), and
 #        go's authz_expired_1 reproduced.
-FLOOR="${GO_TEST_FLOOR:-214}"
+#  217 = rev-11 fix-up (2026-10-11): + two in rev11_fixup_test.go — F1 `request` bounded
+#        by the matched policy entry (grants and ttl_ms), F2 a live session is an S-9
+#        retention dependency. (215 before it: the floor had not been raised to the
+#        rev-11 round's count.) TestRev56PeerRevocationWire inverted in place.
+FLOOR="${GO_TEST_FLOOR:-217}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.

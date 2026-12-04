@@ -57,6 +57,7 @@ func (g subsetGrant) token() Entity {
 func (f rgFixture) mintUnder(parent, child subsetGrant) (uint64, string) {
 	params := mustEntity("system/capability/request", cbor.NewMap(cbor.Entry("grants", valList(child.cbor()))))
 	exec := MakeExecute("ps", "system/capability", "request", params, withAuthor(f.p.identity.IdentityHash()))
+	noPolicyCeiling(f.p)
 	out := capabilityHandler{f.p}.handleOp("request",
 		&dispatchCtx{exec: exec, callerCap: parent.token(), hasCap: true, included: make(Included)})
 	code := ""

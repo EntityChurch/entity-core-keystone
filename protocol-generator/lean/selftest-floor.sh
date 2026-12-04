@@ -177,7 +177,17 @@
 #         fallback test) · B1 12 · B2 7 · B3 16 · B4 3 · B5 5. RED first: 1327 pass · 41 fail
 #         of 1368 against the rev 5/6 tree (D5's 3 RED rows then dropped as duplicates of
 #         r56A, which now runs on a peer as created). PROOF_FLOOR 48 unchanged.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1246}"
+#   1267 = + 21, the rev-11 fix-up round (2026-10-11, output/scratch/rev11-fixup-brief.md):
+#         F1 13 (`capability:request` bounded by the MATCHED policy entry — grants ceiling,
+#         hex / Base58 / default / exact-suppresses-default / empty entry, and its ttl_ms as
+#         a MIN_DEFINED term: 60000, 0, default's, request-shorter, request-longer, overflow)
+#         · F2 8 (a live session is an S-9 retention dependency: 5 in-process + 3 over a
+#         socket with no policy entry). RED first: 1253 pass · 14 fail of 1267. Re-pointed,
+#         not counted: R-u (6), RZ R3, CA, P-2, Q-R, V-1 and X-5 mint antecedents get a
+#         policy entry that bounds nothing they ask (a peer as created matches its owner token
+#         or the floor `default`); P's K1 and B3's kA disconnect before "holds nothing here".
+#         PROOF_FLOOR 48 unchanged.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1267}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

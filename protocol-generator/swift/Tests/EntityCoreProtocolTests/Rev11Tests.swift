@@ -441,23 +441,35 @@ final class Rev11Tests: XCTestCase {
 
     /// BEFORE: W's revocation, carried by Y, was held in the bounded cache and W's later
     /// authenticate was 401.
+    ///
+    /// Revised by fix-up F2 (a live session is a dependency): W's first handshake is
+    /// dropped before the carrying authenticate, so nothing here depends on W there; the
+    /// request W authors carrying its own revocation runs on a LIVE session of W's, so that
+    /// one IS kept and the session ends (until 2026-10-11 this row asserted W's next
+    /// request was served).
     func testB3ACarriedRevocationDeniesOnlyTheRequestThatCarriedIt() async throws {
         let peer = try await Peer(seed: localSeed)
         _ = try await get(peer, by: y, cap: refusedCap, included: try selfRevocation(w))
-        let bound = await peer.store.isBound(path: peerRevocationPath(w))
+        var bound = await peer.store.isBound(path: peerRevocationPath(w))
         XCTAssertFalse(bound, "nothing here depends on W: not kept")
         var r = try await authenticate(peer, as: w, conn: 310)
         XCTAssertEqual(r.status, 200, "not kept, not carried now: W authenticates (got \(r.code ?? ""))")
+        await peer.dropSession(310)
         r = try await authenticate(peer, as: w, conn: 311, extra: try selfRevocation(w))
         XCTAssertEqual(r.status, 401, "an authenticate CARRYING W's revocation")
         XCTAssertEqual(r.code, "peer_revoked")
-        // A request W authors, carrying its own revocation, is refused; the next one is not.
+        bound = await peer.store.isBound(path: peerRevocationPath(w))
+        XCTAssertFalse(bound, "a refused authenticate is no session: not kept")
+        // A request W authors, carrying its own revocation, is refused — and W's session is
+        // a dependency, so the revocation is kept and the session ends.
         let (cap, inc) = try rootCap(w)
-        var g = try await get(peer, by: w, cap: cap.hash, included: inc + (try selfRevocation(w)), rid: "r11-w1")
+        let g = try await get(peer, by: w, cap: cap.hash, included: inc + (try selfRevocation(w)), rid: "r11-w1")
         XCTAssertEqual(g.status, 403)
         XCTAssertEqual(g.code, "peer_revoked")
-        g = try await get(peer, by: w, cap: cap.hash, included: inc, rid: "r11-w2")
-        XCTAssertNotEqual(g.status, 403, "(got \(g.code ?? ""))")
+        bound = await peer.store.isBound(path: peerRevocationPath(w))
+        XCTAssertTrue(bound, "carried on W's live session: kept")
+        let alive = await peer.session(connID(w)).established
+        XCTAssertFalse(alive, "and W's session ended")
     }
 
     /// Kept while something here depends on the key — each of the four, one peer each.
@@ -589,5 +601,139 @@ final class Rev11Tests: XCTestCase {
                           inScope, try local.signatureEntity(target: parent.hash), try y.signatureEntity(target: inScope.hash)],
                           rid: "r11-b6b")
         XCTAssertEqual(r.code, "capability_not_yet_valid")
+    }
+
+    // MARK: - F1: `request` applies the matched policy entry (landed §6.2 request steps 3–4)
+
+    /// `capability:request` as `by`, presenting `cap`; the minted token from `included`.
+    func request(_ peer: Peer, by: Identity, cap: [UInt8], included: [BuiltEntity], grants: [CBORValue],
+                 ttl: UInt64? = nil, rid: String = "r11-req") async throws -> (status: UInt64?, code: String?, token: Entity?) {
+        var f: [(String, CBORValue)] = [("grants", .array(grants))]
+        if let ttl { f.append(("ttl_ms", .uint(ttl))) }
+        let params = try Model.make(type: "system/capability/request", fields: f)
+        let exec = try Wire.buildExecute(requestID: rid, uri: "/" + local.peerID + "/system/capability", operation: "request",
+                                         params: params, author: by.identityHash, capability: cap, resourceTargets: nil)
+        var seen = Set<HashKey>()
+        let inc = ([try by.signatureEntity(target: exec.hash), by.peerEntity] + included)
+            .filter { seen.insert(HashKey($0.hash)).inserted }
+        let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: inc))
+        let r = try await peer.dispatchEstablished(env, connID: connID(by), as: by)
+        return (r.response.entity.data.uintAt("status"),
+                r.response.entity.data.mapValue("result")?.mapValue("data")?.textAt("code"),
+                r.included.first(where: { $0.entity.type == "system/capability/token" })?.entity)
+    }
+
+    /// BEFORE: the mint checked only the caller's presented capability, so an entry
+    /// narrower than the caller's token bounded nothing.
+    func testF1EntryNarrowerThanTheCallersTokenBoundsTheRequest() async throws {
+        let peer = try await Peer(seed: localSeed)
+        let (cap, inc) = try rootCap(y)   // wide: covers every request below
+        let get = narrowGrant(handler: "system/tree", op: "get"), put = narrowGrant(handler: "system/tree", op: "put")
+        await peer.store.bind(path: policyPath(y.peerID), try entry([get], ttl: nil))
+        var r = try await request(peer, by: y, cap: cap.hash, included: inc, grants: [put])
+        XCTAssertEqual(r.status, 403, "outside the exact-match entry, inside the caller's token")
+        XCTAssertEqual(r.code, "scope_exceeds_authority")
+        r = try await request(peer, by: y, cap: cap.hash, included: inc, grants: [get], rid: "r11-req2")
+        XCTAssertEqual(r.status, 200, "inside both bounds (got \(r.code ?? ""))")
+        // The hex-keyed and `default` entries match the same way the handshake's do.
+        let peer2 = try await Peer(seed: localSeed)
+        await peer2.store.bind(path: policyPath("default"), try entry([get], ttl: nil))
+        r = try await request(peer2, by: y, cap: cap.hash, included: inc, grants: [put], rid: "r11-req3")
+        XCTAssertEqual(r.status, 403, "the `default` entry bounds an unnamed caller")
+        await peer2.store.bind(path: policyPath(Hex.encode(y.identityHash)), try entry([put], ttl: nil))
+        r = try await request(peer2, by: y, cap: cap.hash, included: inc, grants: [put], rid: "r11-req4")
+        XCTAssertEqual(r.status, 200, "an exact (hex) match wins over `default` (got \(r.code ?? ""))")
+    }
+
+    func testF1EntryTTLCapsTheMintedLifetime() async throws {
+        let peer = try await Peer(seed: localSeed)
+        let (cap, inc) = try rootCap(y)
+        let get = narrowGrant(handler: "system/tree", op: "get")
+        await peer.store.bind(path: policyPath(y.peerID), try entry([get], ttl: 60_000))
+        var r = try await request(peer, by: y, cap: cap.hash, included: inc, grants: [get], ttl: 600_000)
+        XCTAssertEqual(r.status, 200, "an over-long ask is clamped, not refused (got \(r.code ?? ""))")
+        XCTAssertEqual(r.token?.data.uintAt("expires_at"), r.token?.data.uintAt("created_at").map { $0 + 60_000 },
+                       "MIN_DEFINED(created_at + entry.ttl_ms, created_at + request.ttl_ms)")
+        r = try await request(peer, by: y, cap: cap.hash, included: inc, grants: [get], ttl: 1_000, rid: "r11-req2")
+        XCTAssertEqual(r.token?.data.uintAt("expires_at"), r.token?.data.uintAt("created_at").map { $0 + 1_000 },
+                       "the request's shorter ttl_ms wins")
+        await peer.store.bind(path: policyPath(y.peerID), try entry([get], ttl: 0))
+        r = try await request(peer, by: y, cap: cap.hash, included: inc, grants: [get], rid: "r11-req3")
+        XCTAssertNotNil(r.token?.data.uintAt("expires_at"))
+        XCTAssertEqual(r.token?.data.uintAt("expires_at"), r.token?.data.uintAt("created_at"), "ttl_ms 0: expire immediately")
+        await peer.store.bind(path: policyPath(y.peerID), try entry([get], ttl: UInt64.max))
+        r = try await request(peer, by: y, cap: cap.hash, included: inc, grants: [get], rid: "r11-req4")
+        XCTAssertEqual(r.status, 200)
+        XCTAssertNil(r.token?.data.mapValue("expires_at"), "an overflowing term is dropped, never saturated")
+    }
+
+    func testF1NoEntryUnchangedEmptyEntryRefuses() async throws {
+        let peer = try await Peer(seed: localSeed, seedPolicy: .of([]))
+        let (cap, inc) = try rootCap(y)
+        let put = narrowGrant(handler: "system/tree", op: "put")
+        var r = try await request(peer, by: y, cap: cap.hash, included: inc, grants: [put])
+        XCTAssertEqual(r.status, 200, "no entry matched: that bound does not exist (got \(r.code ?? ""))")
+        XCTAssertNil(r.token?.data.mapValue("expires_at"), "no entry, no ttl: no expires_at")
+        await peer.store.bind(path: policyPath(y.peerID), try entry([], ttl: nil))
+        r = try await request(peer, by: y, cap: cap.hash, included: inc, grants: [put], rid: "r11-req2")
+        XCTAssertEqual(r.status, 403, "an EMPTY entry matched: every non-empty request fails")
+        XCTAssertEqual(r.code, "scope_exceeds_authority")
+    }
+
+    // MARK: - F2: a live session is a dependency (S-9 retention)
+
+    /// BEFORE: K's revocation carried by Y was not kept (nothing STORED depended on K), so
+    /// K's session lived on and K re-authenticated.
+    func testF2CarriedRevocationOfAKeyWithALiveSessionIsBound() async throws {
+        let peer = try await Peer(seed: localSeed)
+        let r0 = try await authenticate(peer, as: w, conn: 320)
+        XCTAssertEqual(r0.status, 200, "precondition: W connected")
+        guard let wTok = r0.token else { return XCTFail("no handshake token") }
+        let tok = try Model.make(type: wTok.type, data: wTok.data)
+        // W's request on its own connection — raw, so nothing re-handshakes it.
+        func wGet(_ rid: String) async throws -> UInt64? {
+            let exec = try Wire.buildExecute(requestID: rid, uri: "/" + local.peerID + "/system/tree", operation: "get",
+                                             params: try Model.make(type: "system/tree/get-request", fields: []),
+                                             author: w.identityHash, capability: tok.hash,
+                                             resourceTargets: ["system/handler/system/tree"])
+            let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: [
+                try w.signatureEntity(target: exec.hash), w.peerEntity, local.peerEntity, tok,
+                try local.signatureEntity(target: tok.hash)]))
+            return await peer.dispatch(env, connID: 320, outbound: nil).response.entity.data.uintAt("status")
+        }
+        let before = try await wGet("r11-f2a")
+        XCTAssertFalse([401, 403].contains(before ?? 0), "ANTECEDENT: W's request is served (got \(before ?? 0))")
+        // Carried by ANOTHER peer, without W's system/peer: the key resolves from W's session.
+        let rev = try selfRevocation(w)
+        _ = try await get(peer, by: y, cap: refusedCap, included: [rev[0], rev[1]])
+        let bound = await peer.store.isBound(path: peerRevocationPath(w))
+        XCTAssertTrue(bound, "W has a live session here: its revocation is kept")
+        let alive = await peer.session(320).established
+        XCTAssertFalse(alive, "binding ended W's session")
+        let after = try await wGet("r11-f2b")
+        XCTAssertTrue([401, 403].contains(after ?? 0), "W's next request on its session is refused (got \(after ?? 0))")
+        let a = try await authenticate(peer, as: w, conn: 321)
+        XCTAssertEqual(a.status, 401, "W's next authenticate")
+        XCTAssertEqual(a.code, "peer_revoked")
+    }
+
+    // MARK: - F3: authenticate writes nothing durable about the remote
+
+    /// BEFORE: authenticate stored W's system/peer and bound it at /{W}/system/peer/{hex}.
+    func testF3AuthenticateWritesNothingAboutTheRemote() async throws {
+        let peer = try await Peer(seed: localSeed)
+        let r = try await authenticate(peer, as: w, conn: 330)
+        XCTAssertEqual(r.status, 200)
+        await peer.dropSession(330)
+        let stored = await peer.store.getByHash(w.identityHash)
+        XCTAssertNil(stored, "the content store holds no W system/peer")
+        let hex = Hex.encode(w.identityHash)
+        let bindings = await peer.store.allBindings()
+        for (path, e) in bindings {
+            XCTAssertFalse(path.contains(w.peerID) || path.contains(hex), "a binding about W: \(path)")
+            for k in ["granter", "grantee", "peer", "signer"] {
+                XCTAssertFalse(e.data.bytesAt(k)?.elementsEqual(w.identityHash) ?? false, "\(path) names W in \(k)")
+            }
+        }
     }
 }

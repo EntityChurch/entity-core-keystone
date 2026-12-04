@@ -167,7 +167,17 @@ run() {
 #         revoke to an authorized one, ServeBoundSpec's register-default row (EMPTY),
 #         SignatureSlotSpec (3) / OwnSignatureSpec / PeerIdOfSpec (b) to D8's bind
 #         route, TypeRegistrySpec's multi-granter row (ahead of the corpus, pinned).
-FLOOR="${HS_TEST_FLOOR:-638}"
+#   646 = 2026-10-11, the M1 fix-up (rev11-fixup-brief F1 + F2), +8: M1Rev11Spec F1 7
+#         (capability:request bounded by the matched policy entry — exact hex,
+#         Base58, default, ttl_ms cap incl. 0, overflow drops the term, no entry
+#         unchanged, empty entry refuses), Rev56Spec F2 1 (a live session is a
+#         dependency: kept, session ended, next authenticate 401 peer_revoked).
+#         Re-pointed, not added: Rev56Spec's not-kept rows close the key's session
+#         first; the mint fixtures of OneFormSpec / IllTypedScopeSpec /
+#         AttenuationTypedSpec / ConstraintAttenuationSpec / MintReadableSpec /
+#         ReconcileSpec / Fold24Spec drop the policy entries (their subject is the
+#         caller's bound, not the policy ceiling).
+FLOOR="${HS_TEST_FLOOR:-646}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

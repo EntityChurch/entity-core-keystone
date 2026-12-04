@@ -792,7 +792,11 @@ func reqGrants(params Entity) cbor.Value {
 // `configure`. An empty list is trivially within. Self-issued mint: granter = local
 // peer, so both frames are local.
 func grantsWithinCapability(localPeer string, grantsV cbor.Value, callerCap Entity) bool {
-	parentGrants := grantsOfToken(callerCap)
+	return grantsWithin(localPeer, grantsV, grantsOfToken(callerCap))
+}
+
+// grantsWithin: every grant of grantsV is a subset of some grant in parentGrants.
+func grantsWithin(localPeer string, grantsV cbor.Value, parentGrants []grantRec) bool {
 	for _, cg := range asList(grantsV) {
 		c := parseGrant(cg)
 		hit := false
@@ -809,7 +813,16 @@ func grantsWithinCapability(localPeer string, grantsV cbor.Value, callerCap Enti
 	return true
 }
 
-func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, granteeHash, parent []byte) outcome {
+// policyCeiling is the matched policy entry `request` is bounded by (landed §6.2
+// request steps 2–4): its grants (step 3's per-peer ceiling) and its ttl_ms (step 4's
+// MIN_DEFINED term). nil = no entry matched, and step 3 "only enforces bounds that
+// exist".
+type policyCeiling struct {
+	grants []grantRec
+	entry  Entity
+}
+
+func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, granteeHash, parent []byte, ceiling *policyCeiling) outcome {
 	p := h.p
 	if refusal, refused := mintReadabilityRefusal(reqGrantsV); refused {
 		return refusal // P-2: before the subset bound
@@ -818,6 +831,11 @@ func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, 
 		return refusal
 	}
 	if !ctx.hasCap || !grantsWithinCapability(p.localPeer, reqGrantsV, ctx.callerCap) {
+		return errOutcome(403, "scope_exceeds_authority", "")
+	}
+	// The matched entry's grants are the second upper bound. An EMPTY entry is the
+	// ceiling of nothing: every non-empty request fails (CAP-2).
+	if ceiling != nil && !grantsWithin(p.localPeer, reqGrantsV, ceiling.grants) {
 		return errOutcome(403, "scope_exceeds_authority", "")
 	}
 	// §5.6 MIN_DEFINED temporal ceiling (CAP-5/CAP-6). Sample created_at ONCE and
@@ -831,9 +849,14 @@ func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, 
 	// escape, and policy withdrawal would have no bounded latency.
 	createdAt := nowMillis()
 	params, _ := paramsEntity(ctx.exec)
+	policyTTL := term(0, false)
+	if ceiling != nil && ceiling.entry.Type == "system/capability/policy-entry" {
+		policyTTL = term(durationTerm(createdAt, ceiling.entry, "ttl_ms")) // duration -> absolute
+	}
 	expiresAt, hasExpiry := minDefinedExpiry(
 		term(p.parentExpiry(ctx, parent)),               // absolute
 		term(callerCapExpiry(ctx)),                      // absolute
+		policyTTL,                                       // created_at + policy_entry.ttl_ms
 		term(durationTerm(createdAt, params, "ttl_ms")), // duration -> absolute
 	)
 	var expiryPtr *uint64
@@ -856,7 +879,35 @@ func (h capabilityHandler) request(ctx *dispatchCtx) outcome {
 	if !ok {
 		return errOutcome(403, "capability_denied", "")
 	}
-	return h.mintBounded(ctx, reqGrants(params), author, nil)
+	return h.mintBounded(ctx, reqGrants(params), author, nil, h.p.requestCeiling(ctx, author))
+}
+
+// requestCeiling resolves the caller's matched policy entry with the SAME function the
+// handshake uses (exact hex, then the Base58 peer-id, then `default`). The caller's
+// peer-id comes from its system/peer in the request's view; an author that does not
+// resolve there is matched by hex and `default` only. An entry whose grants cannot be
+// read (a token-shaped entry whose signature does not verify) bounds to nothing —
+// fail closed, never "no entry".
+// BEFORE (until the rev-11 fix-up, 2026-10-11): `request` was bounded by the caller's
+// presented capability alone; the matched entry's grants and ttl_ms were never read.
+func (p *Peer) requestCeiling(ctx *dispatchCtx, author []byte) *policyCeiling {
+	who := Entity{Hash: author}
+	pid := ""
+	if sp, ok := capResolve(ctx.included, p.store)(author); ok && sp.Type == "system/peer" {
+		who = sp
+		pid, _ = peerIDOf(sp)
+	}
+	entry, matched := p.matchedPolicyEntry(who, pid)
+	if !matched {
+		return nil
+	}
+	c := &policyCeiling{entry: entry}
+	if g, ok := p.seedEntryGrants(entry); ok {
+		for _, el := range g.Array {
+			c.grants = append(c.grants, parseGrant(el))
+		}
+	}
+	return c
 }
 
 func (h capabilityHandler) delegate(ctx *dispatchCtx) outcome {
@@ -872,7 +923,7 @@ func (h capabilityHandler) delegate(ctx *dispatchCtx) outcome {
 	case !bytesEqual(author, p.identity.IdentityHash()):
 		return errOutcome(501, "unsupported_operation", "delegate: same-peer-only in v1")
 	default:
-		return h.mintBounded(ctx, reqGrants(params), author, ph)
+		return h.mintBounded(ctx, reqGrants(params), author, ph, nil)
 	}
 }
 

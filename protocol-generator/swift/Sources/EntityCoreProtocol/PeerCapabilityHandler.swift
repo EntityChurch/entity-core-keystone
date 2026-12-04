@@ -223,6 +223,28 @@ extension Peer {
         guard let grantee = ctx.callerIdentityHash else {
             return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
         }
+        // Landed §6.2 request steps 2–3: the MATCHED POLICY ENTRY for the caller's identity
+        // (exact, else `default` — the one matching function the handshake uses) is the
+        // second ceiling. No entry matched → that bound does not exist ("step 3 only
+        // enforces bounds that exist"); an EMPTY entry covers nothing, so every non-empty
+        // request fails (CAP-2's ceiling reading); an entry whose grants do not read bounds
+        // as empty (fail closed). The caller's peer-id comes from its `system/peer` in the
+        // request's view; one that does not resolve still matches by hex and `default`.
+        // BEFORE (2026-10-11, fix-up F1): only the caller's presented capability bounded
+        // the mint, and the entry's `ttl_ms` never reached `expires_at`.
+        let callerPeerID = ctx.included[HashKey(grantee)].flatMap { Capability.peerIDOf($0) }
+        let entry = await matchedPolicyEntry(identityHashHex: Hex.encode(grantee), peerID: callerPeerID)
+        if let entry {
+            var entryGrants: [Capability.GrantEntry] = []
+            if let g = entry.data.arrayAt("grants"), Capability.mintReadabilityRefusal(g) == nil {
+                entryGrants = g.map { Capability.GrantEntry.from($0) }
+            }
+            for rg in requestedGrants {
+                if !Capability.grantCoveredBy(rg, entryGrants, childFrame: localPeerID, parentFrame: localPeerID, localPeerID: localPeerID) {
+                    return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
+                }
+            }
+        }
         // §5.6 MIN_DEFINED temporal ceiling (CAP-5 / CAP-6). created_at is sampled
         // ONCE and the duration term converted against that same instant.
         //
@@ -235,6 +257,7 @@ extension Peer {
         let createdAt = nowMillis()
         let expiresAt = Capability.minDefined([
             callerCap.data.uintAt("expires_at"),               // absolute
+            Capability.addTTL(createdAt, entry?.data.uintAt("ttl_ms")),  // the entry's (F1)
             Capability.addTTL(createdAt, p.uintAt("ttl_ms")),  // duration -> absolute
         ])
         var tokenFields: [(String, CBORValue)] = [

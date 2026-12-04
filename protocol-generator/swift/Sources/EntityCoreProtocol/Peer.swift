@@ -268,6 +268,16 @@ public actor Peer {
         }
     }
 
+    /// An established session whose authenticated identity is `peer`.
+    func hasLiveSession(with peer: [UInt8]) -> Bool {
+        sessions.values.contains { $0.established && ($0.remoteIdentityHash?.elementsEqual(peer) ?? false) }
+    }
+
+    /// The `system/peer` a live session with `peer` authenticated (in memory only — F3).
+    func sessionPeerEntity(_ peer: [UInt8]) -> Entity? {
+        sessions.values.first { $0.established && ($0.remoteIdentityHash?.elementsEqual(peer) ?? false) }?.remotePeerEntity
+    }
+
     /// The INITIATOR's half of establishment (Q-R R8): `PeerClient.connect` completed §4.1
     /// legs 1–2 on `id` as the dialer, so the connection carries both identities and an
     /// EXECUTE the responder originates back on it (§6.11 reentry, the B-role) is not
@@ -333,8 +343,13 @@ public actor Peer {
         // denies that key FOR THIS REQUEST (authenticate 401, an authored request 403, a
         // chain link it granted or holds revoked) — and is PERSISTED only while something
         // here depends on the key. Read FIRST, before any gate, connect included.
-        let carried = await takeCarriedRevocations(env)
+        // The connection's state is read BEFORE the carried revocations are taken: keeping
+        // one (a live session is a dependency, F2) ends the key's sessions, and that ending
+        // governs the NEXT request — the one that carried it is still answered as
+        // established (403 peer_revoked, not 401 because its own session just ended).
         let sess = session(connID)
+        let establishedAtEntry = sess.established
+        let carried = await takeCarriedRevocations(env)
 
         // Connection pre-authorization (§4.2): system/protocol/connect is the sole
         // pre-authorized path, in ANY connection state; no author/capability required.
@@ -393,7 +408,7 @@ public actor Peer {
         // capability was verified and SERVED (200) on a raw connection that never sent hello.
         // An initiator's own connection is established by `PeerClient.connect` (the B-role
         // reentry seam answers on it), never by this arm.
-        if !sess.established {
+        if !establishedAtEntry {
             return (try? errorResponse(requestID: reqID, status: 401, code: "authentication_failed")) ?? fallbackError()
         }
 

@@ -1943,6 +1943,17 @@ def q5Establish (c : UInt32) : IO (Nat × Nat) := do
     | none => pure (hs, 0)
   | _ => pure (0, 0)
 
+/-- Fix-up F1 (2026-10-11): `capability:request` is bounded by the caller's MATCHED policy
+entry (landed §6.2 step 3). A peer as created matches the local peer to its owner token
+(`peers [self]`) and everyone else to `default` = the discovery floor, so a readability row
+whose antecedent asks for more than that would now be refused for policy, not for the
+defect under test. Such a row's peer gets an exact entry for `key` that bounds nothing
+the row asks — re-pointed, not counted. -/
+def fxWidePolicy (peer : EntityCore.Peer.Peer) (key : ByteArray) : IO Unit :=
+  EntityCore.Store.bind peer.store ("/" ++ peer.localPeer ++ "/system/capability/policy/" ++ hex key)
+    (make "system/capability/policy-entry" (.map
+      [(.text "peer_pattern", .text (hex key)), (.text "grants", .array EntityCore.Peer.openGrantsScope)]))
+
 def ruMintGrants (incl excl : List String) : List Value :=
   [ .map [ (.text "handlers", scopeV ["system/tree"] []), (.text "operations", scopeV ["get"] []),
            (.text "resources", scopeV ["app/*"] []), (.text "peers", scopeV incl excl) ] ]
@@ -2049,6 +2060,7 @@ def ruCases : IO (List (String × Bool × Bool)) := do
   let oCan ← ruOutbound [zSelf.peerId]
   -- (6) mint.
   let pm ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  fxWidePolicy pm pm.identity.identityHash
   let mut mintRows : List (String × Bool × Bool) := []
   for op in ["configure", "request", "delegate"] do
     let sI ← ruMint pm op (ruMintGrants [shaForm xSelf] [])
@@ -2259,6 +2271,7 @@ def rzCases : IO (List (String × Bool × Bool)) := do
       dHnd == (403, "capability_denied"), true) ]
   -- R3 at mint.
   let pm ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  fxWidePolicy pm pm.identity.identityHash
   let mintG (pv : Value) : List Value :=
     [ .map [ (.text "handlers", scopeV ["system/tree"] []), (.text "operations", scopeV ["get"] []),
              (.text "resources", scopeV ["app/*"] []), (.text "peers", pv) ] ]
@@ -2395,6 +2408,12 @@ def caMint (peer : EntityCore.Peer.Peer) (op : String) (parent child : Value) : 
         (.map [(.text "parent", .bytes cap.hash), (.text "grants", .array [child])])
     | _ => make "system/capability/request" (.map [(.text "grants", .array [child])])
   let exec := EntityCore.Wire.makeExecute "ca" "system/capability" op params peer.identity.identityHash none
+  -- Fix-up F1 (2026-10-11): `request` is also bounded by the caller's matched policy entry;
+  -- the entry here is the caller's own grant, so it bounds nothing the token does not
+  -- (re-pointed, not counted).
+  EntityCore.Store.bind peer.store ("/" ++ peer.localPeer ++ "/system/capability/policy/" ++ hex peer.identity.identityHash)
+    (make "system/capability/policy-entry" (.map
+      [(.text "peer_pattern", .text (hex peer.identity.identityHash)), (.text "grants", .array [parent])]))
   pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler peer exec (some cap)))
 
 def caCases : IO (List (String × Bool × Bool)) := do
@@ -2872,6 +2891,7 @@ def q2Ill : List (String × List (String × Value)) :=
 
 def q2Cases : IO (List (String × Bool × Bool)) := do
   let pm ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  fxWidePolicy pm pm.identity.identityHash
   let mut rows : List (String × Bool × Bool) := []
   for op in ["configure", "request", "delegate"] do
     for (w, kv) in q2Ill do
@@ -2890,6 +2910,7 @@ def q2Cases : IO (List (String × Bool × Bool)) := do
         re == (403, "scope_exceeds_authority"), true)]
   -- through the REAL dispatch (signed EXECUTE, a capability the peer minted): request.
   let pL ← rdPeer
+  fxWidePolicy pL clientSelf.identityHash
   let callerG : List Value := [.map [ (.text "handlers", scopeV ["*"] []), (.text "resources", scopeV ["*"] []),
                                       (.text "operations", scopeV ["*"] []) ]]
   let reqP (g : Value) : Entity := make "system/capability/request" (.map [(.text "grants", .array [g])])
@@ -3231,6 +3252,7 @@ def qrHexBase58 : String := "139111111111111111111111111111111111111111111111111
 def qrCases : IO (List (String × Bool × Bool)) := do
   let mut rows : List (String × Bool × Bool) := []
   let pm ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  fxWidePolicy pm pm.identity.identityHash
   let pL ← rdPeer
   let echo := "system/validate/echo"
   let ops := ["configure", "request", "delegate"]
@@ -3574,6 +3596,7 @@ def v24Cases : IO (List (String × Bool × Bool)) := do
   let e448l := v1Ed448 33
   let ops := ["configure", "request", "delegate"]
   let pm ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  fxWidePolicy pm pm.identity.identityHash
   let mut rows : List (String × Bool × Bool) := [
     -- the table, as data
     ("V-1 antecedent: declared_digest_length over 0x01-0x0A, 0xFE is [32,32,32,32,32,32,32,32,33,33,32]",
@@ -3799,6 +3822,7 @@ def xFrameCap (peer : EntityCore.Peer.Peer) (uri : String) (grants : List Value)
 def xCases : IO (List (String × Bool × Bool)) := do
   let isC := EntityCore.PeerId.isCanonicalPeerId
   let pm ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  fxWidePolicy pm pm.identity.identityHash
   let ops := ["configure", "request", "delegate"]
   let fe := xFE 32
   let f0 := EntityCore.PeerId.formatPeerId 0xF0 0x01 (ByteArray.mk (Array.replicate 32 0x5f))
@@ -4858,7 +4882,11 @@ def r56P : IO (List (String × Bool × Bool)) := do
   let pp ← rdPeer
   let mp := pp.identity
   let k1 := r56Key 1
-  let p0 ← r56Hs pp k1
+  -- K1 authenticates and DISCONNECTS (fix-up F2, 2026-10-11: a live session is a dependency,
+  -- so "holds nothing here" now needs the session to have ended; re-pointed, not counted)
+  let c1 ← EntityCore.Peer.Conn.new
+  let p0 ← r56Hs pp k1 (some c1)
+  EntityCore.Peer.unregisterSession pp c1
   let carried ← r56Carry pp (r56RevBundle k1)
   let p1 ← r56Hs pp k1
   rows := rows ++ [
@@ -5397,7 +5425,11 @@ def m11B3 : IO (List (String × Bool × Bool)) := do
   let kA := r56Key 70
   let tA := r56Tok ms.identityHash kA.identityHash [r56EchoG] [("created_at", u now)]
   let sA ← r56Use ps kA tA [sign ms tA, ms.peerEntity] "system/validate/echo" "echo" (r56RevBundle kA)
-  let sAh ← m11Hs ps kA
+  -- kA's authenticate is followed by a DISCONNECT (fix-up F2: a live session is a
+  -- dependency; "kA holds nothing here" needs the session ended — re-pointed, not counted)
+  let cA ← EntityCore.Peer.Conn.new
+  let sAh ← m11Hs ps kA [] (some cA)
+  EntityCore.Peer.unregisterSession ps cA
   let sAc ← m11Hs ps kA (r56RevBundle kA)
   rows := rows ++ [
     (s!"B3 a request kA authors, carrying kA's own revocation -> 403 peer_revoked (got {sA})", r4Is sA 403 "peer_revoked", true),
@@ -5496,8 +5528,146 @@ def m11B5 : IO (List (String × Bool × Bool)) := do
     (s!"B5 a malformed grantee -> 401 unresolvable_grantee (got {b5e})", r4Is b5e 401 "unresolvable_grantee", true) ]
   pure rows
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- FX — the rev-11 fix-up round (2026-10-11).
+--   F1  `capability:request` is bounded by the MATCHED policy entry (landed §6.2 request
+--       steps 2-4): grants ⊆ the entry's when one matches (else 403 scope_exceeds_authority);
+--       no entry → no such bound; an EMPTY entry refuses every non-empty request; the
+--       entry's `ttl_ms` is a MIN_DEFINED term of `expires_at` (0 = now; overflow drops it).
+--   F2  S-9 retention gains a term: a LIVE SESSION with the key is a dependency.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- `capability:request` for `ask` (optional `ttl_ms`) by `clientSelf`, presenting a token the
+peer minted with `held`: (status, code, the minted token). -/
+def fxRequest (peer : EntityCore.Peer.Peer) (held ask : List Value) (ttl : Option Nat := none) :
+    IO (Nat × String × Option Entity) := do
+  let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none held
+  let params := make "system/capability/request" (.map
+    ([(.text "grants", .array ask)] ++ (match ttl with | some t => [(.text "ttl_ms", u t)] | none => [])))
+  let exec := EntityCore.Wire.makeExecute "fx" (localAbs peer "system/capability") "request" params
+    clientSelf.identityHash (some cap.hash)
+  let execSig := EntityCore.Identity.signEntity clientSelf exec
+  let inc := r4Pairs [cap, capSig, peer.identity.peerEntity, clientSelf.peerEntity, execSig]
+  let env : Envelope := { root := exec, included := inc }
+  match ← EntityCore.Peer.dispatch peer (← establishedConn) env with
+  | none => pure (0, "SILENTLY DROPPED", none)
+  | some r =>
+    let res := (field r.root "result").bind ofCbor
+    let tok := (r.included.find? (fun kv => kv.2.typ == "system/capability/token")).map (·.2)
+    pure (((uintField r.root "status").getD 0).toNat, (res.bind (fun e => textField e "code")).getD "", tok)
+
+def fxF1 : IO (List (String × Bool × Bool)) := do
+  let held := [r56WideG]
+  let treeG := gV ["system/tree"] ["*"] ["get"]
+  let pol (peer : EntityCore.Peer.Peer) (pp : String) (grants : List Value) (ttl : Option Nat := none) : IO Unit :=
+    EntityCore.Store.bind peer.store (localAbs peer ("system/capability/policy/" ++ pp)) (m11Entry pp grants ttl)
+  let hx := hex clientSelf.identityHash
+  -- no entry (the peer's seeded `default` removed): the presented token alone bounds it
+  let p0 ← rdPeer
+  EntityCore.Store.unbind p0.store (localAbs p0 "system/capability/policy/default")
+  let (a0, _, t0) ← fxRequest p0 held [treeG]
+  -- an exact (hex) entry narrower than the token
+  let p1 ← rdPeer
+  pol p1 hx [r56EchoG]
+  let (a1, c1, _) ← fxRequest p1 held [treeG]
+  let (a1b, _, t1b) ← fxRequest p1 held [r56EchoG]
+  -- the Base58 form
+  let p2 ← rdPeer
+  pol p2 clientSelf.peerId [r56EchoG]
+  let (a2, c2, _) ← fxRequest p2 held [treeG]
+  -- `default`, no exact entry
+  let p3 ← rdPeer
+  pol p3 "default" [r56EchoG]
+  let (a3, c3, _) ← fxRequest p3 held [treeG]
+  -- an exact entry suppresses `default`
+  let p4 ← rdPeer
+  pol p4 "default" [r56EchoG]
+  pol p4 hx [treeG]
+  let (a4, _, _) ← fxRequest p4 held [treeG]
+  -- the EMPTY entry: every non-empty request fails
+  let p5 ← rdPeer
+  pol p5 hx []
+  let (a5, c5, _) ← fxRequest p5 held [r56EchoG]
+  -- ttl_ms: a ceiling term
+  let p6 ← rdPeer
+  pol p6 hx [r56EchoG] (some 60000)
+  let (a6, _, t6) ← fxRequest p6 held [r56EchoG]
+  let (_, _, t6b) ← fxRequest p6 held [r56EchoG] (some 5000)
+  let (_, _, t6c) ← fxRequest p6 held [r56EchoG] (some 900000)
+  let p7 ← rdPeer
+  pol p7 hx [r56EchoG] (some 0)
+  let (a7, _, t7) ← fxRequest p7 held [r56EchoG]
+  let p8 ← rdPeer
+  pol p8 "default" [r56EchoG] (some 7000)
+  let (_, _, t8) ← fxRequest p8 held [r56EchoG]
+  let p9 ← rdPeer
+  pol p9 hx [r56EchoG] (some (2^64 - 1))
+  let (a9, _, t9) ← fxRequest p9 held [r56EchoG]
+  pure [
+    (s!"F1 antecedent: no policy entry -> the token alone bounds it: 200, no expires_at (got {a0})",
+      a0 == 200 && m11TtlIs t0 none, true),
+    (s!"F1 an exact (hex) entry narrower than the token refuses a request outside it -> 403 scope_exceeds_authority (got {a1} {c1})",
+      a1 == 403 && c1 == "scope_exceeds_authority", true),
+    (s!"F1 ... a request inside it -> 200, no expires_at (got {a1b})", a1b == 200 && m11TtlIs t1b none, true),
+    (s!"F1 a Base58 entry bounds it the same -> 403 scope_exceeds_authority (got {a2} {c2})",
+      a2 == 403 && c2 == "scope_exceeds_authority", true),
+    (s!"F1 the default entry bounds a caller with no exact entry -> 403 scope_exceeds_authority (got {a3} {c3})",
+      a3 == 403 && c3 == "scope_exceeds_authority", true),
+    (s!"F1 an exact entry suppresses default's narrower ceiling -> 200 (got {a4})", a4 == 200, true),
+    (s!"F1 an EMPTY entry refuses every non-empty request -> 403 scope_exceeds_authority (got {a5} {c5})",
+      a5 == 403 && c5 == "scope_exceeds_authority", true),
+    (s!"F1 an entry's ttl_ms 60000 caps the minted lifetime: expires_at = created_at + 60000 (got {a6})",
+      a6 == 200 && m11TtlIs t6 (some 60000), true),
+    ("F1 ... a shorter request ttl_ms 5000 wins (MIN_DEFINED)", m11TtlIs t6b (some 5000), true),
+    ("F1 ... a longer request ttl_ms 900000 is clamped to the entry's 60000, at 200", m11TtlIs t6c (some 60000), true),
+    (s!"F1 ttl_ms 0 -> expires_at = created_at (landed §5.6 rule 2) (got {a7})", a7 == 200 && m11TtlIs t7 (some 0), true),
+    ("F1 the default entry's ttl_ms 7000 caps a caller it matches", m11TtlIs t8 (some 7000), true),
+    (s!"F1 an entry ttl_ms that overflows created_at drops the term: 200, no expires_at (got {a9})",
+      a9 == 200 && m11TtlIs t9 none, true) ]
+
+def fxF2 : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  let sign := EntityCore.Identity.signEntity
+  -- in-process: K holds NOTHING here but a live session
+  let ps ← rdPeer
+  let k := r56Key 90
+  let conn ← EntityCore.Peer.Conn.new
+  let (h0, _, _) ← m11Hs ps k [] (some conn)
+  let tK := r56Tok ps.identity.identityHash k.identityHash [r56EchoG] [("created_at", u 1)]
+  let useK : IO (Nat × String) := do
+    let exec := EntityCore.Wire.makeExecute "fx2" (localAbs ps "system/validate/echo") "echo"
+      (make "primitive/any" (.map [(.text "ping", .uint 1)])) k.identityHash (some tK.hash)
+    pure (m11Ans (← r56Run ps k exec (r4Pairs [tK, sign ps.identity tK, ps.identity.peerEntity]) (some conn)))
+  let u0 ← useK
+  let _ ← r56Carry ps (r56RevBundle k) ySelf
+  let kept ← m11Bound ps (r56PeerRevPath ps k)
+  let u1 ← useK
+  let live ← ps.sessions.atomically (do pure ((← get).2.any (·.key == hex k.identityHash)))
+  let (h1, c1, _) ← m11Hs ps k
+  rows := rows ++ [
+    (s!"F2 antecedent: K authenticates (got {h0}) and uses its session -> 200 (got {u0})", h0 == 200 && u0.1 == 200, true),
+    ("F2 another peer carries K's self-revocation: K's live session is a dependency, so it is BOUND", kept, true),
+    ("F2 ... and K's session is ended (no longer live)", !live, true),
+    (s!"F2 ... K's next request on that connection -> 403 peer_revoked (got {u1})", r4Is u1 403 "peer_revoked", true),
+    (s!"F2 ... K's next authenticate -> 401 peer_revoked (got {h1} {c1})", h1 == 401 && c1 == "peer_revoked", true) ]
+  -- over a socket, with NO policy entry: the session alone keeps the revocation
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let (sfd, c) ← loopPair
+  let _ ← IO.asTask (EntityCore.Transport.serveConnection peer sfd) .dedicated
+  let est ← q5Establish c
+  let _ ← r56Carry peer (r56RevBundle clientSelf) ySelf
+  let ended ← eofWithin c 3000
+  EntityCore.Net.tcpClose c
+  let (hw, cw, _) ← m11Hs peer clientSelf
+  rows := rows ++ [
+    (s!"F2 wire antecedent: clientSelf establishes a session, no policy entry names it (got {est})", est == (200, 200), true),
+    ("F2 wire: another peer carries its revocation -> the session is closed (EOF)", ended, true),
+    (s!"F2 wire: ... and its next authenticate -> 401 peer_revoked (got {hw} {cw})", hw == 401 && cw == "peer_revoked", true) ]
+  pure rows
+
 def m11Cases : IO (List (String × Bool × Bool)) := do
-  pure ((← m11D2) ++ (← m11D3) ++ (← m11D6) ++ (← m11D8) ++ (← m11B1) ++ (← m11B2) ++ (← m11B3) ++ (← m11B4) ++ (← m11B5))
+  pure ((← m11D2) ++ (← m11D3) ++ (← m11D6) ++ (← m11D8) ++ (← m11B1) ++ (← m11B2) ++ (← m11B3) ++ (← m11B4) ++ (← m11B5)
+    ++ (← fxF1) ++ (← fxF2))
 
 def r56Cases : IO (List (String × Bool × Bool)) := do
   pure ((← r56S) ++ (← r56V) ++ (← r56U) ++ (← r56M) ++ (← r56P) ++ (← r56A) ++ (← r56K)

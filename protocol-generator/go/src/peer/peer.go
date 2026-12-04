@@ -273,6 +273,9 @@ func (p *Peer) seedEntryGrants(e Entity) (cbor.Value, bool) {
 func (p *Peer) matchedPolicyEntry(remotePeer Entity, remotePeerID string) (Entity, bool) {
 	base := "/" + p.localPeer + "/system/capability/policy/"
 	for _, key := range []string{hexOf(remotePeer.Hash), remotePeerID, "default"} {
+		if key == "" {
+			continue // an unresolved peer-id form: that key does not exist
+		}
 		if e, ok := p.store.GetAt(base + key); ok {
 			return e, true
 		}

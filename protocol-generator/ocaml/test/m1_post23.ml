@@ -303,6 +303,7 @@ let q2 ~check =
   let grant_with set = Cbor.Map (List.map (fun (k, v) -> (Cbor.Text k, v)) (List.filter (fun (k, _) -> not (List.mem_assoc k set)) base @ set)) in
   let mint op grants =
     let p = Peer.create ~seed ~open_grants:false () in
+    no_policy p;
     let params =
       match op with
       | "configure" ->

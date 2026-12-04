@@ -149,7 +149,7 @@ func TestQ2MintRefusesUnreadableGrant(t *testing.T) {
 		case "configure":
 			cc, id = ccOther, other
 			params = mustEntity("system/capability/policy-entry", cbor.NewMap(
-				cbor.Entry("peer_pattern", cbor.Text("default")), cbor.Entry("grants", valList(g))))
+				cbor.Entry("peer_pattern", cbor.Text(parkedPattern())), cbor.Entry("grants", valList(g))))
 		case "request":
 			cc, id = ccOther, other
 			params = mustEntity("system/capability/request", cbor.NewMap(cbor.Entry("grants", valList(g))))

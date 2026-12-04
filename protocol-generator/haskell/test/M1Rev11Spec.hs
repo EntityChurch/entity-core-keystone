@@ -160,6 +160,43 @@ callBare h by cap extra rel op params = do
           res = field (envRoot env) "result" >>= either (const Nothing) Just . entityOfCbor
        in Reply st (res >>= (`textField` "code")) res
 
+-- ── capability:request bounded by the matched policy entry (F1) ──────────────
+
+requestGrant :: Value
+requestGrant = grantOf ["system/capability"] ["request"] ["*", "/*/*"]
+
+treeGetGrant :: Value
+treeGetGrant = grantOf ["system/tree"] ["get"] ["*", "/*/*"]
+
+-- | The client's capability for the F1 rows: request + configure + echo + tree get,
+-- so the caller's own bound never decides a row.
+f1Cap :: [Value]
+f1Cap = [requestGrant, configureGrant, echoGrant, treeGetGrant]
+
+-- | @capability:request@ for @grants@ (with an optional request @ttl_ms@), by the
+-- client presenting 'f1Cap': (status, code, the minted token).
+requestMint :: H -> [Value] -> Maybe Word64 -> IO (Int, Maybe Text, Maybe Entity)
+requestMint h grants ttl = do
+  let cl = hClient h
+      (cap, capSig) = capFor h f1Cap
+      params = makeEntity "system/capability/request" (VMap ((VText "grants", VArray grants) : [(VText "ttl_ms", VUInt t) | Just t <- [ttl]]))
+      exec = makeExecute "f1" (relPath h "system/capability") "request" params Nothing (idIdentityHash cl) (Just (entHash cap))
+      execSig = signEntity cl exec
+      included =
+        [ (idIdentityHash cl, idPeerEntity cl), (entHash execSig, execSig), (entHash cap, cap), (entHash capSig, capSig)
+        , (idIdentityHash (hOwner h), idPeerEntity (hOwner h)) ]
+  Just env <- dispatch (hPeer h) (hAuthConn h) (Envelope exec included)
+  let st = maybe (-1) fromIntegral (uintField (envRoot env) "status")
+      res = field (envRoot env) "result" >>= either (const Nothing) Just . entityOfCbor
+      toks = [e | (_, e) <- envIncluded env, entType e == "system/capability/token"]
+  pure (st, if st == 200 then Nothing else res >>= (`textField` "code"), case toks of [t] -> Just t; _ -> Nothing)
+
+stc :: (Int, Maybe Text, Maybe Entity) -> (Int, Maybe Text)
+stc (a, b, _) = (a, b)
+
+configureF1 :: H -> Entity -> IO (Int, Maybe Text)
+configureF1 h entry = sc <$> call h f1Cap "system/capability" "configure" entry Nothing
+
 spec :: Spec
 spec = describe "M1 round (revision-11 analysis): S-15 mints, handshake lifetime, leaf grantee first, carriage persists nothing" $ do
   -- ── B1 ────────────────────────────────────────────────────────────────────
@@ -309,3 +346,57 @@ spec = describe "M1 round (revision-11 analysis): S-15 mints, handshake lifetime
           withoutGranter = [root, idPeerEntity (hOwner h)] ++ sigs
       sc <$> callBare h w link full "system/validate/echo" "echo" ping `shouldReturn` (200, Nothing)
       sc <$> callBare h w link withoutGranter "system/validate/echo" "echo" ping `shouldReturn` (403, Just "capability_denied")
+
+  -- ── F1 ────────────────────────────────────────────────────────────────────
+  describe "F1 capability:request applies the matched policy entry (landed section 6.2 request steps 3-4)" $ do
+    let hexPP h = hexOf (idIdentityHash (hClient h))
+    it "[RED] an exact entry narrower than the caller's token refuses a request outside it: 403 scope_exceeds_authority; inside it 200" $ do
+      h <- newH False
+      configureF1 h (policyEntry (hexPP h) [echoGrant] Nothing) `shouldReturn` (200, Nothing)
+      stc <$> requestMint h [treeGetGrant] Nothing `shouldReturn` (403, Just "scope_exceeds_authority")
+      stc <$> requestMint h [echoGrant] Nothing `shouldReturn` (200, Nothing)
+
+    it "[RED] an entry under the caller's Base58 peer-id (the pre-contact form) is matched the same way" $ do
+      h <- newH False
+      configureF1 h (policyEntry (idPeerId (hClient h)) [echoGrant] Nothing) `shouldReturn` (200, Nothing)
+      stc <$> requestMint h [treeGetGrant] Nothing `shouldReturn` (403, Just "scope_exceeds_authority")
+      stc <$> requestMint h [echoGrant] Nothing `shouldReturn` (200, Nothing)
+
+    it "[RED] no exact entry: the default entry is the ceiling (default here is the discovery floor)" $ do
+      h <- newH False
+      stc <$> requestMint h [echoGrant] Nothing `shouldReturn` (403, Just "scope_exceeds_authority")
+
+    it "[RED] the entry's ttl_ms caps the minted lifetime (MIN_DEFINED with the request's ttl_ms); ttl_ms 0 mints an already-expired token" $ do
+      h <- newH False
+      configureF1 h (policyEntry (hexPP h) [echoGrant] (Just 60000)) `shouldReturn` (200, Nothing)
+      (st, _, Just t) <- requestMint h [echoGrant] (Just 120000)
+      st `shouldBe` 200
+      lifetime t `shouldBe` Just 60000
+      (_, _, Just t') <- requestMint h [echoGrant] (Just 30000)
+      lifetime t' `shouldBe` Just 30000
+      (_, _, Just t'') <- requestMint h [echoGrant] Nothing
+      lifetime t'' `shouldBe` Just 60000
+      configureF1 h (policyEntry (hexPP h) [echoGrant] (Just 0)) `shouldReturn` (200, Nothing)
+      (_, _, Just t0) <- requestMint h [echoGrant] Nothing
+      lifetime t0 `shouldBe` Just 0
+
+    it "an entry's ttl_ms that overflows created_at + ttl_ms drops the term (no expires_at)" $ do
+      h <- newH False
+      configureF1 h (policyEntry (hexPP h) [echoGrant] (Just maxBound)) `shouldReturn` (200, Nothing)
+      (st, _, Just t) <- requestMint h [echoGrant] Nothing
+      st `shouldBe` 200
+      uintField t "expires_at" `shouldBe` Nothing
+
+    it "no entry matched (default unbound, no exact): unchanged — bounded by the caller's token alone, no expires_at" $ do
+      h <- newH False
+      unbindAt h "system/capability/policy/default"
+      (st, _, Just t) <- requestMint h [echoGrant, treeGetGrant] Nothing
+      st `shouldBe` 200
+      uintField t "expires_at" `shouldBe` Nothing
+      stc <$> requestMint h [grantOf ["system/tree"] ["put"] ["*", "/*/*"]] Nothing `shouldReturn` (403, Just "scope_exceeds_authority")
+
+    it "[RED] an EMPTY entry matched: every non-empty request is refused (CAP-2's ceiling); an empty request mints" $ do
+      h <- newH False
+      configureF1 h (policyEntry (hexPP h) [] Nothing) `shouldReturn` (200, Nothing)
+      stc <$> requestMint h [echoGrant] Nothing `shouldReturn` (403, Just "scope_exceeds_authority")
+      stc <$> requestMint h [] Nothing `shouldReturn` (200, Nothing)

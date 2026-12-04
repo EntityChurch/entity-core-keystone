@@ -136,7 +136,12 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #         the key-revocation cache, envelope ingestion: m1_s7 27->19, m1_rev4 75->24,
 #         m1_rev56 142->95. + 113 new rows (D1-D8 asserted gone, B1-B6 built).
 #         Red first: "selftest: 50 of 1398 FAILED".
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1306}"
+#  1339 = 1306 + 33 (2026-10-11, the revision-11 fix-up; test/m1_fix11.ml): F1 24
+#         (request bounded by the matched policy entry: grants + ttl_ms), F2 9 (a live
+#         session is an S-9 retention dependency). Re-pointed, count unchanged: K4-K6,
+#         K10/K12, B3, and the request mint fixtures to no matched entry.
+#         Red first: "selftest: 15 of 1339 FAILED".
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1339}"
 
 core() {
   local out

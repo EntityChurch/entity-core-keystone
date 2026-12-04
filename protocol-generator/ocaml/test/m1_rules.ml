@@ -22,6 +22,18 @@ let token_of grants =
 
 let seed = String.make 32 '\x2a'
 let abs (p : Peer.t) rel = "/" ^ p.Peer.local_peer ^ "/" ^ rel
+
+(* Unbind every policy entry (the self-owner token at the local hex path and `default`
+   included), so `capability:request` has NO matched entry and the caller's capability
+   is its only bound (landed section 6.2 step 3: "only enforces bounds that exist").
+   Fixtures that measure the caller's-capability bound or mint-time readability call it
+   (re-pointed 2026-10-11, F1: until then request read no policy entry at all). *)
+let no_policy (p : Peer.t) =
+  let pre = abs p "system/capability/policy/" in
+  let n = String.length pre in
+  List.iter
+    (fun (path, _) -> if String.length path > n && String.sub path 0 n = pre then Store.unbind p.Peer.store ~path)
+    (Store.all_bindings p.Peer.store)
 let grants_at (p : Peer.t) pattern =
   match Store.get_at p.Peer.store ~path:(abs p ("system/capability/grants/" ^ pattern)) with
   | Some g -> ( match Model.field g "grants" with Some (Cbor.Array l) -> Some l | _ -> None)

@@ -221,11 +221,14 @@ let k ~check =
   let rv, rvs = rev_of fk in
   let refused = wire p oc ~by:o ~cap_h:(String.make 33 '\001') [ rv; rvs; fk.Identity.peer_entity ] in
   check "K4 ANTECEDENT: the carrying request is itself refused" (fst refused = 403);
-  (* B3 (2026-10-11): nothing here depends on F, so its carried revocation is not kept. *)
-  row ~check "K4 F's revocation rode in O's request, nothing here depends on F: not kept -> F authenticates" (auth p fk) ok200;
-  check "K5 ... and F's live session was NOT ended (nothing was bound)" (not !closed);
-  row ~check "K5 F's request CARRYING its own revocation -> 403 peer_revoked" (use_f ~extra:[ rv; rvs ] ()) pr403;
-  check "K6 a key nothing here depends on: its revocation is NOT bound" (at p (rev_path p fk) = None);
+  (* F2 (2026-10-11, re-pointed from B3's "not kept"): F has a LIVE SESSION here, which is
+     a dependency, so its carried revocation is BOUND -- even from a refused request of
+     another peer -- and binding ends F's sessions. (The no-dependency case is m1_fix11's
+     J rows: a key whose session closed.) *)
+  row ~check "K4 F's revocation rode in O's request; F has a live session here: BOUND -> F's authenticate" (auth p fk) pr401;
+  check "K5 ... and F's live session was ENDED when it bound" !closed;
+  row ~check "K5 F's next request on that session (carrying nothing) -> 403 peer_revoked" (use_f ()) pr403;
+  check "K6 a key with a live session: its revocation IS bound" (match at p (rev_path p fk) with Some e -> e.Model.hash = rv.Model.hash | None -> false);
   (* Retention: a key named in a policy entry -> bound. *)
   let pk = Identity.of_seed (String.make 32 '\xc0') in
   Store.bind p.Peer.store ~path:(abs p ("system/capability/policy/" ^ pk.Identity.peer_id))
@@ -254,16 +257,18 @@ let k ~check =
   let root, rs = tok l (h x) in
   let leaf, ls = tok ~parent:root x (h cz) in
   let czc = establish p cz in
-  let xc = establish p x in
   let use_leaf extra = wire p czc ~by:cz ~cap_h:leaf.Model.hash ([ root; rs; leaf; ls; l.Identity.peer_entity; x.Identity.peer_entity ] @ extra) in
   row ~check "K10 ANTECEDENT: CZ's delegated leaf (L -> X -> CZ) serves" (use_leaf []) ok200;
   let xrv, xrvs = rev_of x in
   row ~check "K10 X's revocation beside the chain naming X: that request is refused 403 capability_revoked"
     (use_leaf [ xrv; xrvs ]) (403, "capability_revoked");
-  check "K10 ... and the revocation is NOT bound (the chain was carried, not stored)" (at p (rev_path p x) = None);
+  check "K10 ... and the revocation is NOT bound (the chain was carried, not stored; X has no session)" (at p (rev_path p x) = None);
+  (* X connects only now (F2: a live session is a dependency, so K10 must precede it). *)
+  let xc = establish p x in
   row ~check "K12 a request AUTHORED by X carrying X's revocation -> 403 peer_revoked"
     (wire p xc ~by:x ~cap_h:root.Model.hash [ root; rs; l.Identity.peer_entity; xrv; xrvs ]) pr403;
-  row ~check "K12 ... the same request without it is served" (wire p xc ~by:x ~cap_h:root.Model.hash [ root; rs; l.Identity.peer_entity ]) ok200;
+  row ~check "K12 ... X had a live session, so it is now BOUND: the same request without it -> 403 peer_revoked"
+    (wire p xc ~by:x ~cap_h:root.Model.hash [ root; rs; l.Identity.peer_entity ]) pr403;
   (* system/peer/revocations/: an ordinary authorized write, verify-before-bind kept. *)
   let ocap_tree, ocap_trees = Peer.mint_token p ~grantee_hash:(h o) ~grants:[ grant ~handlers:[ "*" ] ~operations:[ "*" ] ~resources:[ "*" ] ] () in
   let put ?(extra = []) target (e : Model.entity) =

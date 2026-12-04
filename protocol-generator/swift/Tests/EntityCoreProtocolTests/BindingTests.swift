@@ -74,12 +74,14 @@ final class BindingTests: XCTestCase {
         XCTAssertFalse(Capability.bindsPeerID(other.peerID, publicKey: me.publicKey))
     }
 
-    // Antecedent: the canonical handshake succeeds and stores the presented (canonical) id.
+    // Antecedent: the canonical handshake succeeds and keeps the presented (canonical) id
+    // IN THE SESSION. It binds nothing in the tree (fix-up F3: connection-time state is
+    // private; this row asserted the `/{remote}/system/peer/{hex}` binding until 2026-10-11).
     func testCanonicalHandshakeStillBinds() async throws {
         let o = try await handshake(signer: me, helloID: me.peerID, authID: me.peerID)
         XCTAssertEqual(o.status, 200, "canonical handshake: \(o.code ?? "")")
         XCTAssertEqual(o.stored, me.peerID)
-        XCTAssertTrue(o.boundAtCanonical)
+        XCTAssertFalse(o.boundAtCanonical, "a connection binds nothing in the tree")
     }
 
     // (1) INVERTED: a SHA-256-form authenticate peer_id for the presented key is refused

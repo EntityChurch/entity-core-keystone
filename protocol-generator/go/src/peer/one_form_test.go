@@ -268,6 +268,7 @@ func (f rgFixture) mint(t *testing.T, op string, grants cbor.Value) (uint64, str
 			cbor.Entry("parent", cbor.Bytes(parent.Hash)), cbor.Entry("grants", grants)))
 	}
 	exec := MakeExecute("ru", "system/capability", op, params, withAuthor(f.p.identity.IdentityHash()))
+	noPolicyCeiling(f.p)
 	out := h.handleOp(op, &dispatchCtx{exec: exec, callerCap: peersToken([]string{"*"}, nil), hasCap: true, included: make(Included)})
 	code := ""
 	if out.status != 200 {

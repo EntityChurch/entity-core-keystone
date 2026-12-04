@@ -179,6 +179,7 @@ mintGrant peersV =
 mintRaw :: Text -> Value -> IO (Int, Maybe Text)
 mintRaw op peersV = do
   h0 <- newH False
+  dropPolicyEntries (hPeer h0) -- F1: the caller's bound is this row's subject
   let h = h0 {hClient = hOwner h0}
       (cap, _) = capFor h [wideStar]
       params = case op of

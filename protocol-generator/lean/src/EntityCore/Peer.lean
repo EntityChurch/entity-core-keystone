@@ -188,14 +188,21 @@ def seedEntryGrants (peer : Peer) (e : Entity) : IO (List Value) := do
 /-- §6.2's resolution, exact-match-or-`default`-fallback: hex, then Base58, then
 `default`. `none` = no entry matches (the §4.4 floor alone). A bound deletion marker is no
 entry. -/
-def matchedPolicyEntry (peer : Peer) (remotePeer : Entity) (remotePeerId : String) : IO (Option Entity) := do
+def matchedPolicyEntryOf (peer : Peer) (keyHash : ByteArray) (peerId : Option String) : IO (Option Entity) := do
   let base := "/" ++ peer.localPeer ++ "/system/capability/policy/"
   let live (o : Option Entity) : Option Entity := o.filter (·.typ != "system/deletion-marker")
-  match live (← EntityCore.Store.getAt peer.store (base ++ hex remotePeer.hash)) with
+  match live (← EntityCore.Store.getAt peer.store (base ++ hex keyHash)) with
   | some e => pure (some e)
-  | none => match live (← EntityCore.Store.getAt peer.store (base ++ remotePeerId)) with
-            | some e => pure (some e)
-            | none => pure (live (← EntityCore.Store.getAt peer.store (base ++ "default")))
+  | none =>
+    let byId ← match peerId with
+      | some pid => pure (live (← EntityCore.Store.getAt peer.store (base ++ pid)))
+      | none => pure none
+    match byId with
+    | some e => pure (some e)
+    | none => pure (live (← EntityCore.Store.getAt peer.store (base ++ "default")))
+
+def matchedPolicyEntry (peer : Peer) (remotePeer : Entity) (remotePeerId : String) : IO (Option Entity) :=
+  matchedPolicyEntryOf peer remotePeer.hash (some remotePeerId)
 
 /-- §6.9a authenticate-time derivation: dual-form lookup (hex → Base58 → default),
 then UNION the matched scope with the §4.4 discovery floor (v7.62 §8). Also answers the
@@ -626,13 +633,18 @@ def endSessionsOf (peer : Peer) (h : ByteArray) : IO Unit := endSessionsOfHex pe
 
 /-- S-9's retention rule, revision 11's one sentence: *"a peer keeps a key's revocation as
 long as anything here depends on that key: a policy or deny entry, a bound statement it
-signed, or a stored chain naming it."* A lookup by key in DURABLE state — never the
-request's view, which shows carried entities as present: a policy entry at `policy/{hex}`
-or `policy/{peer_id}`, a deny entry, a `system/signature` by the key bound in the tree, or a
-capability link bound in the tree that names the key (`granter`, `grantee`, or a
-multi-granter `signers` member). A presented chain is not a stored one. (Revisions 4-10's
-tiers, the chain-named quota tier and the bounded cache are deleted.) -/
+signed, a stored chain naming it, or a live session with it."* A lookup by key in DURABLE
+state or in this peer's live sessions — never the request's view, which shows carried
+entities as present: a live authenticated session with the key (the fix-up round's added
+term, 2026-10-11 — a connected key holding nothing else here was let go, and its session
+outlived its own revocation), a policy entry at `policy/{hex}` or `policy/{peer_id}`, a deny
+entry, a `system/signature` by the key bound in the tree, or a capability link bound in the
+tree that names the key (`granter`, `grantee`, or a multi-granter `signers` member). A
+presented chain is not a stored one. (Revisions 4-10's tiers, the chain-named quota tier and
+the bounded cache are deleted.) -/
 def keyDependedOn (peer : Peer) (h : ByteArray) (pe : Entity) : IO Bool := do
+  let hx := hex h
+  if ← peer.sessions.atomically (do pure ((← get).2.any (·.key == hx))) then return true
   let base := "/" ++ peer.localPeer ++ "/system/capability/policy/"
   let live (o : Option Entity) : Bool := match o with
     | some e => e.typ != "system/deletion-marker" | none => false
@@ -1442,10 +1454,21 @@ def withinCaller (peer : Peer) (callerCap : Option Entity) (reqGrants : List Val
 here, BEFORE the subset check: a minted capability carries only peer-ids (0.8.3.21). -/
 def mintBounded (peer : Peer) (callerCap : Option Entity) (reqGrants : List Value)
     (reqTtlMs : Option UInt64) (granteeHash : ByteArray) (parent : Option ByteArray)
-    (env : Option Envelope := none) : IO Outcome := do
+    (env : Option Envelope := none) (policy : Option Entity := none) : IO Outcome := do
   if let some refusal := mintReadabilityRefusal reqGrants then return refusal
   if let some refusal := mintPeersRefusal reqGrants then return refusal
-  let bounded := withinCaller peer callerCap reqGrants
+  -- Landed §6.2 request step 3: the MATCHED policy entry is a second ceiling when one
+  -- matched ("step 3 only enforces bounds that exist"). Read through `seedEntryGrants`, the
+  -- same reading the handshake gives it; an EMPTY entry bounds every non-empty ask (CAP-2).
+  let entryGrants ← match policy with
+    | some e => pure (some (← seedEntryGrants peer e))
+    | none => pure none
+  let withinEntry := match entryGrants with
+    | none => true
+    | some eg => reqGrants.all (fun cg =>
+        let c := EntityCore.Capability.parseGrant cg
+        eg.any (fun pg => EntityCore.Capability.grantSubset peer.localPeer peer.localPeer peer.localPeer c (EntityCore.Capability.parseGrant pg)))
+  let bounded := withinCaller peer callerCap reqGrants && withinEntry
   if !bounded then pure (err 403 "scope_exceeds_authority")
   else do
     -- §5.6 MIN_DEFINED temporal ceiling (CAP-5 / CAP-6). Sample created_at ONCE
@@ -1466,7 +1489,11 @@ def mintBounded (peer : Peer) (callerCap : Option Entity) (reqGrants : List Valu
           | none => pure none)
     let callerExpiry := callerCap.bind (fun c => uintField c "expires_at")
     let reqExpiry := (reqTtlMs.bind (fun t => EntityCore.Capability.addTtl createdAt t))
-    let expiresAt := EntityCore.Capability.minDefined [parentExpiry, callerExpiry, reqExpiry]
+    -- Landed §6.2 request step 4: `created_at + policy_entry.ttl_ms`, a duration term
+    -- (0 = expire immediately; an overflowing sum drops the term, §5.6).
+    let entryExpiry := (policy.bind (fun e => uintField e "ttl_ms")).bind
+      (fun t => EntityCore.Capability.addTtl createdAt t)
+    let expiresAt := EntityCore.Capability.minDefined [parentExpiry, callerExpiry, reqExpiry, entryExpiry]
     let (token, sgn) := mintTokenAt peer createdAt granteeHash parent expiresAt reqGrants
     pure (ok (make "system/capability/grant" (.map [(.text "token", .bytes token.hash)]))
              [(token.hash, token), (peer.identity.identityHash, peer.identity.peerEntity), (sgn.hash, sgn)])
@@ -1513,7 +1540,17 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
      | none => pure (err 403 "capability_denied")
      | some granteeHash =>
        if let some refusal := grantsArrayRefusal params then pure refusal
-       else mintBounded peer callerCap (reqGrantsOf params) (reqTtlOf params) granteeHash none)
+       else do
+         -- Landed §6.2 request step 2: the caller's entry, exact (hex, then Base58) else
+         -- `default` — the handshake's own matching function. The author is resolved
+         -- through the request's view (§5.2 step 2 already verified it).
+         let authorEnt ← (match included.find? (fun kv => baEq kv.1 granteeHash) with
+           | some kv => pure (some kv.2)
+           | none => EntityCore.Store.getByHash peer.store granteeHash)
+         let pid := authorEnt.bind EntityCore.Identity.peerIdOf
+         let entry ← matchedPolicyEntryOf peer granteeHash pid
+         mintBounded peer callerCap (reqGrantsOf params) (reqTtlOf params) granteeHash none
+           none entry)
   | "delegate" =>
     (match params.bind (fun p => bytesField p "parent") with
      | none => pure (err 400 "unexpected_params" (some "delegate: parent required"))

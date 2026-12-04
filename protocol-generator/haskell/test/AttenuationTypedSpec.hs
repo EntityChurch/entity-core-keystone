@@ -123,6 +123,7 @@ chainN parentGs childGs =
 mintRaw :: Text -> Value -> IO (Int, Maybe Text)
 mintRaw op g = do
   h0 <- newH False
+  dropPolicyEntries (hPeer h0) -- F1: the caller's bound is this row's subject
   let h = h0 {hClient = hOwner h0}
       wide = VMap [(VText k, VMap [(VText "include", texts b)]) | (k, b) <- [("handlers", ["*"]), ("operations", ["*"]), ("resources", ["*", "/*/*"]), ("peers", ["*"])]]
       (cap, capSig) = capFor h [wide]

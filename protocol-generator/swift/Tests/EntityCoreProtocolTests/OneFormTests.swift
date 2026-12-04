@@ -398,7 +398,10 @@ final class OneFormTests: XCTestCase {
     // a path-canonicalizing subset would read `X` as `/L/X` and admit it.
     // PLANT B1: compare `peers` in grantSubset with kind .path.
     func testRuMintPeersSubsetIsLiteral() async throws {
-        let p = try await peer()
+        // No policy entry matches the caller, so the CALLER-CAP bound is the only one in
+        // play (landed §6.2 step 3: "only enforces bounds that exist"). Under the standard
+        // seed the `default` entry (the floor) ceilings the request too — fix-up F1.
+        let p = try await Peer(seed: seed, seedPolicy: .of([]), conformanceHandlers: true)
         for (parent, want) in [("/*/*", UInt64(403)), ("*", 200), (x.peerID, 200)] {
             let callerCap = try Model.make(type: "system/capability/token", fields: [
                 ("granter", .bytes(local.identityHash)), ("grantee", .bytes(x.identityHash)),

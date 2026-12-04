@@ -17,7 +17,8 @@ package peer
 //     multi-granter constituent's signature stops counting). Carrying persists nothing.
 //   retention — the revocation is PERSISTED only while something here depends on the
 //     key: a policy or deny entry naming it, a bound statement it signed (a signature
-//     slot under its peer_id), or a STORED capability link naming it. Otherwise it is
+//     slot under its peer_id), a STORED capability link naming it, or a live session
+//     with it. Otherwise it is
 //     not kept; whoever needs it delivers it again (it is self-certifying).
 //   a `tree:put` at system/peer/revocations/ is an ordinary authorized write, with
 //     verify-before-bind (S-10: the signer is the revoked key).
@@ -178,9 +179,12 @@ func linkNames(link Entity, h []byte) bool {
 // keyDependedOn is S-9's retention test (revision 11, one sentence): something HERE
 // depends on key h — a policy entry naming it (by its hex system/peer hash or its
 // peer_id), a deny entry, a bound statement it signed (a signature slot under its
-// peer_id), or a STORED capability link (bound in this peer's tree; the content store is
-// not storage) that it granted, holds, or co-signs. A lookup by key, read from durable
-// state only — never the request's view.
+// peer_id), a STORED capability link (bound in this peer's tree; the content store is
+// not storage) that it granted, holds, or co-signs, or a LIVE SESSION with it. A lookup
+// by key, read from this peer's own state only — never the request's view.
+// BEFORE (until the rev-11 fix-up, 2026-10-11): the live-session term was missing, so a
+// revocation of a connected key that nothing durable named was not kept and its
+// session stayed open.
 func (p *Peer) keyDependedOn(h []byte, pid string) bool {
 	base := "/" + p.localPeer + "/system/capability/policy/"
 	for _, k := range []string{hexOf(h), pid} {
@@ -199,6 +203,19 @@ func (p *Peer) keyDependedOn(h []byte, pid string) bool {
 	}
 	for _, e := range p.store.BoundEntities("/" + p.localPeer + "/") {
 		if e.Type == "system/capability/token" && linkNames(e, h) {
+			return true
+		}
+	}
+	return p.hasLiveSession(h)
+}
+
+// hasLiveSession: a session authenticated as key h is open here and not yet ended —
+// S-9's fifth dependency (P-11, added 2026-10-11 after the rev-11 audited round).
+func (p *Peer) hasLiveSession(h []byte) bool {
+	p.connsMu.Lock()
+	defer p.connsMu.Unlock()
+	for c := range p.conns {
+		if !c.ended.Load() && bytesEqual(c.remoteHash, h) {
 			return true
 		}
 	}

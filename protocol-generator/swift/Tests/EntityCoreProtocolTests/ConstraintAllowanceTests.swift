@@ -74,7 +74,10 @@ final class ConstraintAllowanceTests: XCTestCase {
 
     var peerInstance: Peer?
     func mint(parent parentGrant: CBORValue, child childGrant: CBORValue) async throws -> Bool {
-        if peerInstance == nil { peerInstance = try await Peer(seed: seed, conformanceHandlers: true) }
+        // No policy entry: the caller cap is the only bound this path measures (landed
+        // §6.2 step 3, "only enforces bounds that exist"; the standard `default` entry
+        // would ceiling every row at the floor — fix-up F1).
+        if peerInstance == nil { peerInstance = try await Peer(seed: seed, seedPolicy: .of([]), conformanceHandlers: true) }
         let p = peerInstance!
         let params = try Model.make(type: "system/capability/request", fields: [("grants", .array([childGrant]))])
         let callerCap = try Model.make(type: "system/capability/token", fields: [

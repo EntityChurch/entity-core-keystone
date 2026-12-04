@@ -203,6 +203,7 @@ let r_u ~check =
   in
   let mint op peers =
     let p = fresh () in
+    no_policy p;
     let params =
       match op with
       | "configure" ->
@@ -746,6 +747,7 @@ let r_ca ~check =
   in
   let at_mint op child_g parent_g =
     let p = Peer.create ~seed ~open_grants:false () in
+    no_policy p;
     let caller_cap = token_of [ parent_g ] in
     let grants = Cbor.Array [ child_g ] in
     let params =

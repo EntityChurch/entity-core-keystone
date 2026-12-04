@@ -223,18 +223,30 @@ seedEntryGrants p e
 -- entry is the token-shaped seed (it has no @ttl_ms@ field).
 deriveSeedGrants :: Peer -> Entity -> Text -> IO ([Value], Maybe Word64)
 deriveSeedGrants p remotePeer remotePeerId = do
-  let base = "/" <> peerLocal p <> "/system/capability/policy/"
-  mEntry <-
-    firstJustM
-      [ Store.getAt (peerStore p) (base <> hexOf (entHash remotePeer))
-      , Store.getAt (peerStore p) (base <> remotePeerId)
-      , Store.getAt (peerStore p) (base <> "default")
-      ]
+  mEntry <- matchPolicyEntry p (entHash remotePeer) (Just remotePeerId)
   policyGrants <- maybe (pure []) (seedEntryGrants p) mEntry
-  let ttl = case mEntry of
-        Just e | entType e == "system/capability/policy-entry" -> uintField e "ttl_ms"
-        _ -> Nothing
-  pure (if null policyGrants then discoveryFloor else discoveryFloor ++ policyGrants, ttl)
+  pure (if null policyGrants then discoveryFloor else discoveryFloor ++ policyGrants, mEntry >>= policyEntryTtl)
+
+-- | §6.2 "Resolution: exact-match-or-default-fallback" — the ONE entry-matching
+-- function, shared by the handshake ('deriveSeedGrants') and @capability:request@
+-- (F1): an exact match on the identity's hex, then on its Base58 peer-id (the
+-- pre-contact form, when known), then @default@; 'Nothing' when none is bound (the
+-- caller has no policy entry). A matching entry suppresses the fallback even when
+-- its grants are empty.
+matchPolicyEntry :: Peer -> ByteString -> Maybe Text -> IO (Maybe Entity)
+matchPolicyEntry p identityHash mPeerId = do
+  let base = "/" <> peerLocal p <> "/system/capability/policy/"
+  firstJustM
+    ( [Store.getAt (peerStore p) (base <> hexOf identityHash)]
+        ++ [Store.getAt (peerStore p) (base <> pid) | Just pid <- [mPeerId]]
+        ++ [Store.getAt (peerStore p) (base <> "default")]
+    )
+
+-- | The matched entry's @ttl_ms@ (a duration); the token-shaped seed has none.
+policyEntryTtl :: Entity -> Maybe Word64
+policyEntryTtl e
+  | entType e == "system/capability/policy-entry" = uintField e "ttl_ms"
+  | otherwise = Nothing
 
 firstJustM :: Monad m => [m (Maybe a)] -> m (Maybe a)
 firstJustM [] = pure Nothing
@@ -1139,12 +1151,19 @@ policyPatternRefusal pp
 -- | The one mint path of @request@ and @delegate@. P-2's readability refusal, then
 -- §3.6 rule 1's @peers@ refusal, sit FIRST, before the subset check: a minted
 -- capability carries only readable scopes and peer-ids.
-mintBounded :: Peer -> Maybe Entity -> [Value] -> Maybe Word64 -> ByteString -> Maybe ByteString -> IO Outcome
-mintBounded _ _ reqGrants _ _ _
+--
+-- @policy@ is the matched policy entry's bound for @request@ (F1, landed §6.2
+-- request steps 3-4): its grants are a second ceiling (403 @scope_exceeds_authority@
+-- beyond it; an EMPTY entry refuses every non-empty request) and its @ttl_ms@ a
+-- MIN_DEFINED term. 'Nothing' when no entry matched — "step 3 only enforces bounds
+-- that exist" — and always for @delegate@.
+mintBounded :: Peer -> Maybe Entity -> Maybe ([Value], Maybe Word64) -> [Value] -> Maybe Word64 -> ByteString -> Maybe ByteString -> IO Outcome
+mintBounded _ _ _ reqGrants _ _ _
   | Just o <- mintReadabilityRefusal reqGrants = pure o
   | Just o <- mintPeersRefusal reqGrants = pure o
-mintBounded p callerCap reqGrants reqTtlMs granteeHash parent = do
-  if not (coveredByCaller p callerCap reqGrants)
+mintBounded p callerCap policy reqGrants reqTtlMs granteeHash parent = do
+  let withinEntry = maybe True (\(eg, _) -> coveredBy p (map Cap.parseGrant eg) reqGrants) policy
+  if not (coveredByCaller p callerCap reqGrants) || not withinEntry
     then pure (errOc 403 "scope_exceeds_authority")
     else do
       -- §5.6 MIN_DEFINED temporal ceiling (CAP-5 / CAP-6). Sample created_at ONCE
@@ -1162,7 +1181,8 @@ mintBounded p callerCap reqGrants reqTtlMs granteeHash parent = do
           pure (mpe >>= \pe -> uintField pe "expires_at")
       let callerExpiry = callerCap >>= \c -> uintField c "expires_at"
           reqExpiry = reqTtlMs >>= Cap.addTtl createdAt
-          expiresAt = Cap.minDefined [parentExpiry, callerExpiry, reqExpiry]
+          entryExpiry = policy >>= snd >>= Cap.addTtl createdAt
+          expiresAt = Cap.minDefined [parentExpiry, callerExpiry, entryExpiry, reqExpiry]
           (token, sgn) = mintTokenAt p createdAt granteeHash parent expiresAt reqGrants
       let grantResult = makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (entHash token))])
       pure $
@@ -1182,14 +1202,18 @@ mintBounded p callerCap reqGrants reqTtlMs granteeHash parent = do
 coveredByCaller :: Peer -> Maybe Entity -> [Value] -> Bool
 coveredByCaller p callerCap reqGrants = case callerCap of
   Nothing -> False
-  Just cap ->
-    let parentGrants = grantsOfToken cap
-     in all
-          ( \cg ->
-              let c = Cap.parseGrant cg
-               in any (\pg -> Cap.grantSubset (peerLocal p) (peerLocal p) (peerLocal p) c pg) parentGrants
-          )
-          reqGrants
+  Just cap -> coveredBy p (grantsOfToken cap) reqGrants
+
+-- | Every requested grant is covered by some grant of @parentGrants@ (§5.2
+-- @matches_scope@ per grant pair). An empty request is covered by anything; a
+-- non-empty one by nothing empty.
+coveredBy :: Peer -> [Cap.Grant] -> [Value] -> Bool
+coveredBy p parentGrants =
+  all
+    ( \cg ->
+        let c = Cap.parseGrant cg
+         in any (\pg -> Cap.grantSubset (peerLocal p) (peerLocal p) (peerLocal p) c pg) parentGrants
+    )
 
 reqGrantsOf :: Maybe Entity -> [Value]
 reqGrantsOf params = case params >>= (`field` "grants") of Just (VArray l) -> l; _ -> []
@@ -1219,7 +1243,16 @@ capabilityHandler p resolve exec callerCap = do
     "request" -> case author of
       Nothing -> pure (errOc 403 "capability_denied")
       Just _ | Just o <- grantsFieldRefusal params -> pure o
-      Just granteeHash -> mintBounded p callerCap (reqGrantsOf params) (reqTtlOf params) granteeHash Nothing
+      Just granteeHash -> do
+        -- F1: the matched policy entry for the caller's identity (exact hex, its
+        -- Base58 peer-id resolved through the request's view, else default).
+        mEntry <- matchPolicyEntry p granteeHash (resolve granteeHash >>= peerIdOf)
+        policy <- case mEntry of
+          Nothing -> pure Nothing
+          Just e -> do
+            eg <- seedEntryGrants p e
+            pure (Just (eg, policyEntryTtl e))
+        mintBounded p callerCap policy (reqGrantsOf params) (reqTtlOf params) granteeHash Nothing
     "delegate" -> case params >>= (`bytesField` "parent") of
       Nothing -> pure (errMsg 400 "unexpected_params" "delegate: parent required")
       Just ph | isZeroHash ph -> pure (errMsg 400 "unexpected_params" "delegate: zero parent")
@@ -1229,7 +1262,7 @@ capabilityHandler p resolve exec callerCap = do
           else case author of
             Nothing -> pure (errOc 403 "capability_denied")
             Just _ | Just o <- grantsFieldRefusal params -> pure o
-            Just granteeHash -> mintBounded p callerCap (reqGrantsOf params) (reqTtlOf params) granteeHash (Just ph)
+            Just granteeHash -> mintBounded p callerCap Nothing (reqGrantsOf params) (reqTtlOf params) granteeHash (Just ph)
     -- Landed §6.2 "Authorization on revoke": the caller's capability covers
     -- system/capability:revoke — decided by check_permission before this handler
     -- ran, "no carve-out, no granter-identity check". (D2 of the M1 round removed
@@ -1781,8 +1814,8 @@ carriedRevokedKeys p included =
 
 -- | B3, S-9 retention as the revision-11 analysis restates it, in one sentence: a
 -- carried revocation is PERSISTED only while something here depends on the key — a
--- policy or deny entry naming it, a bound statement it signed, or a STORED chain
--- naming it. Otherwise it is not kept (it was enforced for its own request, by
+-- policy or deny entry naming it, a bound statement it signed, a STORED chain
+-- naming it, or (F2, S-9 retention, P-11) a LIVE SESSION with it. Otherwise it is not kept (it was enforced for its own request, by
 -- 'carriedRevokedKeys'). Kept, it is bound at @system/peer/revocations/{hex}@ with
 -- its own verified signature at its slot (so the statement stays verifiable), and
 -- every session with the key ends.
@@ -1803,8 +1836,9 @@ retainCarriedRevocations p included =
             endSessions p kh
 
 -- | Does anything HERE depend on the key (B3)? A policy entry naming it (hex, or its
--- Base58 peer-id — the pre-contact form), a deny entry naming it, a bound statement
--- it signed (a signature at its slots), or a stored chain naming it (a capability
+-- Base58 peer-id — the pre-contact form), a deny entry naming it, a live session
+-- with it (F2), a bound statement it signed (a signature at its slots), or a stored
+-- chain naming it (a capability
 -- link bound in the tree whose granter or grantee it is, or a multi-granter root
 -- listing it). A lookup by key, never a judgement about who the key is.
 dependsOnKey :: Peer -> ByteString -> Maybe Entity -> IO Bool
@@ -1816,10 +1850,12 @@ dependsOnKey p kh mpeer0 = do
   let pid = mpeer >>= peerIdOf
       named = (policy <> hexOf kh) : Cap.peerDenyPath local kh : [policy <> i | Just i <- [pid]]
   inConfig <- or <$> mapM (fmap isJust . Store.hashAt st) named
+  -- F2: a live session with the key is a dependency.
+  liveSession <- any ((== kh) . fst) <$> readIORef (peerSessions p)
   signedHere <- case pid of
     Just i -> not . null <$> Store.bindingsUnder st ("/" <> i <> "/system/signature/")
     Nothing -> pure False
-  if inConfig || signedHere
+  if inConfig || liveSession || signedHere
     then pure True
     else any (namesKey kh . snd) <$> Store.bindingsUnder st "/"
 

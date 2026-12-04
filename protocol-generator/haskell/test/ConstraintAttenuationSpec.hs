@@ -93,6 +93,7 @@ chain parentG childG =
 mint :: Text -> Value -> Value -> IO (Int, Maybe Text)
 mint op parentG childG = do
   h0 <- newH False
+  dropPolicyEntries (hPeer h0) -- F1: the caller's bound is this row's subject
   let h = h0 {hClient = hOwner h0}
       -- Post-0.8.3.25 rev 4 S-13 (2026-10-07): a constraints key the TARGET handler
       -- does not declare makes that entry unreadable THERE. The target here is
