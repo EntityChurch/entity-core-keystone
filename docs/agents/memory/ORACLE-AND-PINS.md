@@ -10,6 +10,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
+- **A RELEASE RE-FOLDED UNDER ITS OWN NUMBER: THE DIRECTORY NAME FOLLOWS THE RELEASE, AND THE DISPLACED TEXT TAKES THE
+  REVISION IT ACTUALLY IS — never an invented label.** 2026-12-03: `0.8.4` was cut from the `0.8.3.42` text, vendored
+  as `v0.8.4/`, then `-42-A` was folded into `0.8.4` itself with the header unchanged. The old bytes moved to
+  `v0.8.3.42/` (their own MANIFEST already said that is what they were), byte-for-byte, with a re-label note above the
+  manifest. The new text took `v0.8.4/`. A name like `-prefold` is a revision that does not exist, and the operator
+  rejected it outright. **The immutability rule protects the BYTES under a digest, not a name that upstream reused:**
+  the digests in both MANIFESTs still verify (`make lint`). **Enforcement:** `make lint` re-hashes every MANIFEST;
+  `spec-pin-gate` check 4 reads the listing. **What no gate sees:** that the header-equal text upstream is no longer
+  the bytes we hold. Compare digests against protocol `dev` whenever arch says *folded* (the header will not move).
+
 - **A PROPOSAL RULE THAT CONTRADICTS A PINNED CHECK IS HELD, NOT BUILT RED AND NOT BUILT HALF — and the hold clears
   by a re-pin, never by a waiver.** 2026-10-07, three at once building core rev 4 on M1: a group root's required
   `audience` (the pin's `valid_2of3_peer_signed_accepted` sends a root without one and expects `200`); S-6's

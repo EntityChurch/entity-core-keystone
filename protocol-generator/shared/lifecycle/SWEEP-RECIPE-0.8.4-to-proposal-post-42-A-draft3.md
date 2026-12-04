@@ -3,7 +3,7 @@
 **Scope:** tier M1 (`go haskell lean ocaml swift`), built to `0.8.4`. The other 41 peers are at `0.8.2.31` and
 reach this rule only after their catch-up.
 
-**Text:** `0.8.4` (`spec-data/v0.8.4/`) **plus** core
+**Text:** `0.8.4` (`spec-data/v0.8.3.42/`, re-labelled from `v0.8.4/` 2026-12-03) **plus** core
 `PROPOSAL-POST-0.8.3.42-A-BEFORE-ESTABLISHMENT-ONLY-AN-AUTHENTICATE-THE-RESPONDER-CAN-READ-IS-ANSWERED` DRAFT 3
 (`entity-core-protocol` `dev` @ `de21f4c`, `docs/proposals/active/`). It is a DRAFT, not vendored: build against it,
 report on it by draft number, and vendor nothing until it folds. **Read the proposal's own §2 and §4, not this

@@ -1,6 +1,6 @@
 # Entity Channel Binding — `plain`
 
-**Version**: 1.4
+**Version**: 1.5
 **Status**: Active
 **Kind**: normative-spec
 **Authority**: binding
@@ -20,6 +20,7 @@ This specification defines `plain`: the session carried with no channel protecti
 | **Secure** | **No.** It provides C-0 and C-5 only |
 | **Transport** | An ordered, reliable byte stream |
 | **Protection of a transport message** | None: `len16 ‖ message` (§2) |
+| **Read whole** | Each transport message, `len16 ‖ message`. It has no protection (`ENTITY-CORE-PROTOCOL.md` §4.0, §4.10 (g)) |
 | **Largest `DATA` body** | **65,534 bytes**. Fixed: a receiver cannot lower it |
 | **Cost before establishment** | One round trip and 69 bytes |
 

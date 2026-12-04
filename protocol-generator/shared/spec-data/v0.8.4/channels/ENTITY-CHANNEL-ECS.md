@@ -1,6 +1,6 @@
 # Entity Channel Binding — `ecs`
 
-**Version**: 1.1
+**Version**: 1.2
 **Status**: Active
 **Kind**: normative-spec
 **Authority**: binding
@@ -21,6 +21,7 @@ This specification defines `ecs`, the channel binding every Entity peer implemen
 | **Transport** | An ordered, reliable byte stream (`ENTITY-CORE-PROTOCOL.md` §4.0) |
 | **Floor** | **Every peer implements it** (`ENTITY-CORE-PROTOCOL.md` §4.0a), and every peer that publishes an address publishes at least one naming it |
 | **Protection of a transport message** | `len16 ‖ ciphertext`, ChaCha20-Poly1305 under the session's keys (§3) |
+| **Read whole** | Each transport message: no byte of it is delivered until its tag verifies. Its `len16` and its tag are its protection (`ENTITY-CORE-PROTOCOL.md` §4.0, §4.10 (g)) |
 | **Largest `DATA` body** | **65,518 bytes** — 65,535, less the 16-byte tag and the type byte. Fixed: a receiver cannot lower it |
 | **Cost before establishment** | One round trip; the offer and `M1` (1,216 bytes) from the initiator, `M2` (1,152 bytes) from the responder, about 2.4 KB in all, within the 64 KiB `ENTITY-CORE-PROTOCOL.md` §4.10 (g) recommends |
 | **Agility** | By suite name, inside its own offer (§2) |

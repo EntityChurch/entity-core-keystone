@@ -1,26 +1,26 @@
 # spec-data v0.8.4 — Snapshot Manifest
 
-**Spec version:** Entity Core Protocol **0.8.4**. Each version below was read from this snapshot, not assumed:
+**Spec version:** Entity Core Protocol **0.8.4**, as released: `-42-A` folded as DRAFT 9 under the same number. Each
+version below was read from this snapshot, not assumed:
 
 | Document | Version |
 |---|---|
 | `ENTITY-CORE-PROTOCOL.md` | `0.8.4` |
 | `ENTITY-CBOR-ENCODING.md` | `1.18` |
 | `ENTITY-NATIVE-TYPE-SYSTEM.md` | `4.14` |
-| `channels/ENTITY-CHANNEL-ECS.md` | `1.1` |
-| `channels/ENTITY-CHANNEL-TLS13.md` | `1.2` |
-| `channels/ENTITY-CHANNEL-PLAIN.md` | `1.4` |
+| `channels/ENTITY-CHANNEL-ECS.md` | `1.2` |
+| `channels/ENTITY-CHANNEL-TLS13.md` | `1.3` |
+| `channels/ENTITY-CHANNEL-PLAIN.md` | `1.5` |
 
-**Snapshot type:** a verbatim, byte-for-byte copy. Each file was written with `git show edc7a9c:specs/<file>`, and the
+**Snapshot type:** a verbatim, byte-for-byte copy. Each file was written with `git show 02475ab:specs/<file>`, and the
 written copy was hashed and compared against the source blob before acceptance. All six matched.
 
-**This is the `0.8.3.42` text under the release number.** `0.8.3.42` folded the three release drafts (`-41-A` DRAFT 6,
-`-41-B` DRAFT 11 except G6, `-41-C` DRAFT 7). The cut then changed one line, `ENTITY-CORE-PROTOCOL.md`'s
-`**Version**: 0.8.3.42` → `**Version**: 0.8.4`. Nothing else under `specs/` moved except the channel-binding corpus
-README's wording about `ecs` vectors. `0.8.3.42` is not vendored separately: no peer is pinned to it, and this
-snapshot is its text.
+**The core header did not move and the text did.** This directory held the `0.8.3.42` text, cut as `0.8.4` at
+`edc7a9c`, until 2026-12-03; that text is now `v0.8.3.42/`, unchanged. `-42-A` (before establishment, only an
+`authenticate` the responder can read is answered) was then folded into `0.8.4` itself (`102c9a3`, then `02475ab`
+correcting the header from `0.8.4.1` back to `0.8.4`; the release is untagged). **Diff by digest, never by header.**
 
-**Supersedes for new work:** `v0.8.3.41/` and every earlier snapshot. All of them are kept in place.
+**Supersedes for new work:** `v0.8.3.42/` and every earlier snapshot. All of them are kept in place.
 
 ## Provenance
 
@@ -28,41 +28,37 @@ snapshot is its text.
 |---|---|
 | Source repo | `entity-core-protocol` (sibling) |
 | Source path | `specs/` (and `specs/channels/`) |
-| Source ref | **`dev` @ `edc7a9c`** (fetched 2026-12-02). Not on `master`; **no tag** (the source repo's only tag is `v0.8.0`) |
-| Source subject | `release: cut 0.8.4 — the fourth component stripped from the spec header` |
-| Revisions since `v0.8.3.41` | `.42` (`5669c31` -41-A, `fdff393` -41-B, `bfb4a61` -41-C, records `9889907`), 2026-12-01; the `0.8.4` cut (`edc7a9c`), 2026-12-02 |
-| Read at | 2026-12-02 |
+| Source ref | **`dev` @ `02475ab`** (fetched 2026-12-03). Not on `master`; **no tag** |
+| Source subject | `fold: -42-A is in 0.8.4, not a 0.8.4.1 [operator]` |
+| Revisions since `v0.8.3.42` | `-42-A` DRAFT 9 folded (`102c9a3`, `02475ab`), 2026-12-02 |
+| Read at | 2026-12-03 |
 
-**A `dev` SHA is a convenience. The digests below identify this text.**
+**A `dev` SHA is a convenience. The digests below identify this text.** `ENTITY-CORE-PROTOCOL.md`'s digest is the one
+`entity-core-formalization` signed off on (1202 of 1202, their `ROUTING-2026-12-02-d-entity-system-architecture-0-8-4-AS-RELEASED-IS-SIGNED-OFF-THE-FOLD-HOLDS-ON-EVERY-ENGINE-AND-ITS-DEADLINE-HAS-A-MODEL`).
 
 ## Files
 
-| File | SHA-256 | vs `v0.8.3.41` |
+| File | SHA-256 | vs `v0.8.3.42` |
 |---|---|---|
-| `ENTITY-CORE-PROTOCOL.md` | `583c6994a98b9db05768c0196014c427e8349e00c178589f80a77884bc54b916` | moved (`054e1244…`): the three drafts' folds and the version line |
-| `ENTITY-CBOR-ENCODING.md` | `f9f9d1b15bc61752d7f1f39f8e5ea6379439dc1a42a9dba07b05edc9996da55e` | moved (`ce88fc86…`): `1.17 → 1.18` (-41-A, -41-B) |
-| `ENTITY-NATIVE-TYPE-SYSTEM.md` | `8b006781b5662f29dc6b1df45f1a271cbbbdcde618d7a6c6f93b4cfb587dc2b1` | moved (`36e95bd3…`): `4.13 → 4.14` (-41-A) |
-| `channels/ENTITY-CHANNEL-ECS.md` | `314fea309ac1b928749898078d3cd66e02d0a1b678ee9989daf50a9a1920049b` | unchanged |
-| `channels/ENTITY-CHANNEL-TLS13.md` | `cb48ee909a9a171ae413245a44cc44ee41d9bea39d5c3f2f3861b29d70245e9c` | moved (`9e811df8…`): `1.1 → 1.2` (-41-C) |
-| `channels/ENTITY-CHANNEL-PLAIN.md` | `feff1113aeaa6d3f269e10920a5ab0f65f1b69959d3ccec21afa20191cf5597d` | moved (`4051eece…`): `1.3 → 1.4` (-41-B R9, G5) |
+| `ENTITY-CORE-PROTOCOL.md` | `79f84bb1b76d3e05dfbba9690b745bda845f9965eab1fa6cb2d9e35157548668` | moved (`583c6994…`): `-42-A` DRAFT 9 (§4.0, §4.2, §4.10, §9.1) |
+| `ENTITY-CBOR-ENCODING.md` | `f9f9d1b15bc61752d7f1f39f8e5ea6379439dc1a42a9dba07b05edc9996da55e` | unchanged |
+| `ENTITY-NATIVE-TYPE-SYSTEM.md` | `8b006781b5662f29dc6b1df45f1a271cbbbdcde618d7a6c6f93b4cfb587dc2b1` | unchanged |
+| `channels/ENTITY-CHANNEL-ECS.md` | `f29db13305b8e3495d5fb85f123cf52bac7367d37ab850f332e6f7b4a1635516` | moved (`314fea30…`): `1.1 → 1.2`, the *Read whole* row (each transport message) |
+| `channels/ENTITY-CHANNEL-TLS13.md` | `3b2cf07b5215aa664338ce8249a1b71d6f2197e263244a863e4c6075286c1e7f` | moved (`cb48ee90…`): `1.2 → 1.3`, the *Read whole* row (each TLS record) |
+| `channels/ENTITY-CHANNEL-PLAIN.md` | `d0413876ff7ff440abdf2559834864aca3b0fbec0a37b0d84b50a827d9230bc4` | moved (`feff1113…`): `1.4 → 1.5`, the *Read whole* row (each transport message) |
 
-`specs/test-vectors/` moved only in two prose files (`channel-bindings/README.md`, `ecf-conformance/CHANGELOG.md`);
-no vector moved.
+## What the fold obliges a generated peer to change
 
-## What `0.8.4` obliges a generated peer to change
+The five M1 peers were built to `-42-A` DRAFT 6 read against the `0.8.3.42` text and measured there at
+**1028 · 0F ×5** (go `4d8a5999`). DRAFT 7 to 9 move nothing they built:
 
-The five M1 peers were built to the three drafts before they folded (`-41-A` DRAFT 6, `-41-B` DRAFT 9 with DRAFT 10's
-G14, `-41-C` DRAFT 7). Against that build, the folded text moves one obligation:
-
-| rev | fold | obligation |
+| draft | obligation | at the five |
 |---|---|---|
-| `.42` | `-41-B` G14, DRAFT 11 (§4.10(i)) | **Resolving the counterpart's address is inside the dialer's one bound**, a host name included. Read per peer: `go` (`net.DialTimeout`), `lean` (the dial runs in its own task and the caller returns at the bound) and `swift` (dials IP literals only) already met it; **`haskell` and `ocaml`'s host tool resolved before the clock started, and both were changed** (2026-12-02), each with a test that stubs a resolver that does not answer and is red on the old order. |
-| `.42` | DRAFT 10 (§4.10(i)) | A dispatch waiting on another's establishment answers as its own dial would. None of the five coalesces dials: met trivially. |
-| `.42` | the fold's pseudocode (`verify_request` G10/G11 leaf tests and walker refusals, G12's order) | None. Each aligns pseudocode with prose the drafts already carried, and each has a passing check at all five (`chain_leaf_grantee_not_well_formed_401_unresolvable_grantee`, `chain_collection_order_depth_unreachable_absent_grantee`, the two `validity_*` G12 rows). |
-| `0.8.4` | the cut | None. One header line. |
+| 6 | each binding declares the unit it reads whole; (g) counts through its protection; the refusal closes `CLOSE`-first; the drain's closed list of ends; a `CLOSE` before the `authenticate` gets no byte (P7) | built (K-02c-1 to -3) and measured |
+| 7, 8 | the two stale homes (§4.0 *Close* (3), §9.1) refer to §4.2; (f) is the time to the first `authenticate`, no longer *verified*; timer start points are the implementation's | wording and a relaxation; each of our choices is allowed |
+| 9 | **a refused session MUST end within a finite, declared time, the refusal's and the `CLOSE`'s writes included, counted from no later than the decision** | met: one declared 30 s deadline starts at the decision and covers both writes and the drain |
 
-**Nothing is added to the wire past what the drafts already added.** No type hash moves against the draft build.
+**Nothing is added to the wire.** No type hash moves. The 41 non-M1 rows are not built to this snapshot.
 
-**Not in this snapshot:** `-41-B` G6 (not folded; its §6 Q1), the extension half of `-41-A` (Z5, Z7, folded in
-`EXTENSION-SUBSCRIPTION` / `EXTENSION-TREE`), `GUIDE-CAPABILITIES` §8.5's install/subscribe chain obligation (extension
-tier; no generated peer hosts either), and every proposal still under `docs/proposals/active/`.
+**Not in this snapshot:** the conformance scaffolding (`GUIDE-CONFORMANCE.md`, pinned in `tools/oracle-pin.env`), the
+extension texts, and every proposal still under `docs/proposals/active/`.

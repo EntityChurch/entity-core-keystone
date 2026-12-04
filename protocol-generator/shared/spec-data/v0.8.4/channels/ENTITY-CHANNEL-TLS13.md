@@ -1,6 +1,6 @@
 # Entity Channel Binding — `tls13`
 
-**Version**: 1.2
+**Version**: 1.3
 **Status**: Active
 **Kind**: normative-spec
 **Authority**: binding
@@ -20,6 +20,7 @@ This specification defines `tls13`: TLS 1.3 (RFC 8446) over an ordered byte stre
 | **Secure** | **Yes.** It provides C-0 to C-5 (§5) |
 | **Transport** | An ordered, reliable byte stream, carrying TLS 1.3's record layer |
 | **Protection of a transport message** | `len16 ‖ message` in the TLS application data stream (§3) |
+| **Read whole** | Each TLS record: no byte of it is delivered until it verifies. Its header, inner content type, padding and tag are its protection. A transport message may span records, and a record may carry more than one (`ENTITY-CORE-PROTOCOL.md` §4.0, §4.10 (g)) |
 | **Largest `DATA` body** | **65,534 bytes**. A receiver MAY lower the TLS record size, which does not lower this body (§3) |
 | **Cost before establishment** | One full TLS 1.3 handshake, counted from its first byte against `ENTITY-CORE-PROTOCOL.md` §4.10 (g), within the 64 KiB that section recommends |
 | **Agility** | By revision of this binding (§2) |
