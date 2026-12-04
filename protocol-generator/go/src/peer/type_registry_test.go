@@ -70,7 +70,7 @@ var floorTypeHashes = map[string]string{
 	// (without `minted_under`) a5e7ebbd…0d6b, the landed corpus vector. The landed
 	// 0.8.3.25 policy-entry corpus vector, without either, is 35b8798e…c4e7.
 	"system/capability/policy-entry": "37895a0df581ee2058eb3e5343376e1cb3894c1d397891c4f95a90290e97516c",
-	"system/capability/token":        "f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326",
+	"system/capability/token":        "a2e9d1c469303a0e8feab99971dee3287e1ca3d2b87401702798aa873a4fd960",
 	// The landed-0.8.3.25 vector again (revision 12 withdrew `audience`; with it, revisions
 	// 6–11, this peer rendered 71a893c9a1a72e6af0279dcbca60f0d4a392f136ad87f12ecb6adead23a77ac6).
 	"system/capability/multi-granter": "3b9cd006790e7ed5d8188c4382855e7e02712c7354afcc7da84f1a90c8304079",

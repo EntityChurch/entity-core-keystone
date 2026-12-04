@@ -67,11 +67,12 @@ func storageFailure(err error) outcome {
 // failed read) or whose expires_at is unreadable. Answers how many it dropped. Dropping
 // is not revocation and writes no marker.
 //
-// NOT SCHEDULED in this build: nothing calls it on a timer or at mint. Dropping a record
-// past expires_at + S moves that root's answer from 403 capability_expired (deferred,
-// after scope) to 403 capability_denied (the chain step), so §3.2's "after expires_at + S
-// a record decides nothing" is not true of the answer code (SPEC-AMBIGUITY-LOG A-K2-1).
-// It is exported for the host to run, and pinned by TestK3SweepDropsOnlyRecordsPastExpiryPlusS.
+// NOT SCHEDULED in this build: nothing calls it on a timer or at mint. It is exported for
+// the host to run, and pinned by TestK3SweepDropsOnlyRecordsPastExpiryPlusS.
+// Since 0.8.3.34 the record is §5.2 step 4b, after validity, so dropping a record past
+// expires_at + S leaves the answer 403 capability_expired: the record decides nothing.
+// BEFORE (until 2026-11-26, -K DRAFT 2): the record was read at the chain step, so a drop
+// moved the answer to 403 capability_denied (SPEC-AMBIGUITY-LOG A-K2-1, resolved by .34).
 func (p *Peer) SweepIssuanceRecords(now uint64) int {
 	prefix := "/" + p.localPeer + "/system/capability/issued/"
 	dropped := 0

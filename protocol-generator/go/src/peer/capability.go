@@ -52,10 +52,14 @@ const (
 	// (-> 403 capability_revoked). (Revision 12 withdrew S-9: no key is revoked, so
 	// VerdictPeerRevoked and its 403 peer_revoked are deleted.)
 	VerdictRevoked
-	// VerdictRevokedInChain — -K DRAFT 2 K2/K4: the root has no issuance record and a
-	// link carries a held marker. A CHAIN-STEP refusal (§6.5's list, -K §7), answered
-	// at once as 403 capability_revoked — not deferred past scope like VerdictRevoked.
-	VerdictRevokedInChain
+	// VerdictNoIssuanceRecord — §5.2 step 4b (0.8.3.34): a root this peer signed whose
+	// issuance record it does not hold (-> 403 capability_denied). DEFERRED like the three
+	// above and emitted after them: its own step after revocation, so no earlier step's
+	// code depends on whether a record is held.
+	// BEFORE (2026-11-19 → 11-26, -K DRAFT 2): VerdictRevokedInChain — the record was read
+	// inside root trust (the chain step) and answered at once, capability_revoked when a
+	// link carried a marker, else capability_denied, ahead of scope and validity.
+	VerdictNoIssuanceRecord
 )
 
 // ── S-8: one validity predicate, on the verifier's clock ─────────────────────
@@ -637,9 +641,29 @@ func checkResourceScope(localPeer, granterPeer string, resource cbor.Value, s sc
 	return true
 }
 
-// patternsOverlap is §5.2 patterns_overlap: one pattern's fixed prefix is a prefix of
-// the other's.
+// patternsOverlap is §5.2 patterns_overlap (0.8.3.36, -M): true if some concrete path
+// could match both. The error direction is the contract — a wrong true over-refuses, a
+// wrong false skips a grant exclude — so this MAY answer true more often than the spec's
+// function and MUST NOT answer false more often.
+//
+//  1. A concrete operand: it overlaps a pattern exactly when the pattern matches it.
+//  2. A `/*/` operand on either side: compare what follows each operand's first segment
+//     (afterPeer), the step matchesPattern takes, so the two cannot disagree on `/*/`.
+//  3. Otherwise: one fixed prefix contains the other.
+//
+// BEFORE (until 2026-11-26): step 3 only. `/*/secret` against `/{P}/secret` share no
+// character prefix, so the exclude was skipped (the -M hole); and `/{P}/a` against
+// `/{P}/a/*` overlapped although `/*` gives a subtree no bare-prefix self-match.
 func patternsOverlap(a, b string) bool {
+	if !isPatternPath(a) {
+		return matchesPattern(a, b)
+	}
+	if !isPatternPath(b) {
+		return matchesPattern(b, a)
+	}
+	if startsWith("/*/", a) || startsWith("/*/", b) {
+		return patternsOverlap(afterPeer(a), afterPeer(b))
+	}
 	strip := func(p string) string {
 		if p == "*" {
 			return ""
@@ -648,6 +672,22 @@ func patternsOverlap(a, b string) bool {
 	}
 	pa, pb := strip(a), strip(b)
 	return strings.HasPrefix(pa, pb) || strings.HasPrefix(pb, pa)
+}
+
+// afterPeer is §5.2's after_peer: p without its first segment ("/{seg}/rest" → "rest").
+// "*" and "/*" (every path of every peer) give "*"; any other one-segment path, "".
+func afterPeer(p string) string {
+	if p == "*" || p == "/*" {
+		return "*"
+	}
+	if len(p) < 1 {
+		return ""
+	}
+	i := strings.IndexByte(p[1:], '/')
+	if i < 0 {
+		return ""
+	}
+	return p[i+2:]
 }
 
 // grantReadable is §5.2's grant_readable (0.8.3.24) — THE one readability predicate,
@@ -1407,23 +1447,8 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 			return VerdictAuthzDeny
 		}
 	}
-	// -K DRAFT 2 K2 (§5.5 *Root trust*, verify_capability_chain): where the root is the
-	// LOCAL peer's — single-signature granter == local, or a quorum root this peer signed
-	// — the local peer must also hold its issuance record of the root. With no record the
-	// chain is refused capability_denied, UNLESS a link of the chain carries a held
-	// revocation marker, which answers capability_revoked (DRAFT 2's pin, K4: "a root
-	// with a marker answers capability_revoked whether or not its record is held"). The
-	// record is the issuer's, so where root trust is relaxed — the PD-2 presented arm,
-	// rootPeer == the target — it is not read (§3.2 *Who reads it*).
-	// BEFORE (until 2026-11-19, 0.8.3.33): root trust read the granter only; "a missing or
-	// rebound path is evidence of nothing", so a peer that lost its tree honoured every
-	// root its key had signed.
-	if rootPeer == localPeer && !holdsIssuanceRecord(localPeer, store, root.Hash) {
-		if isRevoked(localPeer, store, capability, included) {
-			return VerdictRevokedInChain
-		}
-		return VerdictAuthzDeny
-	}
+	// The issuance record is NOT read here (0.8.3.34 §5.2 step 4b): it is verifyRequest's
+	// own step after revocation. BEFORE (-K DRAFT 2, 2026-11-19 → 11-26) root trust read it.
 
 	now := nowMillis()
 	temporal := VerdictAllow
@@ -1616,8 +1641,6 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 	switch v := verifyCapabilityChain(localPeer, store, cap, included); v {
 	case VerdictAuthzDeny:
 		return VerdictAuthzDeny
-	case VerdictRevokedInChain:
-		return VerdictRevokedInChain
 	case VerdictUnresolvableGrantee:
 		return VerdictUnresolvableGrantee
 	case VerdictAllow, VerdictExpired, VerdictNotYetValid:
@@ -1626,6 +1649,14 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 		}
 		if isRevoked(localPeer, store, cap, included) {
 			return VerdictRevoked // L-18: capability_revoked (was capability_denied)
+		}
+		// §5.2 step 4b (0.8.3.34): the issuance record of the root, after revocation.
+		// Step 3's root trust made the root this peer's (a single-sig root it signed, or
+		// a quorum root it co-signed), so every root reaching here is one it must hold.
+		if chain, ok := collectChain(cap, capResolve(included, store)); ok {
+			if root := chain[len(chain)-1]; !holdsIssuanceRecord(localPeer, store, root.Hash) {
+				return VerdictNoIssuanceRecord
+			}
 		}
 		return VerdictAllow
 	default:

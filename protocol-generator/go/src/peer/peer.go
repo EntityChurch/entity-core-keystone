@@ -46,6 +46,14 @@ type Peer struct {
 
 	netOnce sync.Once
 	netSt   *netState // the sessions' shared bounds and records (transport.go)
+
+	// handshakeLive is §4.2's "at most one live handshake token per remote identity"
+	// (0.8.3.38, -P): the last token a handshake mint delivered to each remote, keyed by
+	// the hex of its identity hash. mintHandshakeToken revokes the entry a fresh mint
+	// replaces. handshakeMu serializes the mint, its record and that revocation, so two
+	// handshakes from one remote cannot each keep a live token.
+	handshakeMu   sync.Mutex
+	handshakeLive map[string]Entity
 }
 
 // Identity returns the peer's identity.
@@ -251,6 +259,14 @@ func (p *Peer) mintTokenMintedUnder(createdAt uint64, granteeHash []byte, grants
 	return p.mintTokenLinked(createdAt, granteeHash, grants, "minted_under", mintedUnder, expiresAt)
 }
 
+// mintNonce is §3.6's `nonce`: 16 bytes from a cryptographically secure source.
+// crypto/rand.Read does not fail on any platform this peer builds for (Go ≥ 1.24).
+func mintNonce() []byte {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return b
+}
+
 func (p *Peer) mintTokenLinked(createdAt uint64, granteeHash []byte, grants cbor.Value, linkKey string, link []byte, expiresAt *uint64) (token, sig Entity) {
 	parent := link
 	pairs := []cbor.Pair{
@@ -258,6 +274,12 @@ func (p *Peer) mintTokenLinked(createdAt uint64, granteeHash []byte, grants cbor
 		cbor.Entry("grantee", cbor.Bytes(granteeHash)),
 		cbor.Entry("grants", grants),
 		cbor.Entry("created_at", cbor.Uint(createdAt)),
+		// 0.8.3.34 §5.1 *Across a restart*: this peer is memory-only, so it takes the
+		// second branch, and every root it mints after a start must differ from every root
+		// it minted before. A `nonce` of 16 CSPRNG bytes on every runtime mint, root or
+		// self-delegated child, chosen here and never taken from a request [MUST] (§3.6).
+		// Configured authority MAY omit it; this peer carries it there too.
+		cbor.Entry("nonce", cbor.Bytes(mintNonce())),
 	}
 	if expiresAt != nil {
 		pairs = append(pairs, cbor.Entry("expires_at", cbor.Uint(*expiresAt)))
@@ -815,9 +837,6 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 		return errOutcome(401, "unresolvable_grantee", "")
 	case VerdictAuthzDeny:
 		return errOutcome(403, "capability_denied", "")
-	case VerdictRevokedInChain:
-		// -K DRAFT 2: no issuance record, and a link carries a held marker (chain step).
-		return errOutcome(403, "capability_revoked", "")
 	case VerdictChainTooDeep:
 		return errOutcome(400, "chain_depth_exceeded", "")
 	case VerdictExpired:
@@ -826,6 +845,9 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 		deferred, hasDeferred = errOutcome(403, "capability_not_yet_valid", ""), true
 	case VerdictRevoked:
 		deferred, hasDeferred = errOutcome(403, "capability_revoked", ""), true
+	case VerdictNoIssuanceRecord:
+		// §5.2 step 4b (0.8.3.34): emitted after scope, as step 4's codes are.
+		deferred, hasDeferred = errOutcome(403, "capability_denied", ""), true
 	}
 	// VerdictAllow:
 	// §1.4 dispatch_path: the WHOLE validate_absolute_path runs on the canonicalized

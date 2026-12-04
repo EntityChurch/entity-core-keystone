@@ -349,6 +349,8 @@ func coreTypeDefs() []typeDef {
 			// that authorized it. Not a §5.5 chain link; a presented capability carrying
 			// it is refused 403 capability_denied.
 			f("minted_under", opt(fref("system/hash"))),
+			// 0.8.3.34 (§3.6, §5.1): 16 random bytes on every token minted at runtime.
+			f("nonce", opt(fref("primitive/bytes"))),
 			f("resource_limits", opt(fref("system/resource-limits"))),
 		),
 		// Landed 0.8.3.25 shape. (Revision 12 withdrew the rev-6…rev-11 required

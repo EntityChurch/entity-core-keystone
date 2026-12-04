@@ -7,6 +7,7 @@ package peer
 
 import (
 	"crypto/ed25519"
+	"errors"
 	"time"
 
 	entitycore "github.com/entity-core/entity-core-protocol-go"
@@ -335,7 +336,48 @@ func (h connectHandler) renew(ctx *dispatchCtx) outcome {
 // at system/capability/issued/{hex(h)} — and a failed record write is the error, with no
 // token. Nothing here reuses an earlier token (every exchange mints), so §4.2's reuse
 // clause ("only if ... its issuance record is held") has no reuse path to gate.
+//
+// -P (0.8.3.38 §4.2, [MUST]): a token a fresh mint replaces is revoked. When this mint is
+// recorded, the token the last handshake delivered to the same remote identity — if it is
+// unexpired and unrevoked — gets a marker (§5.1), so the granter holds at most one live
+// handshake token per remote. One function serves both ends (authenticate and renew here;
+// the dialer's reciprocal grant in transport.go), so both ends revoke by the one rule. A
+// marker that does not land fails the mint (§5.1: 500 storage_error), and the new token
+// is not delivered.
+// Since 0.8.3.34 every token carries a fresh `nonce`, so the created_at step-back below
+// can no longer find a byte-identical revoked mint; it is kept as a no-op guard.
+// BEFORE (until 2026-11-26): the replaced token stayed live until it expired.
 func (p *Peer) mintHandshakeToken(remotePeer Entity, remotePeerID string) (Entity, Entity, error) {
+	p.handshakeMu.Lock()
+	defer p.handshakeMu.Unlock()
+	token, sig, err := p.mintHandshakeTokenLocked(remotePeer, remotePeerID)
+	if err != nil {
+		return Entity{}, Entity{}, err
+	}
+	key := hexOf(remotePeer.Hash)
+	if prev, ok := p.handshakeLive[key]; ok && !bytesEqual(prev.Hash, token.Hash) {
+		live := !revocationMarkerExists(p.localPeer, p.store, prev.Hash)
+		if ex, ok := prev.Uint("expires_at"); ok && nowMillis() >= ex+VALIDITY_SKEW_MS {
+			live = false
+		}
+		if live {
+			marker := mustEntity("system/capability/revocation", cbor.NewMap(
+				cbor.Entry("token", cbor.Bytes(prev.Hash)),
+				cbor.Entry("revoked_at", cbor.Uint(nowMillis())),
+			))
+			if err := p.store.BindChecked(revocationMarkerPath(p.localPeer, prev.Hash), marker); err != nil {
+				return Entity{}, Entity{}, err
+			}
+		}
+	}
+	if p.handshakeLive == nil {
+		p.handshakeLive = map[string]Entity{}
+	}
+	p.handshakeLive[key] = token
+	return token, sig, nil
+}
+
+func (p *Peer) mintHandshakeTokenLocked(remotePeer Entity, remotePeerID string) (Entity, Entity, error) {
 	entry, matched := p.matchedPolicyEntry(remotePeer, remotePeerID)
 	grants := p.deriveSeedGrants(remotePeer, remotePeerID)
 	createdAt := nowMillis()
@@ -1133,7 +1175,17 @@ func (h capabilityHandler) revoke(ctx *dispatchCtx) outcome {
 		cbor.Entry("token", cbor.Bytes(tokenH)),
 		cbor.Entry("revoked_at", cbor.Uint(nowMillis())),
 	))
-	p.store.BindIfAbsent(path, marker)
+	// 0.8.3.34 §5.1: a marker that did not land is 500 storage_error (507 when full), and
+	// the token is then not counted as revoked. A bound marker is never overwritten.
+	// BEFORE (until 2026-11-26): BindIfAbsent, whose write could not report a failure.
+	if p.store.HashAt(path) == "" {
+		if err := p.store.BindChecked(path, marker); err != nil {
+			if errors.Is(err, ErrStorageFull) {
+				return errOutcome(507, "storage_full", "revoke: the marker could not be written")
+			}
+			return errOutcome(500, "storage_error", "revoke: the marker could not be written")
+		}
+	}
 	return okOutcome(EmptyParams())
 }
 

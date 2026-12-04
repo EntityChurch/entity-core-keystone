@@ -460,3 +460,26 @@ Built from `PROPOSAL-POST-0.8.3.30-C-A-SIGNATURE-MEANS-WHAT-ITS-MATH-SAYS-AND-TH
 **A-K2-5 — the pinned `capability_revoked` is a chain-step answer, so the record's presence moves the code for a revoked root that is also out of scope.** -K §7 puts the record test *"in each root-check branch, after the granter test"* and its `capability_revoked` arm in §6.5's chain step. `is_revoked` itself answers after scope. So a revoked root that the request's scope does not cover answers `403 capability_denied` while its record is held (`TestRev56RevokedIsCapabilityRevoked`), and `403 capability_revoked` once its record is dropped; likewise the record test runs before the per-link signatures, so a chain with a marker, no record and a forged link answers `capability_revoked`. **Built as written** (`VerdictRevokedInChain`, answered at once). Not a defect in P-6, which only needs *revoked is never admitted*; it is an ordering the text leaves to the record's presence.
 
 **A-I-1 — what "the chain verifies" includes on the -I sender arm.** -I keeps *"(§5.5's signature and attenuation walk)"* and removes *"its expiry"*. The walk also carries CAP-6a's temporal-representability refusal, S-13's `delegation_caveats` readability and §5.7's caveats, one of which (`max_delegation_ttl`) reads the sender's clock. **Built:** `targetMintedPeersRelaxation` admits the walk's deferred temporal verdicts (expired, not yet valid) and keeps every structural refusal, including the caveats and the malformed-temporal-field refusal; it reads no marker and no grant of the credential, and relaxes Dimension 4 to the target only. **Ask:** whether `max_delegation_ttl` (a clock comparison) belongs to the sender's structural walk or to the target.
+
+## 2026-11-26 — the `.34`–`.38` folds, built here first to size the cohort change
+
+Built against `spec-data/v0.8.3.38` and measured against a CANDIDATE validator (go `91ffec6`,
+`output/s4-oracles-cand-91ffec6/`), not the pin. **964 · 502 P · 334 W · 0 F · 128 S** (`-profile core`, default
+budget, no `budget_exhausted`). All 128 skips are core-profile carve-outs, so they are not in the measurement. The
+first run, before any change, was 964 · 497 P · 335 W · **4 F** · 128 S. The tracked report stays at the pin;
+`spec_pin` stays `0.8.3.33` until M1 re-pins together.
+
+- **A-K2-1 — RESOLVED by `.34`.** The record is §5.2 step 4b, after validity and revocation, so a swept record no
+  longer moves an expired root's code. The fix was the first of the two asks above, and it landed as text.
+- **`.37` §1.4 reads two ways** (the MANIFEST of `v0.8.3.38` records it). "The chain verifies (§5.5)" includes §5.5's
+  clock checks, and the next sentence forbids refusing on expiry. **Built: the `-37-A` reading**, which was already
+  this peer's at -I DRAFT 1 (the three `dispatch_outbound_target_minted_*_is_sent` rows PASS).
+- **`type_system_protocol_error_match` WARNs on go's side.** The validator's descriptor carries `declared_by` and
+  `missing_hash`, which are EXTENSION-TREE §3.8 fields. Core §3.3 types `system/protocol/error` as
+  `{code, message?}`, which is what this peer publishes. Not changed (go `-25-z` §3.2; ours `-26-a` A-K-26a-2).
+- **-P's dialing end is unmeasured.** `handshake_token_the_dialer_replaced_is_revoked` and
+  `serving_dialer_sends_authenticate_grant` are INCONCLUSIVE WARNs: the target never dials the harness. One
+  function (`mintHandshakeToken`) serves authenticate, renew and the dialer's reciprocal grant, so both ends revoke by
+  the one rule. That is a source read, not a measurement.
+- **-L changed no code here.** `tree:put` binds only the entity its params carry, and this peer has no content-store,
+  sync or fetch road that follows a hash. That is a source read.

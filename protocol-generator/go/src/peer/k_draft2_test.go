@@ -286,15 +286,18 @@ func TestK3OffProtocolRootDeniedThenRecordedAccepted(t *testing.T) {
 
 		// The multi-sig co-signature (GUIDE-MULTISIG §5: the signer's own act): P and Q
 		// sign a 2-of-2 root for X. Refused here until P's record is written.
+		// 0.8.3.34: the record is §5.2 step 4b, after revocation — the chain step verifies
+		// the quorum root either way, and the request is refused at the record step.
 		q, _ := MakeIdentity(fixedSeed(0xB9 + 0x20))
-		ms, msInc := msBuild(t, []Identity{f.p.identity, q}, 2, f.x, []Identity{f.p.identity, q})
-		if v := verifyCapabilityChain(f.p.localPeer, f.p.store, ms, msInc); v != VerdictAuthzDeny {
-			t.Errorf("the co-signed root, unrecorded: verdict %d, want capability_denied", v)
-		}
-		recordAt(f.p, ms)
+		ms := r56Root(t, []Identity{f.p.identity, q}, 2, f.x, nil)
+		msInc := kInc(ms, f.p.identity.SignEntity(ms), q.SignEntity(ms),
+			f.p.identity.PeerEntity(), q.PeerEntity(), f.x.PeerEntity())
 		if v := verifyCapabilityChain(f.p.localPeer, f.p.store, ms, msInc); v != VerdictAllow {
-			t.Errorf("the co-signed root, recorded: verdict %d, want allow", v)
+			t.Errorf("the co-signed root's chain, unrecorded: verdict %d, want allow (the record is not a chain step)", v)
 		}
+		r4Expect(t, f.get(ms.Hash, msInc), 403, "capability_denied", "the co-signed root, unrecorded")
+		recordAt(f.p, ms)
+		f.served(f.get(ms.Hash, msInc), "the co-signed root, recorded")
 	})
 }
 
