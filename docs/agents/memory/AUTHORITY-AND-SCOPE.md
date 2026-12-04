@@ -26,6 +26,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - ONE NARROWING SEAM, READ BY BOTH SIDES — a dispatch check and a handler that each derive the subject independently are a gap §6.3 cannot close
 - A HANDLER PREDICATE MUST ACCEPT EVERY §1.4 SPELLING OF THE PATH, AND THE ONE THE ORACLE USES IS THE BARE PEER-RELATIVE FORM
 - Content-addressed mint timestamps: ms precision is CORRECTNESS, not formatting
+- A GRANT MINTED BEFORE THE IDENTITY EXISTS SATISFIES "NEVER ABSENT" AND AUTHORIZES NOTHING — a dormant ordering hazard presents as an authorization bug, not a startup bug
 
 ---
 
@@ -438,3 +439,21 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   Sibling trap: the **open/debug seed needs `resources: ["*", "/*/*"]`** — §5.5a bare-star is
   granter-local, never universal, so without the absolute all-peers form the seed can't cover
   foreign namespaces and universal_address_space silently skips (A-PD-017).
+
+- **A GRANT MINTED BEFORE THE IDENTITY EXISTS SATISFIES "NEVER ABSENT" AND AUTHORIZES NOTHING — a
+  dormant ordering hazard presents as an authorization bug, not a startup bug.** Found on `wasm-wat`
+  while implementing the §6.8 narrow scaffold grant: `$set_validate` → `$publish_validate` ran
+  **before** `$seed_to_pubkey`/`$identity_hash`. That ordering was harmless for as long as the
+  function published interface entities only — nothing downstream read the identity. The moment the
+  scaffold grant is minted there, it is **granted by all zeroes and signed by an unkeyed seed**, and
+  it is bound at a real path: `check_permission` finds a grant (so §6.8's *"never absent"* is
+  satisfied and R5's fail-closed arm never fires), the grant matches no caller, and every outbound
+  sub-dispatch refuses with a correct-looking `403 capability_denied`. Nothing reports a startup
+  error, because nothing failed at startup. **The general shape, which is the transferable half: an
+  ordering hazard is invisible while the value it depends on is unread, and it surfaces as a
+  defect in whatever feature first reads it** — so the review question at any new bind site is
+  *where does this peer derive its identity, relative to here?* **Enforcement:** C32 in
+  `shared/lifecycle/SWEEP-RECIPE-0.8.2.25-to-31.md` puts it in front of every worker landing R14;
+  the promotion available, and not yet taken, is a gate assertion that **no scaffold grant's granter
+  is the zero id** — that is cheap, cohort-wide, and would make the class unrepresentable rather
+  than merely documented.

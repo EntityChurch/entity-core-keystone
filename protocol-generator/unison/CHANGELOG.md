@@ -40,6 +40,40 @@ byte-unchanged across the V7→V8 cutover). ECF codec corpus `conformance-vector
   `--validate` (§7a conformance handlers, off by default), `--debug-open-grants`.
 - Headless build/test harnesses as UCM transcripts (`transcripts/`), with committed golden
   outputs as the drift signal.
+- **§1.4's outbound sub-dispatch gate (PD-2)**, swept in from `0.8.2.25` to `0.8.2.31`.
+  `check_permission` now runs on all four dimensions **before a locally-originated
+  sub-dispatch leaves the peer**, against the executing handler's **own** grant (§6.8), with
+  a capability minted by the **target** peer relaxing Dimension 4 and nothing else. The
+  parts: plural `reentry_granters` / `reentry_cap_signatures` carriers with the singular
+  spelling read as an array of one and an undecodable member reported as *absent* rather
+  than as a shorter list (`entityListField`); the credential triple treated as all-or-none
+  (`400 invalid_params` on a partial set); `peerRelativeOf` / `grantPathFor` (`Capability.u`)
+  with the strip conditional on the first segment being a peer-id; a **narrow** self-issued
+  grant bound for the `dispatch-outbound` scaffold (`ownGrantsFor`) and an own-grant bind for
+  every bootstrap handler; `verifyCapabilityChainRootedAt`, with a **multi-signature root
+  refused outright outside the local frame** — a K-of-N root is a group's authority and never
+  relaxes Dimension 4; `targetMintedPeersRelaxation`, fail-closed per clause and relaxing
+  *nothing* (not erroring) on any failure; the §7a.2a merged in-band bundle keyed by content
+  hash; the connection's remote peer as the target fallback on a peer-relative uri; and
+  `403 capability_denied` as the refusal, never a transport class.
+- **A local PD-2 suite wired into the S3 gate with a tested exit code** — nineteen unit cases
+  plus three live-wire cases, counted into one `SMOKE 30/30` verdict that `run-s3.sh` matches
+  exactly. The rule it guards has **no wire-observable surface**: the oracle's
+  `dispatch_outbound_*` checks going green is not evidence for it, so a census cannot stand
+  in and a dropped case must fail the floor rather than quietly stop measuring.
+
+### Changed
+
+- The §6.13(b) outbound seam's authority parameter is **nullable**: on the ambient arm the
+  outgoing EXECUTE omits the `capability` **field** rather than carrying an empty hash —
+  §5.2 reads a present-but-unresolvable capability differently from an absent one.
+  `makeExecute` takes `Optional Bytes` accordingly, and the smoke client's pre-handshake and
+  unauthenticated probes now omit the field instead of sending empty bytes.
+- The reentry credential the peer's own smoke sends is now **narrow and carries no `peers`
+  scope**, exercising the absent-`peers`-means-the-granter default rather than a wildcard.
+- The per-request verdict inputs (clock, resolver, revocation predicate, envelope
+  `included`) are threaded through the dispatch chain as one `DispCtx` instead of being
+  re-derived below it.
 
 ### Substrate floor (§9.1)
 

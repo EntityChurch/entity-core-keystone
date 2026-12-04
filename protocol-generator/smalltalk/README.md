@@ -133,7 +133,10 @@ podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work \
   entity-core-keystone/pharo-toolchain:latest \
   protocol-generator/smalltalk/run-s2.sh
 
-# S3 — peer machinery: foundation self-test 25/25 + two-peer loopback smoke 6/6
+# S3 — peer machinery: foundation self-test + §6.6 handler resolution + the §1.4 PD-2
+#      outbound sub-dispatch gate (`run-s3.sh pd2`) + the two-peer loopback smoke.
+#      PD-2 is the only thing that measures §1.4's gate: that defect is wire-invisible,
+#      so no conformance number reports its absence.
 podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work \
   entity-core-keystone/pharo-toolchain:latest \
   protocol-generator/smalltalk/run-s3.sh
@@ -144,10 +147,8 @@ podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work \
   entity-core-keystone/pharo-toolchain:latest \
   protocol-generator/smalltalk/run-s4.sh
 
-# Origination-core §10.2 dispatch_outbound_reentry (Smalltalk target + Go entity-peer reference, 3/3)
-podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work \
-  entity-core-keystone/pharo-toolchain:latest \
-  protocol-generator/smalltalk/run-origination-core.sh
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 ```
 
 The S4/origination oracles (`output/s4-oracles/{validate-peer,entity-peer}`) are

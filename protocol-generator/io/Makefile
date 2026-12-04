@@ -24,7 +24,7 @@ CODEC_DEPS := $(shell find $(CODEC_SRC)/src $(CODEC_SRC)/include \
 
 ADDON_SO    := $(BUILD)/libIoEntityCodec.so
 
-.PHONY: all addon codec install-addon smoke s2 sweep unit clean
+.PHONY: all addon codec install-addon smoke s2 sweep pd2 unit clean
 
 all: addon
 
@@ -63,7 +63,7 @@ smoke: install-addon
 
 # S2 gate: the pinned v0.8.0 corpus (71 vectors) byte-identical + the §9.5
 # type-floor render-from-model drift check (53/53 byte-identical to the oracle).
-s2: install-addon sweep
+s2: install-addon sweep pd2
 	io test/s2-corpus.io ../shared/test-vectors/ecf-conformance/conformance-vectors.cbor
 	io test/typecheck.io ../shared/test-vectors/type-registry/type-registry-vectors.cbor
 
@@ -71,7 +71,7 @@ s2: install-addon sweep
 # direction) + M3/M4/M6 negatives, + the 0.8.2.25 sweep unit gate (the 3.3 ladder,
 # 6.3's path check + listing filter, 5.4's sentinel scoping, 5.5a's scope typing,
 # and 4.11's code-belongs-to-the-cause classification, driven from real bytes).
-unit: install-addon sweep
+unit: install-addon sweep pd2
 	io test/multisig-accept.io
 
 # The 0.8.2.25 sweep unit gate. A separate target so it can be driven alone while
@@ -85,6 +85,27 @@ unit: install-addon sweep
 sweep: install-addon
 	@out=$$(io test/sweep-0-8-2-25.io 2>&1); echo "$$out"; \
 	  echo "$$out" | grep -q '^SWEEP-0.8.2.25 OK$$' || { echo "SWEEP GATE FAILED (no OK verdict line)"; exit 1; }
+
+# The 0.8.2.31 sweep unit gate — §1.4's PD-2 gate on the outbound sub-dispatch seam.
+#
+# ⛔ THIS IS THE ONLY THING THAT MEASURES THAT RULE. §6.8: "the defect is wire-invisible,
+# because both readings produce a well-formed response and differ only in which authority
+# was consulted", and `tools/arc-probe` files the PD-2 arm under `notDriven` ("needs a
+# second peer"). The oracle's `dispatch_outbound_*` checks going green is NOT evidence for
+# it. DELETING THIS STEP DOES NOT TURN A NUMBER RED; it silently stops measuring a
+# security rule.
+#
+# EVERY rc REACHES A CONDITION, and the condition is the POSITIVE VERDICT LINE rather than
+# the exit code: `io` EXITS 0 ON AN UNCAUGHT EXCEPTION (measured in this image), so a step
+# whose exit code alone is read is a gate that cannot go red — the shape recorded on
+# `smalltalk`, whose sibling make targets each printed their own "FAILED" verdict while
+# nothing read it and the target exited 0.
+#
+# A PREREQUISITE of both `unit` and `s2` (which run-s2.sh invokes) and driven directly by
+# run-s3.sh, because an axis's per-peer gate rots exactly where no cohort runner reaches.
+pd2: install-addon
+	@out=$$(io test/sweep-0-8-2-31.io 2>&1); echo "$$out"; \
+	  echo "$$out" | grep -q '^SWEEP-0.8.2.31 OK$$' || { echo "PD-2 GATE FAILED (no OK verdict line)"; exit 1; }
 
 clean:
 	rm -rf $(BUILD)

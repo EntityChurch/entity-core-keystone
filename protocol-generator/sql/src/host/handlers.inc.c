@@ -296,18 +296,52 @@ static int build_open_grants(wbuf *w) {
         || wb_text(w,"operations") || wb_head(w,5,1)||wb_text(w,"include")||wb_head(w,4,1)||wb_text(w,"*");
 }
 
-/* mint an empty self-grant token (granter=grantee=this peer), bind it + its signature at the
- * §6.9a invariant paths, and store the interface/manifest entities for a registered `pattern`. */
-static void register_handler_entities(const char *pattern) {
-    /* interface + manifest (reuse the seed shape) */
-    { const char *ops[]={"echo"}; seed_one_handler(pattern,pattern,ops,1); }
-    if (g_store) execf(g_store,"INSERT OR IGNORE INTO handler_reg(path) VALUES('/%s/%s');",g_peer_id,pattern);
-    /* empty self-grant token */
+/* ── R14 / §6.8 — A HANDLER'S OWN GRANT, AS A TABLE RATHER THAN A SPECIAL CASE ──
+ *
+ * The authority a handler spends when it dispatches ONWARD, distinct from any capability a
+ * caller presents. §6.8 (0.8.2.24): "Row 1's ceiling is the executing handler's OWN GRANT, and
+ * it is never absent [MUST] … treats a missing or invalid one as `permission_denied`, and
+ * forbids falling back to the caller's capability. A HANDLER WITH NO VALID GRANT DOES NOT RUN."
+ *
+ * EMPTY is the right default — for every handler that never dispatches onward — and the WRONG
+ * default for one that does. `system/validate/dispatch-outbound` therefore gets a NARROW and
+ * SPECIFIC grant, and the reason is a MEASUREMENT property rather than a security one
+ * (GUIDE-CONFORMANCE §7a.1's scaffold contract): with a WIDE grant, consulting it and skipping
+ * it give the same answer on every input, so the confused-deputy discriminator cannot fire and
+ * A BYPASS READS AS CONFORMANT.
+ *
+ * ⚠ THE TWO WRONG GRANTS FAIL IN OPPOSITE DIRECTIONS AND BOTH LOOK FINE. Empty -> the gate
+ * refuses the legitimate probe and the smoke goes red immediately (loud, easy). Wide -> the
+ * gate accepts everything, the smoke goes green, and the BYPASS case cannot fire. The second
+ * is the one that ships.
+ *
+ * `peers` is ABSENT on purpose: §5.2's default for an absent `peers` scope is
+ * {include: [local_peer_id]} and it IS STILL CHECKED, so Dimension 4 fails for a foreign
+ * target unless a target-minted credential relaxes it — which is exactly the arm under test. */
+static int own_grants_for(const char *pattern, wbuf *w) {
+    if (strcmp(pattern,"system/validate/dispatch-outbound") != 0) return wb_head(w,4,0);
+    /* grant-entry canonical key order is length-then-lex: handlers(8) < resources(9) <
+     * operations(10). `peers` (5) would sort FIRST and is deliberately not emitted. */
+    return wb_head(w,4,1)
+        || wb_head(w,5,3)
+        || wb_text(w,"handlers")   || wb_head(w,5,1)||wb_text(w,"include")||wb_head(w,4,1)
+                                   || wb_text(w,"system/validate/echo")
+        || wb_text(w,"resources")  || wb_head(w,5,1)||wb_text(w,"include")||wb_head(w,4,1)
+                                   || wb_text(w,"system/handler/system/validate/echo")
+        || wb_text(w,"operations") || wb_head(w,5,1)||wb_text(w,"include")||wb_head(w,4,1)
+                                   || wb_text(w,"echo");
+}
+
+/* Mint the self-issued own-grant token for `pattern` (granter == grantee == this peer) and
+ * bind it + its signature at the §6.9a invariant paths. Forward-declared in peer.c so the
+ * SEED path can call it for every handler it brings up. */
+static void bind_own_grant(const char *pattern) {
     wbuf gpeerd={0}; my_peer_data(&gpeerd);
     unsigned char gh[33]; ec_entity_hash("system/peer",gpeerd.p,gpeerd.len,gh);
+    wbuf grants={0}; int gbad = own_grants_for(pattern,&grants);
     wbuf capd={0}; uint64_t created=wall_ms();
-    int bad = wb_head(&capd,5,4)
-        || wb_text(&capd,"grants")||wb_head(&capd,4,0)
+    int bad = gbad || wb_head(&capd,5,4)
+        || wb_text(&capd,"grants")||wb_raw(&capd,grants.p,grants.len)
         || wb_text(&capd,"grantee")||wb_bytes(&capd,gh,33)
         || wb_text(&capd,"granter")||wb_bytes(&capd,gh,33)
         || wb_text(&capd,"created_at")||wb_head(&capd,0,created);
@@ -327,7 +361,16 @@ static void register_handler_entities(const char *pattern) {
             free(sd.p);
         }
     }
-    free(gpeerd.p); free(capd.p);
+    free(gpeerd.p); free(capd.p); free(grants.p);
+}
+
+/* mint the self-grant token, bind it + its signature at the §6.9a invariant paths, and store
+ * the interface/manifest entities for a runtime-registered `pattern`. */
+static void register_handler_entities(const char *pattern) {
+    /* interface + manifest (reuse the seed shape) */
+    { const char *ops[]={"echo"}; seed_one_handler(pattern,pattern,ops,1); }
+    if (g_store) execf(g_store,"INSERT OR IGNORE INTO handler_reg(path) VALUES('/%s/%s');",g_peer_id,pattern);
+    bind_own_grant(pattern);
 }
 
 /* ── system/type:validate — structural required-field check → system/type/validate-result. ── */
@@ -382,48 +425,264 @@ static void h_type_validate(int fd, const char *rid, const unsigned char *buf, s
     (void)emit_response(fd,rid,200,"system/type/validate-result",d.p,d.len,&empty,1); free(d.p);
 }
 
-/* extract a sub-entity's content_hash field (33 bytes) into out. 1/0. */
-static int ent_hash(const unsigned char *buf, size_t len, size_t entpos, unsigned char out[33]) {
-    cbor_rd hf; size_t hl=0;
-    if (cbor_map_find(buf,len,entpos,"content_hash",&hf) && cbor_get_bytes(&hf,out,33,&hl)==0 && hl==33) return 1;
-    return 0;
+/* ══════════════════ §1.4 PD-2 — the outbound sub-dispatch seam's authority ══════════════════
+ *
+ * Everything below this banner exists to satisfy ONE rule: §1.4's enforcement point, which
+ * MUSTs `check_permission` on the EXECUTING HANDLER'S OWN GRANT, all four dimensions, before a
+ * locally-originated sub-dispatch leaves the peer — with a target-minted credential relaxing
+ * Dimension 4 and nothing else. The DECISION is the query (src/sql/outbound_gate.sql); the C
+ * here reads the wire, normalizes §1.4's three path spellings, and PROJECTS the facts the query
+ * joins over. ══════════════════════════════════════════════════════════════════════════════ */
+
+#define PD2_MAX_LIST 8
+
+/* One nested `params` entity, in the form both the projection and the outgoing `included` need. */
+typedef struct {
+    const unsigned char *ent; size_t elen;   /* the whole entity slice — the `included` VALUE */
+    const unsigned char *dp;  size_t dl;     /* its `data` slice */
+    size_t dpos;                             /* `data`'s position IN the params buffer */
+    char type[80];
+    unsigned char hash[33];                  /* the RECOMPUTED content hash */
+} pd2_ent;
+
+/* Admit one nested entity under §1.8 MECHANISM (b) — the mechanism this peer implements
+ * everywhere: RECOMPUTE the hash from {type,data}, admit only if the carried `content_hash`
+ * agrees, and let the RECOMPUTED value be what travels on.
+ *
+ * IT MATTERS MORE HERE THAN AT THE ENVELOPE BOUNDARY, because everything downstream of the
+ * projection is a SQL JOIN on these hashes: an entity admitted under a key it does not hash to
+ * writes a submitter's public key into `peer` under a victim's hash, and every rung joining on
+ * that hash then resolves the impostor with a genuine signature over a genuine key — a forgery
+ * durable in a TABLE rather than transient in a call (the same reason project_included binds at
+ * the projection boundary).
+ *
+ * Supersedes the old ent_hash(), which read the `content_hash` FIELD and trusted it. 1/0. */
+static int nested_entity_at(const unsigned char *buf, size_t len, size_t entpos, pd2_ent *out) {
+    memset(out,0,sizeof *out);
+    { cbor_rd m={buf,len,entpos}; int maj; uint64_t n;
+      if (cbor_head(&m,&maj,&n)!=0 || maj!=5) return 0; }
+    cbor_rd tf,df;
+    if (!cbor_map_find(buf,len,entpos,"type",&tf)
+        || cbor_get_text(&tf,out->type,sizeof out->type)!=0 || !out->type[0]) return 0;
+    if (!cbor_map_find(buf,len,entpos,"data",&df)) return 0;
+    if (cbor_value_slice(buf,len,df.pos,&out->dp,&out->dl)!=0 || !out->dp) return 0;
+    unsigned char rec[33];
+    if (ec_entity_hash(out->type,out->dp,out->dl,rec)!=0) return 0;
+    unsigned char carried[33]; size_t cl=0; cbor_rd cf;
+    if (!cbor_map_find(buf,len,entpos,"content_hash",&cf)
+        || cbor_get_bytes(&cf,carried,sizeof carried,&cl)!=0 || cl!=33
+        || memcmp(carried,rec,33)!=0) return 0;
+    if (cbor_value_slice(buf,len,entpos,&out->ent,&out->elen)!=0) return 0;
+    out->dpos = df.pos;
+    memcpy(out->hash,rec,33);
+    return 1;
+}
+
+/* R1 — READ A REENTRY CREDENTIAL CARRIER AS AN ARRAY, plural key first, the SINGULAR spelling
+ * accepted as an array of ONE (GUIDE-CONFORMANCE §7a.1, 0.8.2.19).
+ *
+ * The plural is what makes §1.4's multi-signature-root rule drivable at all: "a K-of-N root is
+ * a GROUP's authority: its co-signers authorized it too", and driving that input needs TWO
+ * granter identities and TWO signatures, which a single-credential carrier cannot express.
+ *
+ * ⛔ THE SINGULAR FALLBACK IS TRANSITIONAL AND ITS EXIT CONDITION IS NAMED. The pinned oracle
+ * sends the SINGULAR names; a plural-only peer reads the triple as ABSENT there, takes the
+ * ambient arm and refuses — measured elsewhere in the cohort as 2 of 778 severities moving
+ * PASS -> FAIL. Remove the fallback when tools/oracle-pin.env's `ref` names an oracle whose
+ * dispatch-outbound probe sends the plural carriers, and NOT BEFORE.
+ *
+ * An array whose members do not all decode is reported as ABSENT (*n = 0), never as a silently
+ * shorter list — a short list would quietly change which authority the gate is asked about. */
+static void pd2_entity_list(const unsigned char *buf, size_t len, size_t mappos,
+                            const char *plural, const char *singular,
+                            pd2_ent *out, int *n) {
+    *n = 0;
+    cbor_rd f;
+    if (cbor_map_find(buf,len,mappos,plural,&f)) {
+        cbor_rd a=f; int am; uint64_t ac;
+        if (cbor_head(&a,&am,&ac)!=0 || am!=4) return;          /* not an array -> absent */
+        if (ac > PD2_MAX_LIST) return;
+        for (uint64_t i=0;i<ac;i++) {
+            if (!nested_entity_at(buf,len,a.pos,&out[*n])) { *n=0; return; }
+            (*n)++;
+            if (cbor_skip(&a)) { *n=0; return; }
+        }
+        return;                                                 /* ac == 0 -> *n stays 0 */
+    }
+    if (cbor_map_find(buf,len,mappos,singular,&f)) {            /* TRANSITIONAL, see above */
+        if (!nested_entity_at(buf,len,f.pos,&out[0])) return;
+        *n = 1;
+    }
+}
+
+/* R6 — MERGE the in-band credential bundle into the authority projection.
+ *
+ * §7a.2a (ratified shape (a), in-band): the credential, its granters and its signatures arrive
+ * NESTED IN `params`, not in `envelope.included`. §5.5's verification resolves chain links out
+ * of `included` BY HASH and §5.8 has the authority chain travelling there, so a verifier handed
+ * the envelope alone cannot resolve a single link and EVERY credential reads as invalid — the
+ * legitimate reentry refused.
+ *
+ * On this peer "handing the verifier a merged bundle" IS this projection: the ladder's inputs
+ * are the `peer`/`cap`/`signature`/`cap_grant`/`grant_scope` rows, project_and_verify has
+ * already filled them from `envelope.included`, and these three calls ADD the in-band half to
+ * the same tables — keyed, like every other row, by the RECOMPUTED content hash. There is no
+ * second keying convention to get wrong, which is the trap §7a.2a records: the validator also
+ * carries the credential in the parent envelope, so a peer that keys its bundle WRONGLY still
+ * passes the wire probe, working off a copy nobody put there.
+ *
+ * Two passes, because project_cap resolves the granter's peer_id out of `peer`. */
+static void pd2_project_one(const unsigned char *buf, size_t len, const pd2_ent *e, int pass) {
+    if (!e->ent) return;
+    if (pass==1 && !strcmp(e->type,"system/peer"))             project_peer(e->hash,e->dp,e->dl);
+    if (pass==2 && !strcmp(e->type,"system/signature"))        project_sig(e->dp,e->dl);
+    if (pass==2 && !strcmp(e->type,"system/capability/token")) project_cap(e->hash,buf,len,e->dpos);
+}
+static void pd2_project_bundle(const unsigned char *buf, size_t len, const pd2_ent *cred,
+                               const pd2_ent *granters, int n_gr,
+                               const pd2_ent *capsigs, int n_sg) {
+    for (int pass=1; pass<=2; pass++) {
+        pd2_project_one(buf,len,cred,pass);
+        for (int i=0;i<n_gr;i++) pd2_project_one(buf,len,&granters[i],pass);
+        for (int i=0;i<n_sg;i++) pd2_project_one(buf,len,&capsigs[i],pass);
+    }
+}
+
+/* R10 — run the AUTHORED gate (src/sql/outbound_gate.sql). The verdict is the query's; this
+ * only binds and reads. Fail-CLOSED on a missing or unpreparable query: a gate that cannot
+ * run must not be a gate that allows. */
+static int pd2_run_gate(const char *target_peer, const char *target_pattern,
+                        const char *operation, const char *resource,
+                        const unsigned char own_cap[33], const unsigned char *cred_cap,
+                        int *relaxed_out) {
+    if (relaxed_out) *relaxed_out = 0;
+    if (!g_outgate) return 0;
+    sqlite3_stmt *st;
+    if (sqlite3_prepare_v2(g_db,g_outgate,-1,&st,NULL)!=SQLITE_OK) return 0;
+    sqlite3_bind_text(st,sqlite3_bind_parameter_index(st,":local_peer_id"),g_peer_id,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_text(st,sqlite3_bind_parameter_index(st,":target_peer"),target_peer,-1,SQLITE_TRANSIENT);
+    /* R7's frame parameter. The PRODUCTION binding is always the target: §1.4 [MUST] — "the
+     * presented capability is evaluated end to end in the granter's — the target's — frame".
+     * It is a separate parameter rather than a reuse of :target_peer so R8's local-frame
+     * antecedent is drivable through the same query; see the query's own header. */
+    sqlite3_bind_text(st,sqlite3_bind_parameter_index(st,":root_peer"),target_peer,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_text(st,sqlite3_bind_parameter_index(st,":target_pattern"),target_pattern,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_text(st,sqlite3_bind_parameter_index(st,":operation"),operation,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_text(st,sqlite3_bind_parameter_index(st,":resource"),resource,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_blob(st,sqlite3_bind_parameter_index(st,":own_cap"),own_cap,33,SQLITE_TRANSIENT);
+    if (cred_cap) sqlite3_bind_blob(st,sqlite3_bind_parameter_index(st,":cred_cap"),cred_cap,33,SQLITE_TRANSIENT);
+    else          sqlite3_bind_null(st,sqlite3_bind_parameter_index(st,":cred_cap"));
+    sqlite3_bind_int64(st,sqlite3_bind_parameter_index(st,":now_ms"),(sqlite3_int64)wall_ms());
+    int allowed=0;
+    if (sqlite3_step(st)==SQLITE_ROW) {
+        allowed = sqlite3_column_int(st,0);
+        if (relaxed_out) *relaxed_out = sqlite3_column_int(st,2);
+    }
+    sqlite3_finalize(st);
+    return allowed;
 }
 
 /* ── §6.13(b)/§6.11 dispatch-outbound: originate an EXECUTE back to the caller (validator-as-B)
- *    over the SAME inbound fd with the caller-minted reentry authority, await the response, and
- *    return {status, result}. A generic relay: `value` is forwarded verbatim as the downstream
- *    params data. On a single-threaded fd this is a bounded synchronous send+read on `fd`. ── */
-static void h_dispatch_outbound(int fd, conn_state *cs, const char *rid, const unsigned char *buf, size_t len, size_t rdata_pos) {
+ *    over the SAME inbound fd, and return {status, result}. A generic relay: `value` is
+ *    forwarded verbatim as the downstream params data.
+ *
+ *    `handler_rel` is the PEER-RELATIVE pattern of the handler EXECUTING this body, as resolved
+ *    by §6.6 — carried in rather than recomputed, because §6.8's ceiling is *that* handler's
+ *    grant and re-deriving it invites the two to drift. ── */
+static void h_dispatch_outbound(int fd, conn_state *cs, const char *rid, const char *handler_rel,
+                                const unsigned char *buf, size_t len, size_t rdata_pos) {
     const unsigned char *pd; size_t pl;
     if (!exec_params_data(buf,len,rdata_pos,&pd,&pl)) { (void)emit_error(fd,rid,400,"invalid_params"); return; }
     char target[256]={0}, operation[128]={0}; cbor_rd f;
     if (cbor_map_find(pd,pl,0,"target",&f)) cbor_get_text(&f,target,sizeof target);
     if (cbor_map_find(pd,pl,0,"operation",&f)) cbor_get_text(&f,operation,sizeof operation);
     const unsigned char *vp=NULL; size_t vl=0; cbor_rd vf;
-    int have_v = cbor_map_find(pd,pl,0,"value",&vf) && cbor_value_slice(pd,pl,vf.pos,&vp,&vl)==0;
-    cbor_rd cf,gf,sf;
-    int hc=cbor_map_find(pd,pl,0,"reentry_capability",&cf);
-    int hg=cbor_map_find(pd,pl,0,"reentry_granter",&gf);
-    int hs=cbor_map_find(pd,pl,0,"reentry_cap_signature",&sf);
-    if (!have_v||!hc||!hg||!hs) { (void)emit_error(fd,rid,400,"invalid_params"); return; }
-    const unsigned char *cap_e,*gr_e,*sg_e; size_t cap_l,gr_l,sg_l;
-    if (cbor_value_slice(pd,pl,cf.pos,&cap_e,&cap_l)||cbor_value_slice(pd,pl,gf.pos,&gr_e,&gr_l)||cbor_value_slice(pd,pl,sf.pos,&sg_e,&sg_l)) { (void)emit_error(fd,rid,400,"invalid_params"); return; }
-    unsigned char caph[33],grh[33],sgh[33];
-    if (!ent_hash(pd,pl,cf.pos,caph)||!ent_hash(pd,pl,gf.pos,grh)||!ent_hash(pd,pl,sf.pos,sgh)) { (void)emit_error(fd,rid,400,"invalid_params"); return; }
+    /* `value` missing is its OWN 400 (§7a.1), separate from the all-or-none arm below. */
+    if (!(cbor_map_find(pd,pl,0,"value",&vf) && cbor_value_slice(pd,pl,vf.pos,&vp,&vl)==0)) {
+        (void)emit_error(fd,rid,400,"invalid_params"); return;
+    }
+
+    /* R1 — the three carriers. */
+    pd2_ent cred; int have_cred = 0;
+    { cbor_rd cf; if (cbor_map_find(pd,pl,0,"reentry_capability",&cf))
+          have_cred = nested_entity_at(pd,pl,cf.pos,&cred); }
+    if (!have_cred) memset(&cred,0,sizeof cred);
+    pd2_ent granters[PD2_MAX_LIST], capsigs[PD2_MAX_LIST]; int n_gr=0, n_sg=0;
+    pd2_entity_list(pd,pl,0,"reentry_granters","reentry_granter",granters,&n_gr);
+    pd2_entity_list(pd,pl,0,"reentry_cap_signatures","reentry_cap_signature",capsigs,&n_sg);
+
+    /* R2 — THE CREDENTIAL TRIPLE IS ALL-OR-NONE (§7a.1). 3 -> the PRESENTED arm; 0 -> the
+     * AMBIENT arm (§1.4: "no credential is presented, and the handler's grant decides on all
+     * four dimensions"); 1 or 2 -> 400 invalid_params. A PARTIAL credential is MALFORMED, not
+     * ambient — reading it as ambient would silently downgrade the caller's intent. An EMPTY
+     * array counts as absent, and a malformed one is reported absent by pd2_entity_list, so a
+     * broken carrier lands here as a partial set rather than as a shorter list. */
+    int n_present = (have_cred?1:0) + (n_gr>0?1:0) + (n_sg>0?1:0);
+    if (n_present != 0 && n_present != 3) { (void)emit_error(fd,rid,400,"invalid_params"); return; }
+    int presented = (n_present == 3);
+
+    /* R3 — Dimension 1's input, and the Dimension 3 subject derived from it. */
+    char rel_target[600]; pd2_peer_relative_of(target,rel_target,sizeof rel_target);
+    char res_target[700]; snprintf(res_target,sizeof res_target,"system/handler/%.560s",rel_target);
+
+    /* R4 + R5 — THE EXECUTING HANDLER'S OWN GRANT, AND REFUSE WHEN IT IS ABSENT. §6.8
+     * (0.8.2.24): the grant "is never absent [MUST]", a missing or invalid one is
+     * permission_denied, and falling back to the caller's capability is FORBIDDEN — "a handler
+     * with no valid grant does not run". Read before anything is dispatched onward. */
+    char gpath[768]; pd2_grant_path_for(g_peer_id,handler_rel,gpath,sizeof gpath);
+    char gtype[80]={0}; unsigned char *gdata=NULL; size_t gdlen=0; unsigned char own_cap[33];
+    if (!store_get(gpath,gtype,sizeof gtype,&gdata,&gdlen)
+        || strcmp(gtype,"system/capability/token")!=0
+        || ec_entity_hash(gtype,gdata,gdlen,own_cap)!=0) {
+        free(gdata);
+        (void)emit_error(fd,rid,403,"capability_denied"); return;
+    }
+    /* Project it into the tables the gate joins over. The row is keyed by the hash recomputed
+     * from what is actually BOUND in the store, so the gate cannot be asked about a grant the
+     * store does not hold. */
+    project_cap(own_cap,gdata,gdlen,0);
+    free(gdata);
+
+    /* R6 — merge the in-band bundle into that same projection. */
+    if (presented) pd2_project_bundle(pd,pl,&cred,granters,n_gr,capsigs,n_sg);
+
+    /* R11 — `target_peer = extract_peer(uri, local_peer_id)`, WITH the §6.11 fallback. Where
+     * the uri arrived PEER-RELATIVE it names no peer, so extract_peer answers the LOCAL peer
+     * and Dimension 4 would pass VACUOUSLY on the default {include: [local]} — "the exemption
+     * would then never be exercised and a bypass would read as a compose." The seam's actual
+     * destination is the connection's remote, which is the identity it greeted as. Derived HERE
+     * and passed in: the gate query has no business knowing about connections. */
+    char target_peer[160]; pd2_extract_peer(target,g_peer_id,target_peer,sizeof target_peer);
+    if (strcmp(target_peer,g_peer_id)==0 && cs->hello_peer[0])
+        snprintf(target_peer,sizeof target_peer,"%s",cs->hello_peer);
+
+    /* R10 + R13 — THE GATE, and its refusal is an AUTHORIZATION verdict. §7a.1a: a transport-
+     * or gateway-class code (503 no_outbound_seam) would launder an authorization verdict into
+     * a route fault, and the ambient and presented branches would then disagree about what the
+     * same gate decided. 503 stays for a genuinely absent seam, below. */
+    if (!pd2_run_gate(target_peer,rel_target,operation,res_target,own_cap,
+                      presented ? cred.hash : NULL, NULL)) {
+        (void)emit_error(fd,rid,403,"capability_denied"); return;
+    }
+
     /* params entity: primitive/any{value} (value forwarded verbatim as the entity data). */
     unsigned char pah[33]; if (ec_entity_hash("primitive/any",vp,vl,pah)) { (void)emit_error(fd,rid,500,"internal_error"); return; }
     wbuf pe={0}; if (wb_entity(&pe,"primitive/any",vp,vl,pah)) { free(pe.p); (void)emit_error(fd,rid,500,"internal_error"); return; }
     /* EXECUTE data — the reentry uri IS the target (a full entity:// uri to B's handler); no
-     * resource. Canonical key order: uri(3),author(6),params(6),operation(9),capability(10),request_id(10). */
-    char orid[48]; snprintf(orid,sizeof orid,"reentry-%s",rid);
+     * resource. Canonical key order: uri(3),author(6),params(6),operation(9),capability(10),request_id(10).
+     *
+     * R12 — ON THE AMBIENT ARM THE `capability` FIELD IS OMITTED ENTIRELY. An empty hash will
+     * not do: §5.2 makes a PRESENT field resolving to nothing an UNRESOLVABLE capability, which
+     * takes 401 unresolvable_grantee, a different verdict from the absent-capability path. */
+    char orid[48]; snprintf(orid,sizeof orid,"reentry-%.36s",rid);
     wbuf ed={0};
-    int bad = wb_head(&ed,5,6)
+    int bad = wb_head(&ed,5,(uint64_t)(presented?6:5))
         || wb_text(&ed,"uri")        || wb_text(&ed,target)
         || wb_text(&ed,"author")     || wb_bytes(&ed,g_id_hash,33)
         || wb_text(&ed,"params")     || wb_raw(&ed,pe.p,pe.len)
-        || wb_text(&ed,"operation")  || wb_text(&ed,operation)
-        || wb_text(&ed,"capability") || wb_bytes(&ed,caph,33)
-        || wb_text(&ed,"request_id") || wb_text(&ed,orid);
+        || wb_text(&ed,"operation")  || wb_text(&ed,operation);
+    if (!bad && presented) bad = wb_text(&ed,"capability") || wb_bytes(&ed,cred.hash,33);
+    bad = bad || wb_text(&ed,"request_id") || wb_text(&ed,orid);
     unsigned char eh[33]; if (bad || ec_entity_hash("system/protocol/execute",ed.p,ed.len,eh)) { free(pe.p);free(ed.p); (void)emit_error(fd,rid,500,"internal_error"); return; }
     /* exec signature by me */
     unsigned char esig[64]; wbuf sd={0};
@@ -434,14 +693,17 @@ static void h_dispatch_outbound(int fd, conn_state *cs, const char *rid, const u
     /* my peer entity */
     wbuf mpd={0}, mpe={0}; my_peer_data(&mpd); wb_entity(&mpe,"system/peer",mpd.p,mpd.len,g_id_hash);
     wbuf ese={0}; wb_entity(&ese,"system/signature",sd.p,sd.len,esh);
-    /* included: reentry_capability, reentry_granter, my-peer, reentry_cap_sig, exec_sig (sorted) */
-    inc_ent ie[5];
-    memcpy(ie[0].key,caph,33); ie[0].ent=cap_e; ie[0].elen=cap_l;
-    memcpy(ie[1].key,grh,33);  ie[1].ent=gr_e;  ie[1].elen=gr_l;
-    memcpy(ie[2].key,g_id_hash,33); ie[2].ent=mpe.p; ie[2].elen=mpe.len;
-    memcpy(ie[3].key,sgh,33);  ie[3].ent=sg_e;  ie[3].elen=sg_l;
-    memcpy(ie[4].key,esh,33);  ie[4].ent=ese.p; ie[4].elen=ese.len;
-    wbuf inc={0}; wb_included(&inc,ie,5);
+    /* included: my-peer + the exec signature, plus — on the PRESENTED arm only — the credential,
+     * EVERY granter and EVERY cap signature, each keyed by its RECOMPUTED hash. wb_included sorts. */
+    inc_ent ie[3 + 2*PD2_MAX_LIST]; int nie=0;
+    if (presented) {
+        memcpy(ie[nie].key,cred.hash,33); ie[nie].ent=cred.ent; ie[nie].elen=cred.elen; nie++;
+        for (int i=0;i<n_gr;i++) { memcpy(ie[nie].key,granters[i].hash,33); ie[nie].ent=granters[i].ent; ie[nie].elen=granters[i].elen; nie++; }
+        for (int i=0;i<n_sg;i++) { memcpy(ie[nie].key,capsigs[i].hash,33); ie[nie].ent=capsigs[i].ent; ie[nie].elen=capsigs[i].elen; nie++; }
+    }
+    memcpy(ie[nie].key,g_id_hash,33); ie[nie].ent=mpe.p; ie[nie].elen=mpe.len; nie++;
+    memcpy(ie[nie].key,esh,33);       ie[nie].ent=ese.p; ie[nie].elen=ese.len; nie++;
+    wbuf inc={0}; wb_included(&inc,ie,nie);
     /* §6.11 NON-BLOCKING: originate the reentry EXECUTE, record (orid → rid) in the connection's
      * correlation map, and return. The main loop routes the reentry EXECUTE_RESPONSE (by orid) back
      * to a dispatch-outbound response for rid — so many concurrent pipelined reentries interleave. */
@@ -805,7 +1067,9 @@ static void dispatch_body(int fd, conn_state *cs, const char *rid, const char *p
             else (void)emit_error(fd,rid,400,"invalid_params");
             return;
         }
-        if (!strcmp(op,"dispatch")) { h_dispatch_outbound(fd,cs,rid,buf,len,rdata_pos); return; }
+        /* `rel` is the §6.6-resolved EXECUTING handler's peer-relative pattern — §6.8's ceiling
+         * is that handler's own grant, so it is carried rather than re-derived inside. */
+        if (!strcmp(op,"dispatch")) { h_dispatch_outbound(fd,cs,rid,rel,buf,len,rdata_pos); return; }
         (void)emit_error(fd,rid,501,"unsupported_operation"); return;
     }
 

@@ -70,6 +70,40 @@ HandlerUtil := Object clone do(
         seq foreach(b, if(b != 0, z = false; break))
         z
     )
+
+    // Decode an ARRAY of nested wire entities at `key`, falling back to the SINGULAR
+    // spelling as a list of ONE (GUIDE-CONFORMANCE §7a.1's transitional carriers,
+    // 0.8.2.19).
+    //
+    // ⛔ THE SINGULAR FALLBACK IS TRANSITIONAL AND ITS EXIT CONDITION IS NAMED. The pinned
+    // oracle sends the SINGULAR names; a plural-only peer reads the triple as ABSENT
+    // there, takes the ambient arm and refuses -- measured on the `go` vanguard as 2 of 778
+    // severities moving PASS -> FAIL. Remove the fallback when `tools/oracle-pin.env`'s
+    // `ref` names an oracle whose `dispatch-outbound` probe sends the plural carriers, and
+    // NOT BEFORE.
+    //
+    // AN ARRAY WHOSE MEMBERS DO NOT ALL DECODE IS REPORTED ABSENT (an empty list), never as
+    // a silently SHORTER list: the caller's all-or-none count would otherwise read a
+    // partial credential as a complete one and take the presented arm on half an input.
+    entityListField := method(e, key, singular,
+        v := e field(key)
+        if(v != nil and(v isKindOf(List)),
+            out := List clone
+            bad := false
+            v foreach(item,
+                if(item == nil, bad = true; break)
+                if((item hasSlot("ecKind")) not, bad = true; break)
+                if(item ecKind != "map", bad = true; break)
+                d := Entity fromWire(item)
+                if(d == nil, bad = true; break)
+                out append(d)
+            )
+            if(bad, return List clone)
+            return out
+        )
+        one := e entityField(singular)
+        if(one == nil, List clone, list(one))
+    )
 )
 
 // ══════════════════════ §4.1/§4.6 connect handler ══════════════════════
@@ -742,24 +776,137 @@ EchoHandler := Handler clone do(
     )
 )
 
+// §7a conformance handler: dispatch-outbound — the §6.13(b)/§6.11 outbound seam AND
+// §1.4's PD-2 enforcement point.
+//
+// ⛔ EVERYTHING BELOW THE PARAMS READ IS WIRE-INVISIBLE. §6.8: "the defect is
+// wire-invisible, because both readings produce a well-formed response and differ only in
+// which authority was consulted." A green `dispatch_outbound_reentry` in the oracle is not
+// evidence for one line of it; test/sweep-0-8-2-31.io is.
 DispatchOutboundHandler := Handler clone do(
     ops := list("dispatch")
     op_dispatch := method(ctx,
         p := paramsOf(ctx)
         if(p == nil, return fail(400, "invalid_params", "dispatch-outbound requires a params entity"))
+        local := peer localPeer
+        store := peer store
         target := p text("target")
+        if(target == nil, target = "")
         op := p text("operation")
+        if(op == nil, op = "")
         value := p field("value")
+        // §7a.1 (0.8.2.19): the reentry carriers are PLURAL -- arrays of nested entities,
+        // the single-granter case an array of ONE. They were singular, which made §1.4's
+        // multi-signature-root rule ungateable on the wire: driving it needs TWO granter
+        // identities and TWO signatures, and a single-credential carrier cannot express
+        // that input. The singular spellings stay accepted transitionally (see
+        // HandlerUtil entityListField for the exit condition).
         cap := p entityField("reentry_capability")
-        granter := p entityField("reentry_granter")
-        capSig := p entityField("reentry_cap_signature")
-        if((value != nil and(cap != nil) and(granter != nil) and(capSig != nil)) not,
-            return fail(400, "invalid_params", "dispatch-outbound requires value + reentry authority"))
+        granters := HandlerUtil entityListField(p, "reentry_granters", "reentry_granter")
+        capSigs := HandlerUtil entityListField(p, "reentry_cap_signatures", "reentry_cap_signature")
+        if(value == nil, return fail(400, "invalid_params", "dispatch-outbound requires value"))
+        // THE TRIPLE IS ALL-OR-NONE (§7a.1). 3 present -> the PRESENTED arm; 0 -> the
+        // AMBIENT arm; 1 or 2 -> 400 invalid_params. A PARTIAL credential is MALFORMED, not
+        // ambient: reading it as ambient would silently downgrade a caller's intent, and
+        // §1.4 keeps the two arms distinct precisely because they decide on different
+        // inputs. An EMPTY ARRAY counts as ABSENT. Nothing in the pinned 778-check set
+        // drives this input.
+        nPresent := 0
+        if(cap != nil, nPresent = nPresent + 1)
+        if(granters size > 0, nPresent = nPresent + 1)
+        if(capSigs size > 0, nPresent = nPresent + 1)
+        if(nPresent != 0 and(nPresent != 3),
+            return fail(400, "invalid_params", "dispatch-outbound reentry authority is all-or-none"))
+        hasCred := nPresent == 3
+        cred := if(hasCred, cap, nil)
+        granterList := if(hasCred, granters, List clone)
+        sigList := if(hasCred, capSigs, List clone)
         // §7a.1 generic relay: forward `value` VERBATIM as the downstream params data
         innerData := if(value hasSlot("ecKind") and(value ecKind == "map"), value, EcMap with("value", value))
         inner := Entity with("primitive/any", innerData)
-        resource := EcMap with("targets", list(("system/handler/" .. target) asSymbol))
-        resp := peer outboundDispatch(ctx at("conn"), target, op, inner, cap, granter, capSig, resource)
+        // `target` arrives as any of §1.4's three spellings and the validator sends the
+        // SCHEMED ABSOLUTE form. Both Dimension 1's pattern and the resource target want
+        // the PEER-RELATIVE path -- §1.4's PD-2 block says so for Dimension 1, and a
+        // resource target carrying a scheme is not a path at all.
+        relTarget := Capability peerRelativeOf(target)
+        resource := EcMap with("targets", list(("system/handler/" .. relTarget) asSymbol))
+
+        // §6.8 [MUST] (0.8.2.24): read the EXECUTING handler's OWN grant, and fail CLOSED
+        // when it is absent -- "treats a missing or invalid one as permission_denied, and
+        // FORBIDS FALLING BACK TO THE CALLER'S CAPABILITY. A handler with no valid grant
+        // does not run." `ctx handlerPattern` is CARRIED from _dispatchInner (which already
+        // resolved it) rather than re-read, so the two cannot drift; it is the ABSOLUTE
+        // form, which is exactly what grantPathFor is tolerant of.
+        hpat := ctx at("handlerPattern")
+        if(hpat == nil,
+            return fail(403, "capability_denied", "no resolved handler pattern for this dispatch"))
+        ownGrant := store getAt(Capability grantPathFor(local, hpat))
+        if(ownGrant == nil,
+            return fail(403, "capability_denied", "no handler grant for the executing handler"))
+
+        // §7a.2a (ratified shape (a), IN-BAND): the credential, its granters and its
+        // signatures arrive NESTED IN PARAMS, not in envelope.included, so a verifier handed
+        // `ctx included` alone cannot resolve a single chain link -- every credential would
+        // read invalid and the legitimate reentry would be refused.
+        //
+        // ⚠ THE WIRE CANNOT CHECK THIS BUNDLE. The validator also carries the credential in
+        // the PARENT envelope, so a peer building the bundle with the WRONG KEYS still
+        // passes the wire probe -- working off a copy nobody put there. That is how the
+        // `python` vanguard passed mis-keyed. On THIS peer the key cannot be wrong by
+        // construction rather than by care: §1.8 mechanism (b) means an Entity's hash is
+        // INTRINSIC (recomputed by `Entity fromWire`, never taken from the wire) and
+        // `capResolve` addresses the pool by that validated hash, so there is no separate
+        // key to get wrong. What the local test still has to assert is the NEGATIVE: drop
+        // the cap signature from the bundle and the chain must become unverifiable.
+        bundle := List clone
+        inc := ctx at("included")
+        if(inc != nil, inc foreach(e, bundle append(e)))
+        if(hasCred,
+            bundle append(cred)
+            granterList foreach(e, bundle append(e))
+            sigList foreach(e, bundle append(e))
+        )
+
+        // §1.4: target_peer = extract_peer(uri, local_peer_id). WHERE THAT ANSWERS THE
+        // LOCAL PEER the uri arrived peer-relative and there is no peer in it, so
+        // Dimension 4 would be tested against the local peer and PASS VACUOUSLY on the
+        // default {include:[local]} -- "the exemption would then never be exercised and a
+        // BYPASS WOULD READ AS A COMPOSE". The §6.11 reentry seam's actual destination is
+        // the connection's remote, so that is the fallback. Derived HERE and passed in: the
+        // gate predicate has no business knowing about connections.
+        uriPeer := Capability extractPeer(local, target)
+        targetPeer := uriPeer
+        if(uriPeer == local,
+            conn := ctx at("conn")
+            hp := if(conn == nil, nil, conn at("hello_peer_id"))
+            if(hp != nil, targetPeer = hp)
+        )
+
+        haveRelax := false
+        relaxScope := nil
+        if(hasCred,
+            revoked := store getAt("/" .. local .. "/system/capability/revocations/" ..
+                EntityCodec hexEncode(cred hash)) != nil
+            rel := Capability targetMintedPeersRelaxation(local, targetPeer, store, cred, bundle, revoked)
+            haveRelax = rel at(0)
+            relaxScope = rel at(1)
+        )
+
+        // §1.4's enforcement point [MUST]: check_permission BEFORE the sub-dispatch leaves
+        // the peer, all four dimensions, on THIS handler's own grant -- with a
+        // target-minted credential relaxing Dimension 4 and nothing else. Consulting only
+        // the presented credential here is §6.8's confused-deputy BYPASS.
+        if(Capability checkOutboundSubDispatch(local, targetPeer, relTarget, op, ownGrant,
+                                               resource, haveRelax, relaxScope) not,
+            // §7a.1a: the surfaced code belongs to the AUTHORIZATION domain. A transport-
+            // or gateway-class code (503 `no_outbound_seam`) would launder an
+            // authorization verdict into a route fault, and the ambient and presented
+            // branches would then disagree about what the same gate decided. 503 stays for
+            // a genuinely absent seam, below.
+            return fail(403, "capability_denied",
+                "outbound sub-dispatch not authorized by the handler grant"))
+
+        resp := peer outboundDispatch(ctx at("conn"), target, op, inner, cred, granterList, sigList, resource)
         if(resp == nil, return fail(503, "no_outbound_seam", "no live section 6.11 reentry connection"))
         root := resp root
         status := root uint("status")

@@ -146,6 +146,10 @@
   (data $v_rgrant "reentry_granter")                                 ;; params field (15)
   (data $v_rcsig  "reentry_cap_signature")                           ;; params field (21)
   (data $v_ridpfx "wro-")                                            ;; outbound reentry request_id prefix (4)
+  ;; §7a.1 (0.8.2.19) PLURAL reentry carriers. The singular spellings above stay as the
+  ;; transitional fallback — see $ent_list_field for the exit condition.
+  (data $v_rgrants "reentry_granters")                               ;; params field (16)
+  (data $v_rcsigs  "reentry_cap_signatures")                         ;; params field (22)
   ;; ===== §9.5 Core Type Floor: 53 system/type/* entity constants (slot 0x463000+i*0x40) =====
   (data $t_000 "system/type")
   (data $t_001 "system/type/core/entity")
@@ -486,6 +490,8 @@
     (memory.init $b_forbidpat (i32.const 0x466c60) (i32.const 0) (i32.const 17))
     (memory.init $b_sysexact  (i32.const 0x466c80) (i32.const 0) (i32.const 6))
     (memory.init $b_sysslash  (i32.const 0x466ca0) (i32.const 0) (i32.const 7))
+    (memory.init $v_rgrants   (i32.const 0x466d00) (i32.const 0) (i32.const 16))
+    (memory.init $v_rcsigs    (i32.const 0x466d20) (i32.const 0) (i32.const 22))
     (memory.init $b_scheme   (i32.const 0x462380) (i32.const 0) (i32.const 9))
     (memory.init $b_star     (i32.const 0x4623c0) (i32.const 0) (i32.const 1))
     (memory.init $b_slashstar (i32.const 0x462400) (i32.const 0) (i32.const 2))
@@ -1234,11 +1240,100 @@
     (local.set $blen (i32.sub (global.get $g_wp) (i32.const 0x983000)))
     (call $store_put (local.get $ip) (local.get $ipl) (i32.const 0x983000) (local.get $blen)))
 
+  ;; R14 / §6.8 [MUST] (0.8.2.24) — the per-handler SELF-ISSUED grant at
+  ;; system/capability/grants/{pattern}, minted and bound AT HANDLER INSTALL. §6.8: "Row 1's
+  ;; ceiling is the executing handler's OWN GRANT, and it is never absent [MUST]… A handler with
+  ;; no valid grant does not run." This bind is therefore the ceiling Dimension 1 intersects
+  ;; against, not bookkeeping — until now the two §7a scaffold handlers had NO grant entity at
+  ;; all, and $publish_validate only published their interfaces.
+  ;;
+  ;; $narrow selects between the two shapes, so this reads as a TABLE rather than as a special
+  ;; case: EMPTY grants for a handler that never dispatches onward, and for
+  ;; system/validate/dispatch-outbound the NARROW grant GUIDE-CONFORMANCE §7a.1's scaffold
+  ;; contract requires.
+  ;;
+  ;; ⚠ AN EMPTY GRANT AND A WIDE GRANT FAIL IN OPPOSITE DIRECTIONS AND BOTH LOOK FINE. Empty →
+  ;; the gate refuses the legitimate probe and the smoke goes red immediately (loud, easy). WIDE
+  ;; → the gate accepts everything, the smoke goes green, and the BYPASS test CANNOT FIRE, because
+  ;; with a wide grant consulting it and skipping it give the same answer on every input and a
+  ;; bypass reads as conformant. THE SECOND IS THE ONE THAT SHIPS. The narrowness is a
+  ;; MEASUREMENT property, not a security one.
+  ;;
+  ;; `peers` is ABSENT on purpose: Dimension 4 then defaults to {include:[local_peer_id]} and is
+  ;; still checked, which is what makes a target-minted credential the only way a FOREIGN target
+  ;; passes — i.e. what makes the exemption observable at all.
+  (func $mint_own_grant (param $pat i32) (param $patl i32) (param $narrow i32)
+    (local $ms i64) (local $tdlen i32) (local $blen i32) (local $gplen i32) (local $dlen i32) (local $splen i32)
+    (drop (call $clock_time_get (i32.const 0) (i64.const 0) (i32.const 0x930040)))
+    (local.set $ms (i64.div_u (i64.load (i32.const 0x930040)) (i64.const 1000000)))
+    ;; token data {grants, grantee, granter, created_at} @0x981000 — the same shape and the same
+    ;; canonical key order $serve_register's WRITE 3 uses.
+    (global.set $g_wp (i32.const 0x981000))
+    (call $w_map (i64.const 4))
+    (call $w_text (i32.const 0x4611c0) (i32.const 6))                                        ;; grants
+    (if (local.get $narrow)
+      (then
+        (call $w_array (i64.const 1))
+        (call $w_map (i64.const 3))
+        ;; canonical key order inside the entry: handlers(8) < resources(9) < operations(10)
+        (call $w_text (i32.const 0x461300) (i32.const 8))                                    ;; handlers
+        (call $w_map (i64.const 1)) (call $w_text (i32.const 0x4613c0) (i32.const 7))
+        (call $w_array (i64.const 1)) (call $w_text (i32.const 0x466a00) (i32.const 20))     ;; system/validate/echo
+        (call $w_text (i32.const 0x461340) (i32.const 9))                                    ;; resources
+        (call $w_map (i64.const 1)) (call $w_text (i32.const 0x4613c0) (i32.const 7))
+        (call $w_array (i64.const 1)) (call $w_text (i32.const 0x466a80) (i32.const 35))     ;; system/handler/system/validate/echo
+        (call $w_text (i32.const 0x461380) (i32.const 10))                                   ;; operations
+        (call $w_map (i64.const 1)) (call $w_text (i32.const 0x4613c0) (i32.const 7))
+        (call $w_array (i64.const 1)) (call $w_text (i32.const 0x466b20) (i32.const 4)))     ;; echo
+      (else (call $w_array (i64.const 0))))                                                  ;; []
+    (call $w_text (i32.const 0x461200) (i32.const 7))  (call $w_bstr (i32.const 0x440000) (i32.const 33))   ;; grantee = my idhash
+    (call $w_text (i32.const 0x461240) (i32.const 7))  (call $w_bstr (i32.const 0x440000) (i32.const 33))   ;; granter = my idhash
+    (call $w_text (i32.const 0x461280) (i32.const 10)) (call $w_uint (local.get $ms))                        ;; created_at
+    (local.set $tdlen (i32.sub (global.get $g_wp) (i32.const 0x981000)))
+    (drop (call $content_hash (i32.const 0x461540) (i32.const 23) (i32.const 0x981000) (local.get $tdlen) (i32.const 0x985080)))
+    (global.set $g_wp (i32.const 0x983000))
+    (call $w_entity (i32.const 0x461540) (i32.const 23) (i32.const 0x981000) (local.get $tdlen) (i32.const 0x985080))
+    (local.set $blen (i32.sub (global.get $g_wp) (i32.const 0x983000)))
+    (global.set $g_wp (i32.const 0x980000))
+    (call $w_bytes (i32.const 0x466860) (i32.const 25)) (call $w_bytes (local.get $pat) (local.get $patl))
+    (local.set $gplen (i32.sub (global.get $g_wp) (i32.const 0x980000)))
+    (call $store_put (i32.const 0x980000) (local.get $gplen) (i32.const 0x983000) (local.get $blen))
+    ;; the grant's own §3.5 signature at the invariant pointer system/signature/{hex(hash)} — the
+    ;; same pair $serve_register writes, so anything that walks this grant AS A CHAIN resolves its
+    ;; root signature instead of failing closed on a missing one.
+    (drop (call $ed_sign (i32.const 0x420000) (i32.const 0x985080) (i32.const 33) (i32.const 0x985200)))
+    (global.set $g_wp (i32.const 0x982000))
+    (call $w_map (i64.const 4))
+    (call $w_text (i32.const 0x461100) (i32.const 6))  (call $w_bstr (i32.const 0x440000) (i32.const 33))    ;; signer
+    (call $w_text (i32.const 0x461140) (i32.const 6))  (call $w_bstr (i32.const 0x985080) (i32.const 33))    ;; target = grant_ch
+    (call $w_text (i32.const 0x461180) (i32.const 9))  (call $w_text (i32.const 0x461600) (i32.const 7))     ;; algorithm:ed25519
+    (call $w_text (i32.const 0x4610c0) (i32.const 9))  (call $w_bstr (i32.const 0x985200) (i32.const 64))    ;; signature
+    (local.set $dlen (i32.sub (global.get $g_wp) (i32.const 0x982000)))
+    (drop (call $content_hash (i32.const 0x461500) (i32.const 16) (i32.const 0x982000) (local.get $dlen) (i32.const 0x9850c0)))
+    (global.set $g_wp (i32.const 0x983000))
+    (call $w_entity (i32.const 0x461500) (i32.const 16) (i32.const 0x982000) (local.get $dlen) (i32.const 0x9850c0))
+    (local.set $blen (i32.sub (global.get $g_wp) (i32.const 0x983000)))
+    (call $hexenc (i32.const 0x985080) (i32.const 0x980100))
+    (global.set $g_wp (i32.const 0x980200))
+    (call $w_bytes (i32.const 0x466890) (i32.const 17)) (call $w_bytes (i32.const 0x980100) (i32.const 66))
+    (local.set $splen (i32.sub (global.get $g_wp) (i32.const 0x980200)))
+    (call $store_put (i32.const 0x980200) (local.get $splen) (i32.const 0x983000) (local.get $blen)))
+
   ;; publish the two §7a interface entities so a validator's HasConformanceHandlers probe
-  ;; (tree-get system/handler/system/validate/dispatch-outbound) resolves them.
+  ;; (tree-get system/handler/system/validate/dispatch-outbound) resolves them, and bind each
+  ;; handler's own §6.8 grant (R14).
+  ;;
+  ;; ⚠ CALLED AFTER THE IDENTITY EXISTS, and that ordering is now load-bearing rather than
+  ;; incidental: the grant token names `grantee`/`granter` = the local identity hash at 0x440000
+  ;; and is signed with the seed at 0x420000. host.wat used to call $set_validate BEFORE
+  ;; $seed_to_pubkey / $identity_hash, which was harmless while this function only published
+  ;; interface entities and would have minted a grant granted by all-zeroes now. The call was
+  ;; moved below the identity derivation in src/host.wat's _start.
   (func $publish_validate
     (call $pub_iface (i32.const 0x466a00) (i32.const 20) (i32.const 0x466a80) (i32.const 35) (i32.const 0x466b20) (i32.const 4))   ;; echo:echo
-    (call $pub_iface (i32.const 0x466a40) (i32.const 33) (i32.const 0x466ac0) (i32.const 48) (i32.const 0x466b00) (i32.const 8)))  ;; dispatch-outbound:dispatch
+    (call $pub_iface (i32.const 0x466a40) (i32.const 33) (i32.const 0x466ac0) (i32.const 48) (i32.const 0x466b00) (i32.const 8))   ;; dispatch-outbound:dispatch
+    (call $mint_own_grant (i32.const 0x466a00) (i32.const 20) (i32.const 0))    ;; echo: EMPTY — never dispatches onward
+    (call $mint_own_grant (i32.const 0x466a40) (i32.const 33) (i32.const 1)))   ;; dispatch-outbound: NARROW
 
   ;; emit an n-entry `included` map (n≥1), canonically ordered by 33-byte content-hash key.
   ;; Table at 0x973000 (n entries * 24 bytes), same layout as store_incl.
@@ -2887,10 +2982,20 @@
   ;; A grant with no "peers" key defaults to {include:[local_peer_id]} (no exclude) — §5.2 spec
   ;; text line 1040/2378. $g is the current grant entry, matching $grant_scope_ok's convention.
   (func $peers_scope_ok (export "peers_scope_ok") (param $g i32) (param $target i32) (param $tlen i32) (result i32)
-    (local $m i32) (local $inc i32) (local $exc i32)
+    (local $m i32)
     (local.set $m (call $map_find (local.get $g) (i32.const 0x461980) (i32.const 5)))   ;; peers
     (if (i32.eq (local.get $m) (i32.const -1))
       (then (return (call $streq (local.get $target) (local.get $tlen) (i32.const 0x420200) (i32.load (i32.const 0x4202F0))))))
+    (call $id_scope_ok (local.get $m) (local.get $target) (local.get $tlen)))
+
+  ;; §5.2 id-scope match against an explicit scope MAP rather than against a grant entry:
+  ;; `include` is required and `exclude` wins. Split out of $peers_scope_ok directly above
+  ;; because R9's Dimension-4 relaxation hands the gate a `peers` scope lifted out of a
+  ;; CREDENTIAL, where there is no grant entry to look it up in — and ONE matcher for both
+  ;; readings is what keeps the grant's Dimension 4 and the credential's relaxation from
+  ;; drifting apart.
+  (func $id_scope_ok (param $m i32) (param $target i32) (param $tlen i32) (result i32)
+    (local $inc i32) (local $exc i32)
     (local.set $inc (call $map_find (local.get $m) (i32.const 0x4613c0) (i32.const 7)))   ;; include
     (if (i32.eq (local.get $inc) (i32.const -1)) (then (return (i32.const 0))))
     (if (i32.eqz (call $resource_matches (local.get $inc) (local.get $target) (local.get $tlen))) (then (return (i32.const 0))))
@@ -3862,11 +3967,7 @@
   ;; that check has not gone away, it has moved to the end of the walk where it belongs
   ;; instead of standing in for the walk.
   (func $verify_cap (param $edp i32) (param $in i32) (param $out i32) (param $rid i32) (param $rlen i32) (result i32)
-    (local $capp i32) (local $ap i32) (local $incl i32) (local $cur i32) (local $depth i32)
-    (local $tok i32) (local $td i32) (local $tdlen i32) (local $now i64)
-    (local $gee i32) (local $gp i32) (local $gpeer i32) (local $gt i32) (local $gtp i32) (local $gtl i32)
-    (local $gtr i32) (local $grp i32) (local $gpd i32) (local $gpk i32) (local $gpkp i32) (local $sig i32)
-    (local $par i32) (local $ctd i32)
+    (local $capp i32) (local $ap i32) (local $incl i32)
     (local.set $capp (call $map_find (local.get $edp) (i32.const 0x462040) (i32.const 10)))
     (if (i32.eq (local.get $capp) (i32.const -1)) (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
     (local.set $capp (call $rd_head (local.get $capp)))
@@ -3875,6 +3976,40 @@
     (local.set $ap (call $rd_head (local.get $ap)))
     (local.set $incl (call $map_find (local.get $in) (i32.const 0x461040) (i32.const 8)))
     (if (i32.eq (local.get $incl) (i32.const -1)) (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
+    (call $verify_cap_rooted_at (local.get $capp) (local.get $ap) (local.get $incl)
+                                (i32.const 0x420200) (i32.load (i32.const 0x4202F0))
+                                (local.get $out) (local.get $rid) (local.get $rlen)))
+
+  ;; R7 / §1.4 [MUST] (0.8.2.18) — THE SAME WALK, PARAMETERIZED BY THE EXPECTED ROOT FRAME.
+  ;;
+  ;; $verify_cap above is the unchanged caller: leaf grantee = the request AUTHOR, root granter
+  ;; = the LOCAL peer, `included` = the envelope's. R9's reentry path is the second caller: leaf
+  ;; grantee = US, root granter = the TARGET, `included` = the merged in-band bundle. §1.4
+  ;; requires a presented credential to be "evaluated end to end in the granter's — the
+  ;; target's — frame", and §5.5's root-trust rule as written ("the single-sig root's granter
+  ;; must be the local peer") rejects every target-minted root outright.
+  ;;
+  ;; PARAMETERIZED, NOT FORKED: a second copy of a chain walk is a second copy that drifts,
+  ;; and this walk is the cohort's reference for the §5.5 chain on a hand-authored substrate.
+  ;;
+  ;;   $capp     the leaf capability's 33-byte content hash
+  ;;   $ap       the identity hash the LEAF's `grantee` must equal (depth-0 linkage)
+  ;;   $incl     the `included` map to resolve links out of
+  ;;   $rootpid  the peer_id the ROOT's granter must resolve to, and its length
+  (func $verify_cap_rooted_at (export "verify_cap_rooted_at")
+        (param $capp i32) (param $ap i32) (param $incl i32)
+        (param $rootpid i32) (param $rootpidl i32)
+        (param $out i32) (param $rid i32) (param $rlen i32) (result i32)
+    (local $cur i32) (local $depth i32) (local $rootlocal i32)
+    (local $tok i32) (local $td i32) (local $tdlen i32) (local $now i64)
+    (local $gee i32) (local $gp i32) (local $gpeer i32) (local $gt i32) (local $gtp i32) (local $gtl i32)
+    (local $gtr i32) (local $grp i32) (local $gpd i32) (local $gpk i32) (local $gpkp i32) (local $sig i32)
+    (local $par i32) (local $ctd i32)
+    ;; Is the expected root frame OUR frame? The one bit every repurposed-parameter hazard
+    ;; below turns on, computed once and named, because "changing what a shared parameter
+    ;; MEANS re-scopes every check that reads it, and those readers are listed nowhere."
+    (local.set $rootlocal (call $streq (local.get $rootpid) (local.get $rootpidl)
+                                       (i32.const 0x420200) (i32.load (i32.const 0x4202F0))))
     ;; §5.5 v7.76: `t` is sampled ONCE per verdict and never re-sampled per link — otherwise
     ;; the verdict depends on wall-clock drift within a single walk.
     (drop (call $clock_time_get (i32.const 0) (i64.const 0) (i32.const 0x930040)))
@@ -3933,6 +4068,29 @@
           ;; attenuation comparison is needed. A chain whose root is K-of-N is refused, and
           ;; that limit is written here rather than left to be discovered.
           (if (local.get $depth) (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
+          ;; R8 / §1.4 [MUST] (0.8.2.19) — **A MULTI-SIGNATURE ROOT NEVER RELAXES DIMENSION 4.**
+          ;; In a FOREIGN root frame the quorum arm is refused OUTRIGHT, before the quorum
+          ;; validation runs. "Minted by the target" means the target SOLELY minted it — a
+          ;; single-signature root whose `granter` resolves to the target. A K-of-N root is a
+          ;; GROUP's authority: its co-signers authorized it too, so it is not the target's sole
+          ;; decision, and treating a constituent as the granter would let any one signer's
+          ;; target confer the group's grant.
+          ;;
+          ;; ⛔ THIS IS A COMPOSITION BUG, NOT A CODING ERROR, and it is THIS peer's own
+          ;; parameter that opens it. $multi_granter_ok's M6 accepts a root when "the frame peer
+          ;; is among the signers AND has signed" — correct for its original purpose, a peer
+          ;; verifying its OWN group root in the LOCAL frame. R7 repurposes that frame, so a
+          ;; K-of-2 credential merely INCLUDING the target would otherwise pass the root check
+          ;; and relax Dimension 4.
+          ;;
+          ;; ⚠ The discriminating input is a CO-SIGNED root, not an unsigned one: at K-of-N with
+          ;; N>K a root the target genuinely signed alongside others still is not the target's
+          ;; sole authority. A probe that only drives "listed but not signed" finds it correctly
+          ;; refused by M6 and wrongly concludes this branch is sound. Verify by PLANTING THIS
+          ;; GUARD AWAY: the local suite's quorum-verifies-locally case must stay green while
+          ;; its quorum-refused-in-the-target-frame case goes red.
+          (if (i32.eqz (local.get $rootlocal))
+            (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
           (if (i32.eqz (call $multi_granter_ok (local.get $gtr) (local.get $incl) (local.get $cur)))
             (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
           (br $chain_done)))
@@ -3965,8 +4123,30 @@
       (local.set $par (call $map_find (local.get $td) (i32.const 0x462140) (i32.const 6)))
       (if (i32.eq (local.get $par) (i32.const -1))
         (then
-          ;; §5.5 root trust: the chain must terminate at a capability this peer granted.
-          (if (i32.eqz (call $streq (local.get $grp) (i32.const 33) (i32.const 0x440000) (i32.const 33)))
+          ;; R7 — §5.5 ROOT TRUST, in the frame this walk was asked for. "The chain must
+          ;; terminate at a capability THE ROOT FRAME'S PEER granted": the local peer on the
+          ;; ordinary inbound path, the TARGET on the reentry path.
+          ;;
+          ;; ⚠ The tell for getting this wrong: "an implementation that passes its own peer id
+          ;; on this path has an arm that LOOKS IMPLEMENTED AND DENIES EVERYTHING" — it
+          ;; satisfies the refusal case and fails the acceptance case, which is why the local
+          ;; suite MUST drive both arms (§9.1). That is not hypothetical here: before this peer
+          ;; had a chain walk at all, ~10 `security` chain vectors passed because it refused
+          ;; EVERY chain, and that is this peer's own recorded green-for-the-wrong-reason case.
+          ;;
+          ;; $peerid_of already wrote this link's granter peer_id to 0x9A0100 above — it is the
+          ;; §5.5a canonicalization frame — so the comparison needs no second derivation. In the
+          ;; LOCAL frame the original identity-hash compare is kept ALONGSIDE it: it is the exact
+          ;; test that frame has on hand, and keeping it is what makes the parameterization
+          ;; unable to widen the default path. peer_id and identity_hash are in bijection over
+          ;; an ed25519 public key (identity.wat: identity_hash = content_hash of the canonical
+          ;; {key_type, public_key} map), so the two agree wherever $peerid_of succeeded — and it
+          ;; must have, or the walk returned above.
+          (if (local.get $rootlocal)
+            (then (if (i32.eqz (call $streq (local.get $grp) (i32.const 33) (i32.const 0x440000) (i32.const 33)))
+                    (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))))
+          (if (i32.eqz (call $streq (i32.const 0x9A0100) (i32.load (i32.const 0x9A0180))
+                                    (local.get $rootpid) (local.get $rootpidl)))
             (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
           (br $chain_done)))
       ;; carry the child state across the hop: its data, its granter, and its frame
@@ -3983,6 +4163,505 @@
       (if (i32.gt_u (local.get $depth) (i32.const 64))
         (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
       (br $walk)))
+    (i32.const 0))
+
+  ;; ═══════════════ §1.4's PD-2 gate on the outbound sub-dispatch seam ═══════════════
+  ;;
+  ;; ONE ARC, NOT SEVEN FUNCTIONS. Everything from here to $check_outbound_sub_dispatch is one
+  ;; mechanism: §1.4's requirement that `check_permission` run with ALL FOUR dimensions BEFORE
+  ;; a locally-originated sub-dispatch leaves the peer, plus the two things that make it
+  ;; non-vacuous (§6.8's narrow scaffold grant, minted by $mint_own_grant) and drivable
+  ;; (§7a.1's plural carriers, read by $ent_list_field).
+  ;;
+  ;; ⛔ THE DEFECT IT CLOSES IS WIRE-INVISIBLE AND THE ORACLE DOES NOT SEE IT. §6.8 says so in
+  ;; terms: "the defect is wire-invisible, because both readings produce a well-formed response
+  ;; and differ only in which authority was consulted." The oracle's dispatch_outbound_reentry
+  ;; check going green is NOT evidence for any of this. src/pd2-test.wat is.
+  ;;
+  ;; PD-2 scratch, 0x9B0000..0x9FF000 — a fresh region, because the 0x9A0000 block is full to
+  ;; ~0x9A1C00 ($eff_target's canon buffers) and the store index begins at 0xA00000:
+  ;;   0x9B0000 (1 KiB) peer-relative target path            ($peer_relative_of, R3)
+  ;;   0x9B0400 (1 KiB) handler-grant store key              ($grant_path_for, R4)
+  ;;   0x9B0800 (1 KiB) resource target system/handler/{rel} (R10 Dimension 3)
+  ;;   0x9B0C00 (128)   target_peer id   + 0x9B0C80 (4) its length   ($extract_peer_of, R11)
+  ;;   0x9B0D00 (8 × 8) reentry_granters table       {entity_ptr, content_hash_ptr}
+  ;;   0x9B0D40 (8 × 8) reentry_cap_signatures table {entity_ptr, content_hash_ptr}
+  ;;   0x9B0E00 (1 KiB) THROWAWAY error buffer for the relaxation's chain walk — a failed
+  ;;                    clause relaxes nothing and must not touch the caller's `out`
+  ;;   0x9B2000 (0x4D000 = 308 KiB, to 0x9FF000) the merged in-band `included` bundle
+  ;;                    ($merge_bundle, R6). BOUNDED and checked before the first byte is
+  ;;                    written: the envelope half of it is caller-controlled and the store
+  ;;                    index begins at 0xA00000.
+
+  ;; R3 / §1.4 [MUST] (0.8.2.18) — the PEER-RELATIVE path of a target uri, written to $out;
+  ;; returns its length. §1.4 admits three spellings of one address — `system/tree`,
+  ;; `/{peer}/system/tree`, `entity://{peer}/system/tree` — and Dimension 1's handler pattern
+  ;; MUST be the peer-relative one, because a grant names HANDLERS and a handler pattern never
+  ;; carries a peer segment. Matching a grant against the absolute or schemed form matches
+  ;; nothing, silently, which reads at the wire as an authority refusal. "Leaving the substitute
+  ;; to the implementation is a silent-ALLOW divergence: one that is too permissive passes every
+  ;; probe, because a sub-dispatch that succeeds cannot report that the grant was read too
+  ;; loosely."
+  ;;
+  ;; The scheme is dropped first (`entity://X` normalizes to the absolute `/X`), then the first
+  ;; path segment is dropped ONLY IF IT IS A PEER-ID.
+  ;;
+  ;; ⚠ THE CONDITIONAL STRIP IS THE HALF A GREP CANNOT SEE, AND THE OBVIOUS TEST FOR IT IS
+  ;; INERT. f("system/protocol/connect") == "system/protocol/connect" returns at the
+  ;; leading-'/' guard and never reaches the strip, so an UNCONDITIONAL strip passes that case
+  ;; too. The discriminating input is an ABSOLUTE path whose first segment is NOT a peer-id:
+  ;; "/system/tree" must answer "system/tree" and never "tree". An unconditional strip turns a
+  ;; peer-relative `system/protocol/connect` into `protocol/connect` and makes every self-minted
+  ;; grant unusable WHILE THE HANDSHAKE STAYS GREEN — the standing defect on smalltalk and forth.
+  (func $peer_relative_of (export "peer_relative_of") (param $p i32) (param $len i32) (param $out i32) (result i32)
+    (local $seglen i32) (local $adv i32)
+    ;; normalize_uri: "entity://X" → "/X". Advancing 8 of the scheme's 9 bytes leaves the
+    ;; SECOND '/' in place, which is the absolute form's own leading slash.
+    (if (i32.ge_u (local.get $len) (i32.const 9))
+      (then (if (call $streq (local.get $p) (i32.const 9) (i32.const 0x462380) (i32.const 9))
+        (then (local.set $p (i32.add (local.get $p) (i32.const 8)))
+              (local.set $len (i32.sub (local.get $len) (i32.const 8)))))))
+    (if (i32.eqz (local.get $len)) (then (return (i32.const 0))))
+    ;; already peer-relative → itself. THE EARLY RETURN THAT MAKES THE SUGGESTED TEST INERT.
+    (if (i32.ne (i32.load8_u (local.get $p)) (i32.const 0x2f))
+      (then (memory.copy (local.get $out) (local.get $p) (local.get $len))
+            (return (local.get $len))))
+    ;; absolute: drop the leading '/', then measure the first segment
+    (local.set $p (i32.add (local.get $p) (i32.const 1)))
+    (local.set $len (i32.sub (local.get $len) (i32.const 1)))
+    (block $d (loop $l
+      (br_if $d (i32.ge_u (local.get $seglen) (local.get $len)))
+      (br_if $d (i32.eq (i32.load8_u (i32.add (local.get $p) (local.get $seglen))) (i32.const 0x2f)))
+      (local.set $seglen (i32.add (local.get $seglen) (i32.const 1)))
+      (br $l)))
+    ;; THE CONDITIONAL STRIP.
+    (if (call $is_peer_id_seg (local.get $p) (local.get $seglen))
+      (then
+        (if (i32.lt_u (local.get $seglen) (local.get $len))
+          (then (local.set $adv (i32.add (local.get $seglen) (i32.const 1)))
+                (local.set $p (i32.add (local.get $p) (local.get $adv)))
+                (local.set $len (i32.sub (local.get $len) (local.get $adv))))
+          (else (local.set $len (i32.const 0))))))
+    (memory.copy (local.get $out) (local.get $p) (local.get $len))
+    (local.get $len))
+
+  ;; R4 / §6.8 — the store key of a handler's OWN grant, written to $out; returns its length.
+  ;; Tolerant of the pattern arriving ABSOLUTE ("/{local}/P", which is what §6.6's tree walk
+  ;; answers, because store keys are absolute) or PEER-RELATIVE ("P", which is what R3 answers).
+  ;;
+  ;; ⚠ The tolerance is the point and a grep cannot see it: concatenating the wrong spelling
+  ;; yields a DOUBLED PEER SEGMENT whose lookup misses, fails closed as "no handler grant", and
+  ;; is indistinguishable at the wire from a genuine authority refusal. Both spellings must map
+  ;; to the same key, and the local suite asserts exactly that.
+  ;;
+  ;; The key is PEER-RELATIVE here, and that is this peer's own store convention rather than a
+  ;; deviation from §6.8: $canon_path declares "/{local}/P" and "P" to be the SAME key and keeps
+  ;; the peer-relative spelling, and $serve_register binds the per-handler grant at
+  ;; "system/capability/grants/{pattern}". A reader porting this to a peer with absolute store
+  ;; keys must prepend "/{local}/".
+  (func $grant_path_for (export "grant_path_for") (param $pat i32) (param $patl i32) (param $out i32) (result i32)
+    (local $pidlen i32) (local $pfx i32)
+    (local.set $pidlen (i32.load (i32.const 0x4202F0)))
+    (local.set $pfx (i32.add (local.get $pidlen) (i32.const 2)))              ;; "/" + pid + "/"
+    (if (i32.ge_u (local.get $patl) (local.get $pfx))
+      (then (if (i32.eq (i32.load8_u (local.get $pat)) (i32.const 0x2f))
+        (then (if (call $streq (i32.add (local.get $pat) (i32.const 1)) (local.get $pidlen)
+                               (i32.const 0x420200) (local.get $pidlen))
+          (then (if (i32.eq (i32.load8_u (i32.add (local.get $pat) (i32.add (local.get $pidlen) (i32.const 1))))
+                            (i32.const 0x2f))
+            (then (local.set $pat (i32.add (local.get $pat) (local.get $pfx)))
+                  (local.set $patl (i32.sub (local.get $patl) (local.get $pfx)))))))))))
+    (global.set $g_wp (local.get $out))
+    (call $w_bytes (i32.const 0x466860) (i32.const 25))                       ;; system/capability/grants/
+    (call $w_bytes (local.get $pat) (local.get $patl))
+    (i32.sub (global.get $g_wp) (local.get $out)))
+
+  ;; R11 / §1.4 — target_peer = extract_peer(uri, local_peer_id): the uri's first path segment
+  ;; when it is peer-id-shaped, else the LOCAL peer. Copies the answer to $out and stores its
+  ;; length at $lenp.
+  ;;
+  ;; Separate from $derive_handler, which answers the same question for `data.uri` but only for
+  ;; the SCHEMED spelling and defaults the handler to system/tree. The target here is a PARAMS
+  ;; field and arrives in any of §1.4's three spellings.
+  (func $extract_peer_of (export "extract_peer_of") (param $p i32) (param $len i32) (param $out i32) (param $lenp i32)
+    (local $seglen i32)
+    (if (i32.ge_u (local.get $len) (i32.const 9))
+      (then (if (call $streq (local.get $p) (i32.const 9) (i32.const 0x462380) (i32.const 9))
+        (then (local.set $p (i32.add (local.get $p) (i32.const 8)))
+              (local.set $len (i32.sub (local.get $len) (i32.const 8)))))))
+    (block $local
+      (br_if $local (i32.eqz (local.get $len)))
+      (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 0x2f))
+        (then (local.set $p (i32.add (local.get $p) (i32.const 1)))
+              (local.set $len (i32.sub (local.get $len) (i32.const 1)))))
+      (block $d (loop $l
+        (br_if $d (i32.ge_u (local.get $seglen) (local.get $len)))
+        (br_if $d (i32.eq (i32.load8_u (i32.add (local.get $p) (local.get $seglen))) (i32.const 0x2f)))
+        (local.set $seglen (i32.add (local.get $seglen) (i32.const 1)))
+        (br $l)))
+      (br_if $local (i32.eqz (call $is_peer_id_seg (local.get $p) (local.get $seglen))))
+      (memory.copy (local.get $out) (local.get $p) (local.get $seglen))
+      (i32.store (local.get $lenp) (local.get $seglen))
+      (return))
+    (memory.copy (local.get $out) (i32.const 0x420200) (i32.load (i32.const 0x4202F0)))
+    (i32.store (local.get $lenp) (i32.load (i32.const 0x4202F0))))
+
+  ;; Does this value DECODE as a nested entity ({data, type, content_hash:bstr(33)})? → its
+  ;; 33-byte content_hash pointer, or 0. This is the decodability test R1 needs, and the only
+  ;; one this substrate can ask: there is no typed decoder to fail, only a shape to check.
+  (func $ent_ch (param $e i32) (result i32)
+    (local $f i32) (local $p i32)
+    (drop (call $rd_head (local.get $e)))
+    (if (i32.ne (global.get $g_major) (i32.const 5)) (then (return (i32.const 0))))
+    (if (i32.eq (call $map_find (local.get $e) (i32.const 0x460010) (i32.const 4)) (i32.const -1))
+      (then (return (i32.const 0))))                                                     ;; data
+    (if (i32.eq (call $map_find (local.get $e) (i32.const 0x460020) (i32.const 4)) (i32.const -1))
+      (then (return (i32.const 0))))                                                     ;; type
+    (local.set $f (call $map_find (local.get $e) (i32.const 0x460030) (i32.const 12)))    ;; content_hash
+    (if (i32.eq (local.get $f) (i32.const -1)) (then (return (i32.const 0))))
+    (local.set $p (call $rd_head (local.get $f)))
+    (if (i32.ne (global.get $g_major) (i32.const 2)) (then (return (i32.const 0))))
+    (if (i64.ne (global.get $g_arg) (i64.const 33)) (then (return (i32.const 0))))
+    (local.get $p))
+
+  ;; R1 / GUIDE-CONFORMANCE §7a.1 (0.8.2.19) — read one reentry credential carrier as an ARRAY
+  ;; of nested entities into the table at $tab (8 bytes per slot: {entity_ptr, content_hash_ptr}),
+  ;; capped at $cap slots. Returns the count, and 0 means ABSENT.
+  ;;
+  ;; The PLURAL key is read first; where it is absent the SINGULAR spelling is accepted as a
+  ;; LIST OF ONE. The reason the plural exists is in the core text: §1.4's multi-signature-root
+  ;; rule cannot be driven with a single-credential carrier, because "a K-of-N root is a GROUP's
+  ;; authority: its co-signers authorized it too" — driving that input needs two granter
+  ;; identities and two signatures.
+  ;;
+  ;; ⛔ THE SINGULAR FALLBACK IS TRANSITIONAL AND ITS EXIT CONDITION IS NAMED. The pinned oracle
+  ;; sends the SINGULAR names. A plural-only peer reads the triple as absent there, takes the
+  ;; ambient arm and refuses — measured on the `go` vanguard as 2 of 778 severities moving
+  ;; PASS → FAIL. Remove the fallback when tools/oracle-pin.env's `ref` names an oracle whose
+  ;; dispatch-outbound probe sends the plural carriers, AND NOT BEFORE.
+  ;;
+  ;; An array whose members do not ALL decode is reported as ABSENT, never as a silently shorter
+  ;; list: a short list would let a caller drop the one link the chain needs and have the peer
+  ;; answer on the remainder. Note that THREE independent branches reach the absent answer — key
+  ;; absent · not an array · a member that does not decode (and the over-cap case) — and one
+  ;; malformed shape drives only one of them, so a test needs one input per branch. An
+  ;; EMPTY array is absent too, and "never a silently shorter list" is untestable with a
+  ;; one-member malformed array (both readings answer the empty list): the discriminator is
+  ;; ONE GOOD MEMBER PLUS ONE BAD ONE.
+  (func $ent_list_field (param $pd i32) (param $pk i32) (param $pkl i32)
+                        (param $sk i32) (param $skl i32) (param $tab i32) (param $cap i32) (result i32)
+    (local $v i32) (local $n i64) (local $i i64) (local $p i32) (local $e i32) (local $ch i32) (local $slot i32)
+    (local.set $v (call $map_find (local.get $pd) (local.get $pk) (local.get $pkl)))
+    (if (i32.eq (local.get $v) (i32.const -1))
+      (then
+        ;; TRANSITIONAL singular fallback — a list of one.
+        (local.set $v (call $map_find (local.get $pd) (local.get $sk) (local.get $skl)))
+        (if (i32.eq (local.get $v) (i32.const -1)) (then (return (i32.const 0))))
+        (local.set $ch (call $ent_ch (local.get $v)))
+        (if (i32.eqz (local.get $ch)) (then (return (i32.const 0))))
+        (i32.store (local.get $tab) (local.get $v))
+        (i32.store (i32.add (local.get $tab) (i32.const 4)) (local.get $ch))
+        (return (i32.const 1))))
+    (local.set $p (call $rd_head (local.get $v)))
+    (if (i32.ne (global.get $g_major) (i32.const 4)) (then (return (i32.const 0))))   ;; not an array
+    (local.set $n (global.get $g_arg))
+    (if (i64.eqz (local.get $n)) (then (return (i32.const 0))))                      ;; empty → absent
+    (if (i64.gt_u (local.get $n) (i64.extend_i32_u (local.get $cap))) (then (return (i32.const 0))))
+    (block $done (loop $L
+      (br_if $done (i64.ge_u (local.get $i) (local.get $n)))
+      (local.set $e (local.get $p))
+      (local.set $ch (call $ent_ch (local.get $e)))
+      (if (i32.eqz (local.get $ch)) (then (return (i32.const 0))))                   ;; a member that does not decode
+      (local.set $slot (i32.add (local.get $tab) (i32.mul (i32.wrap_i64 (local.get $i)) (i32.const 8))))
+      (i32.store (local.get $slot) (local.get $e))
+      (i32.store (i32.add (local.get $slot) (i32.const 4)) (local.get $ch))
+      (local.set $p (call $skip (local.get $e)))
+      (local.set $i (i64.add (local.get $i) (i64.const 1)))
+      (br $L)))
+    (i32.wrap_i64 (local.get $n)))
+
+  ;; R6 / GUIDE-CONFORMANCE §7a.2a — the merged `included` bundle, built at 0x9B2000; returns
+  ;; its pointer. $cap is the credential entity ptr (0 on the ambient arm); the granter and
+  ;; signature tables are read from 0x9B0D00 / 0x9B0D40.
+  ;;
+  ;; The credential, its granters and its signatures arrive NESTED IN PARAMS (ratified shape
+  ;; (a), in-band), not in envelope.included. §5.5's verification algorithm resolves chain links
+  ;; out of `included` BY HASH and §5.8 has the authority chain travelling there, so a verifier
+  ;; handed the bare envelope cannot resolve a single link and EVERY credential reads as invalid
+  ;; — the legitimate reentry is then refused.
+  ;;
+  ;; ⚠ A GREP CANNOT TELL YOU THIS IS RIGHT AND THE WIRE CANNOT EITHER: the validator also
+  ;; carries the credential in the parent envelope, so a peer that builds the bundle with the
+  ;; WRONG KEYS still passes the wire probe, working off a copy nobody put there. That is how the
+  ;; `python` vanguard passed with a mis-keyed bundle.
+  ;;
+  ;; On THIS peer the key discipline is enforced rather than trusted, and that is §1.8 mechanism
+  ;; (b): $included_key_binds RECOMPUTES content_hash(type, data) at the single read site all
+  ;; ten callers go through and answers a MISS on a mis-keyed entry. So a wire-claimed hash that
+  ;; does not bind cannot smuggle an entity in under someone else's address, and the mis-keying
+  ;; failure mode the cohort recorded cannot occur here — there is no key to force.
+  ;;
+  ;; The bundle is NOT canonically ordered and MAY carry a duplicate key (the credential appears
+  ;; both in the parent envelope and in params). Neither matters and neither is an oversight: it
+  ;; is never hashed and never emitted, and both readers over it — $included_find_by_key and
+  ;; $find_req_sig — scan linearly. Routing it through the canonical emitter would buy a sort
+  ;; for a property nothing reads.
+  ;;
+  ;; ⚠ BOUNDED, because every byte of the envelope half is CALLER-CONTROLLED. The region runs
+  ;; 0x9B2000..0x9FF000 and the store index begins at 0xA00000, so an unbounded copy of a large
+  ;; `included` would walk into the store — silent corruption, not a refusal. The size is
+  ;; measured before a single byte is written and an over-size bundle answers 0, which the
+  ;; caller turns into a 403. Fail-closed is the correct direction: the alternative is authorizing
+  ;; against a bundle that was truncated.
+  (func $merge_bundle (param $incl i32) (param $cap i32) (param $capch i32)
+                      (param $ngr i32) (param $nsig i32) (result i32)
+    (local $n i64) (local $i i64) (local $p i32) (local $kb i32) (local $kl i32)
+    (local $valp i32) (local $vend i32) (local $extra i32) (local $j i32) (local $slot i32) (local $e i32)
+    (local $need i32)
+    (if (local.get $cap)
+      (then (local.set $extra (i32.add (i32.add (i32.const 1) (local.get $ngr)) (local.get $nsig)))))
+    (if (i32.ne (local.get $incl) (i32.const -1))
+      (then
+        (local.set $p (call $rd_head (local.get $incl)))
+        (if (i32.eq (global.get $g_major) (i32.const 5))
+          (then
+            (local.set $n (global.get $g_arg))
+            (local.set $need (i32.sub (call $skip (local.get $incl)) (local.get $incl)))))))
+    ;; the extras: a 34-byte bstr key each, plus the entity's own span
+    (if (local.get $cap)
+      (then
+        (local.set $need (i32.add (local.get $need)
+                                  (i32.add (i32.const 34) (i32.sub (call $skip (local.get $cap)) (local.get $cap)))))
+        (block $cd (loop $cl
+          (br_if $cd (i32.ge_u (local.get $j) (i32.add (local.get $ngr) (local.get $nsig))))
+          (local.set $slot (if (result i32) (i32.lt_u (local.get $j) (local.get $ngr))
+                             (then (i32.add (i32.const 0x9B0D00) (i32.mul (local.get $j) (i32.const 8))))
+                             (else (i32.add (i32.const 0x9B0D40)
+                                            (i32.mul (i32.sub (local.get $j) (local.get $ngr)) (i32.const 8))))))
+          (local.set $e (i32.load (local.get $slot)))
+          (local.set $need (i32.add (local.get $need)
+                                    (i32.add (i32.const 34) (i32.sub (call $skip (local.get $e)) (local.get $e)))))
+          (local.set $j (i32.add (local.get $j) (i32.const 1)))
+          (br $cl)))
+        (local.set $j (i32.const 0))))
+    ;; +9 for our own map head, which can be longer than the one we are replacing
+    (if (i32.gt_u (i32.add (local.get $need) (i32.const 9)) (i32.const 0x4D000))
+      (then (return (i32.const 0))))
+    (global.set $g_wp (i32.const 0x9B2000))
+    (call $w_map (i64.add (local.get $n) (i64.extend_i32_u (local.get $extra))))
+    (block $done (loop $L
+      (br_if $done (i64.ge_u (local.get $i) (local.get $n)))
+      (local.set $kb (call $rd_head (local.get $p)))
+      (local.set $kl (i32.wrap_i64 (global.get $g_arg)))
+      (local.set $valp (i32.add (local.get $kb) (local.get $kl)))
+      (local.set $vend (call $skip (local.get $valp)))
+      (call $w_bytes (local.get $p) (i32.sub (local.get $vend) (local.get $p)))   ;; the pair, verbatim
+      (local.set $p (local.get $vend))
+      (local.set $i (i64.add (local.get $i) (i64.const 1)))
+      (br $L)))
+    (if (local.get $cap)
+      (then
+        (call $w_bstr (local.get $capch) (i32.const 33))
+        (call $w_bytes (local.get $cap) (i32.sub (call $skip (local.get $cap)) (local.get $cap)))
+        (block $gd (loop $gl
+          (br_if $gd (i32.ge_u (local.get $j) (local.get $ngr)))
+          (local.set $slot (i32.add (i32.const 0x9B0D00) (i32.mul (local.get $j) (i32.const 8))))
+          (local.set $e (i32.load (local.get $slot)))
+          (call $w_bstr (i32.load (i32.add (local.get $slot) (i32.const 4))) (i32.const 33))
+          (call $w_bytes (local.get $e) (i32.sub (call $skip (local.get $e)) (local.get $e)))
+          (local.set $j (i32.add (local.get $j) (i32.const 1)))
+          (br $gl)))
+        (local.set $j (i32.const 0))
+        (block $sd (loop $sl
+          (br_if $sd (i32.ge_u (local.get $j) (local.get $nsig)))
+          (local.set $slot (i32.add (i32.const 0x9B0D40) (i32.mul (local.get $j) (i32.const 8))))
+          (local.set $e (i32.load (local.get $slot)))
+          (call $w_bstr (i32.load (i32.add (local.get $slot) (i32.const 4))) (i32.const 33))
+          (call $w_bytes (local.get $e) (i32.sub (call $skip (local.get $e)) (local.get $e)))
+          (local.set $j (i32.add (local.get $j) (i32.const 1)))
+          (br $sl)))))
+    (i32.const 0x9B2000))
+
+  ;; R9's second return value — the `peers` SCOPE MAP Dimension 4 relaxes to, or 0 meaning
+  ;; "the target itself". See $target_minted_relax for why it is a global and not a return.
+  (global $g_relaxp (mut i32) (i32.const 0))
+  ;; exported in wire.wat's separate-declaration form rather than inline — that is the shape the
+  ;; three mutable globals this tree already ships across the wasm-merge seam use, and this is
+  ;; not the place to find out whether the inline one survives it.
+  (export "g_relaxp" (global $g_relaxp))
+
+  ;; R9 / §1.4 — "what `peers` scope does this credential relax Dimension 4 to, if any." Returns
+  ;; 1 when EVERY clause holds, and $g_relaxp is then the relaxation; returns 0 otherwise.
+  ;;
+  ;; FAILING A CLAUSE RELAXES NOTHING. It is NOT an error and it does NOT refuse the dispatch —
+  ;; §1.4: "a credential failing any of these is not presented authority, and the sub-dispatch is
+  ;; decided on the handler's grant alone, unrelaxed."
+  ;;
+  ;; THE BOOLEAN AND THE SCOPE ARE SEPARATE ON PURPOSE. 0 is a legitimate scope RESULT here —
+  ;; "relaxes to the granter", which is the ordinary reentry shape "you may dispatch back to me"
+  ;; — so a lone pointer return would collapse it into "relaxes nothing": the absent-vs-present
+  ;; conflation in the direction that REFUSES A VALID REENTRY. A global carries it rather than a
+  ;; multi-value result, because multi-value returns would have to survive wat2wasm AND
+  ;; wasm-merge on this peer's toolchain and nothing else here depends on them.
+  ;;
+  ;; The clauses:
+  ;;   1  target_peer != local_peer — there is nothing to relax otherwise. ⚠ THIS CLAUSE IS
+  ;;      UNOBSERVABLE WITH A FOREIGN-MINTED FIXTURE: at target == local the root frame is local
+  ;;      too, so root trust already refuses a foreign-minted chain and deleting the clause
+  ;;      changes no verdict. The discriminating fixture is a SELF-MINTED credential.
+  ;;   2  the chain verifies END TO END IN THE TARGET'S FRAME (R7), which also means the root is
+  ;;      not a multi-signature one (R8).
+  ;;   3  not revoked — the walk checks revocation PER LINK, the leaf included ($revoc_path),
+  ;;      so this clause is discharged inside clause 2 rather than restated here.
+  ;;   4  the LEAF's `grantee` resolves to the LOCAL peer — that is what passing our own identity
+  ;;      hash as the walk's $ap asserts at depth 0, and the walk also requires it to resolve to
+  ;;      a present system/peer.
+  ;;   5  the credential carries at least one grant entry, or there is nothing to relax TO.
+  ;;
+  ;; ⚠ ONE [MUST] IS DELIBERATELY ABSENT AND THAT IS NOT AN OVERSIGHT. §1.4 also requires a
+  ;; relaxing credential to "authorize the request on its own four dimensions [MUST]". NO peer in
+  ;; the cohort implements it. Adding it unilaterally would partition the cohort — one peer
+  ;; refusing an input the other 25 accept — which is the mistake entity-core-py already
+  ;; corrected this repo on. It is registered upstream as F86 (arch, open) and lands here when
+  ;; the cohort moves together.
+  (func $target_minted_relax (export "target_minted_relax")
+        (param $bundle i32) (param $capch i32) (param $tp i32) (param $tpl i32) (result i32)
+    (local $tok i32) (local $td i32) (local $grants i32) (local $g i32)
+    (global.set $g_relaxp (i32.const 0))
+    ;; 1 — nothing to relax when the target IS us. Treating a self-targeted credential as a
+    ;;     relaxation would make the exemption reachable with no foreign mint at all.
+    (if (call $streq (local.get $tp) (local.get $tpl) (i32.const 0x420200) (i32.load (i32.const 0x4202F0)))
+      (then (return (i32.const 0))))
+    ;; 2 + 3 + 4. The error response goes to the THROWAWAY buffer at 0x9B0E00 with an empty
+    ;;     request_id: a failed clause relaxes nothing and must not touch the caller's `out`.
+    (if (call $verify_cap_rooted_at (local.get $capch) (i32.const 0x440000) (local.get $bundle)
+                                    (local.get $tp) (local.get $tpl)
+                                    (i32.const 0x9B0E00) (i32.const 0x462400) (i32.const 0))
+      (then (return (i32.const 0))))
+    ;; 5 — at least one grant entry.
+    (local.set $tok (call $included_find_by_key (local.get $bundle) (local.get $capch)))
+    (if (i32.eqz (local.get $tok)) (then (return (i32.const 0))))
+    (local.set $td (call $map_find (local.get $tok) (i32.const 0x460010) (i32.const 4)))
+    (if (i32.eq (local.get $td) (i32.const -1)) (then (return (i32.const 0))))
+    (local.set $grants (call $map_find (local.get $td) (i32.const 0x4611c0) (i32.const 6)))
+    (if (i32.eq (local.get $grants) (i32.const -1)) (then (return (i32.const 0))))
+    (local.set $g (call $rd_head (local.get $grants)))
+    (if (i32.ne (global.get $g_major) (i32.const 4)) (then (return (i32.const 0))))
+    (if (i64.eqz (global.get $g_arg)) (then (return (i32.const 0))))
+    ;; The relaxation VALUE: that entry's `peers` scope, or ABSENT → the granter, i.e. the
+    ;; target. §1.4 on why the default must be the target rather than the dispatcher: evaluated
+    ;; in the dispatcher's frame instead, "§5.2's Dimension 4 default for an absent `peers` field
+    ;; resolves to {include:[the dispatcher]} and is tested against a target that is not the
+    ;; dispatcher — so the arm REFUSES EVERY CREDENTIAL IT EXISTS TO ACCEPT", a target-minted
+    ;; grant ordinarily carrying no `peers` field at all.
+    (local.set $g (call $map_find (local.get $g) (i32.const 0x461980) (i32.const 5)))
+    (if (i32.ne (local.get $g) (i32.const -1)) (then (global.set $g_relaxp (local.get $g))))
+    (i32.const 1))
+
+  ;; R10 / §1.4 "The enforcement point" [MUST] (0.8.2.17, corrected 0.8.2.19) — check_permission
+  ;; with ALL FOUR DIMENSIONS, on the EXECUTING HANDLER'S OWN GRANT (§6.8), in the LOCAL frame,
+  ;; before the sub-dispatch leaves the peer. A pure predicate: the store reads, the clock and
+  ;; the revocation read all belong to the caller.
+  ;;
+  ;; ONE GATE AND ONE EXEMPTION. The handler's grant is the gate on all four dimensions; a valid
+  ;; capability minted BY THE TARGET relaxes Dimension 4 and ONLY Dimension 4. "The target
+  ;; answers WHERE; the handler's grant still answers WHAT." A credential is not a grant: with no
+  ;; handler grant there is nothing to supply Dimensions 1–3, so the sub-dispatch is refused
+  ;; however good the credential is.
+  ;;
+  ;; ⭐ THE DISCRIMINATING VECTOR, AND IT IS THE ONLY ONE. §1.4: "A check set MUST discriminate a
+  ;; COMPOSE from a BYPASS: the two obvious vectors — both sources agree → allow, no source →
+  ;; refuse — are exactly the two that pass a peer whose credential path bypasses the grant. The
+  ;; discriminating vector is a VALID CREDENTIAL PRESENTED TO A HANDLER WHOSE OWN GRANT DOES NOT
+  ;; COVER THE REQUEST → MUST REFUSE."
+  ;;
+  ;; ⛔ AND ONE BYPASS ROW IS NOT ENOUGH — the row must exist PER DIMENSION. On this peer the
+  ;; resource target is DERIVED from the same peer-relative target as the handler pattern, so a
+  ;; gate missing Dimension 1 entirely still answers every operation-shaped bypass correctly
+  ;; through Dimensions 2 and 3, and a four-case table stays green over the hole. That was
+  ;; measured twice independently in this cohort (`io`, `sql`). src/pd2-test.wat therefore drives
+  ;; FOUR bypass rows, one per dimension, with the pattern and the resource decoupled.
+  ;;
+  ;; The relaxation is computed by the CALLER (R9) and consulted only at step 4, only after 1–3
+  ;; have passed, so no credential can stand in for Dimensions 1–3.
+  (func $check_outbound_sub_dispatch (export "check_outbound_sub_dispatch")
+        (param $hgtd i32)
+        (param $hpat i32) (param $hpatl i32)
+        (param $op i32)   (param $opl i32)
+        (param $res i32)  (param $resl i32)
+        (param $tp i32)   (param $tpl i32)
+        (param $haverelax i32) (param $relax i32) (result i32)
+    (local $grants i32) (local $n i64) (local $i i64) (local $g i32) (local $m i32) (local $inc i32) (local $exc i32)
+    (local $lp i32) (local $lpl i32)
+    (local.set $lp (i32.const 0x420200))
+    (local.set $lpl (i32.load (i32.const 0x4202F0)))
+    (local.set $grants (call $map_find (local.get $hgtd) (i32.const 0x4611c0) (i32.const 6)))   ;; grants
+    (if (i32.eq (local.get $grants) (i32.const -1)) (then (return (i32.const 0))))
+    (local.set $g (call $rd_head (local.get $grants)))
+    (if (i32.ne (global.get $g_major) (i32.const 4)) (then (return (i32.const 0))))
+    (local.set $n (global.get $g_arg))
+    (block $done (loop $L
+      (br_if $done (i64.ge_u (local.get $i) (local.get $n)))
+      (block $next
+        ;; Dimension 1 — `handlers` against the PEER-RELATIVE target pattern (R3), PATH-kind,
+        ;; both frames LOCAL. §5.2 types `handlers` as a path-scope, and $resources_cover_target
+        ;; is this peer's path-scope include matcher ($canon + $pat_covers); framing the pattern
+        ;; against the local peer is what "both frames local" means for a grant we issued
+        ;; ourselves. (This deliberately uses the PATH matcher where $grant_scope_ok's inbound
+        ;; handlers dimension uses the literal-or-"*" one: R10 names the kind per dimension, and
+        ;; the path matcher is a strict superset over every shape a grant here carries.)
+        (local.set $m (call $map_find (local.get $g) (i32.const 0x461300) (i32.const 8)))
+        (br_if $next (i32.eq (local.get $m) (i32.const -1)))
+        (local.set $exc (call $map_find (local.get $m) (i32.const 0x4619c0) (i32.const 7)))
+        (if (i32.ne (local.get $exc) (i32.const -1))
+          (then (br_if $next (call $arr_has_unmatchable (local.get $exc)))))    ;; §5.4: an unmatchable exclude excludes everything
+        (local.set $inc (call $map_find (local.get $m) (i32.const 0x4613c0) (i32.const 7)))
+        (br_if $next (i32.eq (local.get $inc) (i32.const -1)))
+        (br_if $next (i32.eqz (call $resources_cover_target (local.get $inc) (local.get $hpat) (local.get $hpatl)
+                                                            (local.get $lp) (local.get $lpl))))
+        (if (i32.ne (local.get $exc) (i32.const -1))
+          (then (br_if $next (call $resources_cover_target (local.get $exc) (local.get $hpat) (local.get $hpatl)
+                                                           (local.get $lp) (local.get $lpl)))))
+        ;; Dimension 2 — `operations` against the operation name, ID-kind. No sentinel test: §5.2
+        ;; forbids putting an operation name through the §5.4 path transforms (0.8.2.24 N2/N3).
+        (local.set $m (call $map_find (local.get $g) (i32.const 0x461380) (i32.const 10)))
+        (br_if $next (i32.eq (local.get $m) (i32.const -1)))
+        (local.set $inc (call $map_find (local.get $m) (i32.const 0x4613c0) (i32.const 7)))
+        (br_if $next (i32.eq (local.get $inc) (i32.const -1)))
+        (br_if $next (i32.eqz (call $array_contains_star (local.get $inc) (local.get $op) (local.get $opl))))
+        (local.set $exc (call $map_find (local.get $m) (i32.const 0x4619c0) (i32.const 7)))
+        (if (i32.ne (local.get $exc) (i32.const -1))
+          (then (br_if $next (call $array_contains_star (local.get $exc) (local.get $op) (local.get $opl)))))
+        ;; Dimension 3 — `resources` against the resource target, PATH-kind, both frames LOCAL.
+        (local.set $m (call $map_find (local.get $g) (i32.const 0x461340) (i32.const 9)))
+        (br_if $next (i32.eq (local.get $m) (i32.const -1)))
+        (local.set $exc (call $map_find (local.get $m) (i32.const 0x4619c0) (i32.const 7)))
+        (if (i32.ne (local.get $exc) (i32.const -1))
+          (then (br_if $next (call $arr_has_unmatchable (local.get $exc)))))
+        (local.set $inc (call $map_find (local.get $m) (i32.const 0x4613c0) (i32.const 7)))
+        (br_if $next (i32.eq (local.get $inc) (i32.const -1)))
+        (br_if $next (i32.eqz (call $resources_cover_target (local.get $inc) (local.get $res) (local.get $resl)
+                                                            (local.get $lp) (local.get $lpl))))
+        (if (i32.ne (local.get $exc) (i32.const -1))
+          (then (br_if $next (call $resources_cover_target (local.get $exc) (local.get $res) (local.get $resl)
+                                                           (local.get $lp) (local.get $lpl)))))
+        ;; Dimension 4 — `peers` against target_peer. An ABSENT `peers` scope defaults to
+        ;; {include:[local_peer_id]} and IS STILL CHECKED: §1.4 forbids concluding from the
+        ;; inbound path's invariant that the dimension is inert, because skipping it "authorizes
+        ;; a foreign namespace under a grant nobody scoped for one."
+        (if (call $peers_scope_ok (local.get $g) (local.get $tp) (local.get $tpl))
+          (then (return (i32.const 1))))
+        ;; ...or the target-minted relaxation covers it. CONSULTED HERE AND ONLY HERE.
+        (if (local.get $haverelax)
+          (then
+            ;; 0 = the credential's `peers` was ABSENT → it relaxes to its granter → the target,
+            ;; which is precisely the peer we are testing. Allow.
+            (if (i32.eqz (local.get $relax)) (then (return (i32.const 1))))
+            (if (call $id_scope_ok (local.get $relax) (local.get $tp) (local.get $tpl))
+              (then (return (i32.const 1)))))))
+      (local.set $g (call $skip (local.get $g)))
+      (local.set $i (i64.add (local.get $i) (i64.const 1)))
+      (br $L)))
     (i32.const 0))
 
   ;; §5.2's EFFECTIVE target list (0.8.2.20), reduced to the ONE survivor a
@@ -5030,19 +5709,37 @@
     (call $build_get_ok (local.get $out) (local.get $params) (local.get $plen) (local.get $rid) (local.get $rlen)))
 
   ;; §7a.1 system/validate/dispatch-outbound:dispatch — the §6.11 reentrant outbound seam.
-  ;; §5.2-authorize, parse params {target, value, reentry_capability/granter/cap_signature}, author
-  ;; a FULL outbound echo EXECUTE (author-signed root + capability + included{author-sig, cap,
-  ;; granter, cap-sig}) back down THIS connection, register (Ei→Di) in the pending table, and emit
-  ;; the echo frame. The dispatch-outbound reply is deferred to serve_resume when the echo's
-  ;; EXECUTE_RESPONSE returns (§7a.2a same-connection reentry). Scratch: root data 0x977000, sig
-  ;; data 0x978000, Ei rid 0x979000; hashes params_ch 0x985300 / root_ch 0x985340 / authsig_ch
-  ;; 0x985380 / sig64 0x985400; included table 0x973000.
-  (func $serve_dispatch_outbound (param $in i32) (param $edp i32) (param $out i32) (param $rid i32) (param $rlen i32) (result i32)
+  ;; §5.2-authorize, parse params {target, value, operation, reentry_*}, RUN §1.4's PD-2 GATE,
+  ;; then author a FULL outbound EXECUTE (author-signed root + included{author-sig[, cap,
+  ;; granters, cap-sigs]}) back down THIS connection, register (Ei→Di) in the pending table, and
+  ;; emit the frame. The dispatch-outbound reply is deferred to $serve_resume when the echo's
+  ;; EXECUTE_RESPONSE returns (§7a.2a same-connection reentry).
+  ;;
+  ;; ⭐ THE GATE RUNS BEFORE ANY OF THE FRAME IS BUILT, and that ordering is the rule rather than
+  ;; a tidiness preference: §1.4 requires check_permission "BEFORE a locally-originated
+  ;; sub-dispatch LEAVES THE PEER". It also keeps the scratch regions disjoint — the gate's chain
+  ;; walk uses $revoc_path's 0x978000, which the author-signature build below reuses.
+  ;;
+  ;; ⚠ §1.4 on the SCOPE of the rule: "the test is: does this dispatch spend a handler's grant,
+  ;; or the peer's own root authority?" This body executes under an inbound EXECUTE and spends
+  ;; system/validate/dispatch-outbound's grant, so it is in scope — but "the common case is a
+  ;; body executing under an inbound EXECUTE; IT IS NOT THE TEST." A timer, a subscription
+  ;; delivery and a continuation advance are each in scope too, which is why an implementation
+  ;; keyed on dynamic extent (a thread-local current-grant) gets this case right and misses
+  ;; those. This peer has exactly one outbound origination site and it is this one.
+  ;;
+  ;; Scratch: root data 0x977000, sig data 0x978000, Ei rid 0x979000; hashes params_ch 0x985300 /
+  ;; root_ch 0x985340 / authsig_ch 0x985380 / sig64 0x985400; included table 0x973000; the PD-2
+  ;; block at 0x9B0000 (see the gate's own header for its map).
+  (func $serve_dispatch_outbound (param $in i32) (param $edp i32) (param $out i32) (param $rid i32) (param $rlen i32) (param $sess i32) (result i32)
     (local $e i32) (local $params i32) (local $pdata i32)
     (local $tgt i32) (local $tgtl i32) (local $val i32) (local $vall i32)
-    (local $rcap i32) (local $rgr i32) (local $rcs i32)
-    (local $capch i32) (local $grch i32) (local $csch i32)
-    (local $eil i32) (local $rdlen i32) (local $blen i32)
+    (local $rcap i32) (local $capch i32) (local $ngr i32) (local $nsig i32)
+    (local $npres i32) (local $hascred i32)
+    (local $rell i32) (local $gpl i32) (local $resl i32) (local $tpl i32)
+    (local $incl i32) (local $bundle i32) (local $grant i32) (local $gtd i32) (local $relax i32)
+    (local $opp i32) (local $oplen i32) (local $opf i32) (local $hpl i32) (local $slot i32)
+    (local $eil i32) (local $rdlen i32) (local $blen i32) (local $nincl i32) (local $k i32)
     ;; §5.2 ladder (matches serve_register): 401 no author / 403 no-or-invalid cap.
     (local.set $e (call $verify_auth (local.get $edp) (local.get $in) (local.get $out) (local.get $rid) (local.get $rlen)))
     (if (local.get $e) (then (return (local.get $e))))
@@ -5058,31 +5755,140 @@
     (if (i32.eq (local.get $tgt) (i32.const -1)) (then (return (call $err_invparams (local.get $out) (local.get $rid) (local.get $rlen)))))
     (local.set $tgt (call $rd_head (local.get $tgt))) (local.set $tgtl (i32.wrap_i64 (global.get $g_arg)))
     ;; value (raw ecf {value:X} blob) — full encoded span, becomes outbound params entity DATA.
+    ;; R2: `value` missing is its OWN 400 invalid_params, separate from the credential ladder.
     (local.set $val (call $map_find (local.get $pdata) (i32.const 0x466b40) (i32.const 5)))      ;; "value"
     (if (i32.eq (local.get $val) (i32.const -1)) (then (return (call $err_invparams (local.get $out) (local.get $rid) (local.get $rlen)))))
     (local.set $vall (i32.sub (call $skip (local.get $val)) (local.get $val)))
-    ;; the three in-band authority entities (nested {data,type,content_hash} maps).
+    ;; the operation to relay. Defaults to `echo` — the scaffold's own downstream op — but an
+    ;; explicit params.operation is honoured, BECAUSE THE GATE MUST AUTHORIZE WHAT ACTUALLY
+    ;; LEAVES. Hardcoding `echo` here while gating on it would make Dimension 2 undrivable from
+    ;; the wire: the operation-shaped BYPASS row could never be sent.
+    (local.set $opp (i32.const 0x466b20)) (local.set $oplen (i32.const 4))
+    (local.set $opf (call $map_find (local.get $pdata) (i32.const 0x4600c0) (i32.const 9)))      ;; "operation"
+    (if (i32.ne (local.get $opf) (i32.const -1))
+      (then (local.set $opp (call $rd_head (local.get $opf)))
+            (local.set $oplen (i32.wrap_i64 (global.get $g_arg)))))
+    ;; ---- R1: the three in-band authority carriers, PLURAL first, singular as a list of one --
     (local.set $rcap (call $map_find (local.get $pdata) (i32.const 0x466b80) (i32.const 18)))    ;; reentry_capability
-    (local.set $rgr  (call $map_find (local.get $pdata) (i32.const 0x466bc0) (i32.const 15)))    ;; reentry_granter
-    (local.set $rcs  (call $map_find (local.get $pdata) (i32.const 0x466c00) (i32.const 21)))    ;; reentry_cap_signature
-    (if (i32.or (i32.eq (local.get $rcap) (i32.const -1)) (i32.or (i32.eq (local.get $rgr) (i32.const -1)) (i32.eq (local.get $rcs) (i32.const -1))))
+    (if (i32.ne (local.get $rcap) (i32.const -1))
+      (then
+        (local.set $capch (call $ent_ch (local.get $rcap)))
+        ;; a credential that does not decode as a nested entity is ABSENT, not a third state
+        (if (i32.eqz (local.get $capch)) (then (local.set $rcap (i32.const -1))))))
+    (local.set $ngr  (call $ent_list_field (local.get $pdata) (i32.const 0x466d00) (i32.const 16)
+                                           (i32.const 0x466bc0) (i32.const 15) (i32.const 0x9B0D00) (i32.const 8)))
+    (local.set $nsig (call $ent_list_field (local.get $pdata) (i32.const 0x466d20) (i32.const 22)
+                                           (i32.const 0x466c00) (i32.const 21) (i32.const 0x9B0D40) (i32.const 8)))
+    ;; ---- R2: the credential triple is ALL-OR-NONE --------------------------------------------
+    ;; 3 present → the PRESENTED arm. 0 → the AMBIENT arm. 1 or 2 → 400 invalid_params.
+    ;; A partial credential is MALFORMED, NOT AMBIENT: reading it as ambient would silently
+    ;; downgrade a caller's intent. An EMPTY array counts as absent (it carries no credential).
+    ;; ⚠ Nothing in the pinned 778-check set drives this input; the observable behaviour is
+    ;; `reentry_capability` present with the other two absent → 400, not a 403 and not a success.
+    (local.set $npres (i32.add
+                        (i32.add (if (result i32) (i32.ne (local.get $rcap) (i32.const -1)) (then (i32.const 1)) (else (i32.const 0)))
+                                 (if (result i32) (local.get $ngr)  (then (i32.const 1)) (else (i32.const 0))))
+                        (if (result i32) (local.get $nsig) (then (i32.const 1)) (else (i32.const 0)))))
+    (if (i32.and (i32.ne (local.get $npres) (i32.const 0)) (i32.ne (local.get $npres) (i32.const 3)))
       (then (return (call $err_invparams (local.get $out) (local.get $rid) (local.get $rlen)))))
-    ;; content_hash (33B) of each authority entity → root.capability + included keys.
-    (local.set $capch (call $rd_head (call $map_find (local.get $rcap) (i32.const 0x460030) (i32.const 12))))
-    (local.set $grch  (call $rd_head (call $map_find (local.get $rgr)  (i32.const 0x460030) (i32.const 12))))
-    (local.set $csch  (call $rd_head (call $map_find (local.get $rcs)  (i32.const 0x460030) (i32.const 12))))
+    (local.set $hascred (i32.eq (local.get $npres) (i32.const 3)))
+    ;; ---- R3: Dimension 1's pattern AND the resource target both derive from the PEER-RELATIVE
+    ;;          target. The validator sends the SCHEMED ABSOLUTE form; a grant names handlers and
+    ;;          a handler pattern never carries a peer segment.
+    (local.set $rell (call $peer_relative_of (local.get $tgt) (local.get $tgtl) (i32.const 0x9B0000)))
+    (global.set $g_wp (i32.const 0x9B0800))
+    (call $w_bytes (i32.const 0x462500) (i32.const 15))                       ;; "system/handler/"
+    (call $w_bytes (i32.const 0x9B0000) (local.get $rell))
+    (local.set $resl (i32.sub (global.get $g_wp) (i32.const 0x9B0800)))
+    ;; ---- R11: target_peer = extract_peer(uri, local_peer_id), with the CONNECTION'S REMOTE as
+    ;;           the fallback. Where the uri arrived PEER-RELATIVE there is no peer in it, so the
+    ;;           naive derivation answers the LOCAL peer and Dimension 4 passes VACUOUSLY on the
+    ;;           default {include:[local]} — "the exemption would then never be exercised and a
+    ;;           bypass would read as a compose." The §6.11 seam's actual destination is the peer
+    ;;           this connection greeted us with ($record_hello_peer's latch, §4.7 row 8).
+    ;;           Derived HERE and passed in: the gate predicate has no business knowing about
+    ;;           connections.
+    (call $extract_peer_of (local.get $tgt) (local.get $tgtl) (i32.const 0x9B0C00) (i32.const 0x9B0C80))
+    (local.set $tpl (i32.load (i32.const 0x9B0C80)))
+    (if (call $streq (i32.const 0x9B0C00) (local.get $tpl) (i32.const 0x420200) (i32.load (i32.const 0x4202F0)))
+      (then
+        (local.set $hpl (i32.load (i32.add (local.get $sess) (i32.const 40))))      ;; greeted peer_id length
+        (if (local.get $hpl)
+          (then
+            (memory.copy (i32.const 0x9B0C00)
+                         (i32.add (i32.const 0x4B0000)
+                                  (i32.mul (i32.div_u (i32.sub (local.get $sess) (i32.const 0x4A0000)) (i32.const 64))
+                                           (i32.const 128)))
+                         (local.get $hpl))
+            (local.set $tpl (local.get $hpl))
+            (i32.store (i32.const 0x9B0C80) (local.get $tpl))))))
+    ;; ---- R4 + R5: the EXECUTING handler's OWN grant, and ABSENT → REFUSE -----------------------
+    ;; §6.8 [MUST]: "Row 1's ceiling is the executing handler's OWN GRANT, and it is never absent
+    ;; [MUST]… treats a missing or invalid one as permission_denied, and FORBIDS FALLING BACK TO
+    ;; THE CALLER'S CAPABILITY. A handler with no valid grant does not run."
+    ;;
+    ;; This peer's dispatch layer resolves only the CALLER's capability, so there is no resolved
+    ;; handler grant to carry down and a store read is the sole option here — not a drift risk.
+    ;; The grant itself is minted at install by $mint_own_grant (R14).
+    (local.set $gpl (call $grant_path_for (i32.const 0x466a40) (i32.const 33) (i32.const 0x9B0400)))
+    (local.set $grant (call $store_get (i32.const 0x9B0400) (local.get $gpl)))
+    (if (i32.eqz (local.get $grant)) (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
+    (local.set $gtd (call $map_find (local.get $grant) (i32.const 0x460010) (i32.const 4)))
+    (if (i32.eq (local.get $gtd) (i32.const -1)) (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
+    ;; ---- R6: the merged in-band bundle, and R9 over it ---------------------------------------
+    ;; R9 — COMPUTED FIRST, CONSULTED LAST (inside the gate, at Dimension 4 and nowhere else), so
+    ;; that no credential can stand in for Dimensions 1–3. $g_relaxp is reset by the callee; it is
+    ;; reset here too, because on the AMBIENT arm the callee never runs and the gate must not be
+    ;; handed a previous request's scope.
+    ;;
+    ;; The bundle is built ONLY on the presented arm: on the ambient arm there is no chain to
+    ;; verify, and copying a caller-controlled `included` for nobody to read is cost and risk
+    ;; with no purpose.
+    (global.set $g_relaxp (i32.const 0))
+    (if (local.get $hascred)
+      (then
+        (local.set $incl (call $map_find (local.get $in) (i32.const 0x461040) (i32.const 8)))
+        (local.set $bundle (call $merge_bundle (local.get $incl) (local.get $rcap)
+                                 (local.get $capch) (local.get $ngr) (local.get $nsig)))
+        ;; an over-size bundle is a REFUSAL, never a truncation: authorizing against a bundle
+        ;; that did not fit would be deciding on links nobody supplied.
+        (if (i32.eqz (local.get $bundle))
+          (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
+        (local.set $relax (call $target_minted_relax (local.get $bundle) (local.get $capch)
+                                (i32.const 0x9B0C00) (local.get $tpl)))))
+    ;; ---- R10 + R13: the four-dimension gate, BEFORE the sub-dispatch leaves the peer ----------
+    ;; R13 — the refusal is an AUTHORIZATION verdict and surfaces as 403 capability_denied, never
+    ;; a transport- or gateway-class code. Surfacing 503/502 would launder an authorization
+    ;; verdict into a route fault, and the ambient and presented branches would then disagree
+    ;; about what the same gate decided. (This peer has no `no_outbound_seam` code at all: the
+    ;; seam is the inbound connection itself and is live by construction here.)
+    (if (i32.eqz (call $check_outbound_sub_dispatch
+                       (local.get $gtd)
+                       (i32.const 0x9B0000) (local.get $rell)      ;; D1 — peer-relative pattern
+                       (local.get $opp) (local.get $oplen)         ;; D2 — the operation relayed
+                       (i32.const 0x9B0800) (local.get $resl)      ;; D3 — system/handler/{rel}
+                       (i32.const 0x9B0C00) (local.get $tpl)       ;; D4 — target_peer
+                       (local.get $relax) (global.get $g_relaxp)))
+      (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
+    ;; ---- the gate ALLOWED: author and emit the outbound EXECUTE -------------------------------
     ;; fresh outbound request_id (Ei) → 0x979000
     (local.set $eil (call $w_ei_rid (i32.const 0x979000)))
-    ;; ---- outbound EXECUTE root data {uri, author, params, operation, capability, request_id} @0x977000 ----
+    ;; ---- outbound EXECUTE root data {uri, author, params, operation, [capability,] request_id} @0x977000
+    ;; R12 — ON THE AMBIENT ARM THE EXECUTE CARRIES NO `capability` FIELD AT ALL, and AN EMPTY
+    ;; HASH WILL NOT DO: §5.2 makes a present field resolving to nothing an UNRESOLVABLE
+    ;; capability (401 unresolvable_grantee), which is a different verdict from an absent one.
+    ;; Dropping the pair keeps the canonical key order intact — uri(3) < author(6) < params(6) <
+    ;; operation(9) < capability(10) < request_id(10).
     (global.set $g_wp (i32.const 0x977000))
-    (call $w_map (i64.const 6))
+    (call $w_map (if (result i64) (local.get $hascred) (then (i64.const 6)) (else (i64.const 5))))
     (call $w_text (i32.const 0x462100) (i32.const 3))  (call $w_text (local.get $tgt) (local.get $tgtl))    ;; uri = target
     (call $w_text (i32.const 0x462000) (i32.const 6))  (call $w_bstr (i32.const 0x440000) (i32.const 33))   ;; author = my idhash
     (call $w_text (i32.const 0x461000) (i32.const 6))                                                        ;; params (inline primitive/any entity)
     (drop (call $content_hash (i32.const 0x462840) (i32.const 13) (local.get $val) (local.get $vall) (i32.const 0x985300)))
     (call $w_entity (i32.const 0x462840) (i32.const 13) (local.get $val) (local.get $vall) (i32.const 0x985300))
-    (call $w_text (i32.const 0x4600c0) (i32.const 9))  (call $w_text (i32.const 0x466b20) (i32.const 4))     ;; operation = echo
-    (call $w_text (i32.const 0x462040) (i32.const 10)) (call $w_bstr (local.get $capch) (i32.const 33))      ;; capability = cap_ch
+    (call $w_text (i32.const 0x4600c0) (i32.const 9))  (call $w_text (local.get $opp) (local.get $oplen))    ;; operation
+    (if (local.get $hascred)
+      (then (call $w_text (i32.const 0x462040) (i32.const 10)) (call $w_bstr (local.get $capch) (i32.const 33))))  ;; capability
     (call $w_text (i32.const 0x4600b0) (i32.const 10)) (call $w_text (i32.const 0x979000) (local.get $eil))  ;; request_id = Ei
     (local.set $rdlen (i32.sub (global.get $g_wp) (i32.const 0x977000)))
     (drop (call $content_hash (i32.const 0x465640) (i32.const 23) (i32.const 0x977000) (local.get $rdlen) (i32.const 0x985340)))  ;; root_ch
@@ -5096,18 +5902,38 @@
     (call $w_text (i32.const 0x4610c0) (i32.const 9))  (call $w_bstr (i32.const 0x985400) (i32.const 64))    ;; signature
     (local.set $blen (i32.sub (global.get $g_wp) (i32.const 0x978000)))
     (drop (call $content_hash (i32.const 0x461500) (i32.const 16) (i32.const 0x978000) (local.get $blen) (i32.const 0x985380)))  ;; authsig_ch
-    ;; ---- included: author-sig(built) + cap + granter + cap-sig (parsed, verbatim) ----
+    ;; ---- included: the author-sig always; the credential bundle only on the PRESENTED arm ----
     (call $store_incl (i32.const 0) (i32.const 0x985380) (i32.const 0x461500) (i32.const 16) (i32.const 0x978000) (local.get $blen) (i32.const 0x985380))
-    (call $store_incl_ent (i32.const 1) (local.get $rcap) (local.get $capch))
-    (call $store_incl_ent (i32.const 2) (local.get $rgr)  (local.get $grch))
-    (call $store_incl_ent (i32.const 3) (local.get $rcs)  (local.get $csch))
+    (local.set $nincl (i32.const 1))
+    (if (local.get $hascred)
+      (then
+        (call $store_incl_ent (local.get $nincl) (local.get $rcap) (local.get $capch))
+        (local.set $nincl (i32.add (local.get $nincl) (i32.const 1)))
+        (local.set $k (i32.const 0))
+        (block $gd (loop $gl
+          (br_if $gd (i32.ge_u (local.get $k) (local.get $ngr)))
+          (local.set $slot (i32.add (i32.const 0x9B0D00) (i32.mul (local.get $k) (i32.const 8))))
+          (call $store_incl_ent (local.get $nincl) (i32.load (local.get $slot))
+                                (i32.load (i32.add (local.get $slot) (i32.const 4))))
+          (local.set $nincl (i32.add (local.get $nincl) (i32.const 1)))
+          (local.set $k (i32.add (local.get $k) (i32.const 1)))
+          (br $gl)))
+        (local.set $k (i32.const 0))
+        (block $sd (loop $sl
+          (br_if $sd (i32.ge_u (local.get $k) (local.get $nsig)))
+          (local.set $slot (i32.add (i32.const 0x9B0D40) (i32.mul (local.get $k) (i32.const 8))))
+          (call $store_incl_ent (local.get $nincl) (i32.load (local.get $slot))
+                                (i32.load (i32.add (local.get $slot) (i32.const 4))))
+          (local.set $nincl (i32.add (local.get $nincl) (i32.const 1)))
+          (local.set $k (i32.add (local.get $k) (i32.const 1)))
+          (br $sl)))))
     ;; ---- envelope {root, included} @out ----
     (global.set $g_wp (local.get $out))
     (call $w_map (i64.const 2))
     (call $w_text (i32.const 0x460000) (i32.const 4))                                                        ;; root
     (call $w_entity (i32.const 0x465640) (i32.const 23) (i32.const 0x977000) (local.get $rdlen) (i32.const 0x985340))
     (call $w_text (i32.const 0x461040) (i32.const 8))                                                        ;; included
-    (call $emit_incl_n (i32.const 4))
+    (call $emit_incl_n (local.get $nincl))
     ;; defer the dispatch-outbound reply: pending[Ei] = Di, emit the echo frame.
     (call $pend_add (i32.const 0x979000) (local.get $eil) (local.get $rid) (local.get $rlen))
     (i32.sub (global.get $g_wp) (local.get $out)))
@@ -5409,7 +6235,7 @@
       ;; §7a --validate handlers: system/validate/dispatch-outbound:dispatch (reentrant outbound
       ;; seam) + system/validate/echo:echo. Op-gated (no other core handler uses these op names).
       (if (i32.and (global.get $g_validate) (call $streq (local.get $op) (local.get $oplen) (i32.const 0x466b00) (i32.const 8)))   ;; "dispatch"
-        (then (return (call $serve_dispatch_outbound (local.get $in) (local.get $edp) (local.get $out) (local.get $rid) (local.get $rlen)))))
+        (then (return (call $serve_dispatch_outbound (local.get $in) (local.get $edp) (local.get $out) (local.get $rid) (local.get $rlen) (local.get $sess)))))
       (if (i32.and (global.get $g_validate) (call $streq (local.get $op) (local.get $oplen) (i32.const 0x466b20) (i32.const 4)))   ;; "echo"
         (then (return (call $serve_echo (local.get $edp) (local.get $out) (local.get $rid) (local.get $rlen)))))
       ;; §4.7's LAST row: an operation name the responder does not implement, in ANY state, is

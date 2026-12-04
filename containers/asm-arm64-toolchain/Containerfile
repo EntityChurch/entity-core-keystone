@@ -45,14 +45,18 @@ FROM registry.fedoraproject.org/fedora@sha256:6e1245e9a4a72ec879b9d681ebb464a6e9
 COPY containers/koji-fetch.sh /usr/local/bin/koji-fetch.sh
 RUN chmod +x /usr/local/bin/koji-fetch.sh \
     && koji-fetch.sh cross-binutils 2.45 1.fc43 \
+        cross-binutils-common:fddd584b2e6c53210b6b2bb6b0f7219f5caf0532ae00e8c189d1cf92c49fa44d \
         binutils-aarch64-linux-gnu:2140869c8b4ffb8bc9564e54ad6aaa9f2850cb516b235b304d58e7fcea2bad79 \
     && koji-fetch.sh cross-gcc 15.2.1 1.fc43 \
+        cross-gcc-common:5b13ad8fbd95c3cd84031f089ff6b15eb71b827dd4ab995bdd41cc9784487fae \
         gcc-aarch64-linux-gnu:a022b42ee3890c981c17485189a720aa7d14b9fb9da7216c2ed5b29d4a971f64 \
     && koji-fetch.sh glibc 2.42 13.fc43 \
         sysroot-aarch64-fc43-glibc:4734ce6d01a7f0050de2883b05e7e3c16c11eceef64faa1ffc220f9fc57f4118 \
     && koji-fetch.sh qemu 10.1.5 1.fc43 \
         qemu-user-static-aarch64:b32d01c2bab1ee3695d16f231aad37ecca820a7205c7a10b5616934bbab5673a \
     && koji-fetch.sh cmake 3.31.11 1.fc43 \
+        cmake-data:1e136dbdf5f385e8f98cee9a83ea6d4933b265fcfea7d53b55eedb7989313732 \
+        cmake-filesystem:8f21fbcc0a6af3d421d75a60ea8d34225a1c158964d0cc548efc2810bf274a3b \
         cmake:80995529b25b1b695505279389010679d4f517364d9dfac2fa0fcd6efda5c2a2 \
     && koji-fetch.sh make 4.4.1 11.fc43 \
         make:15efaea3972cca7f43e9619af676498a3e586d312b59acfc3715d9fb595c06d2 \

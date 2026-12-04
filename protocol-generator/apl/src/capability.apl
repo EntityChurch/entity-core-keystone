@@ -736,15 +736,52 @@ SlHas←{∨/(⊂⍺)≡¨⍵}                                ⍝ ⍺=string ⍵
 ∇
 
 ⍝ ── §5.5 chain verification -> CV_ALLOW / CV_AUTHZ_DENY; sets unresolvable (-> 401). ──
-⍝ ⍵=(local cap inc) -> (verdict unresolvable).
-∇Z←VerifyChain a;local;cap;inc;cr;chain;nn;root;mg;rootTh;signers;rootOk;rgh;granter;pk;good;i;current;gh;sgn;signer;geh;ge;now;nb;ex;pnb;pex;parent;cpe;ppe;pg;cg;linkOk;unres
- local←1⊃a ⋄ cap←2⊃a ⋄ inc←3⊃a
+⍝ ⍵=(local cap inc) -> (verdict unresolvable). Rooted at the LOCAL peer: §5.5's
+⍝ root-trust rule in its ordinary form, and the ONLY form §5.2 verify_request wants.
+⍝
+⍝ PARAMETERIZED, NOT FORKED (§1.4 PD-2, 0.8.2.18). The presented-credential arm needs the
+⍝ same walk with ONE clause moved — the root granter resolves to the TARGET rather than to
+⍝ us — and a second copy of a chain walk is a second copy that drifts. This wrapper keeps
+⍝ every existing call site meaning "rooted at local" with no edit, which is what a default
+⍝ argument does in languages that have them (APL does not).
+∇Z←VerifyChain a
+ Z←VerifyChainRootedAt(1⊃a)(1⊃a)(2⊃a)(3⊃a)
+∇
+
+⍝ ⍵=(local rootPeer cap inc) -> (verdict unresolvable).
+⍝
+⍝ `rootPeer` is the peer the chain's ROOT `granter` must resolve to. §1.4 `[MUST]`
+⍝ (0.8.2.18): *"The presented capability is evaluated end to end in the granter's — the
+⍝ target's — frame"*, because §5.5's root-trust rule, *the single-sig root's granter must
+⍝ be the local peer*, rejects every target-minted root outright. Everything else — per-link
+⍝ signatures, grantee resolution, temporal validity, attenuation, caveats — is UNCHANGED and
+⍝ still reads `local`.
+⍝
+⍝ THE TELL FOR GETTING IT WRONG, stated in §1.4: an implementation that passes its own peer
+⍝ id on this path *"has an arm that looks implemented and denies everything"* — it satisfies
+⍝ the refusal case and fails the acceptance case, so BOTH must be driven (§9.1).
+∇Z←VerifyChainRootedAt a;local;rootPeer;cap;inc;cr;chain;nn;root;mg;rootTh;signers;rootOk;rgh;granter;pk;good;i;current;gh;sgn;signer;geh;ge;now;nb;ex;pnb;pex;parent;cpe;ppe;pg;cg;linkOk;unres
+ local←1⊃a ⋄ rootPeer←2⊃a ⋄ cap←3⊃a ⋄ inc←4⊃a
  Z←CV_AUTHZ_DENY 0 ⋄ unres←0
  cr←cap CollectChain inc
  →(0=2⊃cr)/0
  chain←1⊃cr ⋄ nn←≢chain ⋄ root←nn⊃chain
  mg←MultiGranterOf root ⋄ rootTh←1⊃mg ⋄ signers←2⊃mg
  →(rootTh<0)/single
+⍝ A MULTI-SIGNATURE ROOT NEVER RELAXES DIMENSION 4 (§1.4 [MUST], 0.8.2.19). In a FOREIGN
+⍝ frame the quorum arm is refused OUTRIGHT and the quorum validation is not run: *minted by
+⍝ the target* means the target SOLELY minted it — a single-signature root whose `granter`
+⍝ resolves to the target. A K-of-N root is a GROUP's authority; its co-signers authorized it
+⍝ too, so it is not the target's sole decision, and treating a constituent as the granter
+⍝ would let any one signer's target confer the group's grant.
+⍝
+⍝ THIS IS A COMPOSITION BUG, NOT A CODING ERROR, and the guard exists because the branch
+⍝ below is CORRECT FOR ITS ORIGINAL PURPOSE: §5.5's M6 accepts a root when the FRAME peer is
+⍝ among the signers and has signed — right for a peer verifying its own group root in its own
+⍝ frame. Giving that frame a second meaning re-scopes every check that reads it, and those
+⍝ readers are listed nowhere. Without this line a K-of-2 root merely INCLUDING the target
+⍝ passes and relaxes Dimension 4.
+ →(~rootPeer≡local)/0
  rootOk←VerifyMultisigRoot local inc root signers rootTh ⋄ →rchk
  single:rgh←root EntBytes'granter' ⋄ granter←EntAbsent
  →(0=≢rgh)/rok0
@@ -752,7 +789,7 @@ SlHas←{∨/(⊂⍺)≡¨⍵}                                ⍝ ⍺=string ⍵
  rok0:pk←⍬ ⋄ →(~EntPresent granter)/rok1
  pk←granter EntBytes'public_key'
  rok1:rootOk←0 ⋄ →(0=≢pk)/rchk
- rootOk←local≡PeerIdOfPubkey pk
+ rootOk←rootPeer≡PeerIdOfPubkey pk
  rchk:→(~rootOk)/0
  good←1 ⋄ i←0
  wl:→(i≥nn)/final
@@ -846,4 +883,185 @@ SlHas←{∨/(⊂⍺)≡¨⍵}                                ⍝ ⍺=string ⍵
  authn:Z←CV_AUTHN_FAIL 0 ⋄ →0
  deny:Z←CV_AUTHZ_DENY unres ⋄ →0
  toodeep:Z←CV_CHAIN_TOO_DEEP 0
+∇
+
+⍝ ══ §1.4 PD-2: the OUTBOUND SUB-DISPATCH seam ═══════════════════════════════════════
+⍝
+⍝ ONE GATE AND ONE EXEMPTION (§1.4, *The enforcement point*, 0.8.2.17; corrected
+⍝ 0.8.2.19). `check_permission` MUST be evaluated BEFORE a locally-originated
+⍝ sub-dispatch LEAVES the peer, on all four dimensions, with
+⍝ `target_peer = extract_peer(uri, local_peer_id)`. The executing handler's OWN GRANT is
+⍝ the gate (§6.8); a valid capability minted BY THE TARGET relaxes Dimension 4 and only
+⍝ Dimension 4. *"The target answers WHERE; the handler's grant still answers WHAT."*
+⍝
+⍝ ⛔ THE DEFECT THIS CLOSES IS WIRE-INVISIBLE and the oracle does not see it — §6.8 says so
+⍝ in terms: *"both readings produce a well-formed response and differ only in which
+⍝ authority was consulted."* So the discriminator is a LOCAL test (test/s3_selftest.apl),
+⍝ and the only input that separates a COMPOSE from a BYPASS is a VALID CREDENTIAL PRESENTED
+⍝ TO A HANDLER WHOSE OWN GRANT DOES NOT COVER THE REQUEST → MUST REFUSE. The two obvious
+⍝ vectors (both sources agree → allow; no source → refuse) pass the bypassing peer too.
+⍝
+⍝ IN THE ARRAY IDIOM: the gate is a fold over the grant-entry ARRAY with four coverage
+⍝ predicates per entry, and the four dimensions are named at their call sites with their
+⍝ SCOPE KIND — `handlers`/`resources` are path-scope, `operations`/`peers` are id-scope
+⍝ (§3.6 line 1110, fixed by the specification; F40/F50). The kind is never defaulted here
+⍝ for the same reason ScopeSubset's `kind` is not: a default is how a new dimension
+⍝ inherits the wrong matcher silently.
+
+⍝ §1.4's three spellings of one address — `system/tree`, `/{peer}/system/tree` and
+⍝ `entity://{peer}/system/tree` — mapped onto the PEER-RELATIVE form. Drops the scheme,
+⍝ then drops the first segment ONLY IF THAT SEGMENT IS A PEER-ID.
+⍝
+⍝ §1.4 `[MUST]` (0.8.2.18): *"On an outbound sub-dispatch, Dimension 1's handler pattern is
+⍝ the peer-relative path component of the target uri"* — a remote peer's handler table is
+⍝ not resolvable from here, so the resolved pattern §6.6's tree walk supplies on a LOCAL
+⍝ sub-dispatch does not exist, and §5.2's check would have no defined input. And the failure
+⍝ mode is named: *"Leaving the substitute to the implementation is a silent-ALLOW
+⍝ divergence: one that is too permissive passes every probe, because a sub-dispatch that
+⍝ succeeds cannot report that the grant was read too loosely."*
+⍝
+⍝ ⛔ THE CONDITIONAL IS THE WHOLE RULE, AND ITS TEST IS NOT THE OBVIOUS ONE. An
+⍝ UNCONDITIONAL strip turns a peer-relative `system/protocol/connect` into
+⍝ `protocol/connect` and makes every self-minted grant unusable while the handshake stays
+⍝ green (the standing defect on `smalltalk` and `forth`). But
+⍝ `f('system/protocol/connect')` returns at the `StartsWith'/'` guard one line above and
+⍝ NEVER REACHES the conditional — that suggested test is INERT, proven by planting the strip
+⍝ unconditional and watching the case stay green. THE DISCRIMINATING INPUT IS AN ABSOLUTE
+⍝ PATH WHOSE FIRST SEGMENT IS NOT A PEER-ID: `/system/tree` → `system/tree`, which an
+⍝ unconditional strip answers as `tree`.
+∇Z←CapPeerRelativeOf uri;p;body;i;first
+ p←CapNormalizeUri uri
+ Z←p
+ →(~p StartsWith'/')/0
+ body←1↓p
+ i←body⍳'/'
+ first←(i-1)↑body
+ Z←body
+ →(~CapIsPeerId first)/0
+ Z←i↓body
+∇
+
+⍝ Store key of a handler's OWN grant (§6.8: the grant entity MUST exist at
+⍝ `system/capability/grants/{pattern}`), TOLERANT of `pattern` arriving absolute or
+⍝ peer-relative. ⍵=(local pattern).
+⍝
+⍝ The tolerance is the point: §6.6's tree walk answers an ABSOLUTE pattern because store
+⍝ keys are absolute, while the grant path is built from the peer-relative one. The two are
+⍝ one segment apart and concatenating the wrong one yields a DOUBLED peer segment whose
+⍝ lookup misses, fails closed as "no handler grant", and is indistinguishable at the wire
+⍝ from a genuine authority refusal. Both spellings MUST map to the same key.
+∇Z←CapGrantPathFor a;local;pattern;pfx;rel
+ local←1⊃a ⋄ pattern←2⊃a
+ pfx←'/',local,'/'
+ rel←pattern
+ →(~pattern StartsWith pfx)/mk
+ rel←(≢pfx)↓pattern
+ mk:Z←'/',local,'/system/capability/grants/',rel
+∇
+
+⍝ What `peers` scope a presented credential relaxes Dimension 4 to, if any.
+⍝ ⍵=(local targetPeer cred inc) -> (relaxed peersScope).
+⍝
+⍝ §1.4: *"The presented credential MUST be verified as follows, or it is forgeable"* — the
+⍝ chain's ROOT `granter` resolves to the TARGET peer's identity (§3.6), the LEAF's `grantee`
+⍝ resolves to the LOCAL peer's identity, and it is valid (not expired, not revoked,
+⍝ chain-verified §5.5). *"A credential failing any of these is not presented authority"*,
+⍝ and the sub-dispatch is then decided on the handler's grant alone, UNRELAXED.
+⍝
+⍝ EVERY CLAUSE IS FAIL-CLOSED AND NONE IS AN ERROR. Failing a clause relaxes NOTHING and
+⍝ does not refuse the dispatch — the ambient arm still runs. The clauses:
+⍝   1. targetPeer ≠ local          (nothing to relax otherwise)
+⍝   2. the chain verifies ROOTED AT THE TARGET, and not via a multi-signature root (R8)
+⍝   3. the credential is not revoked (`/{local}/system/capability/revocations/{hex}`)
+⍝   4. the LEAF `grantee` resolves to an identity whose peer-id is the LOCAL peer
+⍝   5. the credential carries at least one grant entry
+⍝
+⍝ CLAUSE 1 IS NOT DEAD CODE AND ITS TEST IS NOT A FOREIGN CREDENTIAL. With targetPeer ==
+⍝ local the root frame is local too, so root trust already refuses a B-minted chain and the
+⍝ clause is unobservable on that fixture. The discriminating fixture is a SELF-MINTED
+⍝ credential: without clause 1 it verifies (root granter == rootPeer == local), its grantee
+⍝ is local, and the peer relaxes Dimension 4 to itself on its own say-so.
+⍝
+⍝ THE PAIR IS THE RESULT, NOT A SCOPE ALONE. A lone scope return collapses "relaxes to the
+⍝ target" (a legitimate ABSENT `peers`) into "relaxes nothing" — the absent-vs-present
+⍝ conflation in the direction that REFUSES a valid reentry. And rather than carry a nullable
+⍝ scope, an absent `peers` is MATERIALIZED here as `{include: [targetPeer]}`: absent means
+⍝ the granter, i.e. the ordinary reentry shape *"you may dispatch back to me"* (§1.4,
+⍝ 0.8.2.18 — evaluated in the dispatcher's frame instead, §5.2's Dimension-4 default
+⍝ resolves to the DISPATCHER and *"the arm refuses every credential it exists to accept"*,
+⍝ a target-minted grant ordinarily carrying no `peers` field at all). Building the value
+⍝ makes the consumer uniform, so there is no second place to get the default wrong.
+∇Z←CapTargetMintedRelaxation a;local;tp;cred;inc;vc;geh;ge;pk;garr;g;peers
+ local←1⊃a ⋄ tp←2⊃a ⋄ cred←3⊃a ⋄ inc←4⊃a
+ Z←0(EV_ABSENT ⍬)
+ →(~EntPresent cred)/0
+ →(tp≡local)/0                                  ⍝ clause 1
+ vc←VerifyChainRootedAt local tp cred inc        ⍝ clause 2
+ →(CV_ALLOW≠1⊃vc)/0
+ →(2⊃vc)/0                                      ⍝ unresolvable grantee → relaxes nothing
+ →(CapIsRevoked local cred inc)/0               ⍝ clause 3
+ geh←cred EntBytes'grantee'                     ⍝ clause 4
+ →(0=≢geh)/0
+ ge←inc CapResolve geh
+ →(~EntPresent ge)/0
+ pk←ge EntBytes'public_key'
+ →(0=≢pk)/0
+ →(~local≡PeerIdOfPubkey pk)/0
+ garr←CapGrantsOfToken cred                     ⍝ clause 5
+ →(0=ArrCount garr)/0
+ g←garr ArrItem 1
+ peers←g MSubmap'peers'
+ →(EV_MAP=1⊃peers)/have
+ peers←VScope tp                                ⍝ absent `peers` ⇒ the granter (the target)
+ have:Z←1 peers
+∇
+
+⍝ The four-dimension gate. ⍵=(local targetPeer handlerPattern operation handlerGrant
+⍝ resource relaxed relaxScope) -> allow boolean. PURE: the store read, the clock and the
+⍝ revocation read belong to the caller.
+⍝
+⍝ For each grant entry of the EXECUTING HANDLER's own grant, in the LOCAL frame:
+⍝   D1 `handlers`   — the PEER-RELATIVE target pattern, PATH-scope (§3.6: `handlers` is
+⍝                     `system/capability/path-scope`)
+⍝   D2 `operations` — the operation name, ID-scope
+⍝   D3 `resources`  — CheckResourceScope for `system/handler/{relTarget}`, both frames LOCAL
+⍝   D4 `peers`      — the TARGET peer, ID-scope, where an ABSENT scope defaults to
+⍝                     `{include: [local]}` and IS STILL CHECKED; or the R9 relaxation
+⍝ Allow on the first entry passing all four. The relaxation is consulted ONLY at D4 and
+⍝ ONLY after D1-D3 have passed — that ordering is the "one gate, one exemption" shape, and
+⍝ inverting it is the bypass.
+⍝
+⍝ §1.4 on D4's default: *"A grant carrying no `peers` scope therefore defaults to
+⍝ {include: [local_peer_id]} (§3.6) and is still checked… Implementations MUST NOT conclude
+⍝ from the inbound path's invariant that the dimension is inert and MUST NOT skip the check
+⍝ on an absent `peers` field; doing so authorizes a foreign namespace under a grant nobody
+⍝ scoped for one."*
+⍝
+⍝ SCOPE OF THE RULE (§1.4 `[MUST]`, 0.8.2.18, restated 0.8.2.19): *"does this dispatch spend
+⍝ a handler's grant, or the peer's own root authority?"* Every outbound dispatch spending a
+⍝ handler's grant is in scope — *"the common case is a body executing under an inbound
+⍝ EXECUTE; it is not the test"*: a timer, a subscription delivery and a continuation advance
+⍝ are each in scope, *"which is why an implementation keyed on dynamic extent (a
+⍝ thread-local current-grant) gets the caller-directed case right and misses these."* This
+⍝ peer originates nothing but the §6.13(b) handler reentry and its own initiator session
+⍝ (which is the peer acting AS ITSELF, out of scope), so there is exactly one call site
+⍝ today — and it is a parameterized predicate rather than a dynamic-extent read precisely so
+⍝ that a second one cannot get a different answer.
+∇Z←CapCheckOutboundSubDispatch a;local;tp;hp;op;grant;resource;relaxed;relax;garr;n;i;g;peers
+ local←1⊃a ⋄ tp←2⊃a ⋄ hp←3⊃a ⋄ op←4⊃a ⋄ grant←5⊃a ⋄ resource←6⊃a ⋄ relaxed←7⊃a ⋄ relax←8⊃a
+ Z←0
+ garr←CapGrantsOfToken grant ⋄ n←ArrCount garr ⋄ i←0
+ lp:→(i≥n)/0
+ i←i+1 ⋄ g←garr ArrItem i
+ →(~local CapMatchesScope hp(g MSubmap'handlers'))/lp          ⍝ D1 — path-scope
+ →(~CapMatchesIdScope op(g MSubmap'operations'))/lp            ⍝ D2 — id-scope
+ →(~CheckResourceScope local local resource(g MSubmap'resources'))/lp   ⍝ D3
+ peers←g MSubmap'peers'                                        ⍝ D4 — id-scope
+ →(EV_MAP=1⊃peers)/d4
+ peers←VScope local            ⍝ ABSENT ⇒ {include:[local]}, and STILL CHECKED
+ d4:→(CapMatchesIdScope tp peers)/yes
+ →(~relaxed)/lp
+ →(CapMatchesIdScope tp relax)/yes
+ →lp
+ yes:Z←1
 ∇

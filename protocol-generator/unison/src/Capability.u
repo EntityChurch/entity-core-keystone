@@ -9,9 +9,14 @@
 -- revocation-membership predicate + a supplied nowMs. No IO in the verdict path,
 -- so timing cannot perturb it.
 --
--- Multi-signature roots (§3.6) are DEFERRED to S4 (A-UN-011): a map-granter root
--- is denied here; single-sig root-at-local is the S3 floor. Not exercised by the
--- smoke; the map/quorum vocabulary lands with the S4 multisig category.
+-- Multi-signature roots (§3.6) landed at S4 (A-UN-011 resolved): a map-granter root is
+-- honored in the LOCAL frame only, and §1.4's PD-2 block (0.8.2.19) is why "only" is
+-- load-bearing -- see `rootAtPeer`.
+--
+-- §1.4's PD-2 outbound sub-dispatch gate lives at the bottom of this file
+-- (`peerRelativeOf`, `grantPathFor`, `verifyCapabilityChainRootedAt`,
+-- `targetMintedPeersRelaxation`, `checkOutboundSubDispatch`). Its defect class is
+-- WIRE-INVISIBLE, so the peer's own suite is the only thing that measures it (A-UN-019).
 
 -- Which §5.2 matcher a grant dimension uses (0.8.1, F40). Named at every call site --
 -- there is no default -- so a new one cannot inherit the wrong matcher silently, which
@@ -184,6 +189,55 @@ extractPeer : Text -> Text -> Text
 extractPeer localPeer uri =
   first = firstSegment (normalizeUri uri)
   if isPeerId first then first else localPeer
+
+-- ── §1.4 PD-2 address normalization (0.8.2.18) ────────────────────────────────
+
+-- Map §1.4's THREE spellings of one address -- `system/tree`, `/{peer}/system/tree`,
+-- `entity://{peer}/system/tree` -- onto the PEER-RELATIVE form, which is what a grant's
+-- `handlers` dimension can match and what the resource target is built from.
+--
+-- §1.4 [MUST]: "On an outbound sub-dispatch, Dimension 1's handler pattern is the
+-- peer-relative path component of the target uri" -- a REMOTE peer's handler table is
+-- not resolvable from here, so the resolved pattern §6.6's tree walk supplies on a LOCAL
+-- sub-dispatch does not exist on this path and the §5.2 check would have no defined
+-- input. §1.4 also names the failure mode: "Leaving the substitute to the implementation
+-- is a silent-ALLOW divergence: one that is too permissive passes every probe, because a
+-- sub-dispatch that succeeds cannot report that the grant was read too loosely."
+--
+-- THE STRIP IS CONDITIONAL AND THE CONDITION IS THE WHOLE RULE. The first segment is
+-- dropped ONLY when it is a peer_id. An UNCONDITIONAL strip turns a peer-relative
+-- `system/protocol/connect` into `protocol/connect` and makes every self-minted grant
+-- unusable WHILE THE HANDSHAKE STAYS GREEN -- the standing defect on `smalltalk` and
+-- `forth`.
+--
+-- ⛔ THE DISCRIMINATING INPUT IS AN ABSOLUTE PATH WHOSE FIRST SEGMENT IS NOT A PEER_ID
+-- (`/system/protocol/connect`), NOT the bare peer-relative spelling. A peer-relative
+-- argument returns at the `textStartsWith "/"` guard and never reaches the conditional,
+-- so a test written on it is INERT and certifies the absence of the thing it was written
+-- to find (measured on `io`; sweep-recipe correction C1).
+peerRelativeOf : Text -> Text
+peerRelativeOf uri =
+  p = normalizeUri uri
+  if not (textStartsWith "/" p) then p
+  else
+    rest = Text.drop 1 p
+    seg = firstSegment rest
+    if isPeerId seg then Text.drop ((Text.size seg) + 1) rest else rest
+
+-- §6.8's store key for a handler's OWN grant, tolerant of the pattern arriving in
+-- EITHER spelling.
+--
+-- §6.6's tree walk answers an ABSOLUTE pattern, because store keys are absolute, while
+-- the grant path is built from the PEER-RELATIVE one. The two are exactly one segment
+-- apart and concatenating the wrong one yields a DOUBLED peer segment whose lookup
+-- misses, fails closed as "no handler grant", and is indistinguishable at the wire from
+-- a genuine authority refusal. Both spellings MUST map to the same key.
+grantPathFor : Text -> Text -> Text
+grantPathFor localPeer pattern =
+  prefix = "/" Text.++ localPeer Text.++ "/"
+  rel =
+    if textStartsWith prefix pattern then Text.drop (Text.size prefix) pattern else pattern
+  "/" Text.++ localPeer Text.++ "/system/capability/grants/" Text.++ rel
 
 -- ── signatures ────────────────────────────────────────────────────────────────
 
@@ -542,15 +596,39 @@ temporalOk nowMs cap =
 
 -- Verify a single-sig chain. Returns (verdict, unresolvableCarveout). The §5.5
 -- unresolvable-grantee carve-out (True) maps to 401, taking precedence over Deny.
+--
+-- The ordinary §5.5 root-trust rule -- "the single-sig root's granter must be the LOCAL
+-- peer" -- is this call: root frame == verifying frame. §1.4's PD-2 presented arm needs
+-- the two named separately, so the body lives in `verifyCapabilityChainRootedAt` and this
+-- is the DELEGATION that keeps every existing call site meaning "rooted at local" with no
+-- edit. Parameterized, never forked: a second copy of a chain walk is a second copy that
+-- drifts, and the clauses below are where the authority decision actually lives.
 verifyCapabilityChain :
   Text -> Nat -> (Bytes -> Optional Entity) -> [(Bytes, Entity)] -> Entity
   -> (Verdict, Boolean)
 verifyCapabilityChain localPeer nowMs resolve included capability =
+  verifyCapabilityChainRootedAt localPeer localPeer nowMs resolve included capability
+
+-- `verifyCapabilityChain` with the expected ROOT granter named separately from the
+-- VERIFYING peer (§1.4 [MUST], 0.8.2.18): "The presented capability is evaluated end to
+-- end in the granter's -- the target's -- frame", because "§5.5's root-trust rule, the
+-- single-sig root's granter must be the local peer, rejects every target-minted root
+-- outright." Everything else -- per-link signatures, grantee resolution, temporal
+-- validity, attenuation -- is unchanged and still evaluated in the LOCAL frame.
+--
+-- THE TELL FOR GETTING THIS WRONG, in §1.4's own words: "An implementation that passes
+-- its own peer id on this path has an arm that LOOKS IMPLEMENTED AND DENIES EVERYTHING:
+-- it satisfies the refusal case and fails the acceptance case, which is why a check set
+-- MUST discriminate both (§9.1)." So both arms are driven in the peer's own suite.
+verifyCapabilityChainRootedAt :
+  Text -> Text -> Nat -> (Bytes -> Optional Entity) -> [(Bytes, Entity)] -> Entity
+  -> (Verdict, Boolean)
+verifyCapabilityChainRootedAt localPeer rootPeer nowMs resolve included capability =
   match collectChain resolve capability with
     None -> (VDeny, false)
     Some chain ->
       root = lastL chain capability
-      rootOk = rootAtLocal localPeer resolve root
+      rootOk = rootAtPeer localPeer rootPeer resolve root
       if not rootOk then (VDeny, false)
       else
         results = stepChain localPeer nowMs resolve included chain
@@ -559,17 +637,43 @@ verifyCapabilityChain localPeer nowMs resolve included capability =
         if anyUnres then (VDeny, true)
         else if allOk then (VAllow, false) else (VDeny, false)
 
--- single-sig root: granter resolves to a peer whose peer_id == localPeer.
--- multi-sig root (§3.6): the granter is a multi-granter map and the local peer is
--- one of the listed signers (A-UN-011 resolved at S4).
-rootAtLocal : Text -> (Bytes -> Optional Entity) -> Entity -> Boolean
-rootAtLocal localPeer resolve root = match field root "granter" with
+-- single-sig root: the granter resolves to a peer whose peer_id == `rootPeer` -- the
+-- LOCAL peer on the ordinary §5.5 path, the TARGET peer on §1.4's PD-2 path.
+--
+-- ⛔ A MULTI-SIGNATURE ROOT NEVER RELAXES DIMENSION 4 (§1.4 [MUST], 0.8.2.19), so the
+-- quorum arm is valid ONLY in the local frame and is refused OUTRIGHT in any other --
+-- the quorum validation is not even run. "*Minted by the target* means the target SOLELY
+-- minted it -- a single-signature chain root whose `granter` resolves to the target. A
+-- K-of-N root is a GROUP's authority: its co-signers authorized it too, so it is not the
+-- target's sole decision, and treating a constituent as the granter would let any one
+-- signer's target confer the group's grant."
+--
+-- THIS IS A COMPOSITION BUG, NOT A CODING ERROR, and it is why the guard sits here rather
+-- than in the caller. §5.5's multi-signature branch accepts a root when the FRAME peer is
+-- among the signers AND has signed -- correct for its original purpose, a peer verifying
+-- its OWN group root in the LOCAL frame. Naming the root frame separately REPURPOSED that
+-- parameter, and "changing what a shared parameter MEANS re-scopes every check that reads
+-- it, and those readers are listed nowhere." A K-of-2 credential merely INCLUDING the
+-- target then passed the root check and relaxed Dimension 4.
+--
+-- ⭐ The discriminating input is a CO-SIGNED root, not an unsigned one, and the fixture
+-- must have BOTH the local peer and the target among the signers: a quorum co-signed by
+-- the target but NOT including the local peer is refused by §5.5's M6 anyway and proves
+-- nothing (sweep-recipe corrections C3). A peer that probes only "listed but not signed"
+-- finds it correctly refused and wrongly concludes the branch is sound -- hence the
+-- ANTECEDENT case in the suite (the same quorum DOES verify in the local frame) and the
+-- acceptance case (a single-signature target-minted root DOES relax). Without both, the
+-- test cannot tell "correctly refuses a quorum" from "refuses everything".
+rootAtPeer : Text -> Text -> (Bytes -> Optional Entity) -> Entity -> Boolean
+rootAtPeer localPeer rootPeer resolve root = match field root "granter" with
   Some (VBytes gh) -> match resolve gh with
     Some g -> match bytesField g "public_key" with
-      Some pk -> (peerIdOfPubkey pk) == localPeer
+      Some pk -> (peerIdOfPubkey pk) == rootPeer
       None -> false
     None -> false
-  Some (VMap mg) -> mgLocalRoot localPeer resolve (VMap mg)
+  Some (VMap mg) ->
+    if not (rootPeer == localPeer) then false
+    else mgLocalRoot localPeer resolve (VMap mg)
   _ -> false
 
 sigSignerOk : Entity -> Bytes -> Boolean
@@ -688,3 +792,138 @@ verifyRequest localPeer nowMs revoked resolve env =
                     if not granteeOk then RAuthzDeny
                     else if isRevoked revoked resolve capability then RAuthzDeny
                     else RAllow
+
+-- ── §1.4 PD-2: the outbound sub-dispatch gate ─────────────────────────────────
+
+-- Does the credential's LEAF `grantee` resolve to an identity whose peer_id is the LOCAL
+-- peer? §1.4: "the LEAF's `grantee` resolves to the local peer's identity". `grantee` is
+-- read at the LEAF and `granter` at the ROOT; reading `granter` at the leaf "accepts only
+-- the unattenuated grant and refuses every narrowing of it, inverting every other
+-- attenuation rule here."
+granteeIsLocalPeer : Text -> (Bytes -> Optional Entity) -> Entity -> Boolean
+granteeIsLocalPeer localPeer resolve cred = match bytesField cred "grantee" with
+  Some gh -> match resolve gh with
+    Some ge -> match bytesField ge "public_key" with
+      Some pk -> (peerIdOfPubkey pk) == localPeer
+      None -> false
+    None -> false
+  None -> false
+
+-- "What `peers` scope does this credential relax Dimension 4 to, if any" (§1.4).
+--
+-- EVERY CLAUSE IS REQUIRED AND FAILING ANY ONE RELAXES NOTHING -- it is NOT an error and
+-- does NOT refuse the dispatch. §1.4: "A credential failing any of these is not presented
+-- authority, and the sub-dispatch is decided on the handler's grant alone, unrelaxed."
+--
+--   1. targetPeer /= localPeer      -- nothing to relax otherwise;
+--   2. the chain verifies ROOTED AT THE TARGET (root `granter` resolves to the target,
+--      and not a multi-signature root -- `rootAtPeer` refuses that arm here);
+--   3. the credential is not revoked;
+--   4. the LEAF `grantee` resolves to the LOCAL peer;
+--   5. the credential carries at least one grant entry.
+--
+-- ⛔ CLAUSE 1 IS UNOBSERVABLE WITH A FOREIGN-MINTED FIXTURE. With targetPeer == localPeer
+-- the root frame is local too, so root trust already refuses a foreign-minted chain and
+-- deleting this clause reddens nothing. THE DISCRIMINATING FIXTURE IS A SELF-MINTED
+-- CREDENTIAL -- one the local peer granted to itself, which clause 2 happily accepts
+-- (sweep-recipe correction C4).
+--
+-- `Optional Scope` does NOT collapse absent-vs-present here, and that is deliberate:
+-- where `peers` is ABSENT the answer is materialized as `{include: [targetPeer]}`, so
+-- `None` means "relaxes NOTHING" and nothing else. §1.4 on why the default must be the
+-- TARGET: evaluated in the dispatcher's frame instead, "§5.2's Dimension 4 default for an
+-- absent `peers` field resolves to {include: [the dispatcher]} and is tested against a
+-- target that is not the dispatcher -- so the arm REFUSES EVERY CREDENTIAL IT EXISTS TO
+-- ACCEPT, a target-minted grant ordinarily carrying no `peers` field at all."
+--
+-- ⚠ NOT IMPLEMENTED HERE, DELIBERATELY: §1.4 also says a relaxing credential "must
+-- additionally authorize the request on its own four dimensions [MUST]". NO peer in the
+-- cohort implements it (absent from `ruby`, `typescript`, `python`); it is registered
+-- upstream as F86 and adding it unilaterally would partition the cohort -- one peer
+-- refusing an input the other 25 accept. See A-UN-019.
+targetMintedPeersRelaxation :
+  Text -> Text -> Nat -> (Bytes -> Boolean) -> (Bytes -> Optional Entity)
+  -> [(Bytes, Entity)] -> Entity -> Optional Scope
+targetMintedPeersRelaxation localPeer targetPeer nowMs revoked resolve included cred =
+  if targetPeer == localPeer then None
+  else
+    chainOk =
+      match verifyCapabilityChainRootedAt localPeer targetPeer nowMs resolve included cred with
+        (VAllow, unres) -> not unres
+        _ -> false
+    if not chainOk then None
+    else if isRevoked revoked resolve cred then None
+    else if not (granteeIsLocalPeer localPeer resolve cred) then None
+    else match grantsOfToken cred with
+      g +: _ -> Some (optOr (Grant.grPeers g) (Scope [targetPeer] []))
+      [] -> None
+
+-- One grant entry of the executing handler's OWN grant, against all four dimensions in
+-- the LOCAL frame. Split out for the same reason `grantAllows` is: a multi-line lambda
+-- body is not a block in Unison's layout.
+--
+-- Dimension 4's default is CHECKED, never skipped (§1.4): "A grant carrying no `peers`
+-- scope therefore defaults to {include: [local_peer_id]} (§3.6) and is STILL CHECKED...
+-- Implementations MUST NOT conclude from the inbound path's invariant that the dimension
+-- is inert and MUST NOT skip the check on an absent `peers` field; doing so authorizes a
+-- foreign namespace under a grant nobody scoped for one."
+outboundGrantOk :
+  Text -> Text -> Text -> Text -> Value -> Optional Scope -> Grant -> Boolean
+outboundGrantOk localPeer targetPeer handlerPattern operation resource relaxTo g =
+  hOk = matchesScope localPeer handlerPattern (Grant.grHandlers g) PathScope
+  oOk = matchesScope localPeer operation (Grant.grOperations g) IdScope
+  rOk = checkResourceScope localPeer localPeer resource (Grant.grResources g)
+  ownPOk =
+    matchesScope localPeer targetPeer (optOr (Grant.grPeers g) (Scope [localPeer] [])) IdScope
+  relaxPOk = match relaxTo with
+    Some s -> matchesScope localPeer targetPeer s IdScope
+    None -> false
+  hOk && oOk && rOk && (ownPOk || relaxPOk)
+
+-- §1.4's enforcement point: `check_permission` evaluated BEFORE a locally-originated
+-- sub-dispatch LEAVES the peer, with all four dimensions applied and
+-- `target_peer = extract_peer(uri, local_peer_id)`.
+--
+-- "THERE IS ONE GATE AND ONE EXEMPTION: The executing handler's grant is the gate, on all
+-- four dimensions (§6.8). A valid credential minted by the TARGET peer relaxes Dimension
+-- 4 -- and only Dimension 4 -- to the peers that credential covers... The target answers
+-- WHERE; the handler's grant still answers WHAT."
+--
+-- A credential is NOT a grant: with no handler grant there is nothing to supply Dimensions
+-- 1-3, so the sub-dispatch is refused however good the credential is. That is the COMPOSE,
+-- and the BYPASS it must be distinguished from is a peer that treats the credential as a
+-- standalone authorizer and steers past its own grant -- §6.8's confused-deputy
+-- substitution.
+--
+-- ⛔ THE DEFECT THIS CLOSES IS WIRE-INVISIBLE AND THE ORACLE DOES NOT SEE IT. §6.8 says so
+-- in terms: "the defect is wire-invisible, because both readings produce a well-formed
+-- response and differ only in which authority was consulted." The oracle's
+-- `dispatch_outbound_reentry` going green is NOT evidence.
+--
+-- ⭐ THE DISCRIMINATING VECTOR, AND IT IS THE ONLY ONE. §1.4: "the two obvious vectors --
+-- both sources agree -> allow, no source -> refuse -- are exactly the two that pass a peer
+-- whose credential path bypasses the grant. The discriminating vector is a VALID
+-- CREDENTIAL PRESENTED TO A HANDLER WHOSE OWN GRANT DOES NOT COVER THE REQUEST -> MUST
+-- REFUSE." And ONE BYPASS ROW PER DIMENSION, with the pattern and the resource DECOUPLED:
+-- a four-case table whose bypass row drives a single dimension leaves the others
+-- unmeasured, and because the production call site derives BOTH the handler pattern and
+-- the resource target from the same peer-relative path, deleting Dimension 1 entirely can
+-- leave every case green (found twice, on `io` and `sql`; sweep-recipe correction C2).
+-- That is why this predicate takes the pattern and the resource as SEPARATE arguments.
+--
+-- `targetPeer` is supplied by the CALLER, not derived here: the predicate has no business
+-- knowing about connections, and on the §6.11 seam the uri may be peer-relative.
+-- `None` for the credential is the AMBIENT arm: Dimension 4 is decided by the handler's
+-- grant alone.
+checkOutboundSubDispatch :
+  Text -> Text -> Text -> Text -> Nat -> (Bytes -> Boolean) -> (Bytes -> Optional Entity)
+  -> [(Bytes, Entity)] -> Entity -> Value -> Optional Entity -> Boolean
+checkOutboundSubDispatch localPeer targetPeer hPattern operation nowMs revoked resolve included hGrant resource mcred =
+  -- Computed FIRST and consulted LAST (in `outboundGrantOk`, at Dimension 4 only), so no
+  -- credential can stand in for Dimensions 1-3.
+  relaxTo = match mcred with
+    Some cred ->
+      targetMintedPeersRelaxation localPeer targetPeer nowMs revoked resolve included cred
+    None -> None
+  ok = g -> outboundGrantOk localPeer targetPeer hPattern operation resource relaxTo g
+  anyL ok (grantsOfToken hGrant)

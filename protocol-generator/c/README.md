@@ -90,9 +90,8 @@ podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --networ
 podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work:Z \
   entity-core-keystone/c-toolchain:latest sh /work/protocol-generator/c/run-s4.sh
 
-# origination-core (§6.11 reentry over real two-peer TCP, Go entity-peer reference): 3/3
-podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work:Z \
-  entity-core-keystone/c-toolchain:latest sh /work/protocol-generator/c/run-origination-core.sh
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 ```
 
 The S4 oracle (`output/s4-oracles/validate-peer`) is a `CGO_ENABLED=0 / GOWORK=off` Go ELF built

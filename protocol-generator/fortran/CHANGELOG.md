@@ -3,6 +3,53 @@
 All notable changes to this peer. Format loosely follows Keep a Changelog; versions track
 the Entity Core protocol spec version explicitly.
 
+## [Unreleased]
+
+### `0.8.2.25` → `0.8.2.31` sweep — §1.4's PD-2 outbound sub-dispatch gate
+
+This peer was one of the two the `0.8.2.25` cohort sweep missed entirely (with `unison`), and
+one of the twenty still on a `0.8.2.25` `spec_pin` afterwards. Applied per
+`protocol-generator/shared/lifecycle/SWEEP-RECIPE-0.8.2.25-to-31.md`, including its FIELD
+CORRECTIONS C1–C9.
+
+**The arc is one mechanism, not eleven:** `check_permission` now runs on the executing
+handler's OWN grant, on all four dimensions, BEFORE a locally-originated sub-dispatch leaves
+the peer (§1.4 `[MUST]`, `0.8.2.17`/`.18`/`.19`; §6.8's ceiling rule, `0.8.2.24`), with a
+credential minted by the TARGET peer relaxing Dimension 4 — and only Dimension 4.
+
+- `src/capability.f90` — `cap_peer_relative_of` (the conditional peer-id strip),
+  `cap_grant_path_for` (tolerant of either pattern spelling), `cap_reentry_arm` (§7a.1's
+  all-or-none arm selection as a pure function), `cap_verify_chain_rooted_at` (the chain
+  verifier parameterized by the expected ROOT granter, with `cap_verify_chain` delegating to
+  it unchanged), the `[MUST]` that a K-of-N root NEVER relaxes Dimension 4,
+  `cap_target_minted_relaxation` (fail-closed on every §1.4 clause, answering the
+  `(verified, scope)` PAIR), and `cap_check_outbound_sub_dispatch` (the four-dimension gate,
+  pure).
+- `src/ent.f90` — `ent_entity_list_field`: §7a.1's PLURAL reentry carriers as arrays, with the
+  singular spelling read as a list of one. A malformed array is ABSENT, never a silently
+  shorter list.
+- `src/peer.f90` — `peer_own_grants_for` narrows the `system/validate/dispatch-outbound`
+  scaffold grant (empty everywhere else); the handler merges the in-band credential bundle
+  into `included` before verifying, derives `target_peer` from the uri with the connection's
+  remote as the fallback, refuses with **`403 capability_denied`** (never a transport class),
+  and omits the outgoing `capability` field ENTIRELY on the ambient arm.
+- `test/s3_selftest.f90` + `run-s3.sh` — 53 local PD-2 assertions (self-test floor `18 → 71`).
+  **The gate has no wire-observable surface**, so this is the only thing that measures it: the
+  oracle's `dispatch_outbound_reentry` going green is not evidence, and `arc-probe` files the
+  arm under `notDriven`. Includes the four-dimension BYPASS matrix (one row PER dimension, with
+  the pattern and the resource decoupled), the three-case quorum discrimination, and R3's
+  discriminating ABSOLUTE-path case — the recipe's originally-named case is INERT and is
+  labelled as such where it sits.
+
+**Not implemented, deliberately:** §1.4's `[MUST]` that a relaxing credential additionally
+authorize the request on its own four dimensions. Absent from `ruby`, `typescript` and
+`python` too; registered upstream as `F86` (open). Adding it here alone would partition the
+cohort.
+
+**Numbers deliberately not restated.** No conformance figure in this entry: the pin moves and
+the report is refreshed on a coordinator census with a per-check diff, never on the authoring
+session's own suite. `tools/peer-tiers.tsv`'s `spec_pin` for this row is still `0.8.2.25`.
+
 ## [0.1.0-pre] — 2026-07-11
 
 First pre-release. **Tracks ENTITY-CORE-PROTOCOL v0.8.0 (V8)** (core wire byte-unchanged

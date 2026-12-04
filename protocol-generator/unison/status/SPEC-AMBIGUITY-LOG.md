@@ -413,3 +413,41 @@ anyway happens to succeed, hiding the bug. Pure harness-enablement; no conforman
 surface. Generalizes to any substrate whose runtime block-buffers a redirected stdout.
 **Escalation:** research (generator-robustness datum; joins the S3 Unison idiom list as
 datum 6, with the parse/perf traps 7–9 recorded in `PHASE-S4.md`).
+
+## A-UN-019: §1.4 PD-2 sweep — the one [MUST] deliberately NOT implemented (F86)
+
+**Spec section:** §1.4 (outbound sub-dispatch, `0.8.2.17`–`0.8.2.19`), §6.8 (the executing
+handler's own grant, `0.8.2.24`), `GUIDE-CONFORMANCE.md` §7a.1 / §7a.1a / §7a.2a.
+**Profile field:** absent (protocol behaviour).
+**Your guess:** implement §1.4's gate in full — plural reentry carriers, the all-or-none
+triple, peer-relative Dimension 1, the handler's own narrow grant as the ceiling, the
+root-frame-parameterized chain verifier with the quorum arm refused outside the local frame,
+and the Dimension-4-only relaxation — but **NOT** the clause that a relaxing credential
+*"must additionally authorize the request on its own four dimensions `[MUST]`"*.
+**Rationale:** that clause is a real `[MUST]` and **no peer in the cohort implements it**
+(absent from `ruby`, `typescript` and `python`, the three read in full). It is registered
+upstream as **F86**. Adding it here unilaterally would make this peer refuse an input the
+other twenty-five accept — a cohort partition, which is exactly the mistake
+`entity-core-py` has already corrected this repo on. The verification clauses that ARE
+implemented are fail-closed per clause and relax **nothing** on failure, which is §1.4's own
+disposition ("not presented authority… decided on the handler's grant alone, unrelaxed") and
+never an error.
+**Escalation:** already routed (F86, arch, open). Logged here so the per-peer record shows
+the omission is a decision and not a gap.
+
+## A-UN-020: the recipe's FFI assumptions have no referent on this substrate
+
+**Spec section:** absent (implementation strategy; see A-UN-001).
+**Profile field:** `[codec].strategy` (`native`, builtins-only).
+**Your guess:** treat every FFI-shaped step as structurally inapplicable rather than
+approximating one.
+**Rationale:** Unison is a content-addressed managed runtime with **no general C FFI**, so
+the `libentitycore_codec` escape hatch does not exist here in either direction: this peer
+neither consumes the shared codec ABI nor cross-checks against it. Its codec, hashing,
+base58 and Ed25519 (including the hand-rolled keygen) are in-language. Two consequences for
+any sweep applied to this peer: (a) a rule phrased as "the codec FFI already does X" has no
+site to land on and must be re-derived from the spec text, and (b) a change to `src/*.u` is
+also a change to the committed golden `transcripts/*.output.md`, because a UCM transcript
+echoes the declarations it loads — the golden is part of the source, not a by-product.
+**Escalation:** research (generator-robustness datum; sharpens A-UN-001's spectrum position
+with the *sweep-application* consequence rather than only the crypto one).

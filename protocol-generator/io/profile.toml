@@ -156,7 +156,7 @@ generated_outputs = "Apache-2.0"              # S9 default; Io itself is BSD-3
 # plain `io` programs printing PASS/FAIL counts; run-s2.sh / run-s4.sh wrap them
 # container-bound.
 framework         = "plain io harness scripts (+ stdlib UnitTest for unit KATs)"
-runner            = "./run-s2.sh | ./run-s4.sh | ./run-origination-core.sh"
+runner            = "./run-s2.sh | ./run-s4.sh"   # origination-core folded into run-s4.sh 2026-09-03
 conformance_probe = "decode the v0.8.0 corpus with the addon itself (E.3: the decoder is under test loading the fixture), then encode_equal/decode_reject per vector"
 
 [container]

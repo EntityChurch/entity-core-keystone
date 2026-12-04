@@ -20,7 +20,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The §1.4 path spellings, textually shared with the peer host — the SAME definitions
+ * h_dispatch_outbound runs, so the conditional peer-id strip and the grant-path tolerance are
+ * tested rather than restated. */
+#include "../host/pd2_paths.inc.c"
+
 static int g_pass = 0, g_fail = 0;
+
+/* ⛔ THE PASS FLOOR — the swift mechanism, because an exit code alone cannot see a DELETED
+ * test. §1.4's PD-2 gate has NO wire-observable surface ("both readings produce a well-formed
+ * response and differ only in which authority was consulted", §6.8), so the oracle cannot
+ * substitute for the cases below: removing them would not turn a number red, it would SILENTLY
+ * STOP MEASURING A SECURITY RULE. The floor turns that into a failure. Raise it when you add
+ * cases; never lower it to make a run green. */
+#define AUTHORITY_PASS_FLOOR 55
 
 /* ── file loader (the queries are the artifact; we run them verbatim) ── */
 static char *slurp(const char *path) {
@@ -150,6 +163,56 @@ static void run_verdict(sqlite3 *db, const char *ladder_sql, char *status, char 
         if (c) snprintf(code, 64, "%s", c);
     }
     sqlite3_finalize(st);
+}
+
+/* run outbound_gate.sql (§1.4's PD-2 gate) → (allowed, cred_verified, relaxed). `cred33` NULL
+ * is the AMBIENT arm. Every input the query needs is a bound parameter, so the harness drives
+ * the VERBATIM authored artifact exactly as the host does. */
+static void run_gate_rooted(sqlite3 *db, const char *gate_sql,
+                     const char *local, const char *target, const char *root, const char *pattern,
+                     const char *op, const char *resource,
+                     const unsigned char own33[33], const unsigned char *cred33,
+                     long long now, int *allowed, int *verified, int *relaxed, int *chain) {
+    sqlite3_stmt *st;
+    if (sqlite3_prepare_v2(db, gate_sql, -1, &st, NULL) != SQLITE_OK) {
+        fprintf(stderr, "prepare outbound_gate: %s\n", sqlite3_errmsg(db)); exit(2);
+    }
+    sqlite3_bind_text(st, sqlite3_bind_parameter_index(st,":local_peer_id"), local,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, sqlite3_bind_parameter_index(st,":target_peer"), target,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, sqlite3_bind_parameter_index(st,":root_peer"), root,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, sqlite3_bind_parameter_index(st,":target_pattern"), pattern,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, sqlite3_bind_parameter_index(st,":operation"), op,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, sqlite3_bind_parameter_index(st,":resource"), resource,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_blob(st, sqlite3_bind_parameter_index(st,":own_cap"), own33,33,SQLITE_TRANSIENT);
+    if (cred33) sqlite3_bind_blob(st, sqlite3_bind_parameter_index(st,":cred_cap"), cred33,33,SQLITE_TRANSIENT);
+    else        sqlite3_bind_null(st, sqlite3_bind_parameter_index(st,":cred_cap"));
+    sqlite3_bind_int64(st, sqlite3_bind_parameter_index(st,":now_ms"), now);
+    *allowed = *verified = *relaxed = *chain = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        *allowed  = sqlite3_column_int(st,0);
+        *verified = sqlite3_column_int(st,1);
+        *relaxed  = sqlite3_column_int(st,2);
+        *chain    = sqlite3_column_int(st,3);
+    }
+    sqlite3_finalize(st);
+}
+/* the PRODUCTION binding: the root frame IS the target (§1.4). Every row below uses this
+ * except R8's local-frame antecedent, which is the one place :root_peer differs — and that
+ * difference is what makes the guard measurable rather than decorative. */
+static void run_gate(sqlite3 *db, const char *gate_sql,
+                     const char *local, const char *target, const char *pattern,
+                     const char *op, const char *resource,
+                     const unsigned char own33[33], const unsigned char *cred33,
+                     long long now, int *allowed, int *verified, int *relaxed) {
+    int chain = 0;
+    run_gate_rooted(db, gate_sql, local, target, target, pattern, op, resource,
+                    own33, cred33, now, allowed, verified, relaxed, &chain);
+}
+
+static void check_int(const char *name, int got, int want) {
+    int ok = (got == want);
+    printf("  [%s] %-42s got=%d want=%d\n", ok ? "PASS" : "FAIL", name, got, want);
+    if (ok) g_pass++; else g_fail++;
 }
 
 static void check(const char *name, const char *got_s, const char *got_c,
@@ -626,7 +689,358 @@ int main(void) {
         free(pathperm);
     }
 
+    /* ═══════════════════════════════════════════════════════════════════════════════════════
+     * §1.4's PD-2 GATE ON THE OUTBOUND SUB-DISPATCH SEAM (0.8.2.17-.19) — src/sql/outbound_gate.sql
+     *
+     * ⛔ THIS BLOCK IS THE ONLY THING THAT MEASURES THAT FILE. §6.8 says the defect it closes is
+     * WIRE-INVISIBLE: "both readings produce a well-formed response and differ only in which
+     * authority was consulted." So the oracle's `dispatch_outbound_reentry` check going green is
+     * NOT evidence, and `tools/arc-probe` files the PD-2 arm under notDriven ("needs a second
+     * peer"). Deleting a case here does not turn a number red — it silently stops measuring a
+     * security rule, which is what AUTHORITY_PASS_FLOOR exists to catch.
+     *
+     * THE FOUR-CASE MINIMUM IS §1.4'S OWN: "A check set MUST discriminate a COMPOSE from a
+     * BYPASS: the two obvious vectors — both sources agree → allow, no source → refuse — are
+     * exactly the two that pass a peer whose credential path bypasses the grant. THE
+     * DISCRIMINATING VECTOR IS A VALID CREDENTIAL PRESENTED TO A HANDLER WHOSE OWN GRANT DOES
+     * NOT COVER THE REQUEST → MUST REFUSE."
+     * ═══════════════════════════════════════════════════════════════════════════════════════ */
+    {
+        char *gate = slurp("src/sql/outbound_gate.sql");
+
+        /* the shared PD-2 identities: P is us, B is the TARGET, C a third quorum constituent */
+        ident B, C; make_ident("pd2-target-B", &B); make_ident("pd2-signer-C", &C);
+
+        /* ── R3 / R4 unit rows: the two pure string functions, whose load-bearing halves no
+         * grep can see. Run FIRST because every gate row below depends on them shaping the
+         * inputs the query is asked about. ── */
+        {
+            char got[700]; int ok = 1;
+            char abs_tree[300], sch_tree[320];
+            snprintf(abs_tree, sizeof abs_tree, "/%s/system/tree", P.peer_id);
+            snprintf(sch_tree, sizeof sch_tree, "entity://%s/system/tree", P.peer_id);
+            struct { const char *in, *want; } rows[] = {
+                { sch_tree,                   "system/tree" },            /* scheme dropped */
+                { abs_tree,                   "system/tree" },            /* peer-id dropped */
+                { "system/tree",              "system/tree" },            /* already relative */
+                /* ⭐ THE CONDITIONAL STRIP. An unconditional one turns this into
+                 * `protocol/connect` and makes every self-minted grant unusable WHILE THE
+                 * HANDSHAKE STAYS GREEN — the standing defect on smalltalk and forth. */
+                { "system/protocol/connect",  "system/protocol/connect" },
+                /* and a NON-peer-id first segment after a leading slash is NOT stripped */
+                { "/system/protocol/connect", "system/protocol/connect" },
+            };
+            for (size_t i = 0; i < sizeof rows/sizeof rows[0]; i++) {
+                pd2_peer_relative_of(rows[i].in, got, sizeof got);
+                if (strcmp(got, rows[i].want) != 0) {
+                    printf("       peer_relative_of('%s') = '%s' want '%s'\n",
+                           rows[i].in, got, rows[i].want);
+                    ok = 0;
+                }
+            }
+            check_int("peer_relative_of_strips_only_a_peer_id", ok, 1);
+        }
+        {
+            /* §6.6's tree walk answers an ABSOLUTE pattern (store keys are absolute) while the
+             * grant path is built from the PEER-RELATIVE one. Both spellings MUST map to the
+             * same key: concatenating the wrong one doubles the peer segment, the lookup
+             * misses, and the miss fails closed as "no handler grant" — indistinguishable at
+             * the wire from a genuine authority refusal. */
+            char rel[300], abs[400], want[500];
+            snprintf(rel, sizeof rel, "system/validate/dispatch-outbound");
+            snprintf(abs, sizeof abs, "/%s/system/validate/dispatch-outbound", P.peer_id);
+            snprintf(want, sizeof want,
+                     "/%s/system/capability/grants/system/validate/dispatch-outbound", P.peer_id);
+            char g1[600], g2[600];
+            pd2_grant_path_for(P.peer_id, rel, g1, sizeof g1);
+            pd2_grant_path_for(P.peer_id, abs, g2, sizeof g2);
+            int ok = (strcmp(g1, want) == 0 && strcmp(g2, want) == 0);
+            if (!ok) printf("       grant_path_for: rel='%s' abs='%s' want='%s'\n", g1, g2, want);
+            check_int("grant_path_for_tolerates_both_spellings", ok, 1);
+        }
+        {
+            /* §1.4's extract_peer, and the row that makes the §6.11 connection fallback
+             * necessary: a PEER-RELATIVE uri names no peer, so this answers the LOCAL peer and
+             * Dimension 4 would pass vacuously on the default {include:[local]}. */
+            char schemed[320]; snprintf(schemed, sizeof schemed, "entity://%s/system/validate/echo", B.peer_id);
+            char got1[200], got2[200];
+            pd2_extract_peer(schemed, P.peer_id, got1, sizeof got1);
+            pd2_extract_peer("system/validate/echo", P.peer_id, got2, sizeof got2);
+            int ok = (strcmp(got1, B.peer_id) == 0 && strcmp(got2, P.peer_id) == 0);
+            if (!ok) printf("       extract_peer: schemed='%s' relative='%s'\n", got1, got2);
+            check_int("extract_peer_names_the_uris_peer", ok, 1);
+        }
+
+        /* ── the shared PD-2 fixture ── */
+        unsigned char own_h[33], cred_h[33], qcred_h[33];
+        char own_hhex[80], cred_hhex[80], qcred_hhex[80];
+        make_hash("pd2-own-grant",  own_h,   own_hhex);
+        make_hash("pd2-credential", cred_h,  cred_hhex);
+        make_hash("pd2-quorum-cred", qcred_h, qcred_hhex);
+
+        const char *REL_ECHO = "system/validate/echo";
+        const char *RES_ECHO = "system/handler/system/validate/echo";
+        const char *DISPATCHER = "system/validate/dispatch-outbound";
+        (void)DISPATCHER;   /* named for the reader: the handler whose own grant `own_h` IS */
+
+        /* The NARROW scaffold grant of R14, projected exactly as bind_own_grant() mints it:
+         * handlers/operations/resources naming ONE downstream call, and NO `peers` dimension —
+         * so §5.2's default {include:[local]} applies to Dimension 4 and IS STILL CHECKED.
+         * A WIDE grant here would make every row below pass under a bypass reading. */
+        reset_data(db);
+        put_peer(db,&P); put_peer(db,&B); put_peer(db,&C); put_peer(db,&mallory);
+        put_cap(db, own_hhex, P.hhex, P.hhex, NULL, 1000, "NULL", "NULL", 0, 0);
+        put_grant(db, own_hhex, 0);
+        put_scope(db, own_hhex, 0, "handlers",  "include", REL_ECHO, P.peer_id);
+        put_scope(db, own_hhex, 0, "operations","include", "echo",   P.peer_id);
+        put_scope(db, own_hhex, 0, "resources", "include", RES_ECHO, P.peer_id);
+        put_sig(db, &P, own_h, own_hhex);
+
+        /* the reentry credential: minted BY THE TARGET (granter = B), naming THIS peer as
+         * `grantee`, narrow, and with NO `peers` scope — §1.4's ordinary reentry shape, where
+         * absent means the granter, i.e. "you may dispatch back to me".
+         *
+         * ⭐ THE SESSION CAPABILITY IS THE WRONG CREDENTIAL and that is what this fixture
+         * exists to state: its granter is the RESPONDER, so under R9 it relaxes nothing and the
+         * gate refuses. Two peers' smokes elsewhere in the cohort had been sending exactly that
+         * all along, and nothing checked until PD-2 landed. */
+        put_cap(db, cred_hhex, P.hhex, B.hhex, NULL, 1000, "NULL", "NULL", 0, 0);
+        put_grant(db, cred_hhex, 0);
+        put_scope(db, cred_hhex, 0, "handlers",  "include", REL_ECHO, B.peer_id);
+        put_scope(db, cred_hhex, 0, "operations","include", "echo",   B.peer_id);
+        put_sig(db, &B, cred_h, cred_hhex);
+
+        int a, v, r;
+
+        /* ── ANTECEDENT: the AMBIENT arm is not a blanket refusal. Target == us, so §3.6's
+         * absent-`peers` default {include:[local]} is SATISFIED and Dimensions 1-3 are shown
+         * reachable. Without this row, every refusal below is satisfied by a gate that denies
+         * everything. ── */
+        run_gate(db, gate, P.peer_id, P.peer_id, REL_ECHO, "echo", RES_ECHO, own_h, NULL, 5000, &a,&v,&r);
+        check_int("pd2_ambient_self_target_allows", a, 1);
+
+        /* ── CASE 3 of the four: AMBIENT, foreign target, grant names no peers → REFUSE.
+         * §1.4: implementations "MUST NOT skip the check on an absent `peers` field; doing so
+         * authorizes a foreign namespace under a grant nobody scoped for one." ── */
+        run_gate(db, gate, P.peer_id, B.peer_id, REL_ECHO, "echo", RES_ECHO, own_h, NULL, 5000, &a,&v,&r);
+        check_int("pd2_ambient_foreign_target_refuses", a, 0);
+
+        /* ── CASE 1: COMPOSE — a valid target-minted credential AND a handler grant that covers
+         * the request → ALLOW. This is also R7's ACCEPTANCE case and R8's case (c): without it,
+         * "an arm that LOOKS IMPLEMENTED AND DENIES EVERYTHING" satisfies every refusal row. ── */
+        run_gate(db, gate, P.peer_id, B.peer_id, REL_ECHO, "echo", RES_ECHO, own_h, cred_h, 5000, &a,&v,&r);
+        check_int("pd2_compose_allows", a, 1);
+        /* and it allows BY RELAXING DIMENSION 4, not by some other route */
+        check_int("pd2_compose_relaxes_dimension_4", r, 1);
+
+        /* ── CASE 2, ⭐ THE ONLY DISCRIMINATING VECTOR: the SAME valid credential, an operation
+         * the handler's own grant does NOT cover → MUST REFUSE. A peer that treats the
+         * credential as a standalone authorizer allows this, and passes cases 1 and 3 anyway. ── */
+        run_gate(db, gate, P.peer_id, B.peer_id, REL_ECHO, "get", RES_ECHO, own_h, cred_h, 5000, &a,&v,&r);
+        check_int("pd2_bypass_operation_refuses", a, 0);
+        /* the credential is still VALID on that input — the refusal is the grant's, not a
+         * credential fault. Asserting this is what makes the row above a BYPASS test rather
+         * than an accidental re-test of credential verification. */
+        check_int("pd2_bypass_operation_credential_still_valid", v, 1);
+
+        /* the same bypass on Dimension 1: a target pattern the grant does not name. */
+        run_gate(db, gate, P.peer_id, B.peer_id, "system/tree", "echo", RES_ECHO, own_h, cred_h, 5000, &a,&v,&r);
+        check_int("pd2_bypass_handler_refuses", a, 0);
+
+        /* and on Dimension 3, whose own row is needed because D1 and D2 are satisfiable
+         * independently of it: pattern and operation covered, RESOURCE not. Without this row,
+         * deleting the resources dimension from the gate reddens nothing — measured. */
+        run_gate(db, gate, P.peer_id, B.peer_id, REL_ECHO, "echo", "system/handler/system/tree",
+                 own_h, cred_h, 5000, &a,&v,&r);
+        check_int("pd2_bypass_resource_refuses", a, 0);
+
+        /* ── §6.8: A HANDLER WITH NO VALID GRANT DOES NOT RUN, and MUST NOT fall back to the
+         * caller's credential. Expressed at the query: an own-grant hash with no grant entries
+         * refuses even the credential that composes above. (The host reaches the same refusal
+         * one layer earlier, when the store read at system/capability/grants/{pattern} misses.) ── */
+        {
+            unsigned char empty_h[33]; char empty_hhex[80];
+            make_hash("pd2-grantless-handler", empty_h, empty_hhex);
+            put_cap(db, empty_hhex, P.hhex, P.hhex, NULL, 1000, "NULL", "NULL", 0, 0);
+            run_gate(db, gate, P.peer_id, B.peer_id, REL_ECHO, "echo", RES_ECHO, empty_h, cred_h, 5000, &a,&v,&r);
+            check_int("pd2_no_handler_grant_refuses_credential", a, 0);
+        }
+
+        /* ── R9's fail-closed clauses. Each RELAXES NOTHING; none is an error. ── */
+        /* a credential whose signature does not verify */
+        must(db, "DELETE FROM signature;");
+        put_sig(db, &P, own_h, own_hhex);                    /* keep the own grant's own sig */
+        run_gate(db, gate, P.peer_id, B.peer_id, REL_ECHO, "echo", RES_ECHO, own_h, cred_h, 5000, &a,&v,&r);
+        check_int("pd2_unsigned_credential_relaxes_nothing", r, 0);
+        check_int("pd2_unsigned_credential_refuses", a, 0);
+        put_sig(db, &B, cred_h, cred_hhex);                  /* restore */
+
+        /* a credential granted to SOMEONE ELSE — §1.4's Presented arm names THIS peer as grantee */
+        {
+            char sql[256];
+            snprintf(sql, sizeof sql, "UPDATE cap SET grantee=X'%s' WHERE hash=X'%s';",
+                     mallory.hhex, cred_hhex);
+            must(db, sql);
+            run_gate(db, gate, P.peer_id, B.peer_id, REL_ECHO, "echo", RES_ECHO, own_h, cred_h, 5000, &a,&v,&r);
+            check_int("pd2_credential_for_another_grantee_relaxes_nothing", r, 0);
+            snprintf(sql, sizeof sql, "UPDATE cap SET grantee=X'%s' WHERE hash=X'%s';",
+                     P.hhex, cred_hhex);
+            must(db, sql);
+        }
+
+        /* an EXPIRED credential relaxes nothing — §1.4's clause "it is valid — NOT EXPIRED, not
+         * revoked, chain-verified". Its own row for the same reason as every other clause here:
+         * with the temporal rung deleted, nothing else reddens. */
+        {
+            char sql[256];
+            snprintf(sql, sizeof sql, "UPDATE cap SET expires_at=2000 WHERE hash=X'%s';", cred_hhex);
+            must(db, sql);
+            run_gate(db, gate, P.peer_id, B.peer_id, REL_ECHO, "echo", RES_ECHO, own_h, cred_h, 5000, &a,&v,&r);
+            check_int("pd2_expired_credential_relaxes_nothing", r, 0);
+            snprintf(sql, sizeof sql, "UPDATE cap SET expires_at=NULL WHERE hash=X'%s';", cred_hhex);
+            must(db, sql);
+        }
+
+        /* an UNREACHABLE chain relaxes nothing (§5.5 ChainUnreachable, fail-closed): the
+         * credential names a parent that is not present, so no root row is ever collected. */
+        {
+            char sql[256];
+            unsigned char ghost[33]; char ghost_hhex[80];
+            make_hash("pd2-absent-parent", ghost, ghost_hhex);
+            snprintf(sql, sizeof sql, "UPDATE cap SET parent=X'%s' WHERE hash=X'%s';",
+                     ghost_hhex, cred_hhex);
+            must(db, sql);
+            run_gate(db, gate, P.peer_id, B.peer_id, REL_ECHO, "echo", RES_ECHO, own_h, cred_h, 5000, &a,&v,&r);
+            check_int("pd2_unreachable_chain_relaxes_nothing", r, 0);
+            snprintf(sql, sizeof sql, "UPDATE cap SET parent=NULL WHERE hash=X'%s';", cred_hhex);
+            must(db, sql);
+        }
+
+        /* a REVOKED credential relaxes nothing (R9 clause 3). Its own row, because every other
+         * row here would pass with the revocation rung deleted — measured. */
+        {
+            char sql[256];
+            snprintf(sql, sizeof sql, "INSERT INTO revocation(cap_hash) VALUES(X'%s');", cred_hhex);
+            must(db, sql);
+            run_gate(db, gate, P.peer_id, B.peer_id, REL_ECHO, "echo", RES_ECHO, own_h, cred_h, 5000, &a,&v,&r);
+            check_int("pd2_revoked_credential_relaxes_nothing", r, 0);
+            must(db, "DELETE FROM revocation;");
+        }
+
+        /* R9 clause 1: a SELF-TARGETED credential relaxes NOTHING — "treating a self-targeted
+         * credential as a relaxation makes the exemption reachable with no foreign mint at all".
+         *
+         * ⛔ THE FIXTURE MUST BE SELF-MINTED, AND THAT TOOK A PLANT TO ESTABLISH. Driving this
+         * with the B-minted credential above reddened nothing when clause 1 was planted away:
+         * with target == local the root frame is also local, so the ROOT-TRUST rung already
+         * refuses a B-minted chain and clause 1 never decides. A credential minted by US, to us,
+         * is the only input on which clause 1 is the deciding clause. Measured 2026-09-27.
+         *
+         * The assertion is on `relaxed` rather than `allowed`: §3.6's absent-`peers` default
+         * already covers a local target, so no `allowed` row can see this. */
+        {
+            unsigned char self_h[33]; char self_hhex[80];
+            make_hash("pd2-self-minted-credential", self_h, self_hhex);
+            put_cap(db, self_hhex, P.hhex, P.hhex, NULL, 1000, "NULL", "NULL", 0, 0);
+            put_grant(db, self_hhex, 0);
+            put_scope(db, self_hhex, 0, "handlers",  "include", REL_ECHO, P.peer_id);
+            put_scope(db, self_hhex, 0, "operations","include", "echo",   P.peer_id);
+            put_sig(db, &P, self_h, self_hhex);
+            /* the ANTECEDENT: this credential's chain DOES verify in its own frame, so the
+             * `relaxed = 0` below is clause 1's doing and not a verification failure. */
+            int ch = 0;
+            run_gate_rooted(db, gate, P.peer_id, P.peer_id, P.peer_id, REL_ECHO, "echo", RES_ECHO,
+                            own_h, self_h, 5000, &a,&v,&r,&ch);
+            check_int("pd2_self_minted_chain_verifies", ch, 1);
+            check_int("pd2_self_targeted_credential_relaxes_nothing", r, 0);
+        }
+
+        /* ── R8 — A MULTI-SIGNATURE (K-of-N) ROOT NEVER RELAXES DIMENSION 4, in all THREE cases
+         * the rule needs. ⭐ THE DISCRIMINATING INPUT IS A CO-SIGNED ROOT, NOT AN UNSIGNED ONE:
+         * at K-of-N with N>K a root the target GENUINELY SIGNED alongside others still is not
+         * the target's sole authority. A peer that probes only "listed but not signed" finds it
+         * correctly refused and wrongly concludes the branch is sound.
+         *
+         *   (a) the same quorum DOES verify in the LOCAL frame  (verify_ladder.sql → 200 ok)
+         *   (b) the same quorum rooted at the TARGET is refused (outbound_gate.sql → 0, relax 0)
+         *   (c) a SINGLE-signature root minted by the target DOES relax (pd2_compose_* above)
+         *
+         * Without (a) and (c) the test cannot distinguish "correctly refuses a quorum" from
+         * "refuses everything". ── */
+        {
+            /* signers {P, B, C}, threshold 2, SIGNED BY P AND B — so the target B is a genuine
+             * co-signer and the local peer P satisfies §5.5's M6 in its own frame. */
+            put_cap(db, qcred_hhex, P.hhex, NULL, NULL, 1000, "NULL", "NULL", 1, 2);
+            put_multi_signer(db, qcred_hhex, &P);
+            put_multi_signer(db, qcred_hhex, &B);
+            put_multi_signer(db, qcred_hhex, &C);
+            put_grant(db, qcred_hhex, 0);
+            put_scope(db, qcred_hhex, 0, "handlers",  "include", "system/tree", P.peer_id);
+            put_scope(db, qcred_hhex, 0, "operations","include", "get",         P.peer_id);
+            put_sig(db, &P, qcred_h, qcred_hhex);
+            put_sig(db, &B, qcred_h, qcred_hhex);
+
+            int ch = 0;
+
+            /* (a) THE ANTECEDENT, through THE SAME QUERY with the root frame bound LOCAL. The
+             * quorum verifies: K-of-N met, §5.5's M6 satisfied (P is a signer and signed). This
+             * is what stops (b) below being satisfied by a gate that refuses every quorum for
+             * some unrelated reason — and it is asserted on `chain_verified`, the rung R8 guards,
+             * rather than on the final verdict. */
+            run_gate_rooted(db, gate, P.peer_id, B.peer_id, /*root=*/P.peer_id,
+                            REL_ECHO, "echo", RES_ECHO, own_h, qcred_h, 5000, &a,&v,&r,&ch);
+            check_int("pd2_quorum_chain_verifies_in_the_local_frame", ch, 1);
+
+            /* (a2) and the same antecedent through the INBOUND ladder, so the two artifacts are
+             * shown to agree about this quorum rather than each being trusted alone. */
+            char hq[300]; snprintf(hq, sizeof hq, "/%s/system/tree", P.peer_id);
+            put_handler(db, hq);
+            char uq[300]; snprintf(uq, sizeof uq, "/%s/system/tree/x", P.peer_id);
+            put_sig(db, &P, exec_h, exec_hhex);
+            set_request(db, exec_hhex, exec_hhex, P.hhex, qcred_hhex, uq, "get", 5000, P.peer_id);
+            run_verdict(db, ladder, status, code);
+            check("pd2_quorum_verifies_in_the_inbound_ladder", status, code, "200", "ok");
+
+            /* (b) THE SAME QUORUM, THE SAME QUERY, root frame bound to the TARGET → refused, and
+             * the ONLY clause that changed its mind is R8's `:root_peer = :local_peer_id` guard
+             * on the quorum arm. §5.5's multi-signature branch accepts a root when "the frame
+             * peer is among the signers AND has signed" — correct for a peer verifying its OWN
+             * group root. R7 repurposes that frame parameter, and without the guard a K-of-2
+             * credential merely INCLUDING the target passes the root check and relaxes
+             * Dimension 4. B here is a GENUINE CO-SIGNER, which is the discriminating input: a
+             * probe that only presents a listed-but-unsigned constituent finds it correctly
+             * refused and wrongly concludes the branch is sound. */
+            run_gate_rooted(db, gate, P.peer_id, B.peer_id, /*root=*/B.peer_id,
+                            REL_ECHO, "echo", RES_ECHO, own_h, qcred_h, 5000, &a,&v,&r,&ch);
+            check_int("pd2_quorum_chain_refused_in_target_frame", ch, 0);
+            check_int("pd2_quorum_root_refused_in_target_frame", a, 0);
+            check_int("pd2_quorum_root_relaxes_nothing", r, 0);
+
+            /* (d) the K-of-N THRESHOLD rung itself, in the local frame where it is the rung that
+             * decides. Only P signs now, so §5.5's M6 still holds (P is a signer AND signed) and
+             * the quorum arm is entered — the THRESHOLD is what refuses. Without this row the
+             * rung is unmeasured: dropping it entirely reddened nothing, because the (a)
+             * antecedent's 2-of-3 fixture is satisfied either way. Measured 2026-09-27. */
+            must(db, "DELETE FROM signature WHERE target=(SELECT hash FROM cap WHERE is_multi=1);");
+            put_sig(db, &P, qcred_h, qcred_hhex);
+            run_gate_rooted(db, gate, P.peer_id, B.peer_id, /*root=*/P.peer_id,
+                            REL_ECHO, "echo", RES_ECHO, own_h, qcred_h, 5000, &a,&v,&r,&ch);
+            check_int("pd2_quorum_below_threshold_refused", ch, 0);
+        }
+
+        free(gate);
+    }
+
     printf("== authority-as-query: %d pass, %d fail ==\n", g_pass, g_fail);
+    /* THE FLOOR IS READ, and the exit code carries it. A step whose result is printed and not
+     * tested is a gate that cannot go red. */
+    if (g_fail == 0 && g_pass < AUTHORITY_PASS_FLOOR) {
+        printf("!! FLOOR: %d checks ran, %d required — a case was dropped, not fixed\n",
+               g_pass, AUTHORITY_PASS_FLOOR);
+        sqlite3_close(db);
+        free(schema); free(ladder); free(resolve); free(konf);
+        return 1;
+    }
     sqlite3_close(db);
     free(schema); free(ladder); free(resolve); free(konf);
     return g_fail ? 1 : 0;

@@ -213,6 +213,21 @@ create ifr-buf 512 allot
   loop
   paddr pu peer-abs store-unbind ;         \ same key register-handler bound (F62)
 
+\ cur-handler-pattern — the §6.6-RESOLVED pattern of the handler currently executing, set by
+\ dispatch.fs immediately before it invokes the body. Declared here, three modules ahead of
+\ its writer, because Forth resolves names at compile time and dispatch.fs loads last.
+\
+\ §6.8 needs it: a handler that dispatches onward must read ITS OWN grant, which is keyed by
+\ pattern — and reading the pattern the tree walk actually answered (rather than a literal
+\ re-spelled at the call site) is what makes grant-path-for's absolute/peer-relative tolerance
+\ load-bearing instead of decorative.
+\
+\ ⚠ IT IS OVERWRITTEN BY A NESTED DISPATCH. The §6.11 reentry pump re-enters on-frame while an
+\ outbound-originating handler is suspended, so a handler MUST read this ONCE, at its top,
+\ before it hands control to the pump. The PD-2 gate runs strictly before the pump for exactly
+\ that reason.
+2variable cur-handler-pattern
+
 \ hnd-lookup ( pat-addr pat-u -- xt | 0 )  the native word bound at exactly this pattern.
 : hnd-lookup { paddr pu -- xt }
   hnd-count @ 0 ?do
@@ -1140,6 +1155,72 @@ create reg-ifacebuf 512 allot
   s" system/signature/" sha shu cap-cat  peer-abs { spa spu }
   gta ent-hash id-sign  spa spu 2swap store-bind
   gta ;
+
+\ ── §6.8 the per-handler OWN GRANT, and it is NARROW where narrowness is measurable ──
+\
+\ §6.8 (0.8.2.24) ⛔ [MUST]: "Row 1's ceiling is the executing handler's OWN GRANT, and it is
+\ never absent… §6.8's dispatch-time grant validation requires the grant entity to exist at
+\ system/capability/grants/{pattern}, treats a missing or invalid one as permission_denied, and
+\ forbids falling back to the caller's capability. A HANDLER WITH NO VALID GRANT DOES NOT RUN."
+\ So the bind below is the ceiling the PD-2 gate intersects against, not bookkeeping.
+\
+\ ⚠ AN EMPTY GRANT AND A WIDE GRANT FAIL IN OPPOSITE DIRECTIONS AND BOTH LOOK FINE. Empty is
+\ the RIGHT default for a handler that never dispatches onward, and for one that does it makes
+\ the gate refuse the legitimate reentry probe — loud, and caught by the first smoke. WIDE is
+\ the one that ships: with a wide grant, consulting the grant and skipping it give the same
+\ answer on every input, so §6.8's confused-deputy discriminator cannot fire and a BYPASS reads
+\ as conformant. GUIDE-CONFORMANCE §7a.1 therefore makes the SCAFFOLD's narrowness a contract
+\ requirement, and the narrow grant below names exactly the one onward dispatch the §7a.2a
+\ probe is entitled to make.
+\
+\ `peers` is deliberately ABSENT rather than "*": §5.2's default is {include:[local_peer_id]}
+\ and it is STILL CHECKED, so a foreign target has to come from a target-minted credential —
+\ which is what makes the Dimension-4 exemption observable at all.
+
+\ own-grant-entry-narrow ( -- ga gu )  the scaffold grant entry for system/validate/dispatch-
+\ outbound: it may dispatch `echo` at system/validate/echo and nothing else.
+: own-grant-entry-narrow ( -- ga gu )
+  am-mark { mk }
+  [char] m b,  3 4 >be
+  s" handlers"   tv-text 2drop  s" system/validate/echo" path-scope-inc1 2drop
+  s" operations" tv-text 2drop  s" echo" path-scope-inc1 2drop
+  s" resources"  tv-text 2drop  s" system/handler/system/validate/echo" path-scope-inc1 2drop
+  mk am-span ;
+
+\ own-grants-for ( pat-a pat-u -- gatv-a gatv-u )  the grants ARRAY TV a handler's own grant
+\ carries. A TABLE, so the narrow case is a ROW and not a special case at the call site.
+\ (The empty array is not an oversight: it is the correct ceiling for a handler that never
+\ originates an outbound dispatch, and it makes any such handler's PD-2 gate refuse.)
+: own-grants-empty ( -- ga gu )
+  am-mark { mk }  [char] a b,  0 4 >be  mk am-span ;
+: own-grants-narrow ( -- ga gu )
+  \ The entry is built BEFORE the array mark and copied in: appending it after the header would
+  \ leave the array carrying it twice under a count of one (the mint-seed-token shape).
+  own-grant-entry-narrow { geu } { geaddr }
+  am-mark { mk }  [char] a b,  1 4 >be  geaddr geu bytes,  mk am-span ;
+: own-grants-for { pa pu -- ga gu }
+  pa pu s" system/validate/dispatch-outbound" compare 0= if own-grants-narrow exit then
+  own-grants-empty ;
+
+\ bind-own-grant ( pat-a pat-u -- )  mint + bind the handler's own grant.
+\
+\ F62: AT THE ONE KEY SPACE EVERYTHING ELSE WRITES TO. This is byte-identical to the key
+\ reg-write-grant binds for a WIRE-registered handler and to the key capauthz.fs's
+\ grant-path-for reads. A second key space here would reproduce F62 one layer up: the gate
+\ would find no grant, fail closed, and answer 403 at a pattern whose grant provably exists —
+\ indistinguishable at the wire from a genuine authority refusal.
+: bind-own-grant { pa pu -- }
+  pa pu own-grants-for { gaaddr gau }
+  id-idhash gaaddr mint-grant-token { gta gtu }
+  s" system/capability/grants/" pa pu cap-cat  peer-abs  gta gtu store-bind ;
+
+\ install-own-grants ( -- )  one per registered pattern. Called from peer-bootstrap AFTER every
+\ register-handler, rather than from inside register-handler, because cap-cat and
+\ mint-grant-token are defined BELOW it and a Forth name resolves at compile time.
+: install-own-grants ( -- )
+  hnd-count @ 0 ?do
+    hnd-pat-addr i cells + @  hnd-pat-len i cells + @  bind-own-grant
+  loop ;
 
 \ reserved-pattern? ( pa pu -- flag )  §6.2: true iff pattern == "system" or pattern starts
 \ with "system/" -- user-installed handlers MUST NOT register there.

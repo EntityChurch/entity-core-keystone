@@ -14,7 +14,7 @@ LIVE-IMAGE NOTE: EcWire resolves at send-time."
 pkg := 'EntityCore-Peer'.
 
 "── EcHandlerContext — what a handler is handed. ──"
-ctx := ((Object << #EcHandlerContext) slots: { #peer. #connection. #exec. #envelope };
+ctx := ((Object << #EcHandlerContext) slots: { #peer. #connection. #exec. #envelope. #handlerPattern };
 	package: pkg; install).
 ctx class compile: 'peer: aPeer connection: aConn exec: anExec envelope: anEnvelope
 	^ self new setPeer: aPeer connection: aConn exec: anExec envelope: anEnvelope'.
@@ -24,6 +24,14 @@ ctx compile: 'peer  ^ peer'.
 ctx compile: 'connection  ^ connection'.
 ctx compile: 'exec  ^ exec'.
 ctx compile: 'envelope  ^ envelope'.
+"handlerPattern — the pattern §6.6''s tree walk RESOLVED for this dispatch (the dispatcher sets
+ it in runHandler:...). §6.8 makes the executing handler''s own grant the ceiling of anything it
+ dispatches onward, and that grant is keyed by this pattern — so a handler that re-derives the
+ pattern from its own uri has a SECOND answer to a question the dispatcher already answered, and
+ the two agree only until one of them is edited. nil for a context built by hand (a test, or a
+ pre-resolution path); the one caller that reads it names its own fallback."
+ctx compile: 'handlerPattern  ^ handlerPattern'.
+ctx compile: 'handlerPattern: aPatternString  handlerPattern := aPatternString'.
 "operation / uri / params — convenience reads off the request EXECUTE entity."
 ctx compile: 'operation  ^ exec textAt: ''operation'''.
 ctx compile: 'uri  ^ exec textAt: ''uri'''.

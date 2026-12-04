@@ -633,20 +633,63 @@ Capability := Object clone do(
         )
     )
 
-    // §5.5 chain verification → "ALLOW"/"DENY"; may raise UNRESOLVABLE_GRANTEE.
+    // §5.5 chain verification → "ALLOW"/"DENY"/"UNRESOLVABLE", rooted at the LOCAL peer.
+    //
+    // DELEGATES, never a second copy of the walk (0.8.2.19). Every pre-PD-2 call site
+    // keeps meaning "rooted at local" with no edit, which is the whole reason the
+    // parameterized form below took a new name instead of an extra argument on this one:
+    // Io leaves a missing trailing argument nil, so an un-updated call site would have
+    // passed nil as the root peer and refused every chain.
     verifyCapabilityChain := method(localPeer, storeObj, cap, included,
+        verifyCapabilityChainRootedAt(localPeer, localPeer, storeObj, cap, included)
+    )
+
+    // `verifyCapabilityChain` with the expected ROOT granter named separately from the
+    // VERIFYING peer (§1.4 [MUST], 0.8.2.18).
+    //
+    // §1.4's PD-2 presented arm evaluates the credential "end to end in the granter's --
+    // the target's -- frame": the credential was minted BY THE TARGET, so §5.5's
+    // root-trust rule (*the single-sig root's granter must be the local peer*) would
+    // "reject every target-minted root outright". Root trust is therefore relaxed away
+    // from the local peer and NOTHING ELSE is -- per-link signatures, grantee resolution,
+    // temporal validity, attenuation and caveats are unchanged, and the per-link granter
+    // frames stay on `localPeer`.
+    //
+    // The tell for getting this wrong is named in the spec: an implementation that passes
+    // its OWN peer id on this path "has an arm that looks implemented and denies
+    // everything: it satisfies the refusal case and fails the acceptance case", so the
+    // test set discriminates both directions (§9.1).
+    //
+    // A MULTI-SIGNATURE ROOT NEVER RELAXES DIMENSION 4 [MUST] (§1.4, 0.8.2.19) -- see the
+    // quorum arm below. R7 without that guard OPENS a live over-acceptance rather than
+    // closing one.
+    verifyCapabilityChainRootedAt := method(localPeer, rootPeer, storeObj, cap, included,
         cr := collectChain(cap, included, storeObj)
         if(cr at(1) not, return "DENY")
         chain := cr at(0)
         root := chain last
         rootMg := multiGranterOf(root)
         rootOk := if(rootMg != nil,
-            verifyMultisigRoot(localPeer, included, storeObj, root, rootMg)
+            // §1.4 (0.8.2.19): *minted by the target* means the target SOLELY minted it.
+            // A K-of-N root is a GROUP's authority -- its co-signers authorized it too --
+            // so it is refused OUTRIGHT in a foreign frame and the quorum validation is
+            // never run. This is a COMPOSITION bug rather than a coding error: §5.5's
+            // multi-signature branch accepts a root when "the frame peer is among the
+            // signers AND has signed", which is correct for its original purpose (a peer
+            // verifying its OWN group root in the LOCAL frame) and wrong the moment R7
+            // repurposes that frame parameter. Without this test a K-of-2 credential
+            // merely INCLUDING the target passed the root check and relaxed Dimension 4.
+            // §5.5's own M6 also requires the LOCAL peer in the signer set, so the quorum
+            // arm has no meaning in a foreign frame even on its own terms.
+            rootPeer == localPeer and(verifyMultisigRoot(localPeer, included, storeObj, root, rootMg))
         ,
             rgh := root bytes("granter")
             g := if(rgh != nil, capResolve(included, storeObj, rgh), nil)
             pk := if(g != nil, g bytes("public_key"), nil)
-            pk != nil and(Identity peerIdOfPubkey(pk) == localPeer)
+            // §1.4: `granter` is read at the chain ROOT (`grantee` at the leaf). Reading
+            // granter at the leaf "accepts only the unattenuated grant and refuses every
+            // narrowing of it, inverting every other attenuation rule here".
+            pk != nil and(Identity peerIdOfPubkey(pk) == rootPeer)
         )
         if(rootOk not, return "DENY")
 
@@ -750,5 +793,151 @@ Capability := Object clone do(
         if((grantee != nil and(grantee == authorH)) not, return "AUTHZ_DENY")
         if(isRevoked(localPeer, storeObj, cap, included), return "AUTHZ_DENY")
         "ALLOW"
+    )
+
+    // ══════════════ §1.4 PD-2: outbound sub-dispatch authorization ══════════════
+    //
+    // ⛔ THE DEFECT THIS BLOCK CLOSES IS WIRE-INVISIBLE, and §6.8 says so in terms:
+    // "the defect is wire-invisible, because both readings produce a well-formed response
+    // and differ only in which authority was consulted." The oracle's
+    // `dispatch_outbound_reentry` check going green is NOT evidence for any of it --
+    // `tools/arc-probe` files the PD-2 arm under `notDriven` ("needs a second peer"). The
+    // only measurement is test/sweep-0-8-2-31.io, wired into `make pd2`.
+
+    // §1.4's three spellings of one address -- `system/tree`, `/{peer}/system/tree`,
+    // `entity://{peer}/system/tree` -- mapped onto the PEER-RELATIVE form [MUST]
+    // (0.8.2.18). Dimension 1's handler pattern on an outbound sub-dispatch IS this value,
+    // because "a remote peer's handler table is not resolvable from the dispatching peer",
+    // so §6.6's resolved pattern does not exist here and §5.2's check "would otherwise have
+    // no defined input". Matching a grant against the absolute or schemed form matches
+    // nothing, silently, and reads at the wire as an authority refusal.
+    //
+    // THE FIRST SEGMENT IS DROPPED ONLY WHEN IT IS A PEER-ID, and that conditional is the
+    // half a grep cannot confirm and the half that broke two peers: an unconditional strip
+    // turns a peer-relative `system/protocol/connect` into `protocol/connect` and makes
+    // every self-minted grant unusable WHILE THE HANDSHAKE STAYS GREEN (the standing defect
+    // on `smalltalk` and `forth`). §1.4 names the class: "leaving the substitute to the
+    // implementation is a silent-ALLOW divergence: one that is too permissive passes every
+    // probe, because a sub-dispatch that succeeds cannot report that the grant was read too
+    // loosely."
+    peerRelativeOf := method(uri,
+        p := normalizeUri(uri)
+        if(p beginsWithSeq("/") not, return p)
+        body := p exSlice(1)
+        i := body findSeq("/")
+        first := if(i == nil, body, body exSlice(0, i))
+        if(isPeerId(first) not, return body)
+        if(i == nil, "", body exSlice(i + 1))
+    )
+
+    // The store key of a handler's OWN grant (§6.8: the grant entity "must exist at
+    // `system/capability/grants/{pattern}`"), tolerant of `pattern` arriving ABSOLUTE or
+    // PEER-RELATIVE.
+    //
+    // The tolerance is the point and a grep cannot see it: §6.6's tree walk answers an
+    // ABSOLUTE pattern because store keys are absolute (on this peer `ctx handlerPattern`
+    // is exactly that value, carried down from _dispatchInner), while the grant path is
+    // built from the peer-relative one. The two are one segment apart, and concatenating
+    // the wrong one yields a DOUBLED peer segment whose lookup misses, fails closed as "no
+    // handler grant", and is indistinguishable at the wire from a genuine authority
+    // refusal.
+    grantPathFor := method(localPeer, pattern,
+        prefix := "/" .. localPeer .. "/"
+        rel := if(pattern beginsWithSeq(prefix), pattern exSlice(prefix size), pattern)
+        "/" .. localPeer .. "/system/capability/grants/" .. rel
+    )
+
+    // What `peers` scope a target-minted credential relaxes Dimension 4 to, if any.
+    // Answers list(verified, scope).
+    //
+    // THE PAIR IS THE POINT, not a convenience. `scope` nil is a LEGITIMATE RESULT meaning
+    // "the target itself" -- §1.4 (0.8.2.18) is explicit that a target-minted grant
+    // ordinarily carries no `peers` field at all, and that evaluating the absent case in
+    // the DISPATCHER's frame makes "the arm refuse every credential it exists to accept".
+    // A lone scope return would collapse that into "relaxes nothing": the absent-vs-present
+    // conflation CAP-6a records for temporal accessors, one layer up and in the direction
+    // that REFUSES a valid reentry.
+    //
+    // EVERY CLAUSE IS REQUIRED AND FAILING ANY ONE RELAXES NOTHING -- it is NOT an error
+    // and does NOT refuse the dispatch. §1.4: "a credential failing any of these is not
+    // presented authority, and the sub-dispatch is decided on the handler's grant alone,
+    // unrelaxed." The chain call is ROOTED AT THE TARGET (clause 2), which is also where a
+    // K-of-N root is refused (§1.4, 0.8.2.19).
+    targetMintedPeersRelaxation := method(localPeer, targetPeer, storeObj, cred, included, revoked,
+        if(targetPeer == localPeer, return list(false, nil))        // nothing to relax
+        if(verifyCapabilityChainRootedAt(localPeer, targetPeer, storeObj, cred, included) != "ALLOW",
+            return list(false, nil))
+        if(revoked, return list(false, nil))
+        // The LEAF's `grantee` must resolve to the LOCAL peer -- a credential granted to
+        // someone else is not this peer's to present.
+        gh := cred bytes("grantee")
+        if(gh == nil, return list(false, nil))
+        ge := capResolve(included, storeObj, gh)
+        if(ge == nil, return list(false, nil))
+        pk := ge bytes("public_key")
+        if(pk == nil, return list(false, nil))
+        if(Identity peerIdOfPubkey(pk) != localPeer, return list(false, nil))
+        gs := grantsOfToken(cred)
+        if(gs size == 0, return list(false, nil))
+        // nil here means "absent `peers`" -> the granter, i.e. "you may dispatch back to
+        // me". Resolved by the gate, not flattened here.
+        list(true, gs at(0) at("peers"))
+    )
+
+    // §1.4's enforcement point: `check_permission` evaluated BEFORE a locally-originated
+    // sub-dispatch LEAVES the peer [MUST] (0.8.2.17, corrected 0.8.2.19), all four
+    // dimensions, in the LOCAL frame.
+    //
+    // ONE GATE AND ONE EXEMPTION. The gate is the EXECUTING HANDLER'S OWN GRANT on all four
+    // dimensions (§6.8); the exemption is that a valid credential minted BY THE TARGET peer
+    // relaxes Dimension 4 -- and ONLY Dimension 4 -- to the peers that credential covers.
+    // "The target answers WHERE; the handler's grant still answers WHAT."
+    //
+    // ⭐ THE DISCRIMINATING VECTOR IS A VALID CREDENTIAL AT A HANDLER WHOSE OWN GRANT DOES
+    // NOT COVER THE REQUEST -> MUST REFUSE. §1.4: "the two obvious vectors -- both sources
+    // agree -> allow, no source -> refuse -- are exactly the two that pass a peer whose
+    // credential path bypasses the grant." A credential is NOT a grant: with no handler
+    // grant there is nothing to supply Dimensions 1-3, so the sub-dispatch is refused
+    // however good the credential is. That is the COMPOSE; treating the credential as a
+    // standalone authorizer is §6.8's confused-deputy BYPASS.
+    //
+    // DIMENSION 4's ABSENT DEFAULT IS STILL CHECKED [MUST]: "a grant carrying no `peers`
+    // scope therefore defaults to {include: [local_peer_id]} (§3.6) and is still checked…
+    // implementations MUST NOT conclude from the inbound path's invariant that the
+    // dimension is inert… doing so authorizes a foreign namespace under a grant nobody
+    // scoped for one."
+    //
+    // THE RELAXATION IS CONSULTED ONLY AT STEP 4, AND ONLY AFTER 1-3 HAVE PASSED.
+    // `haveRelax` false is the AMBIENT arm and equally a credential that failed a clause:
+    // Dimension 4 is then decided by the handler's grant alone.
+    //
+    // PURE: the store reads, the clock and the revocation read belong to the caller, and
+    // `targetPeer` is derived at the call site -- this predicate has no business knowing
+    // about connections.
+    checkOutboundSubDispatch := method(localPeer, targetPeer, handlerPattern, operation,
+                                       handlerGrant, resource, haveRelax, relaxScope,
+        allowed := false
+        grantsOfToken(handlerGrant) foreach(g,
+            // Dimension 1 -- the PEER-RELATIVE target pattern, path-kind matcher.
+            if(matchesScope(localPeer, handlerPattern, g at("handlers"), "path") not, continue)
+            // Dimension 2 -- the operation name, id-kind matcher (F40: the kind is named,
+            // never defaulted).
+            if(matchesScope(localPeer, operation, g at("operations"), "id") not, continue)
+            // Dimension 3 -- the resource target `system/handler/{relTarget}`, BOTH frames
+            // local: this is a concrete local path the dispatcher is about to spend its own
+            // grant on, not a chain attenuation (§5.5a's granter frame does not apply).
+            if(checkResourceScope(localPeer, localPeer, resource, g at("resources")) not, continue)
+            // Dimension 4 -- `peers` against the TARGET, absent defaulting to the local
+            // peer and still checked.
+            peers := g at("peers")
+            if(peers == nil, peers = Map clone atPut("incl", list(localPeer)) atPut("excl", List clone))
+            if(matchesScope(localPeer, targetPeer, peers, "id"), allowed = true; break)
+            if(haveRelax,
+                // A nil relaxation scope is "absent `peers`" -> the granter -> the target.
+                if(relaxScope == nil, allowed = true; break)
+                if(matchesScope(localPeer, targetPeer, relaxScope, "id"), allowed = true; break)
+            )
+        )
+        allowed
     )
 )

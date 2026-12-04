@@ -154,8 +154,8 @@ podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --networ
 # S4 — live-peer conformance (validate-peer --profile core)
 sh run-s4.sh
 
-# S4 — §10.2 origination-core reentry probe (Haskell A-role + Go reference B-role)
-sh run-origination-core.sh
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 ```
 
 ## License

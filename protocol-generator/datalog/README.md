@@ -81,11 +81,19 @@ offline:
 
 ```sh
 ./run-s2.sh                 # S2: wire corpus 71/71 byte-identical (via the C-ABI codec)
-./run-s3.sh                 # S3: loopback + Go-interop smoke (drives authorize() live)
+./run-s3.sh                 # S3: PD-2 gate + loopback + Go-interop smoke (drives authorize() live)
+./run-s3.sh pd2             # just the §1.4 PD-2 gate, and its floor
 ./run-s4.sh                 # S4: validate-peer --profile core (the live gate)
 ./run-s4.sh -category multisig       # a single oracle category
-./run-origination-core.sh   # §10.2 origination-core (Datalog A-role, Go B-role) 3/3
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 ```
+
+⛔ **`run-s3.sh pd2` is the ONLY thing that measures §1.4's outbound sub-dispatch gate.**
+§6.8 says the defect it closes is **wire-invisible** — *"both readings produce a well-formed
+response and differ only in which authority was consulted"* — so a green conformance number
+is silent about it. The step asserts the exit code **and** a pass-count floor, because
+`cargo test <filter>` exits 0 when the filter selects nothing.
 
 **Build note (A-DL-009):** on an SELinux-enforcing host the run scripts set
 `CARGO_TARGET_DIR` to a **container-local** named volume (off the `:Z`-relabelled bind

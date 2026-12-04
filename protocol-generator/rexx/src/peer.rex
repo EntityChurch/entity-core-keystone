@@ -175,6 +175,33 @@ _owner_grants: procedure expose EC.
   g = Cap_Grant(_pl('*'), _pl('*'), _pl('*'), _pl(Peer_LocalPeer(h)))
   return Lst_Add('', g)
 
+/* Peer_OwnGrantsFor -- a handler's OWN grant (§6.8): the authority it spends when it
+ * dispatches ONWARD, as distinct from any capability a caller presents. §6.8 row 1: an
+ * access in service of a caller's request needs the caller's verified capability AND this
+ * grant, and BOTH must pass.
+ *
+ * A TABLE, not a special case inside the bootstrap, so the one narrow row is visible where
+ * a reader looks for it. EMPTY is the right grant for a handler that never dispatches
+ * onward and the WRONG one for a handler that does -- §6.8 (0.8.2.24) makes the grant the
+ * ceiling row 1 intersects against and says "a handler with no valid grant does not run".
+ *
+ * ⛔ NARROW BY DESIGN for `dispatch-outbound`, and the narrowness is a MEASUREMENT property
+ * rather than a security one (GUIDE-CONFORMANCE §7a.1's scaffold contract): with a WIDE
+ * grant, consulting it and skipping it give the same answer on every input, so the
+ * confused-deputy discriminator cannot fire and a BYPASS reads as conformant. The two wrong
+ * grants fail in opposite directions and both look fine locally -- empty refuses the
+ * legitimate probe and goes red at once (loud), wide accepts everything and goes green
+ * (the one that ships).
+ *
+ * `peers` is deliberately ABSENT so §5.2's Dimension 4 defaults to {include: [local]} and
+ * is STILL CHECKED: that is what makes the ambient arm refuse a foreign target and what
+ * leaves the target-minted credential something to relax. */
+Peer_OwnGrantsFor: procedure expose EC.
+  parse arg h, pattern
+  if pattern \== 'system/validate/dispatch-outbound' then return ''
+  g = Cap_Grant(_pl('system/validate/echo'), _pl('system/handler/system/validate/echo'), _pl('echo'), '')
+  return Lst_Add('', g)
+
 /* ── token mint (§4.4 / §6.9a) -> a minted pair: len(token,4)||token||signature ── */
 /* Mint_Token_At at the current instant with no §5.6 ceiling. Used by the paths that
  * mint a self-issued grant from local authority (bootstrap, handler registration, the
@@ -256,19 +283,41 @@ Peer_DeriveSeedGrants: procedure expose EC.
   end
   return out
 
-/* ── §6.13(b) handler-facing outbound dispatch (§6.11 reentry) ── */
+/* ── §6.13(b) handler-facing outbound dispatch (§6.11 reentry) ──
+ *
+ * `granters` / `cap_sigs` are PLURAL packed lists (GUIDE-CONFORMANCE §7a.1, 0.8.2.19) so a
+ * K-of-N root can present every granter identity and every link signature: §5.5's chain
+ * walk resolves granters and signers BY HASH out of `included`, so a granter left out is a
+ * link the verifier cannot reach.
+ *
+ * `capability` == '' IS THE AMBIENT ARM and the outgoing EXECUTE then carries NO
+ * `capability` field at all. AN EMPTY VALUE WILL NOT DO: §5.2 reads a present field
+ * resolving to nothing as an UNRESOLVABLE capability (401 unresolvable_grantee), which is a
+ * different verdict from its absence. On this substrate the trap has a second edge --
+ * Lst_Add('', '') appends a ZERO-LENGTH item, so an unguarded build put a phantom member in
+ * `included` whose Env_ToCbor key is the empty byte string. Hence the explicit guards
+ * rather than relying on Ent_Hash('') answering ''. */
 Peer_OutboundDispatch: procedure expose EC.
-  parse arg h, conn_h, uri, operation, params, capability, granter_peer, cap_sig, resource
+  parse arg h, conn_h, uri, operation, params, capability, granters, cap_sigs, resource
   ident = Peer_Identity(h)
   io = Conn_Get(conn_h, 'io')
   if io == '' then return ''
   request_id = 'out-' || Conn_NextOut(conn_h)
-  exec = Wire_MakeExecute(request_id, uri, operation, params, Id_IdHash(ident), Ent_Hash(capability), resource)
+  cap_h = ''
+  if capability \== '' then cap_h = Ent_Hash(capability)
+  exec = Wire_MakeExecute(request_id, uri, operation, params, Id_IdHash(ident), cap_h, resource)
   exec_sig = Id_Sign(ident, exec)
-  inc = Lst_Add('', capability)
-  inc = Lst_Add(inc, granter_peer)
+  inc = ''
+  if capability \== '' then do
+    inc = Lst_Add(inc, capability)
+    do i = 1 to Lst_Count(granters)
+      inc = Lst_Add(inc, Lst_Item(granters, i))
+    end
+    do i = 1 to Lst_Count(cap_sigs)
+      inc = Lst_Add(inc, Lst_Item(cap_sigs, i))
+    end
+  end
   inc = Lst_Add(inc, Id_PeerEntity(ident))
-  inc = Lst_Add(inc, cap_sig)
   inc = Lst_Add(inc, exec_sig)
   return Transport_Outbound(io, Env_Make(exec, inc))
 
@@ -468,7 +517,10 @@ _bootstrap_handler: procedure expose EC.
   im = Ecf_Map('pattern', Ecf_Str(pattern), 'name', Ecf_Str(name))
   im = Ecf_MapPut(im, 'operations', operations)
   call Store_Bind store_h, Peer_Abs(h, 'system/handler/' || pattern), Ent_Make('system/handler/interface', im)
-  m = Peer_MintToken(h, Id_IdHash(ident), '', '')
+  /* §6.8 (0.8.2.24): the grant MUST exist at `system/capability/grants/{pattern}` and a
+   * handler with no valid grant does not run -- so this bind is the ceiling the outbound
+   * gate intersects against, not bookkeeping. Peer_OwnGrantsFor decides its width. */
+  m = Peer_MintToken(h, Id_IdHash(ident), Peer_OwnGrantsFor(h, pattern), '')
   call Store_Bind store_h, Peer_Abs(h, 'system/capability/grants/' || pattern), Minted_Token(m)
   return
 

@@ -34,7 +34,7 @@ wasm transport seams, where a per-peer socket-level unit test costs more than th
 and on several is not available at all. A peer whose §4.11 arms are checked by READING is the
 standing rule verbatim: **a guard that was never executed is not a guard.**
 
-## The arms — six measurements, two controls
+## The arms — seven measurements, two controls
 
 | id | input | cause is assigned |
 |---|---|---|
@@ -46,11 +46,60 @@ standing rule verbatim: **a guard that was never executed is not a guard.**
 | `D5_cbor_tag_in_a_data_field` | a CBOR tag in a data-field position | `400 non_canonical_ecf` |
 | `D6_undecodable_complete_frame` | a complete frame that never becomes an Envelope | `400 invalid_request` |
 | `D7_non_execute_root` | a well-formed envelope whose root is neither EXECUTE nor EXECUTE_RESPONSE | `400 invalid_request` |
+| `D8_admitted_request_in_flight_at_the_refusal` | an admitted EXECUTE and a forbidden-tag frame **pipelined in one write** | the refusal is coded **and the admitted request still gets its response** |
 
 `D5` keeps its own code deliberately: §4.11 rules `non_canonical_ecf` non-conformant *"on the
 framing arm"* and gives its reason in the same sentence — `ENTITY-CBOR-ENCODING` defines that code
 for **CBOR tag-policy violations specifically**, which §6.3 still MUSTs at decode time. The rows
 are disjoint by CAUSE, not in conflict.
+
+## `D8` — the bounded close, and why it must not redden every sequential peer
+
+**Added 2026-09-27 for `0.8.2.29`'s bounded-close `[MUST]`:** *"where the close is a CHOICE, it is
+bounded by what it costs"* — the choice is about the **connection** and is never a licence to end
+requests already admitted on it. Where any admitted request is in flight, §4.9(c) owes each of them a
+response and §4.10 forbids degrading service to them, so *"continuing is therefore the only
+disposition that is conformant on every connection, and a peer that closes must first establish that
+nothing admitted is outstanding."*
+
+**The input is PIPELINED IN ONE WRITE** — an admitted EXECUTE immediately followed by `D5`'s
+forbidden-tag frame. The obligation exists only *while something is outstanding*, so a probe that
+waited for the first response before sending the second would dismantle its own antecedent and then
+report on a condition it had removed.
+
+⭐ **The grading is the design, and the trap it avoids is this repo's most expensive recurring one: an
+instrument whose input shape only one architecture can satisfy.** A strictly sequential peer reads
+frame 1, answers it, reads frame 2, refuses it — and at that moment **nothing admitted is
+outstanding**, so closing is conformant *in the rule's own words*. An arm that graded "did it close"
+would redden every single-threaded peer in the cohort and call it a spec violation.
+
+So the discriminator is the narrower one the rule actually states — **did the ADMITTED request get its
+response** — and the branches are ordered to say which rule failed:
+
+```
+yes            the admitted request kept its response and the refusal was coded correctly.
+               Whether the peer then closed is its own choice.
+no             the refusal was answered and the ADMITTED request never was — the close ended a
+               request the peer had already admitted. THIS is the bounded-close MUST.
+no (D5's row)  the admitted request was answered and the refusal was not: that is D5's drop,
+               seen on a multiplexed connection. Counted there, not twice.
+inconclusive   neither arrived. The antecedent was never established, so this is NOT evidence
+               about the bounded close — read D5 for the refusal half.
+```
+
+Two further decisions worth stating because a reader would otherwise have to re-derive them:
+
+- **Correlation is by request_id, never by arrival order.** A demultiplexing peer may legitimately
+  answer the second frame first; an instrument that assumed order would grade the peers with the best
+  concurrency story as defects.
+- **"Admitted" is not "allowed."** A `403` is an admitted request that received the response it was
+  owed — the same distinction `P0` makes, for the same reason: tying the arm to a status would make it
+  a reading about the peer's grant configuration.
+
+⚠ **`N of 6` AND `N of 7` ARE NOT COMPARABLE.** The owed count is derived from the arms, so it moved
+from 6 to 7 the moment this arm landed. Every committed per-peer report and every published
+*"0 of 6"* line predates `D8` and none of them may be diffed across that boundary — the same rule
+this repo applies to a check-set digest, for the same reason.
 
 ## The controls — and why the negative one is the load-bearing half
 

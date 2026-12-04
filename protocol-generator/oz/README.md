@@ -35,12 +35,13 @@ K-of-N accept-path unit test PASS. See `status/CONFORMANCE-REPORT.md`.
 ```
 src/            one Oz functor per module (codec → identity → store → capability → peer → transport)
 src/daemon/     eccodecd.c + DAEMON-PROTOCOL.md (the crypto co-process seam)
-test/           conformance.oz (71-vector S2), multisig_accept.oz (K-of-N accept)
+test/           conformance.oz (71-vector S2), multisig_accept.oz (K-of-N accept),
+                pd2.oz (the §1.4 outbound sub-dispatch gate — the rule no wire can measure)
 status/         PHASE-S*.md, CONFORMANCE-REPORT.{md,json}, SPEC-AMBIGUITY-LOG.md
 arch/           PROFILE-RATIONALE.md
 profile.toml    the authority on every library/idiom/packaging choice
-Makefile        build / s2 / host / multisig-accept / dist
-run-s2.sh run-s4.sh run-origination-core.sh
+Makefile        build / s2 / pd2 / host / multisig-accept / dist
+run-s2.sh run-s4.sh
 ```
 
 Toolchain image: `containers/mozart-toolchain/` (Mozart 2.0.1 release RPM,
@@ -50,18 +51,22 @@ threads + bignum boundary + byte-clean `Open.socket` echo + byte-clean `Open.pip
 ## Build & test (container-bound)
 
 ```
-# codec conformance (71/71)
+# codec conformance (71/71) + the §1.4 PD-2 gate — what ./run-s2.sh runs, in order
 podman run … entity-core-keystone/mozart-toolchain:latest \
-  bash -lc 'make -C protocol-generator/oz s2'
+  bash -lc 'make -C protocol-generator/oz s2 && make -C protocol-generator/oz pd2'
 
 # core-profile conformance gate
 ./run-s4.sh                       # drives podman for you
 
-# origination-core (needs the Go entity-peer reference)
-./run-origination-core.sh
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 
 # multisig K-of-N accept-path unit test
 podman run … make -C protocol-generator/oz multisig-accept
+
+# §1.4 PD-2 alone (40 cases: the four-dimension gate, one BYPASS row per dimension,
+# the quorum's three-case control, peerRelativeOf/grantPathFor, the plural carriers)
+podman run … make -C protocol-generator/oz pd2
 ```
 
 ## Run a peer

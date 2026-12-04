@@ -31,6 +31,13 @@ decision half is authored, legibly, in `src/sql/`:
   `ORDER BY length(path_prefix) DESC LIMIT 1`.
 - **§5.4 scope matching** (`scope_match.sql`) — `value GLOB canonicalize(pattern)`;
   §5.10 verdict-time is a *bound column* (`now_ms`) → pure-function determinism.
+- **§1.4's outbound sub-dispatch gate** (`outbound_gate.sql`) — `check_permission` on
+  all four dimensions of the *executing handler's own* grant before a sub-dispatch
+  leaves the peer, with a target-minted credential relaxing Dimension 4 and nothing
+  else. The relational form makes the composition legible: the query iterates the
+  handler's grant entries and the credential is read at exactly one place, the last
+  dimension's final disjunct — it intersects two authorities rather than selecting on
+  either alone.
 
 **The finding (A-SQL-003):** *everything that is a pure function of the projected
 request facts stays SQL; everything stateful-sequential leaks to the host.* Two
@@ -77,7 +84,8 @@ scratch dir (see the `Makefile` header).
 ./run-s3.sh                 # S3: the authority-as-query harness (make authority-check)
 ./run-s4.sh                 # S4: validate-peer --profile core (the live gate)
 ./run-s4.sh -category multisig
-./run-origination-core.sh   # §10.2 origination-core (SQL A-role, Go B-role) 3/3
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 make dist                   # S5: source tarball (dist/entity-core-protocol-sql-0.1.0-pre.tar.gz)
 ```
 
@@ -103,7 +111,8 @@ granter-local, A-PD-017).
 **`validate-peer --profile core` → `Result: PASS` — 682·0F @ cc1970f**
 (291 P / 295 W / 0 F / 96 S). See `status/CONFORMANCE-REPORT.md` for the
 oracle-pinned per-category P/W/F/S breakdown. Additional mandatory coverage the
-core gate can't reach: **origination-core 3/3** (`run-origination-core.sh`),
+core gate can't reach: **origination-core 3/3** (measured when those probes had their own harness;
+they run inside `run-s4.sh` now),
 **live 2-of-3 multisig accept** (the `multisig` oracle category is rejection-only —
 a vacuous-green trap — so the accept path is proven by a genuine unit test), and
 the **71/71 wire corpus** re-confirmed byte-identical (`make check`).

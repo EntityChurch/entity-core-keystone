@@ -175,7 +175,21 @@ class EntityCoreUtils {
   // ================= transport (JS: socket + framing) =================
   connect(args) {
     if (this.ws) return;
-    this.kernel = createKernel({ debugOpenGrants: true, validate: true });
+    // `debugOpenGrants` IS READ FROM THE ENVIRONMENT RATHER THAN HARDCODED, and that is a
+    // MEASURABILITY fix, not a feature — the same one `harness/ec-peer-node.js` already
+    // carries, and for the same reason. It was a hardcoded `true` here, so the grant
+    // configuration the block peer runs under was invisible to every instrument: an
+    // arc-probe family that makes exactly one edit to a peer (remove that flag) and
+    // REFUSES to run a peer that does not carry it cannot reach a boolean frozen in
+    // source, and the gap then reads as a property of the substrate.
+    //
+    // It stays ON BY DEFAULT so the launched configuration is byte-for-byte what every
+    // measurement so far was taken under; `EC_DEBUG_OPEN_GRANTS=0` now removes it. Note
+    // this is the SEED POLICY (what a CALLER's capability covers) and not the handler's
+    // own grant — §1.4's PD-2 gate reads the latter, so it discriminates either way.
+    const openGrants =
+      typeof process !== "undefined" && process.env && process.env.EC_DEBUG_OPEN_GRANTS === "0" ? false : true;
+    this.kernel = createKernel({ debugOpenGrants: openGrants, validate: true });
     const ws = new WebSocket(args.URL);
     ws.binaryType = "arraybuffer";
     this.ws = ws;

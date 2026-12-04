@@ -26,18 +26,36 @@ FFI_ENV = LIBRARY_PATH=$(CODEC_BUILD) LD_LIBRARY_PATH=$(CODEC_BUILD) \
           C_INCLUDE_PATH=$(SPEC) CPATH=$(SPEC)
 CLEAR_CACHE = rm -rf $$HOME/.gforth/libcc-named $$HOME/.gforth/libcc-tmp
 
-.PHONY: all test codec ffi crypto-accept int-boundary clean dist s3 smoke selftest
+.PHONY: all test codec ffi crypto-accept int-boundary clean dist s3 smoke selftest pd2
 
 all: test
 
 # ── S3 peer machinery gate ──
 # The peer-layer foundation self-test (units the loopback + a rejection-only oracle can't
-# cover: identity, store, N5 envelope, §4.10(a)/(b) floor) + the two-peer loopback smoke.
-s3: selftest smoke
+# cover: identity, store, N5 envelope, §4.10(a)/(b) floor) + §1.4's PD-2 gate test + the
+# two-peer loopback smoke.
+s3: selftest pd2 smoke
 
 selftest: codec
 	$(CLEAR_CACHE)
 	$(FFI_ENV) $(GFORTH) -e "warnings off" test/s3-selftest.fs
+
+# §1.4 PD-2: the outbound sub-dispatch gate, the narrow scaffold grant, the plural reentry
+# carriers, the target-minted Dimension-4 relaxation.
+#
+# THIS IS THE ONLY THING THAT MEASURES THAT RULE. §6.8 states the defect is WIRE-INVISIBLE —
+# both readings produce a well-formed response and differ only in which authority was
+# consulted — so the oracle's dispatch_outbound_* checks going green is not evidence for it,
+# and arc-probe files the arm under notDriven. Deleting this step does not turn a number red;
+# it silently stops measuring a security rule.
+#
+# EVERY rc REACHES A CONDITION. test/pd2.fs exits non-zero on any failing case AND on a case
+# COUNT below its own floor, and make reads that exit code because this is a prerequisite of
+# `s3` rather than a line that prints its own verdict (the smalltalk shape: sibling targets
+# each printed "FAILED" while nothing read it and the target exited 0).
+pd2: codec
+	$(CLEAR_CACHE)
+	$(FFI_ENV) $(GFORTH) -e "warnings off" test/pd2.fs
 
 smoke: codec
 	$(CLEAR_CACHE)
@@ -86,7 +104,7 @@ dist:
 	cp test/*.fs test/*.sh $(DISTDIR)/test/
 	cp status/PHASE-S*.md status/CONFORMANCE-REPORT.md status/SPEC-AMBIGUITY-LOG.md $(DISTDIR)/status/ 2>/dev/null || true
 	cp arch/*.md $(DISTDIR)/arch/ 2>/dev/null || true
-	cp Makefile profile.toml run-s2.sh run-s3.sh run-s4.sh run-origination-core.sh $(DISTDIR)/
+	cp Makefile profile.toml run-s2.sh run-s3.sh run-s4.sh $(DISTDIR)/
 	cp README.md CHANGELOG.md LOAD.md $(DISTDIR)/
 	cp LICENSE $(DISTDIR)/ 2>/dev/null || cp ../../LICENSE $(DISTDIR)/ 2>/dev/null || true
 	tar czf dist/$(DISTNAME).tar.gz -C dist $(DISTNAME)

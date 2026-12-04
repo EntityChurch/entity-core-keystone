@@ -56,8 +56,8 @@ src/                     Codec, Protocol, Ed25519, Model, Wire, Identity, Store,
 transcripts/             headless UCM drivers (+ committed golden .output.md)
 status/                  phase reports, conformance report, ambiguity log
 profile.toml             the authority on every library / idiom / packaging choice
-run-s4.sh                conformance harness (validate-peer --profile core)
-run-origination-core.sh  reference-peer-gated origination probes
+run-s4.sh                conformance harness (validate-peer --profile core), incl. the
+                         reference-peer-gated origination probes
 ```
 
 ## Build & test
@@ -74,19 +74,26 @@ podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z \
   localhost/entity-core-keystone/unison-toolchain:latest \
   ucm transcript transcripts/conformance.md
 
-# peer smoke (8/8)
+# peer smoke + the local §1.4 PD-2 suite (30/30)
 podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z \
   -w /work/protocol-generator/unison \
   localhost/entity-core-keystone/unison-toolchain:latest \
   ucm transcript transcripts/smoke.md
 ```
 
+`./run-s3.sh` is the gated form of the second one: it drives the transcript from a scratch
+copy (so the committed golden outputs are not rewritten) and requires the exact verdict
+`SMOKE 30/30`. Nineteen of those thirty cases are the §1.4 outbound sub-dispatch gate,
+whose defect class is invisible on the wire — the conformance run cannot report on them,
+so the count is the only thing that can go red when one is dropped.
+
 Conformance gate and origination probes:
 
 ```sh
 cd protocol-generator/unison
 INCONTAINER=0 sh run-s4.sh                 # → Result: PASS, 682·0F
-INCONTAINER=0 sh run-origination-core.sh   # → 3/3
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 ```
 
 > **Note on cost.** The pure-Unison Ed25519 keygen is CPU-intensive; compile the peer to

@@ -99,8 +99,8 @@ podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --networ
 # see status/PHASE-S4.md "Oracle-build isolation"):
 cd protocol-generator/python && ./run-s4.sh
 
-# origination-core 3/3 (reference-peer-gated):
-cd protocol-generator/python && ./run-origination-core.sh
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 ```
 
 ### The peer host (`entity-core-peer` / `python -m entity_core.host`)

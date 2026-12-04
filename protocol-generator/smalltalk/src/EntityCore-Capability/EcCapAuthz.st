@@ -351,11 +351,17 @@ cls class compile: 'verifyMultisigRoot: aRoot local: aLocal in: anEnvelope
 	(grantee isNil or: [ (anEnvelope includedForHash: grantee) isNil ]) ifTrue: [ ^ false ].
 	^ (self countValidSigsFor: aRoot signers: gmap in: anEnvelope) >= k'.   "M4"
 
-"verifySingleRoot:local:in: — §5.5 root-at-local: the single-sig granter''s peer_id == local."
+"verifySingleRoot:local:in: — §5.5 root-at-local: the single-sig granter''s peer_id == local.
+ One line over the parameterized form below, so the ordinary rule and the PD-2 rule cannot
+ drift apart."
 cls class compile: 'verifySingleRoot: aRoot local: aLocal in: anEnvelope
+	^ self verifySingleRoot: aRoot expected: aLocal local: aLocal in: anEnvelope'.
+"verifySingleRoot:expected:local:in: — the single-sig root''s granter resolves to the EXPECTED
+ root peer (§1.4 PD-2: the target, on the presented arm; the local peer everywhere else)."
+cls class compile: 'verifySingleRoot: aRoot expected: aRootPeer local: aLocal in: anEnvelope
 	| p |
 	p := self granterPeerOfCap: aRoot local: aLocal in: anEnvelope.
-	^ p notNil and: [ p = aLocal ]'.
+	^ p notNil and: [ p = aRootPeer ]'.
 
 "── per-link signature (§5.5): cur''s single-sig granter signed cur''s hash. ──"
 cls class compile: 'linkSigOk: aCap in: anEnvelope
@@ -474,14 +480,47 @@ cls class compile: 'verifyLink: aCap index: idx chain: aChain local: aLocal in: 
 	^ #allow'.
 
 "── §5.5 full chain verification -> #allow / #authz / #unresolvable ──"
+"verifyChain:local:in: — unchanged behaviour and every pre-existing call site''s meaning: the
+ expected ROOT granter is the verifying peer (§5.5 root trust). PARAMETERIZED, NOT FORKED — a
+ second copy of a chain walk is a second copy that drifts."
 cls class compile: 'verifyChain: aCap local: aLocal in: anEnvelope
+	^ self verifyChain: aCap local: aLocal rootedAt: aLocal in: anEnvelope'.
+
+"verifyChain:local:rootedAt:in: — the chain walk with the expected ROOT granter named
+ SEPARATELY from the VERIFYING peer (§1.4 PD-2 presented arm, 0.8.2.18).
+
+ §1.4 [MUST]: `The presented capability is evaluated end to end in the granters — the targets —
+ frame [MUST]`, because §5.5 root trust (`the single-sig roots granter must be the local peer`)
+ rejects every target-minted root outright. Everything else — per-link signatures, grantee
+ resolution, temporal validity, attenuation, caveats — is unchanged, and aLocal keeps framing
+ those.
+
+ ⛔ A MULTI-SIGNATURE ROOT NEVER RELAXES DIMENSION 4 (§1.4 [MUST], 0.8.2.19). When aRootPeer
+ differs from aLocal the quorum arm is REFUSED OUTRIGHT and verifyMultisigRoot: is NOT RUN:
+ `Minted by the target means the target SOLELY minted it — a single-signature chain root whose
+ granter resolves to the target. A K-of-N root is a GROUPs authority: its co-signers authorized
+ it too`, so treating a constituent as the granter would let any one signer confer the group.
+
+ THIS IS A COMPOSITION BUG, NOT A CODING ERROR, and the guard IS the fix. §5.5 M6 accepts a
+ quorum root when the FRAME peer is among the signers and has signed — correct for its original
+ purpose, a peer verifying its OWN group root in the LOCAL frame. Parameterizing the frame
+ silently re-scopes that branch, and a K-of-2 credential merely INCLUDING the target would then
+ pass the root check and relax Dimension 4. Because the refusal is unconditional in a foreign
+ frame, verifyMultisigRoot: is only ever reached with aLocal as its own frame, so its M6 signer
+ test keeps meaning exactly what it meant before this parameter existed.
+
+ ⭐ The discriminating fixture for the guard is a quorum the target GENUINELY CO-SIGNED, with
+ BOTH the local peer and the target among the signers (tests/pd2.st builds exactly that): a
+ quorum co-signed by the target but NOT including the local peer is refused by M6 anyway and
+ proves nothing about this guard."
+cls class compile: 'verifyChain: aCap local: aLocal rootedAt: aRootPeer in: anEnvelope
 	| chain root rootOk |
 	chain := self collectChain: aCap in: anEnvelope.
 	chain isNil ifTrue: [ ^ #authz ].
 	root := chain last.
 	rootOk := (self isMultisig: root)
-		ifTrue: [ self verifyMultisigRoot: root local: aLocal in: anEnvelope ]
-		ifFalse: [ self verifySingleRoot: root local: aLocal in: anEnvelope ].
+		ifTrue: [ aRootPeer = aLocal and: [ self verifyMultisigRoot: root local: aLocal in: anEnvelope ] ]
+		ifFalse: [ self verifySingleRoot: root expected: aRootPeer local: aLocal in: anEnvelope ].
 	rootOk ifFalse: [ ^ #authz ].
 	chain doWithIndex: [ :cap :i |
 		| v |
@@ -507,10 +546,41 @@ cls class compile: 'verifyChain: aCap local: aLocal in: anEnvelope
 
  isPeerIdSeg: is the same predicate execTargetPeer: below already uses — a predicate written
  for one caller's path form is not reusable by a second caller with a different one, so the
- two call sites now share it rather than each carrying an assumption."
+ two call sites now share it rather than each carrying an assumption.
+
+ THE STRING FUNCTION IS peerRelativeOf: AND THIS IS NOW ONE LINE OVER IT (§1.4 PD-2, R3). The
+ outbound sub-dispatch gate needs the SAME normalization applied to a `target` that arrives as
+ a bare parameter string rather than inside an EXECUTE, and a second copy of a conditional
+ strip is a second copy that drifts — which is the exact failure this method's history
+ records."
 cls class compile: 'execHandlerPath: anExec
-	| u idx first |
+	| u |
 	u := (anExec textAt: ''uri'') ifNil: [ ^ '''' ].
+	^ self peerRelativeOf: u'.
+
+"peerRelativeOf: — §1.4's three spellings of one address (`system/tree`, `/{peer}/system/tree`,
+ `entity://{peer}/system/tree`) mapped onto the PEER-RELATIVE form: drop the scheme, then drop
+ the first path segment ONLY IF THAT SEGMENT IS A PEER-ID.
+
+ §1.4 [MUST] (0.8.2.18): `On an outbound sub-dispatch, Dimension 1s handler pattern is the
+ peer-relative path component of the target uri [MUST]` — a remote peer's handler table is not
+ resolvable from here, so the resolved pattern §6.6's tree walk supplies on a LOCAL dispatch
+ does not exist on this path and the §5.2 check would otherwise have no defined input.
+
+ THE STRIP IS CONDITIONAL AND THAT IS THE HALF A GREP CANNOT SEE. An unconditional strip turns
+ a peer-relative `system/protocol/connect` into `protocol/connect` and makes every self-minted
+ grant unusable WHILE THE HANDSHAKE STAYS GREEN — the standing defect this peer carried until
+ 2026-09-15 (see execHandlerPath: above).
+
+ ⛔ THE DISCRIMINATING INPUT IS AN ABSOLUTE PATH WHOSE FIRST SEGMENT IS NOT A PEER-ID. The
+ obvious test — f(`system/protocol/connect`) = `system/protocol/connect` — is INERT on any peer
+ that returns early on a non-absolute path, because it never reaches the conditional at all.
+ This implementation has no such early return (the leading / is stripped and the SAME
+ conditional decides both spellings), so both inputs do reach it; tests/pd2.st drives both and
+ labels which one is load-bearing, so the pair survives a later refactor that adds a guard."
+cls class compile: 'peerRelativeOf: aUri
+	| u idx first |
+	u := aUri.
 	(u beginsWith: ''entity://'') ifTrue: [ u := u copyFrom: 10 to: u size ].
 	(u beginsWith: ''/'') ifTrue: [ u := u copyFrom: 2 to: u size ].
 	idx := u indexOf: $/.
@@ -518,6 +588,25 @@ cls class compile: 'execHandlerPath: anExec
 	first := u copyFrom: 1 to: idx - 1.
 	(self isPeerIdSeg: first) ifFalse: [ ^ u ].
 	^ u copyFrom: idx + 1 to: u size'.
+
+"grantPathFor:local: — the store key of a handler's OWN grant (§6.8: the grant entity must
+ exist at `system/capability/grants/{pattern}`), TOLERANT of a pattern arriving ABSOLUTE
+ (/{local}/...) or peer-relative.
+
+ THE TOLERANCE IS THE POINT AND A GREP CANNOT SEE IT. §6.6's tree walk answers keys that are
+ absolute, because store keys are; the grant path is built from the peer-relative form. The two
+ are one segment apart, and concatenating the wrong one yields a DOUBLED peer segment whose
+ lookup misses, fails closed as `no handler grant`, and is indistinguishable at the wire from a
+ genuine authority refusal. On THIS peer resolveHandler: answers the peer-relative form, so the
+ absolute arm is not exercised by the live call site — which is why tests/pd2.st asserts both
+ spellings land on the same key rather than leaving it to the caller that happens to exist."
+cls class compile: 'grantPathFor: aPattern local: aLocal
+	| prefix rel |
+	prefix := ''/'', aLocal, ''/''.
+	rel := (aPattern beginsWith: prefix)
+		ifTrue: [ aPattern copyFrom: prefix size + 1 to: aPattern size ]
+		ifFalse: [ aPattern ].
+	^ ''/'', aLocal, ''/system/capability/grants/'', rel'.
 
 "execResourceTargets: — the exec.resource.targets Strings (an OrderedCollection), or nil if the
  exec carries no resource with targets (handler-only §4.4 request shape → vacuously covered)."
@@ -635,15 +724,22 @@ cls class compile: 'firstSegment: aUriBody
 	idx := u indexOf: $/.
 	idx = 0 ifTrue: [ ^ u ].
 	^ u copyFrom: 1 to: idx - 1'.
-"execTargetPeer:local: — §5.2 target_peer = extract_peer(execute.data.uri, local_peer_id)
- (line 2196): the exec.uri''s first path segment if it is a syntactically valid peer_id,
- else local."
-cls class compile: 'execTargetPeer: anExec local: aLocal
+"peerOfUri:local: — §1.4/§5.2 extract_peer(uri, local_peer_id): the uri''s first path segment
+ if it is a syntactically valid peer_id, else the local peer. The STRING form, so the outbound
+ gate (whose target arrives as a bare parameter, not inside an EXECUTE) and the inbound §5.2
+ check share ONE derivation rather than two that agree until one is edited."
+cls class compile: 'peerOfUri: aUri local: aLocal
 	| u first |
-	u := (anExec textAt: ''uri'') ifNil: [ ^ aLocal ].
+	u := aUri.
 	(u beginsWith: ''entity://'') ifTrue: [ u := u copyFrom: 10 to: u size ].
 	first := self firstSegment: u.
 	^ (self isPeerIdSeg: first) ifTrue: [ first ] ifFalse: [ aLocal ]'.
+"execTargetPeer:local: — §5.2 target_peer = extract_peer(execute.data.uri, local_peer_id)
+ (line 2196), off the EXECUTE''s own uri."
+cls class compile: 'execTargetPeer: anExec local: aLocal
+	| u |
+	u := (anExec textAt: ''uri'') ifNil: [ ^ aLocal ].
+	^ self peerOfUri: u local: aLocal'.
 "grant:peersOk:target: — grant.peers or the spec default {include: [local_peer_id]} (line
  2378) must cover target_peer; an id-scope dimension (literal match like `operations`, F40,
  kind: #idScope). Peer IDs are explicit, no `self` alias — so the omitted-scope default
@@ -738,5 +834,120 @@ cls class compile: 'authorizeExec: anExec local: aLocal store: aStore in: anEnve
 	(grantee isNil or: [ grantee ~= author ]) ifTrue: [ ^ #authz ].
 	(self checkPermission: anExec cap: cap local: aLocal in: anEnvelope) ifFalse: [ ^ #authz ].
 	^ #allow'.
+
+"══════════ §1.4 PD-2: outbound sub-dispatch authorization (0.8.2.17 / .18 / .19) ══════════"
+
+"targetMintedRelaxation:local:target:revoked:in: — what `peers` scope a presented reentry
+ credential relaxes Dimension 4 to, if any. Answers the PAIR { verified. scope }: `verified` is
+ `did every §1.4 clause hold`, `scope` is the relaxation EcMap, and a NIL scope there means `the
+ target itself`.
+
+ THE PAIR IS THE POINT. A lone scope return collapses `relaxes to the target` — a legitimate
+ absent-`peers` result, and the ORDINARY shape of a target-minted reentry grant — into `relaxes
+ nothing`, which is the absent-vs-present conflation in the direction that REFUSES A VALID
+ REENTRY. (This peer already spells absent as a distinguished object, A-ST-007/012; the pair is
+ still written out, because the discriminator must survive a caller that reads only the scope.)
+
+ EVERY CLAUSE IS REQUIRED AND FAILING ONE RELAXES NOTHING — it is not an error and does not by
+ itself refuse the dispatch. §1.4: `A credential failing any of these is not presented
+ authority, and the sub-dispatch is decided on the handlers grant alone, unrelaxed.`
+
+   1. aTargetPeer ~= aLocal   (Dimension 4s default already covers this peer);
+   2. the chain verifies ROOTED AT THE TARGET (§5.5 + the multi-signature refusal, R8);
+   3. the credential is not revoked (read by the caller, which owns the store);
+   4. the LEAF `grantee` resolves to an identity whose peer-id is the LOCAL peer;
+   5. the credential carries at least one grant entry.
+
+ `granter` is read at the ROOT and `grantee` at the LEAF, deliberately (§1.4, 0.8.2.18):
+ `Reading granter at the leaf accepts only the unattenuated grant and refuses every narrowing
+ of it, inverting every other attenuation rule here.` Clause 2 reads the root; clause 4 reads
+ the credential itself, which IS the leaf.
+
+ ⛔ THE §5.2 UNRESOLVABLE-GRANTEE CARVE-OUT IS CONTAINED HERE, and that is a decision rather
+ than an accident. An unresolvable per-link grantee is #unresolvable — a 401 verdict on the
+ INBOUND path — and clause 2 reads it as `not #allow`, i.e. RELAXES NOTHING, never as a refusal
+ of the dispatch. Letting it escape makes a peer answer `401 unresolvable_grantee` to a
+ dispatch §1.4 says must be decided `on the handlers grant alone, unrelaxed`; that is live on
+ at least one cohort peer whose verifier raises instead of returning a verdict (F89). The
+ verdict-returning shape is what makes containment structural here: there is no exception to
+ catch, so the only way to reintroduce the bug is to write a raise.
+
+ ⚠ ONE §1.4 [MUST] IS NOT IMPLEMENTED, DELIBERATELY AND IN LINE WITH THE COHORT: a relaxing
+ credential `must additionally authorize the request on its own four dimensions [MUST]`. No
+ swept peer implements it; one peer refusing an input the other 25 accept partitions the
+ cohort. Registered upstream as F86 and logged locally as A-ST-019."
+cls class compile: 'targetMintedRelaxation: aCred local: aLocal target: aTargetPeer revoked: aRevokedBool in: anEnvelope
+	| gh ge pk grants peers |
+	aTargetPeer = aLocal ifTrue: [ ^ { false. nil } ].
+	(self verifyChain: aCred local: aLocal rootedAt: aTargetPeer in: anEnvelope) = #allow
+		ifFalse: [ ^ { false. nil } ].
+	aRevokedBool ifTrue: [ ^ { false. nil } ].
+	gh := EcCapability granteeOf: aCred.
+	gh isNil ifTrue: [ ^ { false. nil } ].
+	ge := anEnvelope includedForHash: gh.
+	ge isNil ifTrue: [ ^ { false. nil } ].
+	pk := ge bytesAt: ''public_key''.
+	(pk isNil or: [ pk size ~= 32 ]) ifTrue: [ ^ { false. nil } ].
+	(EcIdentity peerIdForPubkey: pk) = aLocal ifFalse: [ ^ { false. nil } ].
+	grants := self grantsOf: aCred.
+	(grants isNil or: [ grants items isEmpty ]) ifTrue: [ ^ { false. nil } ].
+	"§5.2s Dimension 4 default for an ABSENT `peers` field resolves to the GRANTER — you may
+	 dispatch back to me — which is the ordinary reentry shape a target-minted grant carries.
+	 nil here is that case and the gate below reads it as `the target`."
+	peers := self grantScope: grants items first key: ''peers''.
+	^ { true. peers }'.
+
+"checkOutboundSubDispatch:local:target:handler:operation:resource:relaxed:scope: — §1.4s gate:
+ `check_permission` evaluated BEFORE a locally-originated sub-dispatch leaves the peer, with all
+ four dimensions applied. Answers a Boolean.
+
+ ONE GATE AND ONE EXEMPTION, in §1.4s own words: `The executing handlers grant is the gate, on
+ all four dimensions (§6.8). A valid credential minted by the TARGET peer relaxes Dimension 4 —
+ and only Dimension 4 — to the peers that credential covers... The target answers WHERE; the
+ handlers grant still answers WHAT.`
+
+ ⭐ THE DISCRIMINATING VECTOR IS A VALID CREDENTIAL PRESENTED TO A HANDLER WHOSE OWN GRANT DOES
+ NOT COVER THE REQUEST -> MUST REFUSE. §1.4: `the two obvious vectors — both sources agree ->
+ allow, no source -> refuse — are exactly the two that pass a peer whose credential path
+ bypasses the grant.` The defect is WIRE-INVISIBLE (§6.8: `both readings produce a well-formed
+ response and differ only in which authority was consulted`), so the oracles
+ dispatch_outbound_reentry check going green is not evidence for this rule; tests/pd2.st is.
+
+ PURE, AND FRAMED LOCALLY THROUGHOUT. The store reads, the clock and the revocation read belong
+ to the caller — which is what makes the four dimensions drivable one at a time with no peer
+ and no store. Both sides canonicalize in the LOCAL frame on this arm (§1.4 [MUST], 0.8.2.19):
+ the grant being evaluated is local, and the target is carried by Dimension 4 alone. Framing
+ Dimension 1 in the targets frame instead would make it never match for any foreign target —
+ the same looks-implemented-and-denies-everything failure reached from the other side.
+
+ aRelaxedBool false is the AMBIENT arm, and equally a credential that failed a clause above:
+ Dimension 4 is then decided by the handlers grant alone."
+cls class compile: 'checkOutboundSubDispatch: aHandlerGrant local: aLocal target: aTargetPeer handler: aHandlerPattern operation: anOp resource: aResourceTarget relaxed: aRelaxedBool scope: aRelaxScope
+	| grants |
+	aHandlerGrant isNil ifTrue: [ ^ false ].
+	grants := self grantsOf: aHandlerGrant.
+	grants isNil ifTrue: [ ^ false ].
+	grants items do: [ :g |
+		"Dimension 1 — `handlers`, PATH-kind, against the PEER-RELATIVE target pattern (R3)."
+		((self matchesScope: (self grantScope: g key: ''handlers'')
+			frame: aLocal value: aHandlerPattern local: aLocal kind: #pathScope)
+		"Dimension 2 — `operations`, ID-kind."
+		and: [ (self matchesScope: (self grantScope: g key: ''operations'')
+			frame: aLocal value: anOp local: aLocal kind: #idScope)
+		"Dimension 3 — `resources`, BOTH frames local."
+		and: [ self resourceTargetCovered: aResourceTarget local: aLocal granter: aLocal grant: g ] ])
+			ifTrue: [
+				"Dimension 4 — `peers`, ID-kind. An ABSENT scope defaults to {include: [local]}
+				 and IS STILL CHECKED (§1.4): implementations MUST NOT conclude from the inbound
+				 paths invariant that the dimension is inert, since doing so authorizes a
+				 foreign namespace under a grant nobody scoped for one."
+				(self grant: g peersOk: aLocal target: aTargetPeer) ifTrue: [ ^ true ].
+				"THE RELAXATION IS CONSULTED ONLY HERE, and only after 1-3 have passed. A nil
+				 scope is the absent-`peers` case: the credentials granter, i.e. the target."
+				aRelaxedBool ifTrue: [
+					aRelaxScope isNil ifTrue: [ ^ true ].
+					(self matchesScope: aRelaxScope frame: aLocal value: aTargetPeer local: aLocal kind: #idScope)
+						ifTrue: [ ^ true ] ] ] ].
+	^ false'.
 
 'EntityCore-Capability:EcCapAuthz installed'

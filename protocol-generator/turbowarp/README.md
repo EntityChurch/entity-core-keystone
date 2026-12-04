@@ -91,11 +91,37 @@ src/project/build-sb3.mjs      compiles the §6.5 dispatch guard ladder → enti
 src/bridge/ws-tcp-bridge.js   WS↔TCP multiplexing bridge (oracle reachability)
 src/harness/run-blocks.mjs    headless S4: interprets the REAL project.json blocks vs the oracle
 src/harness/ec-peer-node.js   legacy wrapper stand-in (drives run-s4.sh)
+src/test/pd2.test.mjs         the local §1.4 PD-2 gate test (see below)
 src/BLOCK-DESIGN.md           the stage visualization + block script
 run-viz.sh                    serve extension + bridge (visualization)
+run-s3.sh                     inheritance edge + the PD-2 gate test + typescript's loopback
 run-s4.sh                     oracle gate via the bridge
 status/                       PHASE-S*.md, SPEC-AMBIGUITY-LOG.md
 ```
+
+## The §1.4 PD-2 gate, and why it has its own test
+
+`§1.4` requires `check_permission` to run **before a locally-originated sub-dispatch leaves the
+peer**, on all four dimensions of the *executing handler's own grant* — with a capability minted by
+the **target** peer relaxing Dimension 4, and only Dimension 4. *The target answers where; the
+handler's grant answers what.*
+
+The engine that implements it here is the TypeScript peer's, loaded through
+`extension/ec-core-browser.js`. That makes the rule true by construction and **completely
+unmeasured**, which is the worst of both: `§6.8` states that the defect it closes is
+*wire-invisible* — "both readings produce a well-formed response and differ only in which authority
+was consulted" — so a green conformance run is not evidence for it, and neither is a source grep.
+
+`src/test/pd2.test.mjs` drives it directly, including the only input that separates a **compose**
+from a **bypass**: a *valid* credential presented to a handler whose own grant does not cover the
+request, which must be refused with `403 capability_denied`. `run-s3.sh` reads both its exit code
+and its pass count, so the test can neither break nor be deleted without the gate going red.
+
+```
+./run-s3.sh          # builds ../typescript, runs the test in containers/node24, applies the floor
+```
+Directly, once `protocol-generator/typescript` has been built (`npm run build` there):
+`npm --prefix src run test:pd2`.
 
 ## License
 

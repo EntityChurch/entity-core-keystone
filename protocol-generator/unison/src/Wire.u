@@ -77,17 +77,24 @@ makeResponse requestId status result =
 
 -- ── EXECUTE builder (§3.2) — the §6.13b handler outbound seam + the smoke client ─
 
-makeExecute : Text -> Text -> Text -> Entity -> Optional Value -> Bytes -> Bytes -> Entity
+-- `capability` is OPTIONAL and an absent one omits the FIELD (0.8.2.17, §1.4's ambient
+-- arm). An empty byte string will not do: §5.2 reads a PRESENT field that resolves to
+-- nothing as an UNRESOLVABLE capability (401 unresolvable_grantee), which is a different
+-- verdict from the absent-capability path. The two spellings are not interchangeable and
+-- the cheap one is wrong.
+makeExecute : Text -> Text -> Text -> Entity -> Optional Value -> Bytes -> Optional Bytes -> Entity
 makeExecute requestId uri operation params resource author capability =
   base = [ (VText "request_id", VText requestId)
          , (VText "uri", VText uri)
          , (VText "operation", VText operation)
          , (VText "params", entityToCbor params)
-         , (VText "author", VBytes author)
-         , (VText "capability", VBytes capability) ]
-  withRes = match resource with
-    Some r -> base :+ (VText "resource", r)
+         , (VText "author", VBytes author) ]
+  withCap = match capability with
+    Some c -> base :+ (VText "capability", VBytes c)
     None -> base
+  withRes = match resource with
+    Some r -> withCap :+ (VText "resource", r)
+    None -> withCap
   makeEntity "system/protocol/execute" (VMap withRes)
 
 -- system/protocol/error result entity (§3.3).

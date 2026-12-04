@@ -84,6 +84,41 @@ EntAbsent←0 '' (EV_ABSENT ⍬)(⍬)
  Z←1⊃r
 ∇
 
+⍝ decode the nested entities carried in the ARRAY at `key` -> (entities isArray).
+⍝
+⍝ The §7a.1 plural carriers (`reentry_granters`, `reentry_cap_signatures`) are ARRAYS of
+⍝ nested entity maps. This is the array-model twin of EntEntityField above, and the SECOND
+⍝ RESULT IS LOAD-BEARING: it says the key was present AS AN ARRAY, which is what lets a
+⍝ caller distinguish "no plural carrier, fall back to the singular spelling" from "a plural
+⍝ carrier that is present and yields nothing".
+⍝
+⍝ THREE INDEPENDENT REJECTIONS, and one malformed shape drives only ONE of them:
+⍝   absent key        -> (⍬ 0)   the caller may fall back to the singular
+⍝   present, not an array -> (⍬ 0)   ditto
+⍝   a member that does not decode -> (⍬ 1)   authoritative: the carrier is ABSENT
+⍝
+⍝ ALL-OR-NONE OVER MEMBERS, NEVER A SILENTLY SHORTER LIST. One undecodable member makes the
+⍝ WHOLE carrier absent. A shorter list would drop a co-signer's identity from a K-of-N root
+⍝ and refuse a quorum whose signature was actually present — and it would let the caller's
+⍝ all-or-none count read a partial credential as a complete one.
+⍝ (The discriminator for THAT is a one-good-plus-one-bad array: a single bad member answers
+⍝ the empty list under BOTH readings, so a one-member fixture measures nothing.)
+∇Z←e EntEntityList key;m;n;i;it;r;acc
+ Z←(⍬)0
+ m←(EntDataMap e)MArray key
+ →(EV_ARRAY≠1⊃m)/0
+ acc←⍬ ⋄ n←ArrCount m ⋄ i←0
+ lp:→(i≥n)/ok
+ i←i+1 ⋄ it←m ArrItem i
+ →(EV_MAP≠1⊃it)/bad
+ r←EntOfCbor it
+ →(EC_OK≠2⊃r)/bad
+ acc←acc,⊂1⊃r
+ →lp
+ ok:Z←acc 1 ⋄ →0
+ bad:Z←(⍬)1
+∇
+
 ⍝ ── hash helpers ──
 HashEq←{(0<≢,⍺)∧(,⍺)≡,⍵}                         ⍝ both non-empty + equal (≡ is shape-safe)
 HashZero←{(0=≢,⍵)∨∧/0=,⍵}

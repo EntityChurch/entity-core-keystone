@@ -15,7 +15,8 @@
 #   4. validate-peer -addr 127.0.0.1:PORT -profile core -json-out … ; tear down.
 #
 # Oracle pin: entity-core-go at the pinned oracle digest (BuildID 482ee754…). The §10.2 origination-
-# core probe (reference-peer-gated) runs separately via ./run-origination-core.sh.
+# core probe (reference-peer-gated) runs INSIDE this harness — the separate
+# run-origination-core.sh was retired 2026-09-03; its three checks run for all 46 peers.
 #
 # Invoke from the repo root (the mount point /work) on the host:
 #   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work:Z -w /work \

@@ -52,10 +52,14 @@ FROM registry.fedoraproject.org/fedora@sha256:6e1245e9a4a72ec879b9d681ebb464a6e9
 COPY containers/koji-fetch.sh /usr/local/bin/koji-fetch.sh
 RUN chmod +x /usr/local/bin/koji-fetch.sh \
     && koji-fetch.sh gcc 15.3.1 1.fc43 \
+        cpp:ba6af3406aa4af56d7ed293aac32e2c2f6b645d04414f915cfce0f381dedf69c \
+        libgomp:e71fd02a6c63a469af8e3e82ed8c46a79876dbf89fbc35f9a533a52c9f936208 \
         gcc:5361a544a8412eecfdfb1dc117749b637bfcd19de41eaa9468f94cade6cf1824 \
     && koji-fetch.sh binutils 2.45.1 5.fc43 \
         binutils:a3971b2f8c7b97b8f6e7000223226dc47d4ef8fa0d5b585791a3cf1f9f975431 \
     && koji-fetch.sh glibc 2.42 16.fc43 \
+        glibc-common:9fa0d2d4e6bd3ae27ac7bd129716ad1cb551ab6461a1ec0728c4e832a835ddb0 \
+        glibc:9b4955cea0d6b8c4f151f1385e862ba16e7e56725713fc56bde71e7d7dd0c4f6 \
         glibc-static:0e143590abfa2ee7b718bd900671b807061b84397c4511a15cfc96ee43c5644d \
         glibc-devel:f587060e9d2714a5e2595d15d75933a3ab4e125fcf103b1cf130588a2221fffa \
     && koji-fetch.sh make 4.4.1 11.fc43 \

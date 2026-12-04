@@ -4,9 +4,22 @@
 # S3 gates:
 #
 #   1. THE AUTHORITY GATE (make authority-check) — the authority-as-query harness: the VERBATIM
-#      src/sql/*.sql (verify_ladder / resolve / k_of_n) run over real Ed25519-signed facts,
-#      asserting the §5.2a verdict trichotomy + §4.10 depth-400 pre-check + §6.6 longest-prefix +
-#      the mandatory 2-of-3 multisig ACCEPT (A-SQL-004). This is the probe's headline deliverable.
+#      src/sql/*.sql (verify_ladder / resolve / k_of_n / outbound_gate) run over real
+#      Ed25519-signed facts, asserting the §5.2a verdict trichotomy + §4.10 depth-400 pre-check +
+#      §6.6 longest-prefix + the mandatory 2-of-3 multisig ACCEPT (A-SQL-004) + §1.4's PD-2 gate.
+#      This is the probe's headline deliverable.
+#
+#      ⛔ IT IS ALSO THE ONLY THING THAT MEASURES §1.4's PD-2 GATE. §6.8 states that the defect
+#      that gate closes is WIRE-INVISIBLE — "both readings produce a well-formed response and
+#      differ only in which authority was consulted" — so the oracle's `dispatch_outbound_*`
+#      checks going green is NOT evidence for it, and `tools/arc-probe` files the arm under
+#      notDriven. Deleting this step does not turn a number red; it SILENTLY STOPS MEASURING A
+#      SECURITY RULE.
+#
+#      EVERY rc REACHES A CONDITION. `set -e` here and inside the container body is what makes
+#      the step a gate, and `AUTHORITY_PASS_FLOOR` in src/test/authority_test.c is what makes a
+#      DELETED case a failure rather than a smaller number nobody reads. A step whose exit code
+#      is printed and not tested is a gate that cannot go red.
 #
 #   2. THE SMOKE GATE (ec-sql-peer --selftest) — a real loopback TCP §4.1 handshake both ways
 #      (EXECUTE hello → EXECUTE_RESPONSE hello; EXECUTE authenticate with real Ed25519 PoP →

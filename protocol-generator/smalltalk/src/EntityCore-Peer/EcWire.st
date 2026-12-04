@@ -29,6 +29,13 @@ cls class compile: 'emptyParams
  entity. author/capability are content-hash ByteArrays; pass nil to omit (a connect-path
  request carries neither). params is a materialized EcEntity (embedded as its wire map)."
 cls class compile: 'execRequestId: rid uri: uri operation: op params: paramsEntity author: authHashOrNil capability: capHashOrNil
+	^ self execRequestId: rid uri: uri operation: op params: paramsEntity
+		author: authHashOrNil capability: capHashOrNil resource: nil'.
+
+"…resource: — the same builder carrying a §4.4 `resource` field {targets: [...]}. Pass nil to
+ omit it entirely: an EMPTY resource map is a request that NAMES a resource and lists none,
+ which §3.3 reads as a different request from one that names none at all."
+cls class compile: 'execRequestId: rid uri: uri operation: op params: paramsEntity author: authHashOrNil capability: capHashOrNil resource: resourceValueOrNil
 	| pairs |
 	pairs := OrderedCollection new.
 	pairs add: (''request_id'' -> (EcVal text: rid)).
@@ -37,7 +44,12 @@ cls class compile: 'execRequestId: rid uri: uri operation: op params: paramsEnti
 	pairs add: (''params'' -> paramsEntity asWireMap).
 	authHashOrNil ifNotNil: [ pairs add: (''author'' -> (EcVal bytes: authHashOrNil)) ].
 	capHashOrNil ifNotNil: [ pairs add: (''capability'' -> (EcVal bytes: capHashOrNil)) ].
+	resourceValueOrNil ifNotNil: [ pairs add: (''resource'' -> resourceValueOrNil) ].
 	^ EcEntity type: self typeExecute data: (EcVal map: pairs asArray)'.
+
+"resourceTarget: — the §4.4 resource value naming ONE target: {targets: [aPath]}."
+cls class compile: 'resourceTarget: aPathString
+	^ EcVal map: { ''targets'' -> (EcVal array: { EcVal text: aPathString }) }'.
 
 "response:status:result: — build a system/protocol/execute/response entity (§3.3). status is
  a uint; result is a materialized EcEntity (embedded as its wire map)."

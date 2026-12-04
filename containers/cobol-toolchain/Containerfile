@@ -16,6 +16,23 @@
 # old at authoring), well clear of the 30-day floor. Upstream GnuCOBOL 3.2 is the
 # 2022 stable line. The single `gnucobol` package provides cobc + cobcrun +
 # /usr/include/libcob.h (no separate -devel on fedora:43).
+#
+# ⛔ SIBLING PIN ADDED 2026-09-27 — `libcob` AT THE SAME NVR, and the comment above is
+# exactly what went wrong. Cold-build failed with "file /usr/bin/cobcrun conflicts between
+# attempted installs of gnucobol-3.2-8.fc43 and libcob-3.2-11.fc43": gnucobol's dependency
+# on libcob is an unversioned SONAME, so dnf satisfied it from the rolling repo at the
+# newest NVR — and between -8 and -11 Fedora MOVED /usr/bin/cobcrun out of `gnucobol` into
+# `libcob`, so the pinned package and the floating one now own the same path. Nothing in
+# this recipe changed; the sibling's file layout did.
+#   ⚠ THE PIN GROUP WAS COMPLETE BY THE AUDIT'S DEFINITION AND STILL BROKE. `koji-pin.py
+#   closure` asks "does a pinned RPM have a VERSION-LOCKED require that is not pinned" —
+#   gnucobol has none, because a soname is not version-locked. So the rule that would have
+#   caught this is a different one: a pinned package's files can be taken over by an
+#   unpinned sibling the resolver is free to upgrade. Pinning libcob at 3.2-8 closes it by
+#   making the local RPM satisfy the soname.
+# `cpp` and `libgomp` at gcc's own NVR were separately missing and ARE the version-locked
+# kind — found by the same audit once its parser was repaired (it had been examining zero
+# pins; see tools/koji-pin.py koji_groups()).
 # RE-PIN (2026-07-27, cohort image-rot sweep): the fedora:43 `updates` repo no longer
 #   serves gcc/gcc-c++/gcc-gnat/libstdc++*/libasan/libubsan 15.2.1-7.fc43 or
 #   binutils 2.45.1-4.fc43 — `dnf install` failed with `No match for argument`, so the
@@ -43,10 +60,13 @@ COPY containers/koji-fetch.sh /usr/local/bin/koji-fetch.sh
 RUN chmod +x /usr/local/bin/koji-fetch.sh \
     && koji-fetch.sh gcc 15.3.1 1.fc43 \
         gcc:5361a544a8412eecfdfb1dc117749b637bfcd19de41eaa9468f94cade6cf1824 \
+        cpp:ba6af3406aa4af56d7ed293aac32e2c2f6b645d04414f915cfce0f381dedf69c \
+        libgomp:e71fd02a6c63a469af8e3e82ed8c46a79876dbf89fbc35f9a533a52c9f936208 \
     && koji-fetch.sh binutils 2.45.1 5.fc43 \
         binutils:a3971b2f8c7b97b8f6e7000223226dc47d4ef8fa0d5b585791a3cf1f9f975431 \
     && koji-fetch.sh gnucobol 3.2 8.fc43 \
         gnucobol:eebb2f91003e1059e6c072c2f43d745345876a0a686500272ac27c4781bd312c \
+        libcob:0ee1bbae6a8a65d782245866f968839d5788e7f306cdc8337eab5ccd57724bbc \
     && koji-fetch.sh make 4.4.1 11.fc43 \
         make:15efaea3972cca7f43e9619af676498a3e586d312b59acfc3715d9fb595c06d2 \
     && koji-fetch.sh libsodium 1.0.22 1.fc43 \

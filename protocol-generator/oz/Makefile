@@ -26,7 +26,7 @@ S3MODS := $(S2MODS) hexpath entity envelope identity store capability wire \
           conn typestore peer transport
 OZFS   := $(addprefix build/,$(addsuffix .ozf,$(S3MODS)))
 
-.PHONY: all build s2 clean codec daemon dist host multisig-accept
+.PHONY: all build s2 pd2 clean codec daemon dist host multisig-accept
 
 all: s2
 
@@ -43,6 +43,10 @@ build/host.ozf: src/host.oz $(OZFS)
 	$(OZC) -c $< -o $@
 
 build/multisig_accept.ozf: test/multisig_accept.oz $(OZFS)
+	@mkdir -p build
+	$(OZC) -c $< -o $@
+
+build/pd2.ozf: test/pd2.oz $(OZFS)
 	@mkdir -p build
 	$(OZC) -c $< -o $@
 
@@ -70,8 +74,30 @@ $(DAEMON): src/daemon/eccodecd.c | codec
 build: $(OZFS) daemon
 
 # S2 gate: the 71-vector pinned corpus, byte-identical.
+#
+# ITS SIBLING GATE IS `pd2`, AND run-s2.sh RUNS BOTH. The two are kept as separate
+# targets because they answer to different authorities -- s2's is ARCHITECTURE (a
+# vendored, digest-pinned fixture corpus) and pd2's is OURS (impl-internal
+# assertions, GUIDE-CONFORMANCE section 7.0 row 3, NOT conformance) -- so their
+# counts must stay separately readable. They are invoked as two make runs rather
+# than two goals so no -j can ever interleave them.
 s2: $(addprefix build/,$(addsuffix .ozf,$(S2MODS))) build/conformance.ozf daemon
 	ozengine build/conformance.ozf $(CORPUS) $(DAEMON)
+
+# section 1.4 PD-2 gate: the outbound sub-dispatch seam (test/pd2.oz).
+#
+# THE ONLY THING THAT MEASURES THAT RULE. It has no wire-observable surface -- section
+# 6.8 says the defect is wire-invisible, both readings answer well-formed -- so no
+# conformance number can substitute, and deleting this step turns nothing red while
+# silently stopping the measurement. This peer has no run-s3.sh, so the gate rides the
+# S2 harness (see run-s2.sh) rather than an axis it does not have.
+#
+# The recipe IS the exit-code test: ozengine returns the test's Application.exit and
+# make fails the target on non-zero. Nothing here prints its own verdict for a reader
+# to ignore -- the shape recorded on `smalltalk`, where sibling targets each printed
+# "FAILED" while nothing read it and the target exited 0.
+pd2: build/pd2.ozf daemon
+	ozengine build/pd2.ozf $(DAEMON)
 
 clean:
 	rm -rf build
@@ -91,7 +117,7 @@ dist:
 	cp status/PHASE-S*.md status/CONFORMANCE-REPORT.md status/CONFORMANCE-REPORT.json \
 	   status/SPEC-AMBIGUITY-LOG.md $(DISTDIR)/status/ 2>/dev/null || true
 	cp arch/*.md $(DISTDIR)/arch/ 2>/dev/null || true
-	cp Makefile profile.toml README.md run-s2.sh run-s4.sh run-origination-core.sh $(DISTDIR)/ 2>/dev/null || true
+	cp Makefile profile.toml README.md run-s2.sh run-s4.sh $(DISTDIR)/ 2>/dev/null || true
 	cp ../../LICENSE $(DISTDIR)/ 2>/dev/null || true
 	tar czf dist/$(DISTNAME).tar.gz -C dist $(DISTNAME)
 	rm -rf $(DISTDIR)

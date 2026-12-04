@@ -358,3 +358,38 @@ A-PD-006 / next leg). Not escalated — §6.5 is unambiguous that handler resolu
 check_permission (403); the probes simply presuppose an extension-equipped peer. Revisit when the
 capability handler lands: `scope_exceeds` should then flip 501→403 `scope_exceeds_authority`, and
 `revoked_*` (currently SKIP — their cap-`request` setup 400s without the handler) become reachable.
+
+## A-PD-018 🔺 — §1.4's presented-credential clause list omits a `[MUST]`, and NO peer in the cohort implements it (arch `F86`)
+
+Surfaced applying the `0.8.2.25 → 0.8.2.31` sweep. §1.4 says a relaxing credential *"must
+additionally authorize the request on its own four dimensions `[MUST]`"* (§5.2), and that clause is
+absent from the sweep recipe's R9 list and absent from `ruby`, `typescript` and `python`. The sweep
+recipe carries it as field correction **C5** and registers it as **`F86`** (arch, open).
+
+**Deliberately NOT implemented here, and that is the finding rather than an omission.** One peer
+refusing an input the other 25 accept partitions the cohort — the mistake `entity-core-py` already
+corrected this repo on. So `target_minted_peers_relaxation` implements the five clauses the cohort
+implements and no sixth. When `F86` lands, the site is one added condition in that function, and
+`test/pd2-offline.c` gains the row: a credential whose OWN `handlers`/`operations` do not cover the
+request relaxes nothing even though its chain, grantee and temporal clauses all hold.
+
+## A-PD-019 🟡 — `to_peer_relative` strips ANY first path segment; only the PD-2 path got the conditional form
+
+The `0.8.2.25 → 0.8.2.31` sweep's R3 requires the first path segment to be dropped **only when it is
+a peer-id**: an unconditional strip turns a peer-relative `system/protocol/connect` into
+`protocol/connect` and makes every self-minted grant unusable **while the handshake stays green** —
+the standing defect on `smalltalk` and `forth`.
+
+This peer has BOTH shapes. `peer_relative_of` (`src/ecodec/ecodec.c`) is the conditional one and is
+what the §1.4 PD-2 gate uses for Dimension 1 and the resource target. `to_peer_relative` — older,
+directly above `canonical_key`, whose own comment already records the difference (*"to_peer_relative
+strips ANY peer prefix — correct for dispatch URIs, wrong for storage"*) — still strips
+unconditionally and feeds `uri_nsegs`/`uri_prefix`, i.e. the §6.6 inbound tree walk.
+
+**Not folded, and the reason is scope rather than laziness.** Every uri reaching the walk has already
+passed the §6.5 step-3 address gate, so the reachable divergence is narrow: an inbound
+`data.uri` of `/system/tree` (leading slash, first segment NOT a peer id) answers `tree` to the walk
+and 404s where `system/tree` would have resolved. Re-pointing the walk is a change to the INBOUND
+path and is not what the PD-2 sweep is about; it wants its own measurement. Owed: either repoint
+`uri_nsegs`/`uri_prefix` at `peer_relative_of` with a census diff, or a row in
+`test/pd2-offline.c` pinning the current behaviour as deliberate.

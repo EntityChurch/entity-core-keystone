@@ -142,9 +142,8 @@ podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --networ
 podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work:Z \
   entity-core-keystone/php-toolchain:latest sh /work/protocol-generator/php/run-s4.sh
 
-# origination-core (§6.11 reentry over real two-peer TCP, Go entity-peer reference): 3/3
-podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work:Z \
-  entity-core-keystone/php-toolchain:latest sh /work/protocol-generator/php/run-origination-core.sh
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 ```
 
 `run-s4.sh` has **no compile step** (the host is `php bin/peer`); it provisions the seed-`0x11`

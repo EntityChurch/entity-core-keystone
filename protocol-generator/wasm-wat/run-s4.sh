@@ -106,13 +106,27 @@ reap_host() {
 trap reap_host EXIT INT TERM
 
 i=0
-while [ "$i" -lt 100 ]; do
+while [ "$i" -lt "${READY_BUDGET_TICKS:-600}" ]; do
   grep -q '^LISTENING' /tmp/host.out 2>/dev/null && break
   if ! kill -0 "$HOST_PID" 2>/dev/null; then
     echo "peer exited before LISTENING:" >&2; cat /tmp/host.err >&2; exit 1
   fi
   i=$((i + 1)); sleep 0.1
 done
+# READINESS IS A DEADLINE, AND MISSING IT IS NOT A CONFORMANCE RESULT.
+# This loop used to allow 100 x 0.1s = 10s and then FALL THROUGH SILENTLY, so a peer that
+# was merely slow to listen was measured as `connection refused` -> FAIL connectivity.
+# Measured 2026-09-27 on this host: the wasm peers need ~12s because WasmEdge JIT-compiles
+# the module at startup, so rust-wasm censused as 4 checks / 1 FAIL while the same peer
+# scored 778 - 0F when given a longer wait. A slow start and a broken peer were
+# indistinguishable, and the difference landed in a published-shaped number.
+if ! grep -q '^LISTENING' /tmp/host.out 2>/dev/null; then
+  echo "peer never printed LISTENING within ${READY_BUDGET_S:-60}s - refusing to run the oracle" >&2
+  echo "This is a HARNESS/ENVIRONMENT result, not a conformance result: an oracle pointed at" >&2
+  echo "a closed port reports 'connection refused' and that reads as a peer defect." >&2
+  [ -s /tmp/host.err ] && { echo "--- peer stderr ---" >&2; tail -20 /tmp/host.err >&2; }
+  exit 1
+fi
 head -1 /tmp/host.out
 
 # The peer IS launched with --validate (see PEERFLAGS), so the §7a conformance-handler scaffold

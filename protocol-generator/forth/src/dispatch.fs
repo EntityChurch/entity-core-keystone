@@ -148,6 +148,10 @@ variable uri-addressed
   \    invoke, and body selection is part of invoking. cobol and fortran already order it so.
   rpaddr rpu hnd-lookup dup 0= if drop 501 s" no_handler_body" 0 0 error-result exit then
     { xt }
+  \ §6.8: publish the RESOLVED pattern so a body that dispatches onward can read ITS OWN grant
+  \ (keyed by pattern) rather than re-spelling a literal. Set immediately before the invoke and
+  \ read once at the body's top — the §6.11 pump re-enters here and overwrites it.
+  rpaddr rpu cur-handler-pattern 2!
   conn exec  incA-addr incA-len incA-n  xt execute ;
 
 \ ── frame in -> response out ──

@@ -8,6 +8,21 @@
 #   ./run-s3.sh            # full S3 gate: make s3 (selftest + two-peer smoke)
 #   ./run-s3.sh smoke      # the two-peer loopback smoke only
 #   ./run-s3.sh selftest   # the offline foundation self-test only
+#
+# ⛔ THE SELFTEST STEP IS THE ONLY THING THAT MEASURES §1.4's PD-2 GATE. That rule — a
+# handler's own grant decides an outbound sub-dispatch on all four dimensions, and a
+# target-minted credential relaxes Dimension 4 and only Dimension 4 — has NO wire-observable
+# surface: §6.8 says the defect is wire-invisible, "both readings produce a well-formed
+# response and differ only in which authority was consulted". The oracle's
+# `dispatch_outbound_reentry` check going green is NOT evidence for it, and the pinned
+# 778-check set drives no ambient and no bypass probe at all. Deleting this step does not turn
+# a number red; it SILENTLY STOPS MEASURING A SECURITY RULE.
+#
+# EVERY rc REACHES A CONDITION HERE. `set -e` plus `make`'s own exit status is what reads
+# them: `make selftest` greps the log for `SELFTEST: PASS`, so a FAIL fails the target, and
+# the suite's own CHECK-COUNT FLOOR (test/s3_selftest.apl, SelfMain) fails it again if a test
+# function is silently dropped while the marker still prints. A step whose exit code is
+# printed and not tested is a gate that cannot go red.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

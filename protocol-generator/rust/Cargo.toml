@@ -38,7 +38,6 @@ exclude = [
     "arch/",
     "profile.toml",
     "run-s4.sh",
-    "run-origination-core.sh",
 ]
 # DEFERRED publish (S10): parked at 0.1.0-pre, no `cargo publish` is run this phase.
 # `publish = false` guards against an accidental upload; `cargo package` still works.

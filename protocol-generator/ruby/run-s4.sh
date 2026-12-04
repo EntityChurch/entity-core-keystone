@@ -12,7 +12,8 @@
 # Oracle pin: entity-core-go at the pinned oracle digest, vendored + built into
 # output/s4-oracles/{validate-peer,entity-peer} (gitignored). See
 # status/PHASE-S4.md for the build isolation procedure. The §10.2 origination-
-# core probe (reference-peer-gated) runs separately via ./run-origination-core.sh.
+# core probe (reference-peer-gated) runs INSIDE this harness — the separate
+# run-origination-core.sh was retired 2026-09-03; its three checks run for all 46 peers.
 #
 # The gate (binary): `Result: PASS` with summary.failed == 0.
 #

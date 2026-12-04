@@ -77,7 +77,15 @@ cls compile: 'bootstrapWithSeed: aSeedByteArray
 		self registerHandler: ''system/validate/echo'' as: [ :ctx | self handleValidateEcho: ctx ].
 		self registerHandler: ''system/validate/dispatch-outbound'' as: [ :ctx | self handleValidateDispatchOutbound: ctx ].
 		self publishHandlerInterface: ''system/validate/echo'' name: ''validate/echo'' operations: #(''echo'').
-		self publishHandlerInterface: ''system/validate/dispatch-outbound'' name: ''validate/dispatch'' operations: #(''dispatch'') ].
+		self publishHandlerInterface: ''system/validate/dispatch-outbound'' name: ''validate/dispatch'' operations: #(''dispatch'').
+		"§6.8 [MUST] (0.8.2.24): a handler`s OWN grant must exist at
+		 system/capability/grants/{pattern}, a missing or invalid one is permission_denied, and
+		 falling back to the caller`s capability is forbidden — `a handler with no valid grant does
+		 not run`. This is the ceiling §1.4`s PD-2 gate intersects against, so it is bound HERE,
+		 at install, not minted on demand. See EcPeer>>ownGrantsFor: (EcValidate.st) for the table
+		 and for why it is NARROW."
+		self bindOwnGrantFor: ''system/validate/echo''.
+		self bindOwnGrantFor: ''system/validate/dispatch-outbound'' ].
 	^ self'.
 
 "registerHandler:as: — bind a handler block at a dispatch path (§6.13 peer-owner-write). The
@@ -244,6 +252,10 @@ cls compile: 'runHandler: aHandlerPath exec: anExec envelope: anEnvelope on: aCo
 			ifTrue: [ EcHandlerResult error: 404 code: ''handler_not_found'' message: ''no handler bound'' ]
 			ifFalse: [ EcHandlerResult error: 501 code: ''no_handler_body'' message: ''handler resolved; this peer evaluates no installed body'' ] ].
 	ctx := EcHandlerContext peer: self connection: aConn exec: anExec envelope: anEnvelope.
+	"§6.8: carry the RESOLVED pattern, because it keys this handler''s own grant — the ceiling of
+	 anything it dispatches onward (§1.4 PD-2). Recomputing it inside a handler would be a second
+	 derivation of what the tree walk just decided."
+	ctx handlerPattern: aHandlerPath.
 	^ block value: ctx'.
 
 "verdictError: — map a non-#allow capability verdict to a coded error result."

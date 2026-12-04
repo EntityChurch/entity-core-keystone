@@ -24,7 +24,7 @@ CODEC_DEPS := $(shell find $(CODEC_SRC)/src $(CODEC_SRC)/include \
                           $(CODEC_SRC)/CMakeLists.txt -type f 2>/dev/null)
 
 
-.PHONY: all external patchlint codec smoke frametest decodetest responsetest treewalktest hellotest authkat authzkat authzdenykat authzpeerskat treegetkat clean
+.PHONY: all external patchlint codec smoke frametest decodetest responsetest treewalktest hellotest authkat authzkat authzdenykat authzpeerskat treegetkat pd2kat clean
 all: external
 
 # PROSE IN A COMMENT IS CODE IN THIS FILE FORMAT. A Pd record ends at an
@@ -185,6 +185,26 @@ treegetkat: external
 	gcc -Wall -I$(SPEC) test/tree-get-offline.c \
 	    -L$(BUILD) -lentitycore_codec -Wl,-rpath,'$$ORIGIN' -o $(BUILD)/tree-get-offline
 	./$(BUILD)/tree-get-offline
+
+# §1.4's PD-2 gate on the outbound sub-dispatch seam — THE ONLY THING THAT MEASURES
+# IT on this peer. §6.8 states the defect it closes is WIRE-INVISIBLE ("both readings
+# produce a well-formed response and differ only in which authority was consulted"), so
+# the oracle's dispatch_outbound_reentry check going green is NOT evidence for it and
+# tools/arc-probe files the arm under notDriven. Deleting a case does not turn a
+# conformance number red -- it silently stops measuring a security rule, which is what
+# PD2_PASS_FLOOR in test/pd2-offline.c exists to catch, and what reading the exit code
+# here turns into a gate.
+#
+# It compiles src/ecodec/ecodec.c VERBATIM against the real libentitycore_codec, with
+# the Pd message/outlet/clock/socket plumbing shimmed in test/pdstub/ -- NOT a mirrored
+# copy of the logic, which is the trap authzpeerskat above sits in (a mirrored guard
+# cannot fail when the code it guards changes). -Itest/pdstub is the ONLY -I that
+# supplies m_pd.h here; the [ecodec] external itself still builds against the genuine
+# headers via the `external` rule, and depending on it keeps both compiles honest.
+pd2kat: external
+	gcc -Wall -Itest/pdstub -I$(SPEC) test/pd2-offline.c \
+	    -L$(BUILD) -lentitycore_codec -Wl,-rpath,'$$ORIGIN' -o $(BUILD)/pd2-offline
+	./$(BUILD)/pd2-offline
 
 clean:
 	rm -rf $(BUILD)

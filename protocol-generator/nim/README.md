@@ -118,8 +118,8 @@ run the Go oracle ELF alongside the Nim host inside the same image over loopback
 ```
 podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z \
   entity-core-keystone/nim-toolchain:latest sh /work/protocol-generator/nim/run-s4.sh
-podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z \
-  entity-core-keystone/nim-toolchain:latest sh /work/protocol-generator/nim/run-origination-core.sh
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 ```
 
 Conformance builds use `--mm:orc --overflowChecks:on -d:release` (deterministic GC + the
@@ -167,8 +167,9 @@ the opt-in Ed448 agility sub-library, which the floor peer never loads.
 - **Type registry:** the 53-type §9.5 floor rendered **natively** from the peer's own
   TypeDef/FSpec model through its own ECF codec (not byte-ingest), byte-identical to
   `type-registry-vectors.diag`.
-- **Origination-core:** `run-origination-core.sh` vs the Go `entity-peer` reference →
-  **3/3 PASS** incl. §6.11 `dispatch_outbound_reentry` (live from the asyncdispatch single-loop
+- **Origination-core:** **3/3 PASS** vs the Go `entity-peer` reference — measured when the probes
+  had their own harness; they now run inside `run-s4.sh` for every peer. Incl. §6.11
+  `dispatch_outbound_reentry` (live from the asyncdispatch single-loop
   `io.pending` request_id demux + the `OutboundSender` closure).
 - **Codec floor:** S2 `wire-conformance` = **71/71** byte-identical (V8 corpus), first
   compile-run, 0 codec fixes; the mandatory `[2⁶³, 2⁶⁴−1]` head-form self-test passes at compile

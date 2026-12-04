@@ -27,7 +27,7 @@ S3LIB       := src/util.rex src/varint.rex src/base58.rex src/peerid.rex src/cbo
                src/envelope.rex src/wire.rex src/store.rex src/identity.rex src/coretypes.rex \
                src/capability.rex src/conn.rex src/peer.rex src/handlers.rex src/transport.rex
 
-.PHONY: sweep all test spike ext net codec s3 selftest smoke s4peer dist clean
+.PHONY: sweep pd2 all test spike ext net codec s3 selftest smoke s4peer dist clean
 all: test
 
 # ── S5 packaging ──
@@ -51,7 +51,7 @@ dist:
 	cp status/PHASE-S*.md status/CONFORMANCE-REPORT.md status/CONFORMANCE-REPORT.json \
 	   status/SPEC-AMBIGUITY-LOG.md $(DISTDIR)/status/
 	cp arch/*.md $(DISTDIR)/arch/ 2>/dev/null || true
-	cp Makefile profile.toml LOAD.md run-s2.sh run-s3.sh run-s4.sh run-origination-core.sh $(DISTDIR)/
+	cp Makefile profile.toml LOAD.md run-s2.sh run-s3.sh run-s4.sh $(DISTDIR)/
 	cp ../../LICENSE $(DISTDIR)/
 	cat bin/peer.rex $(S3LIB) > $(DISTDIR)/entity-core-peer.rex
 	tar czf dist/$(DISTNAME).tar.gz -C dist $(DISTNAME)
@@ -91,8 +91,9 @@ $(NET): src/ext/ecnet.c | codec
 
 # Full pinned-corpus conformance gate (69 vectors, byte-identical) + the 0.8.2.25 sweep
 # unit gate (the 3.3 ladder, 6.3's path check + listing filter, 5.4's sentinel scoping,
-# 5.5a's scope typing, and 4.11's code-belongs-to-the-cause table).
-test: ext sweep
+# 5.5a's scope typing, and 4.11's code-belongs-to-the-cause table) + the 0.8.2.31 PD-2
+# gate.
+test: ext sweep pd2
 	cat test/conformance.rex $(LIB) > /tmp/rexx-conf.rex
 	LD_LIBRARY_PATH=$(CODEC_BUILD) $(REXX) /tmp/rexx-conf.rex $(CORPUS) $(HELPER)
 
@@ -103,6 +104,24 @@ test: ext sweep
 sweep: ext
 	cat test/sweep_0_8_2_25.rex $(S3LIB) > /tmp/rexx-sweep.rex
 	LD_LIBRARY_PATH=$(CODEC_BUILD) $(REXX) /tmp/rexx-sweep.rex $(HELPER)
+
+# The 0.8.2.31 PD-2 unit gate: §1.4's outbound sub-dispatch gate (the four-dimension check
+# on the executing handler's own grant), §6.8's narrow scaffold grant, the target-minted
+# relaxation and the K-of-N root refusal.
+#
+# ⛔ THIS IS THE ONLY THING THAT MEASURES THAT RULE. §6.8: "the defect is wire-invisible,
+# because both readings produce a well-formed response and differ only in which authority
+# was consulted" — so the oracle's dispatch_outbound_* checks going green is NOT evidence
+# for it. Deleting this step does not turn a number red; it silently stops measuring a
+# security rule.
+#
+# EVERY rc REACHES A CONDITION: make aborts the recipe on a non-zero exit, and the test
+# itself exits 1 on any failure AND on an executed-case count below its floor. A step whose
+# exit code is printed and not tested is a gate that cannot go red. A PREREQUISITE of
+# `test`, not a standalone target only, so it cannot rot unrun.
+pd2: ext
+	cat test/pd2.rex $(S3LIB) > /tmp/rexx-pd2.rex
+	LD_LIBRARY_PATH=$(CODEC_BUILD) $(REXX) /tmp/rexx-pd2.rex $(HELPER)
 
 # The pure-Rexx codec spike (no crypto / helper needed) — the decimal-float probe.
 spike:

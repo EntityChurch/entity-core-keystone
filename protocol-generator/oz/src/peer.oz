@@ -31,7 +31,7 @@ import
    Util at 'util.ozf'
    Varint at 'varint.ozf'
 export
-   Create Identity StoreOf LocalPeer Dispatch RandomBytes
+   Create Identity StoreOf LocalPeer Dispatch RandomBytes EntityListField
 define
    %% ── outcome helpers ──
    fun {OutMake Status Result Included} out(status:Status result:Result included:Included) end
@@ -148,14 +148,100 @@ define
    end
 
    %% ── §6.13(b) handler-facing outbound dispatch (§6.11 reentry) ──
-   fun {OutboundDispatch P C Uri Operation Params Capability GranterPeer CapSig Resource}
+   %%
+   %% Granters and CapSigs are PLURAL (GUIDE-CONFORMANCE §7a.1, 0.8.2.19) so a K-of-N root
+   %% can present EVERY granter identity and EVERY link signature. Every member goes into
+   %% `included`, because §5.5's chain walk resolves granters and signers BY HASH out of
+   %% that map -- a granter left out is a link the verifier cannot reach.
+   %%
+   %% Capability == absent IS THE AMBIENT ARM: the outgoing EXECUTE carries NO `capability`
+   %% field at all. AN EMPTY HASH WILL NOT DO -- §5.2 reads a present field resolving to
+   %% nothing as an UNRESOLVABLE capability (401 unresolvable_grantee), which is a different
+   %% verdict from its absence, so the two must not be spelled the same way.
+   fun {OutboundDispatch P C Uri Operation Params Capability Granters CapSigs Resource}
       Ident = P.identity
       ReqId = {Append "out-" {Int.toString {Conn.nextOut C}}}
-      Exec = {Wire.makeExecute ReqId Uri Operation Params {Id.idHash Ident} {Ent.hash Capability} Resource}
+      CapH = if Capability == absent then absent else {Ent.hash Capability} end
+      Exec = {Wire.makeExecute ReqId Uri Operation Params {Id.idHash Ident} CapH Resource}
       ExecSig = {Id.sign Ident Exec}
-      Inc = [Capability GranterPeer {Id.peerEntity Ident} CapSig ExecSig]
+      CredInc = if Capability == absent then nil
+                else Capability|{Append Granters CapSigs} end
+      Inc = {Append CredInc [{Id.peerEntity Ident} ExecSig]}
    in
       {Conn.outbound C {Env.make Exec Inc}}
+   end
+
+   %% ── §7a.1's reentry credential CARRIERS ──
+   %%
+   %% R1: decode an ARRAY of nested entities at Key, falling back to the SINGULAR spelling
+   %% as a list of ONE.
+   %%
+   %% nil (the empty list) means absent, not-a-list, OR a MALFORMED array -- never a
+   %% SILENTLY SHORTER LIST, because the caller's all-or-none count would then read a
+   %% partial credential as a complete one. The discriminating input is one GOOD member
+   %% plus one BAD one: a single-member malformed array answers the empty list under both
+   %% readings and proves nothing. The three rejection branches are independent (the key is
+   %% absent; the value is not an array; a member does not decode) and one malformed shape
+   %% drives exactly one of them.
+   %%
+   %% ⛔ THE SINGULAR FALLBACK IS TRANSITIONAL AND ITS EXIT CONDITION IS NAMED: the pinned
+   %% oracle sends the SINGULAR names, so a plural-only peer reads the triple as ABSENT
+   %% there, takes the ambient arm and refuses -- measured on the `go` vanguard as 2 of 778
+   %% severities moving PASS -> FAIL. Remove it when tools/oracle-pin.env names an oracle
+   %% whose dispatch-outbound probe sends the plural carriers, and NOT BEFORE.
+   fun {EntityListField E Key Singular}
+      V = {Val.get {Ent.dataMap E} Key}
+   in
+      case V of arr(L) then
+         local
+            fun {Go Xs Acc}
+               case Xs of nil then {Reverse Acc}
+               [] X|Xr then
+                  case X of map(_) then
+                     local D in
+                        try D = {Ent.ofCbor X} catch _ then D = absent end
+                        if D == absent orelse D == unit then nil else {Go Xr D|Acc} end
+                     end
+                  else nil end
+               end
+            end
+         in
+            {Go L nil}
+         end
+      else
+         local One = {Ent.getEntity E Singular} in
+            if One == absent then nil else [One] end
+         end
+      end
+   end
+
+   %% ── §6.8: a handler's OWN grant, as a TABLE rather than a special case ──
+   %%
+   %% The authority a handler spends when it dispatches ONWARD, distinct from any capability
+   %% a caller presents. §6.8 row 1: an access in service of a caller's request needs the
+   %% caller's verified capability AND this grant, and BOTH must pass.
+   %%
+   %% EMPTY for every handler that never dispatches onward; NARROW AND SPECIFIC for
+   %% system/validate/dispatch-outbound. The narrowness is a MEASUREMENT property, not a
+   %% security one (GUIDE-CONFORMANCE §7a.1's scaffold contract): with a WIDE grant,
+   %% consulting it and skipping it give the same answer on every input, so the
+   %% confused-deputy discriminator cannot fire and a BYPASS READS AS CONFORMANT.
+   %%
+   %% ⚠ An EMPTY grant and a WIDE grant fail in OPPOSITE directions and both look fine.
+   %% Empty -> the gate refuses the legitimate reentry probe and the run goes red at once
+   %% (loud, easy). Wide -> the gate accepts everything, the run goes green, and the BYPASS
+   %% case cannot fire. The second is the one that ships.
+   %%
+   %% `peers` is ABSENT deliberately, so Dimension 4 defaults to {include: [local]} and is
+   %% STILL CHECKED -- that default is what the target-minted credential has to relax, and a
+   %% grant naming `*` there would make the exemption unobservable.
+   fun {OwnGrantsFor Pattern}
+      if Pattern == "system/validate/dispatch-outbound" then
+         [{Cap.mkGrant ["system/validate/echo"]
+                       ["system/handler/system/validate/echo"]
+                       ["echo"]
+                       absent}]
+      else nil end
    end
 
    %% ── dispatcher-level signature ingestion (§6.5) — persist only the granter/
@@ -1163,6 +1249,11 @@ define
       end
    end
 
+   %% §1.4's PD-2 enforcement point lives in THIS handler body, and the ORDER below is the
+   %% rule rather than a style: parse the carriers (R1), decide the arm (R2), normalize the
+   %% target (R3), resolve our OWN grant and fail closed (R4/R5), merge the in-band bundle
+   %% (R6), derive the target peer (R11), compute the relaxation (R9), then GATE (R10) --
+   %% and only then does anything leave the peer.
    fun {HDispatchOutbound P Operation Ctx}
       if Operation \= "dispatch" then {OutErr 501 "unsupported_operation" Operation}
       else
@@ -1170,33 +1261,143 @@ define
             if Pr == absent then {OutErr 400 "invalid_params" "dispatch-outbound requires a params entity"}
             else
                local
-                  Target = {Ent.getText Pr "target"}
-                  Op = {Ent.getText Pr "operation"}
+                  Local = P.localPeer
+                  St = P.store
+                  Target0 = {Ent.getText Pr "target"}
+                  Target = if Target0 == absent then "" else Target0 end
+                  Op0 = {Ent.getText Pr "operation"}
+                  Op = if Op0 == absent then "" else Op0 end
                   Value = {Ent.getField Pr "value"}
                   Capa = {Ent.getEntity Pr "reentry_capability"}
-                  Granter = {Ent.getEntity Pr "reentry_granter"}
-                  CapSig = {Ent.getEntity Pr "reentry_cap_signature"}
+                  Granters = {EntityListField Pr "reentry_granters" "reentry_granter"}
+                  CapSigs = {EntityListField Pr "reentry_cap_signatures" "reentry_cap_signature"}
+                  %% R2: THE CREDENTIAL TRIPLE IS ALL-OR-NONE. 3 -> the PRESENTED arm,
+                  %% 0 -> the AMBIENT arm, 1 or 2 -> 400 invalid_params. An EMPTY ARRAY
+                  %% COUNTS AS ABSENT. A partial credential is MALFORMED, not ambient:
+                  %% reading it as ambient would silently downgrade a caller's intent, and
+                  %% `value` missing is its own separate 400.
+                  NPresent = (if Capa == absent then 0 else 1 end)
+                             + (if Granters == nil then 0 else 1 end)
+                             + (if CapSigs == nil then 0 else 1 end)
                in
-                  if {Not (Value \= absent andthen Capa \= absent andthen Granter \= absent andthen CapSig \= absent)} then
-                     {OutErr 400 "invalid_params" "dispatch-outbound requires value + reentry authority"}
+                  if Value == absent then
+                     {OutErr 400 "invalid_params" "dispatch-outbound requires value"}
+                  elseif NPresent \= 0 andthen NPresent \= 3 then
+                     {OutErr 400 "invalid_params" "dispatch-outbound reentry authority is all-or-none"}
                   else
                      local
-                        InnerData = case Value of map(_) then Value else map([{Val.mkPair "value" Value}]) end
-                        Inner = {Ent.make "primitive/any" InnerData}
-                        Resource = {Wire.resourceTarget {Append "system/handler/" Target}}
-                        Resp = {OutboundDispatch P Ctx.conn Target Op Inner Capa Granter CapSig Resource}
+                        HasCred = NPresent == 3
+                        Cred = if HasCred then Capa else absent end
+                        GranterList = if HasCred then Granters else nil end
+                        SigList = if HasCred then CapSigs else nil end
+                        %% R3. BOTH Dimension 1's handler pattern AND the resource target
+                        %% want the PEER-RELATIVE path: the validator sends the SCHEMED
+                        %% ABSOLUTE form, a grant names handlers with no peer segment, and a
+                        %% resource target carrying a scheme is not a path at all.
+                        RelTarget = {Cap.peerRelativeOf Target}
+                        Resource = {Wire.resourceTarget {Append "system/handler/" RelTarget}}
+                        %% R5. §6.8 [MUST] (0.8.2.24): row 1's ceiling is the executing
+                        %% handler's OWN GRANT and it is never absent -- "a handler with no
+                        %% valid grant does not run", and falling back to the caller's
+                        %% capability is forbidden. Ctx.pattern arrives ABSOLUTE from §6.6's
+                        %% walk; GrantPathFor is tolerant of that (R4).
+                        %%
+                        %% A STORE READ IS THE ONLY OPTION HERE, not a drift risk: this
+                        %% peer's §6.5 dispatch layer resolves the CALLER's capability and
+                        %% never the handler's own grant, so there is nothing resolved
+                        %% upstream to carry down. Only ABSENCE is tested -- the grant's own
+                        %% signature is not verified on this path, and nothing below should
+                        %% be read as claiming otherwise.
+                        OwnGrant = {Store.getAt St {Cap.grantPathFor Local Ctx.pattern}}
                      in
-                        if Resp == absent then {OutErr 503 "no_outbound_seam" "no live reentry connection"}
+                        if OwnGrant == absent then
+                           {OutErr 403 "capability_denied" "no handler grant for this handler"}
                         else
                            local
-                              Root = {Env.root Resp}
-                              Status0 = {Ent.getUint Root "status"}
-                              Status = if Status0 == absent then 0 else Status0 end
-                              ResultCbor0 = {Ent.getField Root "result"}
-                              ResultCbor = if ResultCbor0 == absent then map(nil) else ResultCbor0 end
+                              %% R6. §7a.2a (ratified shape (a), in-band): the credential,
+                              %% its granters and its signatures arrive NESTED IN PARAMS,
+                              %% NOT in envelope.included -- so a verifier handed
+                              %% Ctx.included alone cannot resolve a single link and every
+                              %% credential reads as invalid.
+                              %%
+                              %% Keying is structural on this substrate and that is worth
+                              %% stating: `included` is a LIST and every lookup is
+                              %% {Ent.hash X} == H against a hash RECOMPUTED by Ent.make /
+                              %% Ent.ofCbor, never taken from the wire (§1.8 mechanism (b)).
+                              %% There is no key to mis-set here, so the mis-keyed-bundle
+                              %% failure mode that let the `python` vanguard pass with a
+                              %% bundle nobody could resolve cannot occur -- the MERGE is
+                              %% the whole of this rule for us.
+                              Bundle = if HasCred then
+                                          {Append {CtxIncluded Ctx}
+                                                  Cred|{Append GranterList SigList}}
+                                       else {CtxIncluded Ctx} end
+                              %% R11. target_peer = extract_peer(uri, local_peer_id), WITH
+                              %% the connection's remote as the fallback. On a PEER-RELATIVE
+                              %% uri there is no peer in it, so Dimension 4 would be tested
+                              %% against the LOCAL peer and pass VACUOUSLY on the default
+                              %% {include: [local]} -- "the exemption would then never be
+                              %% exercised and a bypass would read as a compose". The §6.11
+                              %% seam's actual destination is the connection's remote.
+                              %%
+                              %% "Present" is unit/absent, NOT emptiness, and that is
+                              %% cohort parity rather than an oversight: a hello declaring
+                              %% an EMPTY peer_id yields "" here, which matches no `peers`
+                              %% scope and so FAILS CLOSED. The one residual vacuity is a
+                              %% hello that declared no peer_id AT ALL plus a peer-relative
+                              %% target -- Dimension 4 is then tested against the local peer
+                              %% and passes on the default. Every swept peer has that same
+                              %% corner; it is recorded here rather than closed unilaterally,
+                              %% because one peer refusing an input the other 25 accept
+                              %% partitions the cohort.
+                              UriPeer = {Hp.extractPeer Local Target}
+                              HelloPid = {Conn.get Ctx.conn helloPeerId}
+                              TargetPeer = if UriPeer == Local andthen HelloPid \= unit
+                                              andthen HelloPid \= absent
+                                           then HelloPid else UriPeer end
+                              Relax = if HasCred then
+                                         {Cap.targetMintedPeersRelaxation
+                                            Local TargetPeer St Cred Bundle
+                                            {Cap.isRevoked Local St Cred Bundle}}
+                                      else {Cap.noRelaxation} end
                            in
-                              {OutOk {Ent.make "primitive/any"
-                                      map([{Val.mkPair "status" int(Status)} {Val.mkPair "result" ResultCbor}])} nil}
+                              %% R10 + R13. The gate, then the AUTHORIZATION domain's code.
+                              %% A transport- or gateway-class code (503, no_outbound_seam)
+                              %% would launder an authorization verdict into a route fault,
+                              %% and the ambient and presented branches would then disagree
+                              %% about what the same gate decided. 503 stays below, for a
+                              %% genuinely absent seam.
+                              if {Not {Cap.checkOutboundSubDispatch
+                                         Local TargetPeer RelTarget Op
+                                         OwnGrant Resource Relax}} then
+                                 {OutErr 403 "capability_denied"
+                                  "outbound sub-dispatch not authorized by the handler grant"}
+                              else
+                                 local
+                                    InnerData = case Value of map(_) then Value
+                                                else map([{Val.mkPair "value" Value}]) end
+                                    Inner = {Ent.make "primitive/any" InnerData}
+                                    Resp = {OutboundDispatch P Ctx.conn Target Op Inner
+                                                             Cred GranterList SigList Resource}
+                                 in
+                                    if Resp == absent then
+                                       {OutErr 503 "no_outbound_seam" "no live reentry connection"}
+                                    else
+                                       local
+                                          Root = {Env.root Resp}
+                                          Status0 = {Ent.getUint Root "status"}
+                                          Status = if Status0 == absent then 0 else Status0 end
+                                          ResultCbor0 = {Ent.getField Root "result"}
+                                          ResultCbor = if ResultCbor0 == absent then map(nil)
+                                                       else ResultCbor0 end
+                                       in
+                                          {OutOk {Ent.make "primitive/any"
+                                                  map([{Val.mkPair "status" int(Status)}
+                                                       {Val.mkPair "result" ResultCbor}])} nil}
+                                       end
+                                    end
+                                 end
+                              end
                            end
                         end
                      end
@@ -1233,7 +1434,11 @@ define
           {Ent.make "system/handler/interface"
            map([{Val.mkPair "pattern" {Val.txt Pattern}} {Val.mkPair "name" {Val.txt Name}}
                 {Val.mkPair "operations" map(Operations)}])}}
-         local M = {MintToken P {Id.idHash Ident} nil absent} in
+         %% §6.8: the grant MUST exist at system/capability/grants/{pattern} and a handler
+         %% with no valid grant does not run -- so this bind is the ceiling every outbound
+         %% sub-dispatch out of this handler intersects against. NOT unconditionally empty
+         %% any more: OwnGrantsFor is the table (R14).
+         local M = {MintToken P {Id.idHash Ident} {OwnGrantsFor Pattern} absent} in
             {Store.bind St {Abs P {Append "system/capability/grants/" Pattern}} M.token}
          end
       end

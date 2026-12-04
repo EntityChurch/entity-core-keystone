@@ -45,6 +45,13 @@ module entity_core_capability
   public :: cap_resolve_granter_peer_id, cap_grants_of_token, cap_grant_subset_local
   public :: cap_chain_exceeds_depth, cap_verify_chain, cap_is_revoked, cap_verify_request
   public :: cap_effective_targets, cap_check_path_permission
+  ! §1.4 PD-2 — the outbound sub-dispatch gate and its inputs (0.8.2.17/.18/.19).
+  public :: cap_verify_chain_rooted_at, cap_peer_relative_of, cap_grant_path_for
+  public :: cap_target_minted_relaxation, cap_check_outbound_sub_dispatch, cap_reentry_arm
+
+  ! §7a.1 reentry-credential arms. The triple is ALL-OR-NONE, so the COUNT selects the arm
+  ! and a partial set is malformed rather than ambient.
+  integer, parameter, public :: RA_AMBIENT = 0, RA_PRESENTED = 3, RA_INVALID = -1
 
 contains
 
@@ -252,6 +259,85 @@ contains
     first = first_segment(cap_normalize_uri(uri))
     if (cap_is_peer_id(first)) then; p = first; else; p = local; end if
   end function cap_extract_peer
+
+  ! ── §1.4 PD-2 string helpers (0.8.2.18) ──
+
+  ! §1.4's three spellings of ONE address -- `system/tree`, `/{peer}/system/tree`,
+  ! `entity://{peer}/system/tree` -- onto the PEER-RELATIVE form. Drop the scheme, then drop
+  ! the first path segment ONLY IF THAT SEGMENT IS A PEER-ID.
+  !
+  ! §1.4 `[MUST]`: "On an outbound sub-dispatch, Dimension 1's handler pattern is the
+  ! peer-relative path component of the target uri" -- a remote peer's handler table is not
+  ! resolvable here, so the resolved pattern §6.6's tree walk supplies on a LOCAL
+  ! sub-dispatch does not exist and §5.2's check would have no defined input. Also the
+  ! resource target the gate checks, since a target carrying a scheme is not a path at all.
+  !
+  ! THE STRIP IS CONDITIONAL AND THAT IS THE WHOLE FUNCTION. An unconditional strip turns a
+  ! peer-relative `system/protocol/connect` into `protocol/connect` and makes every
+  ! self-minted grant unusable WHILE THE HANDSHAKE STAYS GREEN -- the standing defect on
+  ! `smalltalk` and `forth`. §1.4 names the class: "Leaving the substitute to the
+  ! implementation is a silent-ALLOW divergence: one that is too permissive passes every
+  ! probe, because a sub-dispatch that succeeds cannot report that the grant was read too
+  ! loosely."
+  !
+  ! ⛔ THE OBVIOUS TEST IS INERT. `f('system/protocol/connect')` returns at the leading-'/'
+  ! guard one line below and NEVER REACHES the conditional strip, so it stays green with the
+  ! strip made unconditional. The discriminating input is an ABSOLUTE path whose first
+  ! segment is NOT a peer-id: `f('/system/protocol/connect')` must answer
+  ! `system/protocol/connect`, not `protocol/connect`. Both cases are in the self-test and
+  ! the inert one is labelled as such there.
+  function cap_peer_relative_of(uri) result(r)
+    character(len=*), intent(in) :: uri
+    character(len=:), allocatable :: r, p, body, first
+    integer :: i
+    p = cap_normalize_uri(uri)
+    if (.not. starts_with(p, '/')) then; r = p; return; end if
+    body = p(2:)
+    i = index(body, '/')
+    if (i == 0) then; first = body; else; first = body(1:i-1); end if
+    if (.not. cap_is_peer_id(first)) then; r = body; return; end if
+    if (i == 0) then; r = ''; else; r = body(i+1:); end if
+  end function cap_peer_relative_of
+
+  ! Store key of a handler's OWN grant (§6.8: `system/capability/grants/{pattern}`),
+  ! tolerant of `pattern` arriving ABSOLUTE or PEER-RELATIVE.
+  !
+  ! The tolerance is the point. §6.6's tree walk answers an ABSOLUTE pattern because store
+  ! keys are absolute (resolve_handler in peer.f90 does exactly that), while the grant path
+  ! is built from the peer-relative one. The two are one segment apart and concatenating the
+  ! wrong one yields a DOUBLED peer segment whose lookup misses, fails closed as "no handler
+  ! grant", and is indistinguishable at the wire from a genuine authority refusal.
+  function cap_grant_path_for(local, pattern) result(r)
+    character(len=*), intent(in) :: local, pattern
+    character(len=:), allocatable :: r, rel, pfx
+    pfx = '/' // trim(local) // '/'
+    rel = pattern
+    if (len(pattern) >= len(pfx)) then
+      if (pattern(1:len(pfx)) == pfx) rel = pattern(len(pfx)+1:)
+    end if
+    r = '/' // trim(local) // '/system/capability/grants/' // rel
+  end function cap_grant_path_for
+
+  ! §7a.1's ALL-OR-NONE arm selection, as a pure function of the three presence counts.
+  !
+  ! Extracted from the handler body so the branch has an executable gate: the three-way
+  ! split is the rule, `RA_INVALID` -> 400 invalid_params is its observable, and NOTHING in
+  ! the pinned 778-check set drives a partial credential. An EMPTY ARRAY counts as ABSENT
+  ! (it carries no credential), so the caller passes counts rather than presence flags.
+  integer function cap_reentry_arm(has_capability, n_granters, n_signatures)
+    logical, intent(in) :: has_capability
+    integer, intent(in) :: n_granters, n_signatures
+    integer :: n
+    n = 0
+    if (has_capability)    n = n + 1
+    if (n_granters   > 0)  n = n + 1
+    if (n_signatures > 0)  n = n + 1
+    select case (n)
+    case (0); cap_reentry_arm = RA_AMBIENT
+    case (3); cap_reentry_arm = RA_PRESENTED
+    case default; cap_reentry_arm = RA_INVALID   ! 1 or 2 -> malformed, NOT ambient
+    end select
+  end function cap_reentry_arm
 
   logical function check_resource_scope(local, granter_peer, resource, scope)
     character(len=*),  intent(in) :: local, granter_peer
@@ -791,8 +877,55 @@ contains
 
   ! ── §5.5 chain verification -> CV_ALLOW / CV_AUTHZ_DENY; sets unresolvable for the
   ! §5.5 grantee carve-out (-> 401). ──
+
+  ! The ORDINARY entry point: the chain is evaluated in the LOCAL peer's frame, so §5.5's
+  ! root-trust rule reads "the single-sig root's granter must be the local peer".
+  !
+  ! A THIN DELEGATION, NOT A SECOND WALK (§1.4, 0.8.2.18). Fortran has no default dummy
+  ! argument values for a `character(len=*)`, so the parameterization is spelled as this
+  ! wrapper: every existing call site keeps meaning "rooted at local" with no edit, and
+  ! there is exactly ONE chain walk in this module. A second copy of a chain walk is a
+  ! second copy that drifts.
   integer function cap_verify_chain(local, store, cap, inc, unresolvable)
     character(len=*), intent(in)  :: local
+    type(store_t),    intent(in)  :: store
+    type(entity_t),   intent(in)  :: cap
+    type(entity_t),   intent(in)  :: inc(:)
+    logical,          intent(out) :: unresolvable
+    cap_verify_chain = cap_verify_chain_rooted_at(local, local, store, cap, inc, unresolvable)
+  end function cap_verify_chain
+
+  ! As cap_verify_chain, but the SINGLE-SIGNATURE root's `granter` must resolve to
+  ! `root_peer` rather than to the local peer. Everything else -- per-link signatures,
+  ! grantee resolution, temporal validity, attenuation, caveats -- is unchanged.
+  !
+  ! §1.4's PD-2 presented-authority arm needs this: "The presented capability is evaluated
+  ! end to end in the granter's -- the target's -- frame `[MUST]`… §5.5's root-trust rule,
+  ! `the single-sig root's granter must be the local peer`, rejects every target-minted root
+  ! outright." And the tell for getting it wrong: "An implementation that passes its own peer
+  ! id on this path has an arm that LOOKS IMPLEMENTED AND DENIES EVERYTHING: it satisfies the
+  ! refusal case and fails the acceptance case, which is why a check set MUST discriminate
+  ! both (§9.1)." The self-test therefore drives BOTH arms.
+  !
+  ! ⛔ A MULTI-SIGNATURE (K-of-N) ROOT NEVER RELAXES DIMENSION 4 (§1.4 `[MUST]`, 0.8.2.19).
+  ! When `root_peer /= local` the quorum arm is REFUSED OUTRIGHT and verify_multisig_root is
+  ! never run: "*Minted by the target* means the target SOLELY minted it… A K-of-N root is a
+  ! GROUP's authority: its co-signers authorized it too, so it is not the target's sole
+  ! decision, and treating a constituent as the granter would let any one signer's target
+  ! confer the group's grant."
+  !
+  ! THIS IS A COMPOSITION BUG, NOT A CODING ERROR, and it is why the guard sits HERE rather
+  ! than in the caller. §5.5's multi-signature branch accepts a root when the FRAME peer is
+  ! among the signers and has signed -- correct for its original purpose, a peer verifying
+  ! its OWN group root in the LOCAL frame. Parameterizing the frame repurposes that
+  ! parameter, and changing what a shared parameter MEANS re-scopes every check that reads
+  ! it. Without this line a K-of-2 credential merely INCLUDING the target passes the root
+  ! check and relaxes Dimension 4. Note that verify_multisig_root is still called with
+  ! `local`: §5.5's M6 signer-set rule is about the LOCAL peer's membership and is not
+  ! reframed, which is also why the guard is not subsumed by M6 -- a quorum co-signed by
+  ! BOTH local and target satisfies M6 and is still refused here.
+  integer function cap_verify_chain_rooted_at(local, root_peer, store, cap, inc, unresolvable)
+    character(len=*), intent(in)  :: local, root_peer
     type(store_t),    intent(in)  :: store
     type(entity_t),   intent(in)  :: cap
     type(entity_t),   intent(in)  :: inc(:)
@@ -805,7 +938,7 @@ contains
     integer(int64) :: root_th, now, nb, ex
     logical :: ok, root_ok, good, pnb, pex, link_ok
     character(len=:), allocatable :: child_peer, parent_peer
-    cap_verify_chain = CV_AUTHZ_DENY
+    cap_verify_chain_rooted_at = CV_AUTHZ_DENY
     unresolvable = .false.
     call collect_chain(cap, inc, store, chain, ok)
     if (.not. ok) return
@@ -813,7 +946,9 @@ contains
     root = chain(nn)
     call multi_granter_of(root, root_th, signers)
     if (root_th >= 0) then
-      root_ok = verify_multisig_root(local, inc, store, root, signers, root_th)
+      root_ok = .false.
+      ! §1.4 (0.8.2.19): the quorum arm has meaning ONLY in the local frame.
+      if (root_peer == local) root_ok = verify_multisig_root(local, inc, store, root, signers, root_th)
     else
       rgh = ent_bytes(root, 'granter')
       granter%present = .false.
@@ -821,7 +956,7 @@ contains
       pk = null_bytes()
       if (granter%present) pk = ent_bytes(granter, 'public_key')
       root_ok = (size(pk) > 0)
-      if (root_ok) root_ok = (peer_id_of_pubkey(pk) == local)
+      if (root_ok) root_ok = (peer_id_of_pubkey(pk) == root_peer)
     end if
     if (.not. root_ok) return
     good = .true.
@@ -880,8 +1015,8 @@ contains
         end if
       end if
     end do
-    if (good) cap_verify_chain = CV_ALLOW
-  end function cap_verify_chain
+    if (good) cap_verify_chain_rooted_at = CV_ALLOW
+  end function cap_verify_chain_rooted_at
 
   function null_bytes() result(b)
     integer(int8), allocatable :: b(:)
@@ -911,6 +1046,181 @@ contains
     e = store_get_at(store, '/' // trim(local) // '/system/capability/revocations/' // hexlc(h))
     revoke_marker = e%present
   end function revoke_marker
+
+  ! ── §1.4 PD-2: the presented-credential relaxation and the four-dimension gate ──
+
+  ! "What `peers` scope does this credential relax Dimension 4 to, if any?"
+  !
+  ! §1.4: "The presented credential MUST be verified as follows, or it is forgeable… The
+  ! capability CHAIN'S ROOT `granter` resolves to the TARGET PEER'S identity (§3.6); the
+  ! LEAF'S `grantee` resolves to the LOCAL peer's identity; it is VALID -- not expired, not
+  ! revoked, chain-verified (§5.5…); and its own `handlers`, `operations`, `peers` and
+  ! `resources` dimensions authorize the request (§5.2). A CREDENTIAL FAILING ANY OF THESE IS
+  ! NOT PRESENTED AUTHORITY, and the sub-dispatch is decided on the handler's grant alone,
+  ! unrelaxed."
+  !
+  ! EVERY CLAUSE IS REQUIRED AND FAILING ANY ONE RELAXES NOTHING -- it is NOT an error and
+  ! does NOT refuse the dispatch. The clauses, in order:
+  !   1. `target_peer /= local`            (nothing to relax otherwise; see below)
+  !   2. cap_verify_chain_rooted_at(local, target_peer, …) == CV_ALLOW  (root granter is the
+  !      TARGET, and NOT a multi-signature root -- that refusal lives in the verifier)
+  !   3. the credential is NOT revoked
+  !   4. the LEAF `grantee` resolves to an identity whose peer-id is the LOCAL peer
+  !   5. the credential carries at least one grant entry
+  !
+  ! ⚠ CLAUSE 1 IS UNOBSERVABLE WITH A FOREIGN-MINTED FIXTURE, so the self-test drives it with
+  ! a SELF-minted credential: with `target == local` the root frame is local too, so root
+  ! trust already refuses a target-minted chain and clause 2 would carry the case.
+  !
+  ! ⛔ THE PAIR IS THE POINT, and on THIS peer it is the standing numeric-model hazard one
+  ! layer up. `scope` comes back EV_ABSENT in TWO different situations -- "verified, and the
+  ! credential's `peers` dimension is absent, which relaxes to the granter (the target)" and
+  ! "nothing relaxes" -- and only `verified` separates them. A lone scope return collapses
+  ! the first into the second, which is the absent-vs-unrepresentable conflation §6.2's
+  ! CAP-6a records for temporal accessors, in the direction that REFUSES A VALID REENTRY.
+  ! Never read `scope` without reading `verified` first.
+  !
+  ! §1.4 on why the absent-`peers` default must be the TARGET and not the dispatcher: read in
+  ! the dispatcher's frame, "§5.2's Dimension 4 default for an absent `peers` field resolves
+  ! to `{include: [the dispatcher]}` and is tested against a target that is not the dispatcher
+  ! -- SO THE ARM REFUSES EVERY CREDENTIAL IT EXISTS TO ACCEPT, a target-minted grant
+  ! ordinarily carrying no `peers` field at all."
+  !
+  ! ⚠ ONE `[MUST]` OF §1.4 IS DELIBERATELY NOT IMPLEMENTED HERE: that a relaxing credential
+  ! "must additionally authorize the request on its own four dimensions". It is absent from
+  ! `ruby`, `typescript` and `python` too, is registered upstream as `F86` (arch, open), and
+  ! adding it unilaterally would partition the cohort -- one peer refusing an input the other
+  ! 25 accept. Left to the ratified fix, not to this peer.
+  subroutine cap_target_minted_relaxation(local, target_peer, store, cred, inc, verified, scope)
+    character(len=*),  intent(in)  :: local, target_peer
+    type(store_t),     intent(in)  :: store
+    type(entity_t),    intent(in)  :: cred
+    type(entity_t),    intent(in)  :: inc(:)
+    logical,           intent(out) :: verified
+    type(ecf_value_t), intent(out) :: scope
+    type(entity_t) :: ge
+    type(ecf_value_t) :: garr, g0
+    integer(int8), allocatable :: geh(:), pk(:)
+    logical :: unresolvable
+    verified = .false.
+    scope%vkind = EV_ABSENT
+    if (.not. cred%present) return
+    ! 1. nothing to relax -- the Dimension-4 default already covers this peer.
+    if (target_peer == local) return
+    ! 2. chain valid AND rooted at the TARGET (the multi-sig refusal is inside).
+    if (cap_verify_chain_rooted_at(local, target_peer, store, cred, inc, unresolvable) /= CV_ALLOW) return
+    ! 3. not revoked (§5.1: the credential's own marker or its chain root's).
+    if (cap_is_revoked(local, store, cred, inc)) return
+    ! 4. the LEAF grantee is the local peer. §1.4: `granter` is read at the chain ROOT,
+    !    `grantee` at the LEAF -- "reading `granter` at the leaf accepts only the
+    !    unattenuated grant and refuses every narrowing of it".
+    geh = ent_bytes(cred, 'grantee')
+    if (size(geh) == 0) return
+    ge = cap_resolve(inc, store, geh)
+    if (.not. ge%present) return
+    pk = ent_bytes(ge, 'public_key')
+    if (size(pk) == 0) return
+    if (peer_id_of_pubkey(pk) /= local) return
+    ! 5. at least one grant entry, and its `peers` scope is the relaxation.
+    garr = cap_grants_of_token(cred)
+    if (arr_count(garr) == 0) return
+    g0 = arr_item(garr, 1)
+    if (g0%vkind /= EV_MAP) return
+    scope = m_submap(g0, 'peers')          ! EV_ABSENT => the granter, i.e. the target
+    verified = .true.
+  end subroutine cap_target_minted_relaxation
+
+  ! §1.4's PD-2 gate: `check_permission` run BEFORE a locally-originated sub-dispatch LEAVES
+  ! the peer, with all four dimensions applied and `target_peer = extract_peer(uri, local)`.
+  !
+  ! ONE GATE AND ONE EXEMPTION, in §1.4's own words: "The executing handler's grant is the
+  ! gate, on all four dimensions (§6.8). A valid credential minted by the TARGET peer relaxes
+  ! Dimension 4 -- AND ONLY DIMENSION 4 -- to the peers that credential covers… THE TARGET
+  ! ANSWERS *WHERE*; THE HANDLER'S GRANT STILL ANSWERS *WHAT*."
+  !
+  ! A credential is NOT a grant: with no handler grant there is nothing to supply Dimensions
+  ! 1-3, so the sub-dispatch is refused however good the credential is. That is the COMPOSE,
+  ! and the BYPASS it is distinguished from is a peer that treats the credential as a
+  ! standalone authorizer and steers past its own grant -- §6.8's confused-deputy
+  ! substitution.
+  !
+  ! ⛔ THE DEFECT THIS CLOSES IS WIRE-INVISIBLE. §6.8 says so in terms: "the defect is
+  ! wire-invisible, because both readings produce a well-formed response and differ only in
+  ! which authority was consulted." The oracle's `dispatch_outbound_reentry` going green is
+  ! NOT evidence. The only discriminating vector is A VALID CREDENTIAL PRESENTED TO A HANDLER
+  ! WHOSE OWN GRANT DOES NOT COVER THE REQUEST -> MUST REFUSE, because both obvious vectors
+  ! (both sources agree -> allow; no source -> refuse) pass a bypassing peer too.
+  !
+  ! ⛔ AND ONE BYPASS ROW PER DIMENSION, NOT ONE OVERALL. A single bypass row leaves whole
+  ! dimensions unmeasured: on peers where the resource target is DERIVED from the same
+  ! peer-relative target as the handler pattern, deleting Dimension 1 entirely leaves such a
+  ! test green because Dimension 3 answers for both. The self-test drives four bypass rows
+  ! WITH THE PATTERN AND THE RESOURCE DECOUPLED, which is the only way each `cycle` below is
+  ! individually load-bearing.
+  !
+  ! PURE, AND THE RELAXATION ARRIVES ALREADY COMPUTED. Store reads, the clock and the
+  ! revocation read belong to the caller (cap_target_minted_relaxation), so this predicate can
+  ! be driven from a unit test with no store and no connection at all.
+  !
+  ! `have_relax` .false. is the AMBIENT arm -- and equally a credential that failed a clause:
+  ! Dimension 4 is then decided by the handler's grant alone.
+  logical function cap_check_outbound_sub_dispatch(local, target_peer, handler_pattern, &
+                                                   operation, handler_grant, resource, &
+                                                   have_relax, relax_scope)
+    character(len=*),  intent(in) :: local, target_peer, handler_pattern, operation
+    type(entity_t),    intent(in) :: handler_grant
+    type(ecf_value_t), intent(in) :: resource, relax_scope
+    logical,           intent(in) :: have_relax
+    type(ecf_value_t) :: garr, g, peers
+    integer :: i, n
+    cap_check_outbound_sub_dispatch = .false.
+    if (.not. handler_grant%present) return
+    garr = cap_grants_of_token(handler_grant)
+    n = arr_count(garr)
+    do i = 1, n
+      g = arr_item(garr, i)
+      if (g%vkind /= EV_MAP) cycle
+      ! Dimension 1 -- `handlers` vs the PEER-RELATIVE target pattern, PATH-kind matcher.
+      if (.not. cap_matches_scope(local, handler_pattern, m_submap(g, 'handlers'), 'path')) cycle
+      ! Dimension 2 -- `operations` vs the operation name, ID-kind matcher.
+      if (.not. cap_matches_scope(local, operation, m_submap(g, 'operations'), 'id')) cycle
+      ! Dimension 3 -- the resource target `system/handler/{relTarget}`, BOTH frames local.
+      ! §6.3's frame rule, not §5.5a's: the subject is a concrete local path, so threading a
+      ! per-link granter frame in here by analogy with chain attenuation is the recorded
+      ! cohort error (see cap_check_path_permission).
+      if (.not. check_resource_scope(local, local, resource, m_submap(g, 'resources'))) cycle
+      ! Dimension 4 -- `peers` vs `target_peer`. §1.4: "A grant carrying no `peers` scope
+      ! therefore defaults to `{include: [local_peer_id]}` (§3.6) and is STILL CHECKED…
+      ! Implementations MUST NOT conclude from the inbound path's invariant that the
+      ! dimension is inert and MUST NOT skip the check on an absent `peers` field; doing so
+      ! authorizes a foreign namespace under a grant nobody scoped for one." The absent arm is
+      ! spelled `target_peer == local`, which is what an id-kind match against
+      ! `{include: [local]}` computes -- identical to cap_check_permission, deliberately, so
+      ! the two readings of §5.2's default cannot drift apart in one peer.
+      peers = m_submap(g, 'peers')
+      if (peers%vkind == EV_MAP) then
+        if (cap_matches_scope(local, target_peer, peers, 'id')) then
+          cap_check_outbound_sub_dispatch = .true.; return
+        end if
+      else
+        if (target_peer == local) then
+          cap_check_outbound_sub_dispatch = .true.; return
+        end if
+      end if
+      ! THE RELAXATION IS CONSULTED ONLY AT STEP 4 AND ONLY AFTER 1-3 HAVE PASSED.
+      if (have_relax) then
+        if (relax_scope%vkind /= EV_MAP) then
+          ! An absent `peers` on the credential relaxes to the GRANTER -- the target -- which
+          ! is the ordinary reentry shape "you may dispatch back to me". EV_ABSENT here is a
+          ! RESULT, not a failure; `have_relax` is what says so.
+          cap_check_outbound_sub_dispatch = .true.; return
+        end if
+        if (cap_matches_scope(local, target_peer, relax_scope, 'id')) then
+          cap_check_outbound_sub_dispatch = .true.; return
+        end if
+      end if
+    end do
+  end function cap_check_outbound_sub_dispatch
 
   ! ── §5.2 verify-request (3-way + unresolvable) ──
   integer function cap_verify_request(local, store, env, unresolvable)

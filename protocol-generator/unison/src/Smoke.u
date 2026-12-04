@@ -8,10 +8,21 @@
 --   5. capability request → 200 (mints a bounded child cap).
 --   6. request_id demux (N7): 16 concurrent EXECUTEs each correlate → all 200.
 --   7. register → 200 (the §6.13a writes).
---   8. dispatch-outbound reentry → 200 + echo value passthrough (§6.11 reentry).
+--   8. dispatch-outbound reentry → 200 + echo value passthrough (§6.11 reentry) —
+--      §1.4's PD-2 COMPOSE case, driven with the PLURAL §7a.1 carriers.
+--   9. dispatch-outbound with a PARTIAL reentry triple → 400 invalid_params (R2).
+--  10. §1.4's BYPASS vector: the same VALID credential aimed at a request the handler's
+--      OWN grant does not cover → 403 capability_denied (R10/R13). THE POINT.
+--  11. the scaffold's own grant unbound → 403 (§6.8: a handler with no valid grant does
+--      not run), then restored.
 -- The client is a real second Peer built from the library's own builders + codec;
 -- it dials, runs its own dispatcher on the bidirectional connection (so the reentry
 -- leg works), and signs as a distinct identity. Green = the peer talks the wire.
+--
+-- Plus 19 LOCAL §1.4 PD-2 unit cases (`pd2Cases`), counted into the same verdict. Their
+-- defect class is WIRE-INVISIBLE — §6.8: "both readings produce a well-formed response and
+-- differ only in which authority was consulted" — so no census measures them and this
+-- suite is the only thing that does. Total: SMOKE 30/30.
 
 type Client =
   { clIdent : Identity
@@ -56,10 +67,13 @@ nonceOf menv = match resultEntityOf menv with
 
 -- ── authed / unauthed EXECUTE construction ────────────────────────────────────
 
-capHashOf : Optional Entity -> Bytes
-capHashOf mc = match mc with
-  Some c -> Entity.ehash c
-  None -> Bytes.empty
+-- §5.2: an ABSENT capability and a PRESENT-but-unresolvable one are different requests
+-- with different verdicts, so "no capability" is `None` (the field is omitted) and never an
+-- empty byte string.
+optCapHash : Optional Entity -> Optional Bytes
+optCapHash mc = match mc with
+  Some c -> Some (Entity.ehash c)
+  None -> None
 
 optIncl : Optional Entity -> [(Bytes, Entity)]
 optIncl me = match me with
@@ -73,7 +87,7 @@ sendAuthed cl uri operation params resource =
   mcap = Ref.read (Client.clCap cl)
   mcapSig = Ref.read (Client.clCapSig cl)
   mgranter = Ref.read (Client.clGranter cl)
-  exec = makeExecute rid uri operation params resource (Identity.idHash ident) (capHashOf mcap)
+  exec = makeExecute rid uri operation params resource (Identity.idHash ident) (optCapHash mcap)
   execSig = signEntity ident exec
   baseInc =
     [ (Identity.idHash ident, Identity.idPeerEntity ident)
@@ -86,7 +100,7 @@ sendUnauthed : Client -> Text -> Text -> Entity -> Optional Value ->{IO} Optiona
 sendUnauthed cl uri operation params resource =
   rid = nextReqId cl
   ident = Client.clIdent cl
-  exec = makeExecute rid uri operation params resource (Identity.idHash ident) Bytes.empty
+  exec = makeExecute rid uri operation params resource (Identity.idHash ident) None
   sendOver (Client.clCio cl) (Envelope exec [(Identity.idHash ident, Identity.idPeerEntity ident)])
 
 -- ── handshake (§4.1 / §4.6) ────────────────────────────────────────────────────
@@ -134,7 +148,7 @@ handshake cl =
     , (VText "protocols", VArray [VText "entity-core/1.0"])
     , (VText "hash_formats", VArray [VText "ecfv1-sha256"])
     , (VText "key_types", VArray [VText "ed25519"]) ])
-  helloExec = makeExecute ridH "system/protocol/connect" "hello" helloParams None (Identity.idHash ident) Bytes.empty
+  helloExec = makeExecute ridH "system/protocol/connect" "hello" helloParams None (Identity.idHash ident) None
   helloResp = sendOver (Client.clCio cl) (Envelope helloExec [(Identity.idHash ident, Identity.idPeerEntity ident)])
   okHello = (statusOf helloResp) == 200
   nonce = nonceOf helloResp
@@ -145,7 +159,7 @@ handshake cl =
     , (VText "peer_id", VText (Identity.idPeerId ident)) ]
   authEntity = makeEntity "primitive/any" (VMap authData)
   authSig = signEntity ident authEntity
-  authExec = makeExecute ridA "system/protocol/connect" "authenticate" authEntity None (Identity.idHash ident) Bytes.empty
+  authExec = makeExecute ridA "system/protocol/connect" "authenticate" authEntity None (Identity.idHash ident) None
   authInc =
     [ (Identity.idHash ident, Identity.idPeerEntity ident)
     , (Entity.ehash authSig, authSig) ]
@@ -200,33 +214,346 @@ echoPassthrough menv = match resultEntityOf menv with
     None -> None
   None -> None
 
+errCodeOf : Optional Envelope -> Text
+errCodeOf menv = match resultEntityOf menv with
+  Some e -> optOr (textField e "code") ""
+  None -> ""
+
+-- The NARROW grant the reentry credential carries, and the one `ownGrantsFor` binds for the
+-- dispatch-outbound scaffold. Both narrow, on purpose: with a WIDE grant, consulting the
+-- handler's own grant and skipping it give the same answer on every input, so the
+-- confused-deputy discriminator cannot fire and a bypass reads as conformant.
+echoOnlyGrant : [Value]
+echoOnlyGrant =
+  [ grantV ["system/validate/echo"] ["system/handler/system/validate/echo"] ["echo"] None ]
+
+echoGrantForPeers : Text -> [Value]
+echoGrantForPeers pid =
+  [ grantV
+      ["system/validate/echo"]
+      ["system/handler/system/validate/echo"]
+      ["echo"]
+      (Some [pid]) ]
+
+-- R15: THE CREDENTIAL THE PROBE SENDS MUST BE MINTED BY THE TARGET PEER, naming this peer
+-- as `grantee` (§1.4's Presented arm), with a NARROW grant and NO `peers` scope -- absent
+-- means the granter, which is the ordinary reentry shape "you may dispatch back to me".
+--
+-- ⚠ THE SESSION CAPABILITY IS THE WRONG CREDENTIAL and this is where the sweep found live
+-- defects on two sibling peers: its `granter` is the RESPONDER rather than the target, so
+-- under §1.4 it relaxes nothing and the gate refuses. It had always been the wrong
+-- credential; nothing checked until the PD-2 gate landed.
+--
+-- `created_at` is a fixed past instant rather than `nowMs ()` so the fixture stays pure:
+-- §5.6 bounds `expires_at`/`not_before`, and neither is carried here.
+reentryCredential : Identity -> Identity -> (Entity, Entity)
+reentryCredential targetI localI =
+  credData =
+    [ (VText "granter", VBytes (Identity.idHash targetI))
+    , (VText "grantee", VBytes (Identity.idHash localI))
+    , (VText "grants", VArray echoOnlyGrant)
+    , (VText "created_at", VUInt 1000) ]
+  cred = makeEntity "system/capability/token" (VMap credData)
+  (cred, signEntity targetI cred)
+
+-- §7a.1's carriers in BOTH spellings. The peer's own suite drives the PLURAL names (R1's
+-- actual rule) and the pinned oracle drives the SINGULAR ones (the transitional fallback),
+-- so each branch has exactly one thing measuring it.
+reentryAuthorityFields : Boolean -> Client -> Entity -> Entity -> [(Value, Value)]
+reentryAuthorityFields plural cl cred credSig =
+  granterV = entityToCbor (Identity.idPeerEntity (Client.clIdent cl))
+  sigV = entityToCbor credSig
+  if plural then
+    [ (VText "reentry_capability", entityToCbor cred)
+    , (VText "reentry_granters", VArray [granterV])
+    , (VText "reentry_cap_signatures", VArray [sigV]) ]
+  else
+    [ (VText "reentry_capability", entityToCbor cred)
+    , (VText "reentry_granter", granterV)
+    , (VText "reentry_cap_signature", sigV) ]
+
+dispatchOutboundResource : Value
+dispatchOutboundResource =
+  VMap [(VText "targets", VArray [VText "system/validate/dispatch-outbound"])]
+
+dispatchOutboundDrive :
+  Client -> Boolean -> Entity -> Entity -> Text -> Text -> Value ->{IO} Optional Envelope
+dispatchOutboundDrive cl plural cred credSig target operation value =
+  base =
+    [ (VText "target", VText target)
+    , (VText "operation", VText operation)
+    , (VText "value", value) ]
+  dispParams =
+    makeEntity "primitive/any"
+      (VMap (base List.++ (reentryAuthorityFields plural cl cred credSig)))
+  sendAuthed cl "system/validate/dispatch-outbound" "dispatch" dispParams
+    (Some dispatchOutboundResource)
+
+-- A PARTIAL triple: `reentry_capability` alone, both other keys absent (R2).
+dispatchOutboundPartial :
+  Client -> Entity -> Text -> Text -> Value ->{IO} Optional Envelope
+dispatchOutboundPartial cl cred target operation value =
+  dispData =
+    [ (VText "target", VText target)
+    , (VText "operation", VText operation)
+    , (VText "value", value)
+    , (VText "reentry_capability", entityToCbor cred) ]
+  dispParams = makeEntity "primitive/any" (VMap dispData)
+  sendAuthed cl "system/validate/dispatch-outbound" "dispatch" dispParams
+    (Some dispatchOutboundResource)
+
+-- The COMPOSE case on the live wire: a target-minted credential relaxes Dimension 4, the
+-- handler's own narrow grant answers Dimensions 1-3, and the echo comes back.
 reentryTest : Client -> Identity ->{IO} Boolean
 reentryTest cl serverIdent =
-  ident = Client.clIdent cl
-  now = nowMs ()
-  openGrant = grantV ["*"] ["*", "/*/*"] ["*"] (Some ["*"])
-  reentryCapData =
-    [ (VText "granter", VBytes (Identity.idHash ident))
-    , (VText "grantee", VBytes (Identity.idHash serverIdent))
-    , (VText "grants", VArray [openGrant])
-    , (VText "created_at", VUInt now) ]
-  reentryCap = makeEntity "system/capability/token" (VMap reentryCapData)
-  reentryCapSig = signEntity ident reentryCap
+  credPair = reentryCredential (Client.clIdent cl) serverIdent
   echoInner = VText "reentry-ping"
   echoVal = VMap [(VText "value", echoInner)]
-  dispData =
-    [ (VText "target", VText "system/validate/echo")
-    , (VText "operation", VText "echo")
-    , (VText "value", echoVal)
-    , (VText "reentry_capability", entityToCbor reentryCap)
-    , (VText "reentry_granter", entityToCbor (Identity.idPeerEntity ident))
-    , (VText "reentry_cap_signature", entityToCbor reentryCapSig) ]
-  dispParams = makeEntity "primitive/any" (VMap dispData)
-  dispRes = VMap [(VText "targets", VArray [VText "system/validate/dispatch-outbound"])]
-  rDisp = sendAuthed cl "system/validate/dispatch-outbound" "dispatch" dispParams (Some dispRes)
+  rDisp =
+    dispatchOutboundDrive cl true (fst2 credPair) (snd2 credPair)
+      "system/validate/echo" "echo" echoVal
   okStatus = (statusOf rDisp) == 200
   okVal = (echoPassthrough rDisp) == (Some echoInner)
   okStatus && okVal
+
+-- ⭐ THE BYPASS VECTOR, ON THE WIRE. §1.4: "the two obvious vectors -- both sources agree ->
+-- allow, no source -> refuse -- are exactly the two that pass a peer whose credential path
+-- bypasses the grant. The discriminating vector is a VALID CREDENTIAL PRESENTED TO A HANDLER
+-- WHOSE OWN GRANT DOES NOT COVER THE REQUEST -> MUST REFUSE."
+--
+-- The SAME credential `reentryTest` succeeds with, aimed at `system/tree` -- which the
+-- dispatch-outbound scaffold's own grant does not cover on Dimensions 1 or 3. The refusal
+-- MUST carry the AUTHORIZATION code, not a transport class (R13): a 503/no_outbound_seam
+-- here would launder an authorization verdict into a route fault.
+pd2BypassWireTest : Client -> Identity ->{IO} Boolean
+pd2BypassWireTest cl serverIdent =
+  credPair = reentryCredential (Client.clIdent cl) serverIdent
+  r =
+    dispatchOutboundDrive cl false (fst2 credPair) (snd2 credPair)
+      "system/tree" "get" (VMap [(VText "value", VText "bypass")])
+  ((statusOf r) == 403) && ((errCodeOf r) == "capability_denied")
+
+-- R2: one of the three carriers present is MALFORMED, not ambient -- 400 invalid_params, not
+-- a 403 and not a success.
+pd2PartialTripleTest : Client -> Identity ->{IO} Boolean
+pd2PartialTripleTest cl serverIdent =
+  credPair = reentryCredential (Client.clIdent cl) serverIdent
+  r =
+    dispatchOutboundPartial cl (fst2 credPair)
+      "system/validate/echo" "echo" (VMap [(VText "value", VText "partial")])
+  ((statusOf r) == 400) && ((errCodeOf r) == "invalid_params")
+
+-- R5 / §6.8: "A HANDLER WITH NO VALID GRANT DOES NOT RUN." Unbind the scaffold's own grant,
+-- drive the credential that otherwise succeeds, and the answer MUST be 403 capability_denied
+-- -- never a success (the credential standing in for the grant, which §6.8 forbids) and never
+-- a 503. The grant is restored afterwards so the rest of the scenario is unaffected.
+pd2NoOwnGrantTest : Client -> Peer -> Identity ->{IO} Boolean
+pd2NoOwnGrantTest cl server serverIdent =
+  gp = grantPathFor (Peer.pLocal server) "system/validate/dispatch-outbound"
+  saved = getAt (Peer.pStore server) gp
+  unbind (Peer.pStore server) gp
+  credPair = reentryCredential (Client.clIdent cl) serverIdent
+  r =
+    dispatchOutboundDrive cl true (fst2 credPair) (snd2 credPair)
+      "system/validate/echo" "echo" (VMap [(VText "value", VText "no-grant")])
+  ok = ((statusOf r) == 403) && ((errCodeOf r) == "capability_denied")
+  _ = match saved with
+    Some t -> bind (Peer.pStore server) gp t
+    None -> ()
+  ok
+
+-- ── §1.4 PD-2 local unit cases (R16) ──────────────────────────────────────────
+--
+-- ⛔ THIS IS THE ONLY THING THAT MEASURES THE RULE. §6.8: "the defect is wire-invisible,
+-- because both readings produce a well-formed response and differ only in which authority
+-- was consulted." The oracle's `dispatch_outbound_*` checks going green is NOT evidence, and
+-- `tools/arc-probe` files the PD-2 arm under `notDriven` ("needs a second peer"). Deleting
+-- these cases does not turn a number red; it SILENTLY STOPS MEASURING A SECURITY RULE.
+--
+-- They are counted into the single `SMOKE n/n` verdict `run-s3.sh` greps for, so a silently
+-- dropped case fails the floor the way `swift`'s SWIFT_TEST_FLOOR does. Every rc reaches a
+-- condition: a step whose result is printed and not tested is a gate that cannot go red.
+
+pd2NotRevoked : Bytes -> Boolean
+pd2NotRevoked _ = false
+
+pd2Resolver : [(Bytes, Entity)] -> Bytes -> Optional Entity
+pd2Resolver inc h = alLookupB h inc
+
+pd2ResourceFor : Text -> Value
+pd2ResourceFor rel =
+  VMap [(VText "targets", VArray [VText ("system/handler/" Text.++ rel)])]
+
+-- The PRODUCTION own-grant table, not a copy of it: if `ownGrantsFor` is ever widened, the
+-- BYPASS cases below go red. A local restatement would keep passing while the real grant
+-- stopped discriminating.
+pd2OwnGrantToken : Entity
+pd2OwnGrantToken =
+  makeEntity "system/capability/token"
+    (VMap [(VText "grants", VArray (ownGrantsFor "system/validate/dispatch-outbound"))])
+
+pd2Token : Identity -> Bytes -> [Value] -> Entity
+pd2Token granterI granteeHash grants =
+  makeEntity "system/capability/token"
+    (VMap [ (VText "granter", VBytes (Identity.idHash granterI))
+          , (VText "grantee", VBytes granteeHash)
+          , (VText "grants", VArray grants)
+          , (VText "created_at", VUInt 1000) ])
+
+-- A K-of-N root with BOTH peers among the signers. The fixture must include the LOCAL peer:
+-- a quorum co-signed by the target but not listing the local peer is refused by §5.5's M6
+-- anyway and proves nothing about the §1.4 guard.
+pd2QuorumToken : Identity -> Identity -> Bytes -> [Value] -> Entity
+pd2QuorumToken a b granteeHash grants =
+  mg =
+    VMap [ (VText "signers", VArray [VBytes (Identity.idHash a), VBytes (Identity.idHash b)])
+         , (VText "threshold", VUInt 2) ]
+  makeEntity "system/capability/token"
+    (VMap [ (VText "granter", mg)
+          , (VText "grantee", VBytes granteeHash)
+          , (VText "grants", VArray grants)
+          , (VText "created_at", VUInt 1000) ])
+
+pd2VerdictAllows : (Verdict, Boolean) -> Boolean
+pd2VerdictAllows r = match r with
+  (VAllow, unres) -> not unres
+  _ -> false
+
+pd2VerdictDenies : (Verdict, Boolean) -> Boolean
+pd2VerdictDenies r = match r with
+  (VDeny, _) -> true
+  _ -> false
+
+pd2RelaxesTo : Optional Scope -> Text -> Boolean
+pd2RelaxesTo ms pid = match ms with
+  Some s -> (Scope.scIncl s) == [pid]
+  None -> false
+
+pd2RelaxesNothing : Optional Scope -> Boolean
+pd2RelaxesNothing ms = match ms with
+  None -> true
+  Some _ -> false
+
+-- The gate, with the handler pattern and the resource target passed SEPARATELY. That
+-- decoupling is the point: the production call site derives both from the same
+-- peer-relative path, so a bypass row that moves them together can leave a whole dimension
+-- unmeasured (found twice, on `io` and `sql`).
+pd2Gate :
+  Text -> Text -> Text -> Text -> Value -> [(Bytes, Entity)] -> Optional Entity -> Boolean
+pd2Gate local target hp op res inc mc =
+  checkOutboundSubDispatch local target hp op 1000 pd2NotRevoked (pd2Resolver inc) inc
+    pd2OwnGrantToken res mc
+
+pd2Relax : Text -> Text -> [(Bytes, Entity)] -> Entity -> Optional Scope
+pd2Relax local target inc cred =
+  targetMintedPeersRelaxation local target 1000 pd2NotRevoked (pd2Resolver inc) inc cred
+
+pd2Cases : Identity -> Identity -> [(Text, Boolean)]
+pd2Cases localI targetI =
+  local = Identity.idPeerId localI
+  target = Identity.idPeerId targetI
+  localH = Identity.idHash localI
+  targetH = Identity.idHash targetI
+  -- A `peers` value is matched as a LITERAL id (IdScope), so a third peer id need not be a
+  -- derivable one -- only different from `target`.
+  otherPeer = "1111111111111111111111111111111111111111111111"
+  peerEnts =
+    [ (localH, Identity.idPeerEntity localI)
+    , (targetH, Identity.idPeerEntity targetI) ]
+  cred = pd2Token targetI localH echoOnlyGrant
+  credSig = signEntity targetI cred
+  credOther = pd2Token targetI localH (echoGrantForPeers otherPeer)
+  credOtherSig = signEntity targetI credOther
+  credForeign = pd2Token targetI targetH echoOnlyGrant
+  credForeignSig = signEntity targetI credForeign
+  credSelf = pd2Token localI localH echoOnlyGrant
+  credSelfSig = signEntity localI credSelf
+  msCap = pd2QuorumToken localI targetI localH echoOnlyGrant
+  msSigLocal = signEntity localI msCap
+  msSigTarget = signEntity targetI msCap
+  incCred =
+    peerEnts List.++ [(Entity.ehash cred, cred), (Entity.ehash credSig, credSig)]
+  -- R6's negative control: the same bundle MINUS the cap signature. The chain must become
+  -- unverifiable, which is the only sound check that the bundle is what the verifier reads.
+  incCredNoSig = peerEnts List.++ [(Entity.ehash cred, cred)]
+  incOther =
+    peerEnts
+      List.++ [(Entity.ehash credOther, credOther), (Entity.ehash credOtherSig, credOtherSig)]
+  incForeign =
+    peerEnts
+      List.++ [ (Entity.ehash credForeign, credForeign)
+              , (Entity.ehash credForeignSig, credForeignSig) ]
+  incSelf =
+    peerEnts
+      List.++ [(Entity.ehash credSelf, credSelf), (Entity.ehash credSelfSig, credSelfSig)]
+  incMs =
+    peerEnts
+      List.++ [ (Entity.ehash msCap, msCap)
+              , (Entity.ehash msSigLocal, msSigLocal)
+              , (Entity.ehash msSigTarget, msSigTarget) ]
+  echoRes = pd2ResourceFor "system/validate/echo"
+  treeRes = pd2ResourceFor "system/tree"
+  gpWant =
+    "/" Text.++ local Text.++ "/system/capability/grants/system/validate/dispatch-outbound"
+  [ -- R3: the three spellings of one address, and the strip that must NOT happen.
+    ( "pd2-rel-peer-relative"
+    , (peerRelativeOf "system/validate/echo") == "system/validate/echo" )
+  , ( "pd2-rel-absolute"
+    , (peerRelativeOf ("/" Text.++ local Text.++ "/system/validate/echo"))
+        == "system/validate/echo" )
+  , ( "pd2-rel-schemed"
+    , (peerRelativeOf ("entity://" Text.++ local Text.++ "/system/validate/echo"))
+        == "system/validate/echo" )
+    -- ⛔ C1's discriminator: ABSOLUTE, first segment NOT a peer_id. The peer-relative case
+    -- above returns at the leading-slash guard and never reaches the conditional strip.
+  , ( "pd2-rel-nonpeer-first-segment"
+    , (peerRelativeOf "/system/protocol/connect") == "system/protocol/connect" )
+    -- R4: both spellings of the pattern reach the SAME grant key (no doubled peer segment).
+  , ( "pd2-grantpath-relative"
+    , (grantPathFor local "system/validate/dispatch-outbound") == gpWant )
+  , ( "pd2-grantpath-absolute"
+    , (grantPathFor local ("/" Text.++ local Text.++ "/system/validate/dispatch-outbound"))
+        == gpWant )
+    -- R10 COMPOSE: valid credential + the handler grant covers -> allow.
+  , ( "pd2-compose-allows"
+    , pd2Gate local target "system/validate/echo" "echo" echoRes incCred (Some cred) )
+    -- R10 BYPASS, one row PER DIMENSION, pattern and resource decoupled.
+  , ( "pd2-bypass-dim1-handlers"
+    , not (pd2Gate local target "system/tree" "echo" echoRes incCred (Some cred)) )
+  , ( "pd2-bypass-dim2-operations"
+    , not (pd2Gate local target "system/validate/echo" "put" echoRes incCred (Some cred)) )
+  , ( "pd2-bypass-dim3-resources"
+    , not (pd2Gate local target "system/validate/echo" "echo" treeRes incCred (Some cred)) )
+    -- Dimension 4 measured with a VALID credential that relaxes to someone ELSE, so the row
+    -- is not answered by "the credential failed to verify".
+  , ( "pd2-bypass-dim4-peers"
+    , not (pd2Gate local target "system/validate/echo" "echo" echoRes incOther (Some credOther)) )
+    -- R10 AMBIENT: no credential, foreign target, grant names no peers -> refuse.
+  , ( "pd2-ambient-refuses"
+    , not (pd2Gate local target "system/validate/echo" "echo" echoRes peerEnts None) )
+    -- R8, all three cases. (a) is the ANTECEDENT: without it, (b) cannot be told apart from
+    -- an arm that refuses everything.
+  , ( "pd2-quorum-verifies-locally"
+    , pd2VerdictAllows (verifyCapabilityChain local 1000 (pd2Resolver incMs) incMs msCap) )
+  , ( "pd2-quorum-refused-in-target-frame"
+    , pd2VerdictDenies
+        (verifyCapabilityChainRootedAt local target 1000 (pd2Resolver incMs) incMs msCap) )
+  , ( "pd2-quorum-relaxes-nothing"
+    , pd2RelaxesNothing (pd2Relax local target incMs msCap) )
+    -- (c) the acceptance case: a SINGLE-signature target-minted root DOES relax, and an
+    -- absent `peers` resolves to the TARGET, not the dispatcher.
+  , ( "pd2-singlesig-target-relaxes"
+    , pd2RelaxesTo (pd2Relax local target incCred cred) target )
+    -- R9 fail-closed, per clause, and NOT an error.
+  , ( "pd2-unsigned-cred-relaxes-nothing"
+    , pd2RelaxesNothing (pd2Relax local target incCredNoSig cred) )
+  , ( "pd2-foreign-grantee-relaxes-nothing"
+    , pd2RelaxesNothing (pd2Relax local target incForeign credForeign) )
+    -- ⛔ C4's discriminator for clause 1: a SELF-minted credential. A foreign-minted fixture
+    -- cannot measure this clause -- with target == local the root frame is local too, so
+    -- root trust already refuses it and deleting the clause reddens nothing.
+  , ( "pd2-self-minted-relaxes-nothing"
+    , pd2RelaxesNothing (pd2Relax local local incSelf credSelf) ) ]
 
 -- ── result formatting ──────────────────────────────────────────────────────────
 
@@ -289,10 +616,13 @@ smokeMain _ =
   regReq = makeEntity "system/handler/register-request" (VMap [(VText "manifest", regManifest)])
   r7 = (statusOf (sendAuthed cl "system/handler" "register" regReq (Some regRes))) == 200
   r8 = reentryTest cl serverIdent
+  r9 = pd2PartialTripleTest cl serverIdent
+  r10 = pd2BypassWireTest cl serverIdent
+  r11 = pd2NoOwnGrantTest cl server serverIdent
 
   _ = io2.IO.closeSocket.impl csock
   _ = io2.IO.delay.impl 50000
-  fmtResults
+  wireResults =
     [ ("handshake", r1)
     , ("unauth-unknown-401", r2)
     , ("auth-unknown-404", r3)
@@ -300,4 +630,11 @@ smokeMain _ =
     , ("cap-request-200", r5)
     , ("demux16", r6)
     , ("register-200", r7)
-    , ("reentry", r8) ]
+    , ("reentry", r8)
+    , ("pd2-partial-triple-400", r9)
+    , ("pd2-bypass-wire-403", r10)
+    , ("pd2-no-own-grant-403", r11) ]
+  -- The local §1.4 PD-2 cases are counted into the SAME verdict: their defect class is
+  -- wire-invisible, so they have no census to report them, and a suite the harness reads
+  -- the count of is the only mechanism that can go red when one is dropped.
+  fmtResults (wireResults List.++ (pd2Cases serverIdent clientIdent))

@@ -20,7 +20,7 @@ PEERIMG     := entity-core.image
 # UFFI dlopen's the codec .so by soname → it must be on LD_LIBRARY_PATH at run time.
 FFI_ENV = LD_LIBRARY_PATH=$(abspath $(CODEC_BUILD)):$$LD_LIBRARY_PATH EC_CORPUS=$(CORPUS)
 
-.PHONY: all gate test int-boundary crypto-accept handler-resolution sunit ffi image clean dist s3 selftest smoke multisig-accept
+.PHONY: all gate test int-boundary crypto-accept handler-resolution sunit ffi image clean dist s3 selftest smoke multisig-accept pd2
 
 all: gate
 
@@ -32,13 +32,27 @@ gate: test int-boundary crypto-accept
 # cover: identity, store, N5 envelope, §4.10(a)/(b) floor, §6.11 demux) + the two-peer
 # loopback smoke (handshake both ways + 404 + request_id demux). Both run against the
 # snapshotted peer image (A-ST-010). Loopback 127.0.0.1 works under --network=none.
-s3: selftest handler-resolution smoke
+s3: selftest handler-resolution pd2 smoke
 
 selftest: image
 	$(FFI_ENV) $(PHARO) ./$(PEERIMG) eval "$$(cat tests/s3-selftest.st)"
 
 smoke: image
 	$(FFI_ENV) bash tests/smoke.sh
+
+# §1.4 PD-2 — the outbound sub-dispatch gate (R1–R14 of the 0.8.2.25→.31 sweep).
+#
+# THE ONLY THING THAT MEASURES THE RULE. §6.8: the defect is wire-invisible, "because both
+# readings produce a well-formed response and differ only in which authority was consulted" —
+# so the oracle's dispatch_outbound_* checks going green is not evidence for it, and deleting
+# this step does not turn a conformance number red.
+#
+# NOT wrapped in st_driver, deliberately, and the difference is the point: tests/pd2.sh reads
+# the driver's EXIT CODE (a case that breaks) *and* asserts a PASS-COUNT FLOOR (a case that is
+# deleted). st_driver's `| tee | grep` pipeline would discard the exit code, and its `[1-9][0-9]*`
+# pattern is not a floor.
+pd2: image
+	$(FFI_ENV) bash tests/pd2.sh
 
 # Build the codec C-ABI (libentitycore_codec) if absent — its CMake, offline (libsodium is
 # in the toolchain image). Provenance via ec_impl_info().
@@ -195,7 +209,7 @@ dist:
 	cp status/PHASE-S*.md status/CONFORMANCE-REPORT.md status/SPEC-AMBIGUITY-LOG.md $(DISTDIR)/status/ 2>/dev/null || true
 	cp arch/*.md $(DISTDIR)/arch/ 2>/dev/null || true
 	cp .github/workflows/*.yml $(DISTDIR)/.github/workflows/ 2>/dev/null || true
-	cp Makefile profile.toml load.st run-s2.sh run-s3.sh run-s4.sh run-origination-core.sh $(DISTDIR)/
+	cp Makefile profile.toml load.st run-s2.sh run-s3.sh run-s4.sh $(DISTDIR)/
 	cp README.md CHANGELOG.md LOAD.md $(DISTDIR)/
 	cp LICENSE $(DISTDIR)/ 2>/dev/null || cp ../../LICENSE $(DISTDIR)/ 2>/dev/null || true
 	tar czf dist/$(DISTNAME).tar.gz -C dist $(DISTNAME)

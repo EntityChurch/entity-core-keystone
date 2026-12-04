@@ -77,6 +77,8 @@ FROM registry.fedoraproject.org/fedora@sha256:6e1245e9a4a72ec879b9d681ebb464a6e9
 COPY containers/koji-fetch.sh /usr/local/bin/koji-fetch.sh
 RUN chmod +x /usr/local/bin/koji-fetch.sh \
     && koji-fetch.sh gcc 15.3.1 1.fc43 \
+        cpp:ba6af3406aa4af56d7ed293aac32e2c2f6b645d04414f915cfce0f381dedf69c \
+        libgomp:e71fd02a6c63a469af8e3e82ed8c46a79876dbf89fbc35f9a533a52c9f936208 \
         gcc:5361a544a8412eecfdfb1dc117749b637bfcd19de41eaa9468f94cade6cf1824 \
         gcc-c++:c8722edb1bc14ce4d1c024d5e22e7c6c33770489448fd3408acbad6d5152f2f6 \
         libstdc++:025b3f236c6ca67481897c85a568555266696fca79f80444ed9faad4d3858d83 \
@@ -87,6 +89,10 @@ RUN chmod +x /usr/local/bin/koji-fetch.sh \
     && koji-fetch.sh binutils 2.45.1 5.fc43 \
         binutils:a3971b2f8c7b97b8f6e7000223226dc47d4ef8fa0d5b585791a3cf1f9f975431 \
     && koji-fetch.sh llvm 21.1.8 6.fc43 \
+        llvm-filesystem:df5124558bea35d2f287414a34c68b197fea2f53b2227df89c311f771c282230 \
+        clang-resource-filesystem:1f493fbaa6b9e5d6da4e786c50b3f1cef4d30fb888fc182e5eec489e1ef5a79b \
+        llvm-libs:65a702b6f4b2dd0779a8549b9b8cf3460244a13876eeff80e0c664c6a7583cbd \
+        clang-libs:b2a8a1ba2def51dcfd4bd8bb05917136e10e6c36d2857ba4b659ec7c0416249a \
         clang:6092682c9f14ffd445a529e5dea4ace0874a4ff49c715665810f78c7afac63ba \
         clang-tools-extra:2485457e1029cc33d477c5591c8264145f79bbca17f0ebf638ae6dcde2762db1 \
         libcxx:75c97dc970fd3f4de17542de6bde2c814febd65a538aa4ca740fc8a9abae7910 \
@@ -94,6 +100,8 @@ RUN chmod +x /usr/local/bin/koji-fetch.sh \
         libcxxabi:ea1b0e3375bbec622beab31bc74e0af17538b09076c4de691f23539a8ef4f866 \
         libcxxabi-devel:dd43b3d4de0da697e09d12745f7be7ba17f66a4bc5a4ba81ada7a92479946045 \
     && koji-fetch.sh cmake 3.31.11 1.fc43 \
+        cmake-data:1e136dbdf5f385e8f98cee9a83ea6d4933b265fcfea7d53b55eedb7989313732 \
+        cmake-filesystem:8f21fbcc0a6af3d421d75a60ea8d34225a1c158964d0cc548efc2810bf274a3b \
         cmake:80995529b25b1b695505279389010679d4f517364d9dfac2fa0fcd6efda5c2a2 \
     && koji-fetch.sh ninja-build 1.13.1 4.fc43 \
         ninja-build:f381109f240b78f27d26d3dc98aaa508ea5ccb19489f78bc01e9580aa2df5955 \

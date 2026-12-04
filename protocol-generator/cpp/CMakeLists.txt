@@ -131,7 +131,7 @@ ec_s3_target(scope_algebra test/scope_algebra.cpp)
 # Built WITHOUT the sanitizers (a long-running, load-driven conformance host — the
 # sanitized memory-safety coverage is the smoke target's job; this is the wire host
 # the oracle hammers). Pure scaffolding, no protocol logic. Not a CTest target — it
-# is launched by run-s4.sh / run-origination-core.sh.
+# is launched by run-s4.sh (which carries the origination-core probes since 2026-09-03).
 add_executable(host test/host.cpp ${ALL_SOURCES})
 target_include_directories(host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(host PRIVATE -Wall -Wextra -Werror -pedantic)

@@ -34,7 +34,9 @@ namespace eval ::entity::core::capability {
     namespace export now_ms verify_request check_permission grant \
         resolve_granter_peer_id cap_resolve find_signature grants_of_token \
         grant_subset parse_grant is_peer_id normalize_uri canonicalize extract_peer \
-        effective_targets check_path_permission
+        effective_targets check_path_permission \
+        verify_capability_chain_rooted_at peer_relative_of grant_path_for \
+        target_minted_peers_relaxation check_outbound_sub_dispatch
 }
 
 # §6.2 CAP-6a: 1 iff every temporal field on a RECEIVED token is either absent (legal)
@@ -671,20 +673,56 @@ proc ::entity::core::capability::chain_exceeds_depth {store_h cap included} {
 }
 
 # §5.5 chain verification → ALLOW / DENY (may throw UNRESOLVABLE_GRANTEE → 401).
+#
+# Delegates with the expected ROOT granter == the verifying peer, which is the ordinary
+# §5.5 root-trust rule and every pre-existing call site's meaning. PARAMETERIZED, NOT
+# FORKED: a second copy of a chain walk is a second copy that drifts.
 proc ::entity::core::capability::verify_capability_chain {local_peer store_h capability included} {
+    return [verify_capability_chain_rooted_at $local_peer $local_peer $store_h $capability $included]
+}
+
+# verify_capability_chain with the expected ROOT granter named separately from the
+# VERIFYING peer (§1.4's PD-2 presented arm, 0.8.2.18).
+#
+# §1.4: "The presented capability is evaluated end to end in the granter's -- the
+# target's -- frame [MUST]", because "§5.5's root-trust rule, the single-sig root's
+# granter must be the local peer, rejects every target-minted root outright". Everything
+# else -- per-link signatures, grantee resolution, temporal validity, attenuation,
+# caveats -- is unchanged, and $local_peer keeps framing those.
+#
+# A MULTI-SIGNATURE ROOT NEVER RELAXES DIMENSION 4 (§1.4 [MUST], 0.8.2.19). When
+# $root_peer differs from $local_peer the quorum arm is REFUSED OUTRIGHT rather than
+# verified: "*Minted by the target* means the target SOLELY minted it -- a
+# single-signature chain root whose granter resolves to the target. A K-of-N root is a
+# GROUP's authority: its co-signers authorized it too."
+#
+# THIS IS A COMPOSITION BUG, NOT A CODING ERROR, and the guard is the whole fix. §5.5's
+# M6 branch accepts a quorum root when the FRAME peer is among the signers and has
+# signed -- correct for its original purpose, a peer verifying its OWN group root in the
+# LOCAL frame. Repurposing the frame parameter silently re-scoped that branch, so a
+# K-of-2 credential merely INCLUDING the target passed the root check and relaxed
+# Dimension 4. The transferable form: "changing what a shared parameter MEANS re-scopes
+# every check that reads it, and those readers are listed nowhere."
+#
+# Because the refusal is unconditional in a foreign frame, _verify_multisig_root is only
+# ever reached with $local_peer as its own frame -- so its M6 signer test keeps meaning
+# what it did before this parameter existed.
+proc ::entity::core::capability::verify_capability_chain_rooted_at {local_peer root_peer store_h capability included} {
     set c [_collect_chain $capability $included $store_h]
     if {![dict get $c ok]} { return DENY }
     set chain [dict get $c chain]
     set root [lindex $chain end]
-    # root authority: single-sig root roots at local; §3.6 multi-sig root passes k-of-n.
+    # root authority: a single-sig root roots at $root_peer; a §3.6 multi-sig root passes
+    # k-of-n AND is valid only in the LOCAL frame.
     set root_mg [multi_granter_of $root]
     if {$root_mg ne ""} {
-        set root_ok [_verify_multisig_root $local_peer $included $store_h $root $root_mg]
+        set root_ok [expr {$root_peer eq $local_peer
+            && [_verify_multisig_root $local_peer $included $store_h $root $root_mg]}]
     } else {
         set rgh [::entity::core::entity::bytes $root granter]
         set g [expr {$rgh ne "" ? [cap_resolve $included $store_h $rgh] : ""}]
         set pk [expr {$g ne "" ? [::entity::core::entity::bytes $g public_key] : ""}]
-        set root_ok [expr {$pk ne "" && [::entity::core::identity::peer_id_of_pubkey $pk] eq $local_peer}]
+        set root_ok [expr {$pk ne "" && [::entity::core::identity::peer_id_of_pubkey $pk] eq $root_peer}]
     }
     if {!$root_ok} { return DENY }
 
@@ -790,4 +828,167 @@ proc ::entity::core::capability::verify_request {local_peer store_h env} {
     if {!($grantee ne "" && $grantee eq $author_h)} { return AUTHZ_DENY }
     if {[is_revoked $local_peer $store_h $cap $included]} { return AUTHZ_DENY }
     return ALLOW
+}
+
+# ══════════════ §1.4 PD-2: outbound sub-dispatch authorization (0.8.2.17/.18/.19) ══════════════
+
+# The PEER-RELATIVE path component of a target uri: drop the scheme, then drop the first
+# path segment ONLY IF IT IS A PEER-ID.
+#
+# §1.4 admits three spellings of one address -- `system/tree`, `/{peer}/system/tree`,
+# `entity://{peer}/system/tree` -- and its PD-2 block makes Dimension 1's handler pattern
+# "the peer-relative path component of the target uri [MUST]", because a grant names
+# HANDLERS and a handler pattern never carries a peer segment. Matching a grant against
+# the absolute or schemed form matches nothing, silently, and reads at the wire as an
+# authority refusal.
+#
+# THE STRIP IS CONDITIONAL AND THAT IS THE HALF A GREP CANNOT SEE. An unconditional strip
+# turns a peer-relative `system/protocol/connect` into `protocol/connect` and makes every
+# self-minted grant unusable WHILE THE HANDSHAKE STAYS GREEN -- the standing defect on
+# `smalltalk` and `forth`. is_peer_id is the discriminator (>= 46 Base58 characters), and
+# it is the same one §1.4's extract_peer uses, so the two agree by construction.
+proc ::entity::core::capability::peer_relative_of {uri} {
+    set p [normalize_uri $uri]
+    if {![_sw $p "/"]} { return $p }
+    set body [string range $p 1 end]
+    set i [string first "/" $body]
+    set first [expr {$i >= 0 ? [string range $body 0 [expr {$i-1}]] : $body}]
+    if {![is_peer_id $first]} { return $body }
+    return [expr {$i >= 0 ? [string range $body [expr {$i+1}] end] : ""}]
+}
+
+# The store key of a handler's OWN grant (§6.8: the grant entity "must exist at
+# `system/capability/grants/{pattern}`"), TOLERANT of $pattern arriving absolute or
+# peer-relative.
+#
+# THE TOLERANCE IS THE POINT. §6.6's tree walk answers an ABSOLUTE pattern, because store
+# keys are absolute -- on this peer that is exactly what `_resolve_handler` returns and
+# what `ctx.handler_pattern` carries -- while a grant path is built from the PEER-RELATIVE
+# one. The two are one segment apart, and concatenating the wrong one yields a DOUBLED
+# peer segment whose lookup misses, fails closed as "no handler grant", and is
+# indistinguishable at the wire from a genuine authority refusal.
+proc ::entity::core::capability::grant_path_for {local_peer pattern} {
+    set prefix "/$local_peer/"
+    if {[_sw $pattern $prefix]} {
+        set rel [string range $pattern [string length $prefix] end]
+    } else {
+        set rel $pattern
+    }
+    return "/$local_peer/system/capability/grants/$rel"
+}
+
+# What `peers` scope a presented reentry credential relaxes Dimension 4 to, if any.
+# Answers the PAIR {verified scope}: `verified` is "did every §1.4 clause hold", `scope`
+# is the relaxation, and an EMPTY scope there means "the target itself".
+#
+# THE PAIR IS THE POINT, and on this substrate it is the only way to have the
+# discriminator at all: in Tcl an absent value and an empty one are THE SAME VALUE (the
+# empty string, A-TCL-007), so a lone scope return would collapse "relaxes to the target"
+# -- a legitimate RESULT, a target-minted grant ordinarily carrying no `peers` field --
+# into "relaxes nothing", which is the absent-vs-present conflation in the direction that
+# REFUSES A VALID REENTRY.
+#
+# EVERY CLAUSE IS REQUIRED AND FAILING ONE RELAXES NOTHING -- it is not an error and does
+# not by itself refuse the dispatch. §1.4: "A credential failing any of these is not
+# presented authority, and the sub-dispatch is decided on the handler's grant alone,
+# unrelaxed."
+#
+#   1. $target_peer != $local_peer   -- the Dimension 4 default already covers this peer;
+#   2. the chain verifies ROOTED AT THE TARGET (§5.5 + the multi-signature refusal above);
+#   3. the credential is not revoked (read by the caller, which owns the store);
+#   4. the LEAF `grantee` resolves to an identity whose peer-id is the LOCAL peer
+#      ("naming THIS peer as grantee"); and
+#   5. the credential carries at least one grant entry.
+#
+# `granter` is read at the ROOT and `grantee` at the LEAF, and the asymmetry is
+# deliberate (§1.4, 0.8.2.18): "Reading `granter` at the leaf accepts only the
+# unattenuated grant and refuses every narrowing of it, inverting every other attenuation
+# rule here." Clause 2 reads the root; clause 4 reads $cred itself, which IS the leaf.
+#
+# ⚠ ONE CLAUSE IS NOT FAIL-SOFT ON THIS PATH and it is inherited rather than chosen:
+# §5.5's unresolvable-GRANTEE carve-out THROWS (→ 401), so a credential with an
+# unresolvable grantee anywhere in its chain surfaces as `401 unresolvable_grantee`
+# instead of relaxing nothing. That is the cohort's shape (`ruby` lets the same exception
+# reach the dispatcher) and it is §5.2's own trichotomy rather than a PD-2 decision, so it
+# is recorded here rather than papered over with a catch.
+proc ::entity::core::capability::target_minted_peers_relaxation {local_peer target_peer store_h cred included revoked} {
+    if {$target_peer eq $local_peer} { return [list 0 ""] }
+    if {[verify_capability_chain_rooted_at $local_peer $target_peer $store_h $cred $included] ne "ALLOW"} {
+        return [list 0 ""]
+    }
+    if {$revoked} { return [list 0 ""] }
+    set gh [::entity::core::entity::bytes $cred grantee]
+    if {$gh eq ""} { return [list 0 ""] }
+    set ge [cap_resolve $included $store_h $gh]
+    if {$ge eq ""} { return [list 0 ""] }
+    set pk [::entity::core::entity::bytes $ge public_key]
+    if {$pk eq "" || [::entity::core::identity::peer_id_of_pubkey $pk] ne $local_peer} {
+        return [list 0 ""]
+    }
+    set gs [grants_of_token $cred]
+    if {[llength $gs] == 0} { return [list 0 ""] }
+    # §5.2's Dimension 4 default for an ABSENT `peers` field resolves to the granter --
+    # "you may dispatch back to me" -- which is the ordinary reentry shape. parse_grant
+    # already answers "" for an absent dimension, and "" is what the gate below reads as
+    # "the target".
+    return [list 1 [dict get [lindex $gs 0] peers]]
+}
+
+# §1.4's PD-2 gate: `check_permission` run BEFORE a locally-originated sub-dispatch leaves
+# the peer, with all four dimensions applied. → 1 ALLOW / 0 DENY.
+#
+# ONE GATE AND ONE EXEMPTION, in §1.4's own words: "The executing handler's grant is the
+# gate, on all four dimensions (§6.8). A valid credential minted by the TARGET peer
+# relaxes Dimension 4 -- and only Dimension 4 -- to the peers that credential covers...
+# The target answers WHERE; the handler's grant still answers WHAT."
+#
+# THE DISCRIMINATING VECTOR IS A VALID CREDENTIAL AGAINST A GRANT THAT DOES NOT COVER THE
+# REQUEST. §1.4: "the two obvious vectors -- both sources agree → allow, no source →
+# refuse -- are exactly the two that pass a peer whose credential path bypasses the
+# grant." A credential is NOT a grant: with no handler grant there is nothing to supply
+# Dimensions 1-3, so the sub-dispatch is refused however good the credential is. That is
+# the COMPOSE; the BYPASS it must be distinguished from is a peer that treats the
+# credential as a standalone authorizer and steers past its own grant, which is §6.8's
+# confused-deputy substitution "in the one direction an oracle cannot see: the defect is
+# wire-invisible, because both readings produce a well-formed response and differ only in
+# which authority was consulted."
+#
+# PURE, AND FRAMED LOCALLY THROUGHOUT. The store reads, the clock and the revocation read
+# belong to the caller. Both sides canonicalize in the LOCAL frame on this arm (§1.4
+# [MUST], 0.8.2.19) -- "the grant being evaluated is local, and the target is carried by
+# Dimension 4 alone"; generalizing the presented arm's target frame to here would make
+# Dimension 1 never match for any foreign target, the same
+# looks-implemented-and-denies-everything failure reached from the opposite direction.
+#
+# $have_relax 0 is the AMBIENT arm, and equally a credential that failed a clause:
+# Dimension 4 is then decided by the handler's grant alone.
+#
+# ⚠ NOT IMPLEMENTED HERE, AND IT IS A GAP RATHER THAN A READING: §1.4's blockquote adds
+# that a relaxing credential "must additionally authorize the request on its own four
+# dimensions [MUST]". The sweep recipe's R9 clause list omits that test and so does every
+# swept peer read for it, so this peer matches the cohort deliberately rather than
+# diverging alone -- see status/SPEC-AMBIGUITY-LOG.md.
+proc ::entity::core::capability::check_outbound_sub_dispatch {local_peer target_peer \
+        handler_pattern operation handler_grant resource have_relax relax_scope} {
+    foreach g [grants_of_token $handler_grant] {
+        # Dimension 1 -- `handlers`, PATH-kind, against the PEER-RELATIVE target pattern.
+        if {![matches_scope $local_peer $handler_pattern [dict get $g handlers] path]} { continue }
+        # Dimension 2 -- `operations`, ID-kind.
+        if {![matches_scope $local_peer $operation [dict get $g operations] id]} { continue }
+        # Dimension 3 -- `resources`, both frames local.
+        if {![check_resource_scope $local_peer $local_peer $resource [dict get $g resources]]} { continue }
+        # Dimension 4 -- `peers`, ID-kind. An ABSENT scope defaults to
+        # {include: [local_peer_id]} and IS STILL CHECKED (§1.4): "Implementations MUST
+        # NOT conclude from the inbound path's invariant that the dimension is inert...
+        # doing so authorizes a foreign namespace under a grant nobody scoped for one."
+        set peers [dict get $g peers]
+        if {$peers eq ""} { set peers [dict create incl [list $local_peer] excl {}] }
+        if {[matches_scope $local_peer $target_peer $peers id]} { return 1 }
+        # THE RELAXATION IS CONSULTED ONLY HERE, and only after 1-3 have passed.
+        if {$have_relax} {
+            if {$relax_scope eq ""} { return 1 }
+            if {[matches_scope $local_peer $target_peer $relax_scope id]} { return 1 }
+        }
+    }
+    return 0
 }

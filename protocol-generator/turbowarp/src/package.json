@@ -15,6 +15,8 @@
     "bundle": "esbuild extension/ec-core-browser.js --bundle --format=iife --global-name=EntityCoreBundle --platform=browser --target=es2022 --outfile=dist/ec-core-browser.js",
     "bundle:extension": "esbuild extension/ec-turbowarp-extension.js --bundle --format=iife --platform=browser --target=es2022 --outfile=dist/entitycore.js",
     "bundle:utils": "esbuild extension/ec-utils-extension.js --bundle --format=iife --platform=browser --target=es2022 --outfile=dist/ecutils.js",
-    "bundle:sb3": "node project/build-sb3.mjs"
+    "bundle:sb3": "node project/build-sb3.mjs",
+    "//test:pd2": "The local §1.4 PD-2 gate test. Needs ../../typescript/dist (npm run build there first); run-s3.sh builds it and reads BOTH this exit code and the pass-count floor.",
+    "test:pd2": "node test/pd2.test.mjs"
   }
 }

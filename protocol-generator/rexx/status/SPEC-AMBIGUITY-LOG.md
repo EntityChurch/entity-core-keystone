@@ -268,3 +268,58 @@ an indexed/stem walk before large trees — noted, YAGNI for the gate.)
   orphaned build stuck 2 h) starved a peer-under-test into 20 s timeouts indistinguishable
   from a real wedge. `podman ps` for orphans before trusting a wedge; the single-container
   repro is ground truth.
+
+---
+
+## A-RX-015: §1.4's "the credential's OWN four dimensions authorize the request" is implemented NOWHERE
+
+**V8 section:** §1.4, *The enforcement point* / *The presented credential MUST be verified as
+follows* (`0.8.2.17`–`0.8.2.19`).
+**Severity:** finding — a `[MUST]` clause with zero cohort coverage; escalate to arch.
+**Raised by:** the `0.8.2.25 → 0.8.2.31` sweep of this peer (the §1.4 PD-2 gate).
+**What the spec says, twice.** The block quote: *"A valid credential minted by the TARGET peer
+relaxes Dimension 4 … **and must additionally authorize the request on its own four
+dimensions `[MUST]`**"*; and the verification list: *"… and its own `handlers`, `operations`,
+`peers` and `resources` dimensions authorize the request (§5.2). **A credential failing any of
+these is not presented authority.**"*
+**What was implemented here (and cohort-wide).** Five clauses: `target != local`, chain
+verifies ROOTED AT THE TARGET (so: not a multi-signature root), not revoked, leaf `grantee`
+is the local peer, at least one grant entry. The credential's own four dimensions are **never
+tested** — `Cap_TargetMintedRelaxation` reads only `grants[1].peers`, as the value Dimension 4
+relaxes TO.
+**Why it was not implemented unilaterally.** `shared/lifecycle/SWEEP-RECIPE-0.8.2.25-to-31.md`
+R9 enumerates the clause list and this clause is **absent from it**, and the reference peers
+the recipe cites (`ruby/lib/entity_core/capability.rb:874`,
+`python/src/entity_core/peer/capability.py:893`) both omit it. Adding it here alone would make
+this peer the cohort's only refuser on an input nothing else refuses, and the discriminating
+frame is undecided in the text we hold: the credential's own Dimension 4 would have to be
+evaluated in the TARGET's frame (§1.4's end-to-end rule), where an absent `peers` resolves to
+`{include: [the target]}` and is then tested against… the target, i.e. vacuously — which is
+plausibly WHY every implementation dropped the clause. Recorded, not guessed.
+**Escalation:** **arch** — either the clause is redundant with the relaxation semantics (then
+§1.4 should say so, because five implementations read it as droppable) or it is not (then it
+is a live `[MUST]` at 0 of 46 peers and needs a check in the oracle's check set, which today
+drives `dispatch_outbound_reentry` and the F63/E3 discriminators but nothing on this clause).
+
+## A-RX-016: a SECOND `Peer_Create` in one process kills the offline crypto carrier
+
+**V8 section:** none — substrate/harness, A-RX-005's channel.
+**Severity:** non-blocking (worked around in the test), durable Regina lesson.
+**What happened.** Writing the PD-2 unit gate (`test/pd2.rex`), the natural fixture was two
+peers — us and the sub-dispatch target. The second `Peer_Create` dies mid-`_bootstrap` with
+`eccrypto: error while loading shared libraries: libentitycore_codec.so` and Regina then
+faults on `X2C` of the empty helper output. **Reproduced at HEAD with no test code involved**
+(a 12-line script: `Ec_Init`, `Crypto_Init`, two `Peer_Create`s). It is not a leak in the
+carrier itself: 2 000 consecutive `Crypto_Sha256` calls hold `VmRSS` flat at ~2.2 MB.
+**Resolution.** The target does not need a peer — it needs a keypair. `Id_OfSeed` plus a
+hand-built §4.4 token is the whole fixture, and it is both cheaper and closer to what a remote
+peer IS from this side. Durable form: **in an offline Regina gate, one peer per process.**
+**The adjacent trap, and it is the one that cost the time.** The same symptom
+(`cannot open shared object file`, at a random call site) is ALSO what an approaching
+**OOM** looks like through this carrier, because the fork/exec is what fails first. The real
+cause in that instance was a missing `PROCEDURE EXPOSE` in the test's own driver chain: an
+unset Rexx variable evaluates to its own NAME, so `Ent_Type` read a garbage length out of the
+string `EC.!ID_PENT.TIDENT` and `SUBSTR` **pads to the requested length** — a ~1 GB allocation
+per call, and the container was OOM-killed at its 4 GiB cap. **`SUBSTR` padding turns a
+name-typo into an allocation bomb**, and the helper's load failure is a downstream symptom,
+never the diagnosis. Check the EXPOSE list before the library.

@@ -120,6 +120,35 @@ dispatch-test: $(OUT)/dispatch-test.combined.wasm
 	@$(WASMEDGE) $< && echo "dispatch-test: PASS (§5.2 peers-scope: default + explicit include/exclude, accept + reject)" \
 	  || { echo "dispatch-test: FAIL (exit code above; see src/dispatch-test.wat header for the code table)"; exit 1; }
 
+# -- offline gate: §1.4's PD-2 rule on the outbound sub-dispatch seam ------------------------
+# THE ONLY THING THAT MEASURES THAT RULE. §6.8: the defect it closes is WIRE-INVISIBLE, because
+# "both readings produce a well-formed response and differ only in which authority was
+# consulted" -- so the oracle's dispatch_outbound_* checks going green is not evidence for it,
+# and tools/arc-probe files the PD-2 arm under `notDriven`. Deleting this target does not turn a
+# number red; it silently stops measuring a security rule.
+#
+# Builds real Ed25519-signed chains over the codec seam and drives dispatch.wat's exported
+# predicates directly: the four-dimension gate (COMPOSE + one BYPASS row PER DIMENSION), the
+# root-frame-parameterized chain verifier in BOTH arms, the quorum rule in all three of its
+# cases, and the Dimension-4 relaxation clause by clause. See src/pd2-test.wat for the code
+# table -- the assert id IS the exit code.
+$(OUT)/pd2-test.wasm: $(SRC)/pd2-test.wat | $(OUT)
+	$(WAT2WASM) $< -o $@
+
+$(OUT)/pd2-test.combined.wasm: $(OUT)/wire.wasm $(OUT)/identity.wasm $(OUT)/dispatch.wasm $(OUT)/pd2-test.wasm $(CODEC_WASM) | $(OUT)
+	$(WASMMERGE) -all \
+	  $(OUT)/wire.wasm wire \
+	  $(OUT)/identity.wasm identity \
+	  $(OUT)/dispatch.wasm dispatch \
+	  $(OUT)/pd2-test.wasm pd2test \
+	  $(CODEC_WASM) codec \
+	  --rename-export-conflicts -o $@
+
+.PHONY: pd2-test
+pd2-test: $(OUT)/pd2-test.combined.wasm
+	@$(WASMEDGE) $< && echo "pd2-test: PASS (§1.4 PD-2 gate + §5.5 rooted-at chain + §1.4 quorum rule)" \
+	  || { echo "pd2-test: FAIL (assert id = exit code above; see src/pd2-test.wat header)"; exit 1; }
+
 # -- the live peer: merge wire + identity + host + codec into one module ---------
 $(OUT)/host.wasm: $(SRC)/host.wat | $(OUT)
 	$(WAT2WASM) $< -o $@

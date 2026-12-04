@@ -235,6 +235,55 @@ unchanged. This CONFIRMS the A-DL-013 seam split at the higher bar.
 **Escalation:** operator/research — an implementation datum (reusable: any peer's type
 floor is a host render), not a spec gap. Feeds the S5 authority-as-query retrospective.
 
+## A-DL-016: §1.4's relaxing credential MUST authorize on its own four dimensions — NOT IMPLEMENTED, and deliberately so (0.8.2.25 → .31 sweep)
+
+**Spec section:** ENTITY-CORE-PROTOCOL §1.4, the Presented-authority clause list
+**Profile field:** `[authored]` (the PD-2 gate)
+**Observed:** §1.4 says a relaxing credential *"must additionally authorize the request on
+its own four dimensions `[MUST]`"*. `Peer::target_minted_peers_relaxation` implements the
+other five clauses (target ≠ local · chain rooted at the target · not revoked · leaf
+grantee is us · at least one grant entry) and **does not implement this one**.
+**Your guess:** leave it out, and say so in the code. It is absent from `ruby`,
+`typescript` and `python` as well, and it is registered upstream as **`F86` (arch, open)**.
+One peer refusing an input the other 25 accept **partitions the cohort** — which is the
+mistake `entity-core-py` has already corrected this repo on once — so the clause lands
+cohort-wide when arch rules on `F86`, not here, and not first.
+**Rationale:** the omission is over-ACCEPTANCE relative to the spec text, which is the
+direction that matters, so it is recorded rather than quietly carried: the credential's own
+`handlers`/`operations`/`resources`/`peers` are not consulted before its `peers` scope is
+allowed to discharge Dimension 4. The handler's own grant still gates all four dimensions,
+so the exposure is bounded by that grant — a credential cannot widen anything the executing
+handler could not already do.
+**Escalation:** arch (`F86`) — this peer is a data point, not the decision.
+
+## A-DL-017: §1.4's PD-2 gate expresses as a THIRD Ascent program, with the intersection as a rule shape (0.8.2.25 → .31 sweep)
+
+**Spec section:** ENTITY-CORE-PROTOCOL §1.4 *The enforcement point* · §6.8
+**Profile field:** `[expressibility]` (new datum); `[authored]` (unaffected seam split)
+**Observed:** the sweep's whole arc is one authorization rule, and it landed as
+`authority::OutboundGate` — a third `ascent!` program beside `Authorizer` and `Resolver`,
+with the SAME host/rule split A-DL-013 records: the host decides each dimension's
+string-glob and asserts `d_handlers`/`d_operations`/`d_resources`/`d_peers` per grant entry,
+and the rules own the conjunction, the one disjunction Dimension 4 admits, and the
+fail-closed verdict.
+**The datum, and it is the interesting half:** §6.8's confused-deputy BYPASS — consulting
+the presented credential *instead of* the handler's own grant — is a **rule-shape property
+here rather than a discipline**. The credential enters through exactly one relation
+(`relaxation_covers_target`) which appears in exactly one rule body (the second
+`dim_peers_ok` clause), so it *cannot* discharge Dimensions 1–3: there is no rule in which
+it reaches them. An imperative peer has to keep that ordering by hand ("computed first,
+consulted last"); a deductive one can make it unrepresentable. This is the same
+expressibility win as A-DL-011's within-grant conjunction, on a surface the spec calls
+wire-invisible.
+**And the cost, stated with it:** R7's frame parameterization did NOT land in the rules. The
+expected root granter rides in the **EDB** (`verified_root` / `multisig_root` are
+host-asserted), so `verify_chain` and `authorize` share one program and the frame is a host
+argument to `push_chain_facts`. That is the A-DL-013 seam split doing what it always does —
+anything touching a key, a byte or a clock is host-side — but it means §1.4's *"a
+multi-signature root NEVER relaxes Dimension 4"* is a host guard, not a rule, and its only
+verification is that planting it away reddens a named test.
+**Escalation:** research — feeds the S5 `authority-as-query.md` retrospective.
+
 ## A-DL-009: SELinux build-seam — CARGO_TARGET_DIR off the bind mount (S2)
 
 **Spec section:** absent (build-tooling)
@@ -274,8 +323,15 @@ blocking-severity item remains open unowned).
 | A-DL-013 | the SEAM SPLIT / authority-as-derivation | **ESCALATED TO ARCH, overseer-routed** — the arch-handoff candidate; `HANDOFF-TO-ARCH` in progress. **Open, named-owner (arch).** |
 | A-DL-014 | §6.6 resolution as stratified negation | **RESOLVED (S3)** — confirms §6.6 is deductively expressible |
 | A-DL-015 | §9.5 type floor is a host render | **RESOLVED (S4)** — an implementation datum (type registry = published data ≠ authority logic), operator/research |
+| A-DL-016 | §1.4's credential-own-dimensions `[MUST]` | **OPEN, named-owner (arch)** — registered upstream as `F86`; deliberately NOT implemented here, because one peer refusing an input the other 25 accept partitions the cohort |
+| A-DL-017 | §1.4's PD-2 gate as a third Ascent program | **RESOLVED (0.8.2.31 sweep)** — an expressibility datum: §6.8's confused-deputy BYPASS is a RULE SHAPE here, not a discipline. R7's frame stays host-side (EDB), and that cost is recorded with it |
 
-**Net:** 14 resolved, 1 named-owner-escalated to arch (A-DL-013, overseer-routed). The
+⚠ **The two rows above post-date the S5 finalization** and are appended rather than folded
+into it: the 2026-07-16 disposition is a dated record of what was true then, and back-editing
+it would destroy the only evidence of when each item was known.
+
+**Net:** 15 resolved, 2 named-owner-escalated to arch (A-DL-013 overseer-routed, A-DL-016
+as `F86`). The
 `[expressibility]` findings (A-DL-010/011/012/013/014/015) are synthesized in the S5
 retrospective `protocol-generator/shared/evaluations/authority-as-query.md` (overseer-authored — outside
 this peer-local S5 scope).

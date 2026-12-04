@@ -234,6 +234,12 @@ static void init_identity(const char *name) {
     unsigned char dig[32]; ec_sha256(g_pub,32,dig); g_peer_hash[0]=0x00; memcpy(g_peer_hash+1,dig,32);
 }
 
+/* §1.4's three path SPELLINGS + §6.8's grant key, shared verbatim with the authority harness
+ * (src/test/authority_test.c) so the halves a grep cannot see — the CONDITIONAL peer-id strip
+ * and the absolute/relative grant-path tolerance — are tested against the SAME definition the
+ * peer runs. */
+#include "pd2_paths.inc.c"
+
 /* ══════════════════════════ framing (§1.6) + resilience ══════════════════════════ */
 /* Fill `buf`. Returns the number of bytes obtained; a SHORT return is the caller's signal
  * that the stream ended mid-read. A negative return is an IO error.
@@ -677,6 +683,12 @@ static void seed_one_handler(const char *pattern, const char *name, const char *
     if (!(wb_head(&mm,5,1)||wb_text(&mm,"interface")||wb_text(&mm,iface))) { char mp[768]; snprintf(mp,sizeof mp,"/%s/%s",g_peer_id,pattern); store_bind(mp,"system/handler",mm.p,mm.len); }
     free(mm.p);
 }
+/* Defined in handlers.inc.c (included below the projection). §6.8: the per-handler own grant
+ * "is never absent [MUST]" and "a handler with no valid grant does not run", so binding it is
+ * part of bringing a handler up rather than bookkeeping — which is why the seed path calls it
+ * for EVERY seeded pattern and not only for the runtime-registered ones. */
+static void bind_own_grant(const char *pattern);
+
 static void seed_handler_entities(void) {
     static const char *ops_tree[]={"get","put","list"};
     static const char *ops_handler[]={"register","unregister"};
@@ -692,6 +704,15 @@ static void seed_handler_entities(void) {
     seed_one_handler("system/type","Type",ops_type,1);
     if (g_validate) { seed_one_handler("system/validate/echo","ValidateEcho",ops_echo,1);
                       seed_one_handler("system/validate/dispatch-outbound","ValidateDispatch",ops_disp,1); }
+    /* §6.8 row 1's ceiling, bound for every handler this peer serves. EMPTY for all of them
+     * except `system/validate/dispatch-outbound`, which is the only one that dispatches
+     * ONWARD and therefore the only one whose grant the PD-2 gate has anything to intersect
+     * — see own_grants_for(). Before this existed NO seeded handler had a grant entity at
+     * all, so the §6.8 read would have missed for every one of them and the gate would have
+     * refused the legitimate reentry. */
+    for (int i=0;HANDLER_PATTERNS[i];i++) bind_own_grant(HANDLER_PATTERNS[i]);
+    if (g_validate) { bind_own_grant("system/validate/echo");
+                      bind_own_grant("system/validate/dispatch-outbound"); }
 }
 
 /* ── seed the shared store file: schema + type registry + handler registrations. Parent-only. ── */
@@ -718,7 +739,8 @@ static void seed_store_file(void) {
 
 /* ── per-child DB init: open the shared store (WAL) + a fresh :memory: authority db with the
  *    crypto seam fns + schema.sql + the (static + registered) handler table. ── */
-static char *g_schema=NULL, *g_ladder=NULL, *g_resolve=NULL, *g_konf=NULL, *g_pathperm=NULL;
+static char *g_schema=NULL, *g_ladder=NULL, *g_resolve=NULL, *g_konf=NULL, *g_pathperm=NULL,
+            *g_outgate=NULL;
 static void seed_auth_handlers(void) {
     sqlite3_exec(g_db,"DELETE FROM handler;",NULL,NULL,NULL);
     /* static MUST handlers */
@@ -746,6 +768,7 @@ static int init_child_dbs(void) {
     if (!g_resolve) g_resolve=slurp("src/sql/resolve.sql",NULL);
     if (!g_konf)    g_konf   =slurp("src/sql/k_of_n.sql",NULL);
     if (!g_pathperm) g_pathperm=slurp("src/sql/path_permission.sql",NULL);
+    if (!g_outgate) g_outgate=slurp("src/sql/outbound_gate.sql",NULL);   /* §1.4 PD-2 gate */
     if (g_schema) sqlite3_exec(g_db,g_schema,NULL,NULL,NULL);
     seed_auth_handlers();
     return 0;

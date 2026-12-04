@@ -58,10 +58,41 @@ entityField e k = match field e k with
     Left _ -> None
   None -> None
 
+-- Decode a nested ARRAY at `key` as a list of entities (§7a.1's plural reentry
+-- carriers). ALL-OR-NOTHING BY CONSTRUCTION: a member that does not decode makes the
+-- whole field answer `None` -- i.e. ABSENT -- and never a silently SHORTER list. A
+-- short list would be read downstream as "the caller presented fewer granters than it
+-- meant to", which selects a different §1.4 arm than the caller asked for.
+--
+-- The field has THREE independent rejection branches and a single malformed shape
+-- drives only one of them, so a test needs all three: absent (`field` -> None), present
+-- but not an array (the `_` arm), and present-array-with-a-bad-member (below). The
+-- member arm's discriminating input is ONE GOOD member plus ONE BAD one -- with a
+-- one-member array both the all-or-nothing reading and the silently-shorter reading
+-- answer the empty list, so such a fixture distinguishes nothing (recipe C6).
+entityListField : Entity -> Text -> Optional [Entity]
+entityListField e k = match field e k with
+  Some (VArray l) -> entityListOfValues l
+  _ -> None
+
+entityListOfValues : [Value] -> Optional [Entity]
+entityListOfValues vs = match vs with
+  [] -> Some []
+  h +: t -> match entityOfCbor h with
+    Left _ -> None
+    Right ent -> match entityListOfValues t with
+      None -> None
+      Some rest -> Some (ent +: rest)
+
 optOr : Optional a -> a -> a
 optOr o d = match o with
   Some x -> x
   None -> d
+
+isSome : Optional a -> Boolean
+isSome o = match o with
+  Some _ -> true
+  None -> false
 
 -- ── wire form: an entity carries its content_hash (§3.1) ──────────────────────
 

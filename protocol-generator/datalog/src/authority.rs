@@ -89,6 +89,14 @@ ascent! {
     /// §5.2 verdict: the leaf cap authorizing the request. ABSENCE of any `allow`
     /// tuple IS denial (deductive fail-closed — no imperative if-ladder).
     relation allow(String);
+    /// R7 — §5.5 CHAIN VALIDITY ALONE, with none of §5.2's request-binding clauses.
+    /// The delegation closure reached a verified root **in whatever frame the host
+    /// established that root fact in** — which is the whole of R7's parameterization
+    /// on this substrate: the frame lives in the EDB (`verified_root` / `multisig_root`
+    /// are host-asserted), so the RULES are shared byte-for-byte between the inbound
+    /// local-frame walk and §1.4's target-frame credential walk. Parameterized, not
+    /// forked: a second copy of a chain walk is a second copy that drifts.
+    relation chain_verifies(String);
 
     // §5.5 — the recursive delegation closure. THE canonical Datalog use case.
     confers(c) <-- verified_root(c);
@@ -119,6 +127,13 @@ ascent! {
         grantee_is_author(c),
         not_revoked(c),
         scope_ok(c);
+
+    // R7 — the chain half of that verdict, on its own, for §1.4's presented-credential
+    // arm. §1.4 makes the credential's OWN four dimensions a separate `[MUST]` which no
+    // peer in the cohort implements (recipe C5 / register `F86`), so `scope_ok` is
+    // deliberately NOT a conjunct here — adding it unilaterally would refuse an input
+    // the other 25 peers accept.
+    chain_verifies(c) <-- request_cap(c), confers(c);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -140,6 +155,92 @@ ascent! {
 
     longer_exists(p) <-- candidate(p, lp), candidate(_q, lq), if lq > lp;
     resolved(p) <-- candidate(p, _l), !longer_exists(p);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PROGRAM 3 — §1.4's PD-2 gate: `check_permission` BEFORE a locally-originated
+// sub-dispatch leaves the peer, authored as RULES (the same wrapper-guard discipline
+// as PROGRAM 1 — the host decides each dimension's string-glob and asserts it; the
+// engine owns the CONJUNCTION, the disjunction Dimension 4 admits, and the
+// fail-closed verdict).
+//
+// §1.4, *The enforcement point*: "An implementation MUST evaluate `check_permission`
+// BEFORE a locally-originated sub-dispatch leaves the peer, with all four dimensions
+// applied and `target_peer = extract_peer(uri, local_peer_id)`. THERE IS ONE GATE AND
+// ONE EXEMPTION: The executing handler's grant is the gate, on all four dimensions
+// (§6.8). A valid capability minted by the TARGET peer relaxes Dimension 4 — and only
+// Dimension 4 — to the peers that credential covers… THE TARGET ANSWERS *WHERE*; THE
+// HANDLER'S GRANT STILL ANSWERS *WHAT*."
+//
+// ⛔ THE RULES INTERSECT TWO AUTHORITIES AND SELECT ON NEITHER ALONE, AND THAT IS THE
+// ONE PROPERTY WORTH READING THEM FOR. Every `outbound_allow` tuple is keyed by `g` —
+// a grant entry OF THE EXECUTING HANDLER'S OWN GRANT and of nothing else — and the
+// credential enters through exactly one relation, `relaxation_covers_target`, which
+// appears in exactly one rule body: the second `dim_peers_ok` clause. It can therefore
+// discharge Dimension 4 and can NEVER discharge Dimensions 1-3, because there is no
+// rule in which it reaches them. A program that derived `outbound_allow` from a
+// credential relation directly, or that OR'd the credential into the top-level rule,
+// would be §6.8's confused-deputy BYPASS — and it would pass both obvious probes:
+//   both sources agree -> allow   ·   no source -> refuse
+// are exactly the two vectors a bypass also passes. §1.4: "The discriminating vector is
+// a VALID CREDENTIAL PRESENTED TO A HANDLER WHOSE OWN GRANT DOES NOT COVER THE REQUEST
+// → MUST REFUSE." That vector is driven in dispatch.rs's `spec0831` module — ONE ROW PER
+// DIMENSION, because a single bypass row leaves three dimensions unmeasured (the
+// resource target is DERIVED from the same peer-relative target the handler pattern
+// uses, so one row can be answered by a different dimension than the one it names).
+//
+// ⛔ AND IT IS THE ONLY THING THAT MEASURES THIS PROGRAM. §6.8: "the defect is
+// wire-invisible, because both readings produce a well-formed response and differ only
+// in which authority was consulted" — so the oracle's `dispatch_outbound_reentry` check
+// going green is NOT evidence for it.
+// ─────────────────────────────────────────────────────────────────────────────
+ascent! {
+    pub struct OutboundGate;
+
+    // ── EDB (host-established; the host owns every string-glob decision) ──────
+    /// `own_grant_entry(g)` — grant entry #g exists on the EXECUTING HANDLER'S OWN
+    /// grant (§6.8 row 1's ceiling). The host refuses BEFORE building these facts when
+    /// that grant is absent (R5), so an empty EDB here means "an empty grants array",
+    /// which allows nothing.
+    relation own_grant_entry(u32);
+    /// Dimension 1 — entry #g's `handlers` covers the PEER-RELATIVE target pattern
+    /// (R3), path-kind matcher.
+    relation d_handlers(u32);
+    /// Dimension 2 — entry #g's `operations` covers the operation name, id-kind.
+    relation d_operations(u32);
+    /// Dimension 3 — entry #g's `resources` covers `system/handler/{relTarget}`,
+    /// both frames local.
+    relation d_resources(u32);
+    /// Dimension 4 FROM THE HANDLER'S OWN GRANT — entry #g's `peers` covers
+    /// `target_peer`, where an ABSENT `peers` scope defaults to
+    /// `{include: [local_peer_id]}` and IS STILL CHECKED (§1.4: "Implementations MUST
+    /// NOT conclude from the inbound path's invariant that the dimension is inert and
+    /// MUST NOT skip the check on an absent `peers` field; doing so authorizes a
+    /// foreign namespace under a grant nobody scoped for one").
+    relation d_peers(u32);
+    /// THE EXEMPTION, and the ONLY relation carrying the presented credential: the R9
+    /// relaxation verified on every clause AND its `peers` scope covers `target_peer`.
+    /// Keyed by the credential's hex id so the fact names what earned it.
+    relation relaxation_covers_target(String);
+
+    // ── IDB ───────────────────────────────────────────────────────────────────
+    /// Dimension 4 discharged, by the handler's own `peers` scope OR by the exemption.
+    relation dim_peers_ok(u32);
+    /// The verdict: some ONE grant entry of the handler's own grant passes all four.
+    /// ABSENCE of any tuple IS refusal (deductive fail-closed, as §5.2's `allow`).
+    relation outbound_allow(u32);
+
+    dim_peers_ok(g) <-- own_grant_entry(g), d_peers(g);
+    // "A valid capability minted by the TARGET peer relaxes Dimension 4 — AND ONLY
+    // DIMENSION 4." This is that sentence: the credential's one and only rule body.
+    dim_peers_ok(g) <-- own_grant_entry(g), relaxation_covers_target(_c);
+
+    outbound_allow(g) <--
+        own_grant_entry(g),
+        d_handlers(g),
+        d_operations(g),
+        d_resources(g),
+        dim_peers_ok(g);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -167,10 +268,47 @@ pub struct AuthFacts {
     pub g_resource: Vec<(String, u32)>,
 }
 
-/// Run the §5.2 authorization fixpoint. Returns `true` iff the engine DERIVES
-/// `allow` — fail-closed: no derived `allow` IS denial (§5.2).
-pub fn authorize(f: AuthFacts) -> bool {
-    let mut prog = Authorizer {
+/// Everything the host established about ONE outbound sub-dispatch (§1.4's PD-2 gate).
+/// Each field maps 1:1 to an [`OutboundGate`] relation.
+///
+/// ⛔ `relaxation_covers_target` IS THE ONLY FIELD FED BY THE PRESENTED CREDENTIAL, and
+/// the caller computes it FIRST and the engine consults it LAST — see [`OutboundGate`]'s
+/// own header for why that separation is the whole rule.
+#[derive(Default, Debug)]
+pub struct GateFacts {
+    pub own_grant_entry: Vec<u32>,
+    pub d_handlers: Vec<u32>,
+    pub d_operations: Vec<u32>,
+    pub d_resources: Vec<u32>,
+    pub d_peers: Vec<u32>,
+    pub relaxation_covers_target: Vec<String>,
+}
+
+/// Run §1.4's PD-2 gate fixpoint. `true` iff the engine DERIVES `outbound_allow` for
+/// some grant entry of the EXECUTING HANDLER'S OWN grant — fail-closed: no derived
+/// tuple IS refusal, which the caller surfaces as `403 capability_denied` (R13).
+pub fn check_outbound_sub_dispatch(f: GateFacts) -> bool {
+    let mut prog = OutboundGate {
+        own_grant_entry: f.own_grant_entry.into_iter().map(|g| (g,)).collect(),
+        d_handlers: f.d_handlers.into_iter().map(|g| (g,)).collect(),
+        d_operations: f.d_operations.into_iter().map(|g| (g,)).collect(),
+        d_resources: f.d_resources.into_iter().map(|g| (g,)).collect(),
+        d_peers: f.d_peers.into_iter().map(|g| (g,)).collect(),
+        relaxation_covers_target: f
+            .relaxation_covers_target
+            .into_iter()
+            .map(|c| (c,))
+            .collect(),
+        ..Default::default()
+    };
+    prog.run();
+    !prog.outbound_allow.is_empty()
+}
+
+/// Seed the [`Authorizer`] EDB from host-established facts. Shared by [`authorize`] and
+/// [`verify_chain`] so the two verdicts can never be read out of different programs.
+fn authorizer_of(f: AuthFacts) -> Authorizer {
+    Authorizer {
         verified_root: f.verified_root.into_iter().map(|s| (s,)).collect(),
         verified_link: f.verified_link,
         multisig_root: f.multisig_root.into_iter().map(|s| (s,)).collect(),
@@ -185,9 +323,26 @@ pub fn authorize(f: AuthFacts) -> bool {
         g_peer: f.g_peer,
         g_resource: f.g_resource,
         ..Default::default()
-    };
+    }
+}
+
+/// Run the §5.2 authorization fixpoint. Returns `true` iff the engine DERIVES
+/// `allow` — fail-closed: no derived `allow` IS denial (§5.2).
+pub fn authorize(f: AuthFacts) -> bool {
+    let mut prog = authorizer_of(f);
     prog.run();
     !prog.allow.is_empty()
+}
+
+/// R7 — run the SAME fixpoint and read the CHAIN half of the verdict: the presented cap
+/// reaches a verified root through §5.5's delegation closure. The expected root granter
+/// rides in the EDB (the host asserts `verified_root` / `multisig_root` only for the
+/// frame it was asked about), so `verify_chain` and `authorize` share one program and
+/// one closure — R7's "parameterize; do not fork" as this substrate spells it.
+pub fn verify_chain(f: AuthFacts) -> bool {
+    let mut prog = authorizer_of(f);
+    prog.run();
+    !prog.chain_verifies.is_empty()
 }
 
 /// §6.6 handler resolution: pick the longest handler-prefix of `request_path` from
@@ -328,6 +483,82 @@ mod tests {
         f.verified_root = vec!["cap0".into()];
         f.not_revoked = vec![]; // revoked
         assert!(!authorize(f));
+    }
+
+    // ── §1.4 PD-2 — the gate program's own rules (PROGRAM 3) ──────────────────
+    //
+    // These four are the RULE-LAYER half of the R10 evidence: they assert that the
+    // credential relation can discharge Dimension 4 and CANNOT discharge Dimensions
+    // 1-3. The wire-shaped half — the peer's own grant, a real target-minted
+    // credential, one BYPASS row per dimension — is `dispatch::spec0831`.
+
+    fn gate_all(cred: bool) -> GateFacts {
+        GateFacts {
+            own_grant_entry: vec![0],
+            d_handlers: vec![0],
+            d_operations: vec![0],
+            d_resources: vec![0],
+            d_peers: vec![0],
+            relaxation_covers_target: if cred { vec!["cred0".into()] } else { vec![] },
+        }
+    }
+
+    #[test]
+    fn pd2_rules_allow_when_all_four_dimensions_hold() {
+        assert!(check_outbound_sub_dispatch(gate_all(false)));
+    }
+
+    #[test]
+    fn pd2_rules_relaxation_discharges_dimension_4_and_only_dimension_4() {
+        // Dimension 4 absent from the handler's grant, the credential supplies it.
+        let mut f = gate_all(true);
+        f.d_peers = vec![];
+        assert!(
+            check_outbound_sub_dispatch(f),
+            "a verified relaxation covering the target MUST discharge Dimension 4"
+        );
+        // …and the SAME credential must not reach any other dimension. One row per
+        // dimension (recipe C2): a single bypass row can be answered by a dimension it
+        // does not name, because the Dimension-3 resource is derived from Dimension 1's
+        // peer-relative target.
+        for dim in 0..3 {
+            let mut f = gate_all(true);
+            f.d_peers = vec![]; // the credential is the only D4 source
+            match dim {
+                0 => f.d_handlers = vec![],
+                1 => f.d_operations = vec![],
+                _ => f.d_resources = vec![],
+            }
+            assert!(
+                !check_outbound_sub_dispatch(f),
+                "a credential MUST NOT stand in for dimension {dim} — that is the \
+                 §6.8 confused-deputy BYPASS"
+            );
+        }
+    }
+
+    #[test]
+    fn pd2_rules_refuse_with_no_grant_entries_at_all() {
+        // An empty own-grant `grants` array allows nothing, even with a good credential.
+        let f = GateFacts {
+            relaxation_covers_target: vec!["cred0".into()],
+            ..Default::default()
+        };
+        assert!(!check_outbound_sub_dispatch(f));
+    }
+
+    #[test]
+    fn pd2_rules_need_all_four_in_one_grant_entry() {
+        // Entry 0 covers 1-2, entry 1 covers 3-4: no SINGLE entry passes → refuse.
+        let f = GateFacts {
+            own_grant_entry: vec![0, 1],
+            d_handlers: vec![0],
+            d_operations: vec![0],
+            d_resources: vec![1],
+            d_peers: vec![1],
+            relaxation_covers_target: vec![],
+        };
+        assert!(!check_outbound_sub_dispatch(f));
     }
 
     #[test]

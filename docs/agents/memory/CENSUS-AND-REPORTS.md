@@ -10,6 +10,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
+- HOST LOAD CAN MANUFACTURE A PEER-SHAPED FAIL THROUGH AN IDLE-CLOSE THRESHOLD, AND IT ARRIVES AS 20 FAILs THAT LOOK LIKE A CRASH
+- PARALLEL WORKERS AND A CENSUS DO NOT MIX FOR A REASON THAT IS NOT PORTS — ANY container MOUNTING THE REPO `:Z` RACES THE REPORT WRITE
 - "FLAKY" AND "LOAD" ARE NOT DIAGNOSES — THEY ARE THE NAMES WE GIVE A RACE WE HAVE NOT LOOKED FOR YET. RE-RUN N TIMES AND COUNT
 - A sibling clearing the bar with a costlier seam disproves a "substrate can't" ceiling
 - A CENSUS FIELD THAT NAMES THE WRONG RUNG PRODUCES A SCOPE ESTIMATE THAT IS WRONG IN THE EXPENSIVE DIRECTION — AND THE FIELD THAT MISLED US IS THE ONE BUILT TO PREVENT EXACTLY THIS
@@ -25,6 +27,68 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - `output/scratch/census/` is NOT scoped to the last run — stale per-peer JSONs from earlier censuses sit beside the fresh ones
 
 ---
+
+- **HOST LOAD CAN MANUFACTURE A PEER-SHAPED FAIL THROUGH AN IDLE-CLOSE THRESHOLD, AND IT ARRIVES AS
+  20 FAILs THAT LOOK LIKE A CRASH.** 2026-09-27, `io`, and **the wrong diagnosis was mine.** A census
+  on a loaded host returned `778 · 314P/337W/20F/107S` where the committed row is `334P/337W/0F`. The
+  shape invited the crash reading: first failure `tree:put … read frame length: EOF`, every later one
+  `write: broken pipe` or `blocked: depends on …`, and `io` is a single-threaded event loop where an
+  uncaught raise ends the process. I reported it as a sweep regression. It was neither a regression nor
+  a crash.
+  **The mechanism:** `src/Transport.io` closes any connection idle more than **60 s** of wall clock,
+  with no coded frame and no log line — code dated a month before the sweep. The oracle holds ONE
+  shared session and leaves it silent through `t1_4` + `t2_1` + `t2_2` + the churn re-probes + the
+  256-connection flood; `universal_address_space` is the first thing to speak on it again. Whether
+  that silence crosses 60 s is purely a function of host speed: the `concurrency` category took
+  **424 s** on the loaded run against **133 s** in the committed report and **115 s** on a quiet
+  re-run of the SAME swept code, which then scored `334P/337W/0F/107S` — identical to the committed
+  pre-sweep row.
+  ⭐ **Three discriminators, and any one of them would have stopped me:** (1) **later checks PASS with
+  real round-trip latency on the same port** — a dead peer cannot answer `format_agility` 3 ms after
+  the last broken pipe; (2) **the harness's own two dump guards printed nothing** — `run-s4.sh` emits
+  `--- peer stderr` when the peer's stderr is non-empty and a stdout block when it matches `Exception`,
+  and `grep -c` over the census log returns **0** for both, on a log that ends `=== io done ===`;
+  (3) **the timing table**. "The peer crashed" and "the peer closed one idle connection" produce the
+  same FAIL text and differ in all three.
+  ⇒ **Enforcement, and it is a reading rule rather than a gate: a cascade of transport errors is VOID
+  until you have checked whether the peer was alive afterwards.** Do not diff such a row against a
+  tracked report and do not pin it; re-run the peer ALONE first. And **any peer whose idle reap is
+  shorter than the concurrency phase's silence has this exposure** — a crude screen finds the same
+  shape in `pd` and `rexx`, and that screen's include list misses several substrates, so the cohort
+  count is **unknown, not three**.
+  ⛔ **SECOND MECHANISM, SAME ROOT CAUSE, FOUND MINUTES LATER ON `rexx`: the per-peer `-timeout`
+  budgets in `tools/run-cohort-census.sh` ARE CALIBRATED TO ONE HOST'S SPEED.** `rexx` is passed
+  `-timeout 10m` (a historical bump recorded in that file precisely because it once starved); on this
+  loaded box it consumed the window and returned **`737` executed of 778**, `budget_exhausted` present
+  **7 times**, four `universal_address_space` checks silently absent from the report entirely
+  (`PASS -> None` under a per-check diff) and the category filed as one `skipped` row. **The summary
+  line still reads like a result**: `737 · 288P/336W/1F/112S`. The one FAIL was
+  `concurrency/t2_2_connection_churn` at cycle 58 — itself load-shaped.
+  ⇒ **So a slow host manufactures peer-shaped failures in at LEAST TWO independent ways — an exhausted
+  global budget and a crossed idle threshold — and the two present completely differently: missing
+  categories versus a transport cascade.** The standing rules already cover the first (*grep any census
+  JSON for `budget_exhausted` before trusting its summary*; *a skip counts as a failure*; *record the
+  budget alongside the breakdown*) and the second is new. **Raising `-timeout` so a slow host can
+  FINISH the suite is not the forbidden move** — the forbidden one is raising it to turn a red green
+  while a check hangs. The discriminator is whether the denominator reaches the full check set: a
+  complete run at a larger stated budget is a better measurement, an incomplete one at any budget is a
+  floor. **State the budget with the number, always.**
+
+- **PARALLEL WORKERS AND A CENSUS DO NOT MIX FOR A REASON THAT IS NOT PORTS — ANY CONTAINER
+  MOUNTING THE REPO `:Z` RACES THE REPORT WRITE.** Found 2026-09-27 while running four concurrent
+  sweep workers, one peer each, under an instruction that forbade binding a port or running a census
+  — which felt sufficient and was not. A worker doing nothing but a **syntax check** in its peer's
+  toolchain image still mounts `-v "$PWD":/work:Z`, and the census refused to start:
+  *"another container already holds this repo … Two containers relabeling the same host path with
+  ':Z' race. Every check will still pass and the REPORT WRITE will fail with 'permission denied',
+  while the oracle exits 0 and the stale file on disk reads as a result."*
+  ⭐ **That guard is the good half of this entry and it is worth copying: the failure it prevents is
+  a clean-looking run whose artifact is the PREVIOUS run's file.** An exit code of 0 plus a report on
+  disk is indistinguishable from a measurement, and the two differ only in a timestamp nobody reads.
+  ⇒ **Orchestration rule: when work is farmed out in parallel, the workers get SOURCE EDITS and
+  nothing that mounts the repo in a container; every compile, probe and census is serialized by the
+  coordinator.** `CENSUS_IGNORE_HOLDERS=1` exists and is the wrong instrument here — it overrides the
+  detector, not the race.
 
 - **"FLAKY" AND "LOAD" ARE NOT DIAGNOSES — THEY ARE THE NAMES WE GIVE A RACE WE HAVE NOT LOOKED
   FOR YET. RE-RUN N TIMES AND COUNT.** RATIFIED 2026-09-01 (`zig`), and it is the sharpest process

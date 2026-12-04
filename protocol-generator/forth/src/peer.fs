@@ -32,7 +32,12 @@
     \ §7a.2a reentry probe instead of honest-SKIPping.
     s" system/validate/echo"              s" validate/echo"     s" echo"     publish-handler-iface
     s" system/validate/dispatch-outbound" s" validate/dispatch" s" dispatch" publish-handler-iface
-  then ;
+  then
+  \ §6.8: every registered handler gets its OWN grant bound at
+  \ /<local>/system/capability/grants/<pattern> — the ceiling row 1 intersects against, and
+  \ "a handler with no valid grant does not run". LAST, so it covers whatever was registered,
+  \ including the --validate scaffold whose grant is the narrow one (own-grants-for).
+  install-own-grants ;
 
 \ peer-listen ( port -- bound )  bind + listen; install the listen fd. THROWs E-NET on fail.
 : peer-listen { port -- bound }

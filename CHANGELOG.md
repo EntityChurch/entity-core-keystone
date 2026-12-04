@@ -7,6 +7,49 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Fixed
+
+- **Two container recipes no longer build, and both are fixed.** `datalog-toolchain` failed because an
+  exact pin on a Rust library said nothing about its macro sibling — the two crates were resolved
+  fresh from the registry on every build, and when the macro published a new version it emitted a call
+  into a symbol the pinned library does not have. A lockfile the crate's own comment claimed to
+  generate did not exist; it is now committed and the build is `--locked`. `cobol-toolchain` failed
+  because a file moved between two distribution packages: the recipe pinned the one that used to own
+  `/usr/bin/cobcrun`, the dependency on the other is unversioned, and the unpinned one arrived at a
+  newer version that now owns the same path. Both verified by rebuilding from scratch.
+- **The dependency-pin audits were not auditing anything, and one of them was reporting success.**
+  Both read recorded pins with a pattern that matched the wrong text on every recipe — the first thing
+  on the line that *looked* like a fetch is the command that makes the fetch script executable — so
+  the version and release they compared against were nonsense words. Measured: **0 of 98 recorded pins
+  across 16 images were being examined.** One audit therefore declared every pin in the tree missing
+  (so loudly it read as broken), and the other declared the tree complete after inspecting nothing.
+  Repaired, and both now refuse to report at all unless the number of pins they examined equals the
+  number the recipes record, counted independently. The repaired audits then found **18 incomplete pin
+  groups across 7 images** — packages that a pinned package requires at its own exact version and that
+  nothing pinned, each of which becomes an unbuildable image the day the distribution moves on. All 18
+  are now pinned.
+
+- **The 26 stale `run-origination-core.sh` instructions are corrected** — 23 peer `README.md`, 3
+  `LOAD.md` and 3 `run-s4.sh` comments. `0.8.3` declared this pass as owed; each mention now says
+  where those checks run (inside that peer's `run-s4.sh`, for all 46 peers) rather than being deleted
+  silently, because a reader who followed the old line needs to know what replaced it. Per-peer
+  `status/` reports and the matrix's dated rows still name the retired script and are **correct as
+  written** — they are evidence of what was run on a day.
+
+### Added
+
+- **`protocol-generator/shared/spec-data/v0.8.3/`** — the released specification text, vendored
+  byte-for-byte and digest-verified. It is the first snapshot taken from a *published* artifact since
+  `0.8.2`, and the `0.8.2` development series is closed: the fourth component is stripped at a release
+  cut, so `0.8.2.32` and `0.8.3` name the same text. **The delta from the previously vendored
+  `v0.8.2.31` adds no obligation** — 26 of its 32 added lines are a conformance-floor row re-emitted
+  with an authority pointer — so no peer's behaviour changes and no sweep follows. Peers remain
+  written against `0.8.2.31` (26 rows) and `0.8.2.25` (20 rows).
+- **`tools/spec-pin-gate.py` gains the version-vocabulary checks** a closed series needs: the last
+  four-component mark orders as level with the release that renamed it, a mark beyond it is an error
+  rather than a value that quietly becomes the cohort's newest, and the sentence naming the newest
+  vendored snapshot is checked against the directory that holds it.
+
 ## [0.8.3] — 2026-09-22
 
 A running record, not a version claim. **`CONFORMANCE-MATRIX.md` is the authoritative

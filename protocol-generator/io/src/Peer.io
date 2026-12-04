@@ -147,16 +147,61 @@ Peer := Object clone do(
     // The transport wires conn "outbound_transport" to itself; the peer builds +
     // signs the outbound EXECUTE and hands it to the transport's reentry method,
     // which does the bounded synchronous send+wait on the SAME fd.
-    outboundDispatch := method(conn, uri, operation, params, capability, granterPeer, capSig, resource,
+    //
+    // `granterPeers`/`capSigs` are PLURAL (GUIDE-CONFORMANCE §7a.1, 0.8.2.19) so a K-of-N
+    // root can present EVERY granter identity and EVERY link signature. Every member goes
+    // into `included` because §5.5's chain walk resolves granters and signers BY HASH out
+    // of that pool -- a granter left out is a link the verifier cannot reach.
+    //
+    // `capability` nil IS THE AMBIENT ARM: the outgoing EXECUTE then carries no
+    // `capability` FIELD AT ALL. An empty hash would NOT do -- §5.2 reads a present field
+    // resolving to nothing as an UNRESOLVABLE capability (401 `unresolvable_grantee`),
+    // which is a different verdict from the absent-capability path. `Wire makeExecute`
+    // omits the key on nil, so the two spellings cannot be confused here.
+    outboundDispatch := method(conn, uri, operation, params, capability, granterPeers, capSigs, resource,
         transport := conn at("outbound_transport")
         if(transport == nil, return nil)
         requestId := "out-" .. conn at("out_counter")
         conn atPut("out_counter", conn at("out_counter") + 1)
         exec := Wire makeExecute(requestId, uri, operation, params,
-            idHash, capability hash, resource)
+            idHash, if(capability == nil, nil, capability hash), resource)
         execSig := identity sign(exec)
-        included := list(capability, granterPeer, identity peerEntity, capSig, execSig)
+        included := List clone
+        if(capability != nil,
+            included append(capability)
+            if(granterPeers != nil, granterPeers foreach(e, included append(e)))
+            if(capSigs != nil, capSigs foreach(e, included append(e)))
+        )
+        included append(identity peerEntity)
+        included append(execSig)
         transport reentry(conn, Envelope with(exec, included), requestId)
+    )
+
+    // A handler's OWN grant (§6.8) — the authority it spends when it dispatches ONWARD, as
+    // distinct from any capability a caller presents. §6.8 row 1: an access in service of a
+    // caller's request needs the caller's verified capability AND this grant, and BOTH must
+    // pass.
+    //
+    // NARROW for `dispatch-outbound`, EMPTY for every handler that never dispatches onward.
+    // A TABLE rather than a special case, so the narrowness is one readable value.
+    //
+    // ⚠ THE NARROWNESS IS A MEASUREMENT PROPERTY, NOT A SECURITY ONE, and the two failure
+    // directions look identical from outside. With a WIDE grant, consulting the grant and
+    // skipping it give the same answer on every input, so the §6.8 confused-deputy
+    // discriminator cannot fire and A BYPASS READS AS CONFORMANT. With an EMPTY grant the
+    // gate refuses the legitimate reentry probe and the smoke goes red immediately. Empty
+    // is loud and wide is silent, so wide is the one that ships.
+    //
+    // `peers` is deliberately ABSENT rather than [local]: §5.2 defaults an absent `peers`
+    // to {include: [local_peer_id]} and REQUIRES it still be checked, so absent is the
+    // shape that exercises the default instead of hard-coding past it.
+    ownGrantsFor := method(pattern,
+        if(pattern != "system/validate/dispatch-outbound", return List clone)
+        list(Capability grant(
+            list("system/validate/echo" asSymbol),                      // handlers
+            list("system/handler/system/validate/echo" asSymbol),        // resources
+            list("echo" asSymbol),                                       // operations
+            nil))                                                        // peers: absent
     )
 
     // ── dispatcher-level signature ingestion (§6.5) ──
@@ -296,7 +341,12 @@ Peer := Object clone do(
             EcMap with("interface", ("system/handler/" .. pattern) asSymbol)))
         store bind(abs("system/handler/" .. pattern), Entity with("system/handler/interface",
             EcMap with("pattern", pattern asSymbol, "name", name, "operations", operations)))
-        minted := mintToken(idHash, List clone, nil)
+        // §6.8 [MUST] (0.8.2.24): "row 1's ceiling is the executing handler's OWN GRANT,
+        // and it is never absent… a handler with no valid grant does not run." The grant
+        // stopped being unconditionally EMPTY at this revision -- see `ownGrantsFor` for
+        // why the `dispatch-outbound` scaffold's must be narrow and specific rather than
+        // empty or wide.
+        minted := mintToken(idHash, ownGrantsFor(pattern), nil)
         store bind(abs("system/capability/grants/" .. pattern), minted at("token"))
     )
 

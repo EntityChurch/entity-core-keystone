@@ -9,6 +9,61 @@ All notable changes to this peer. Spec-version tracked literally per the keyston
 > field to carry it (a Metacello baseline is a load recipe, not a versioned manifest). `make dist`
 > stamps the tarball name from `VERSION` (default `0.1.0-pre`).
 
+## [Unreleased]
+
+### `0.8.2.25` → `0.8.2.31` sweep — §1.4's PD-2 outbound sub-dispatch gate
+
+Applied per `protocol-generator/shared/lifecycle/SWEEP-RECIPE-0.8.2.25-to-31.md`, including its
+FIELD CORRECTIONS C1–C17. **Nothing was executed:** the `pharo-toolchain` image does not
+currently build (its Pharo VM comes from a rolling URL whose content changed), so this change is
+source-verified against the swept reference peers and is **owed a census** before any pin moves.
+
+**The arc is one mechanism, not eleven:** `check_permission` now runs on the executing handler's
+OWN grant, on all four dimensions, BEFORE a locally-originated sub-dispatch leaves the peer
+(§1.4 `[MUST]`, `0.8.2.17`/`.18`/`.19`; §6.8's ceiling rule, `0.8.2.24`), with a credential
+minted by the TARGET peer relaxing Dimension 4 — and only Dimension 4.
+
+- `src/EntityCore-Capability/EcCapAuthz.st` — `peerRelativeOf:` (the CONDITIONAL peer-id strip,
+  now the one string function `execHandlerPath:` is a line over), `grantPathFor:local:`
+  (tolerant of either pattern spelling), `peerOfUri:local:` (`extract_peer` as a string
+  function, shared with the inbound §5.2 check), `verifyChain:local:rootedAt:in:` (the chain
+  verifier parameterized by the expected ROOT granter, with the pre-existing
+  `verifyChain:local:in:` delegating to it unchanged), the `[MUST]` that a **K-of-N root NEVER
+  relaxes Dimension 4**, `targetMintedRelaxation:local:target:revoked:in:` (fail-closed on every
+  §1.4 clause, answering the `(verified, scope)` PAIR, with §5.2's 401 unresolvable-grantee
+  carve-out CONTAINED — it relaxes nothing and never surfaces as a refusal), and
+  `checkOutboundSubDispatch:...` (the four-dimension gate, pure).
+- `src/EntityCore-Peer/EcValidate.st` — `entityListField:key:singular:` reads §7a.1's PLURAL
+  reentry carriers as arrays with the singular spelling as a list of one (a half-decoding array
+  is ABSENT, never a silently shorter list); the handler takes §7a.1's all-or-none arm selection
+  (`1` or `2` of the triple is `400 invalid_params`), reads its own §6.8 grant and **fails
+  closed** when it is absent, merges the in-band credential bundle before verifying, derives
+  `target_peer` from the uri with the connection's remote as the fallback, refuses with
+  **`403 capability_denied`** (never a transport class), and omits the outgoing `capability`
+  field ENTIRELY on the ambient arm. `ownGrantsFor:` narrows the
+  `system/validate/dispatch-outbound` scaffold grant to `handlers:[system/validate/echo]`,
+  `operations:[echo]`, `resources:[system/handler/system/validate/echo]`, `peers` ABSENT.
+- `src/EntityCore-Peer/EcHandlerContext.st` + `EcPeer.st` — the dispatcher carries the RESOLVED
+  handler pattern into the context (it keys the handler's own grant), and binds that grant at
+  install; `EcWire` gained the optional §4.4 `resource` on the EXECUTE builder.
+- `tests/pd2.st` + `tests/pd2.sh` + `Makefile` + `run-s3.sh` — **41 local PD-2 assertions**, and
+  they are the only thing that measures the rule: the gate has no wire-observable surface, so
+  the oracle's `dispatch_outbound_*` checks going green is not evidence for it. The harness
+  reads the driver's **exit code** AND asserts a **pass-count floor** — the first catches a case
+  that breaks, the second a case that is deleted, and neither catches the other. Covers the
+  four-dimension BYPASS matrix (one row PER dimension, pattern and resource decoupled), the
+  three-case quorum discrimination, R3's discriminating absolute-path input, R9's clause-by-clause
+  fail-closed behaviour including a SELF-minted fixture for clause 1, and the bundle negative.
+
+**Observable transitions to expect at the next census** (both are the rules working as written,
+not regressions): an AMBIENT `dispatch-outbound` (no credential triple) moves
+`400 invalid_params` → `403 capability_denied`, and the outgoing reentry EXECUTE now carries a
+`resource` naming `system/handler/{relTarget}` as it does cohort-wide.
+
+**Disclosed:** `A-ST-019` (§1.4's sixth relaxation clause is unimplemented, deliberately, at
+cohort parity — arch `F86`) and `A-ST-020` (the §6.8 per-handler grant is bound for the
+`--validate` handlers only; widening it is owed with the census).
+
 ## [0.1.0-pre]
 
 **Tracks Entity Core v0.8.0 (V8)** spec-data (`protocol-generator/shared/spec-data/v0.8.0/`);

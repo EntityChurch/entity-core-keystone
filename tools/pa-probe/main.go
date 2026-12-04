@@ -227,6 +227,35 @@ func wellFormedExecute(s *session, tag string) []byte {
 		pair{txt("included"), cmap()})
 }
 
+// executeWithRID is wellFormedExecute under a CALLER-CHOSEN request_id.
+//
+// D8 needs it because s.rid() increments a sequence: a probe that builds a frame and then
+// asks "what id did I use" has already lost it. Correlation in D8 is by ID and never by
+// arrival ORDER — a demultiplexing peer may legitimately answer the second frame first, and
+// an instrument that assumed order would grade the peers with the best concurrency story as
+// defects.
+func executeWithRID(s *session, rid string) []byte {
+	data := cmap(
+		pair{txt("request_id"), txt(rid)},
+		pair{txt("uri"), txt("entity://" + s.peerID + "/system/tree")},
+		pair{txt("operation"), txt("get")},
+		pair{txt("params"), emptyParams()},
+	)
+	return cmap(pair{txt("root"), entity("system/protocol/execute", data)},
+		pair{txt("included"), cmap()})
+}
+
+// ridOf recovers a response frame's request_id, or "" where it carries none. §4.11 permits
+// an uncorrelated best-effort frame, so "" is a legal answer and not a parse failure.
+func ridOf(env map[string]interface{}) string {
+	d := rootData(env)
+	if d == nil {
+		return ""
+	}
+	r, _ := d["request_id"].(string)
+	return r
+}
+
 // ── the arms ─────────────────────────────────────────────────────────────────────────
 
 type arm struct {
@@ -427,6 +456,73 @@ var arms = []arm{
 			return o, survived(aliveAfter(s))
 		},
 	},
+	{
+		id:     "D8_admitted_request_in_flight_at_the_refusal",
+		role:   "measurement",
+		expect: "400 non_canonical_ecf AND the admitted request still gets its response",
+		note: "§4.11 at 0.8.2.29: 'where the close is a CHOICE, it is bounded by what it costs " +
+			"[MUST]' — the choice is about the CONNECTION and is never a licence to end requests " +
+			"already admitted on it. Where any admitted request is in flight, §4.9(c) owes each " +
+			"of them a response and §4.10 forbids degrading service to them, so the peer MUST " +
+			"NOT close: 'continuing is therefore the only disposition that is conformant on " +
+			"every connection, and a peer that closes must first establish that nothing admitted " +
+			"is outstanding.' " +
+			"THE INPUT IS PIPELINED IN ONE WRITE — an admitted EXECUTE immediately followed by a " +
+			"whole-decoded refusal (D5's forbidden tag) — because the obligation only exists " +
+			"while something is outstanding, and a probe that waited for the first response " +
+			"before sending the second would dismantle its own antecedent. " +
+			"IT DOES NOT PUNISH A SEQUENTIAL PEER, and that is the whole design: a peer that " +
+			"answers both frames and then closes had nothing outstanding at close time, which " +
+			"the rule permits in those words. The discriminator is narrower and is the one the " +
+			"rule actually states — did the ADMITTED request get its response. " +
+			"'Admitted' is not 'allowed': a 403 is an admitted request that received the " +
+			"response it was owed, exactly as in P0.",
+		run: func(s *session) (outcome, *bool) {
+			admitted := s.rid("d8-admitted")
+			tagged := append([]byte{0xC1}, uint64v(1)...) // tag(1) wrapping a uint — D5's cause
+			badData := cmap(
+				pair{txt("request_id"), txt(s.rid("d8-refused"))},
+				pair{txt("uri"), txt("entity://" + s.peerID + "/system/tree")},
+				pair{txt("operation"), txt("get")},
+				pair{txt("params"), entity("primitive/any", cmap(pair{txt("x"), tagged}))},
+			)
+			bad := cmap(pair{txt("root"), entity("system/protocol/execute", badData)},
+				pair{txt("included"), cmap()})
+
+			// ONE write: both frames are in the peer's socket buffer before it can act on
+			// either. Whether it then serves them concurrently or one at a time is the
+			// peer's own architecture, which is what this arm is reading.
+			pipelined := append(frame(executeWithRID(s, admitted)), frame(bad)...)
+			if _, err := s.c.Write(pipelined); err != nil {
+				return outcome{closed: true}, survived(false)
+			}
+
+			// Read until both are accounted for, bounded by the session deadline. A frame
+			// carrying neither id is attributed to the REFUSAL: §4.11 permits a best-effort
+			// uncorrelated frame, and the admitted request is the one whose id a peer has no
+			// excuse for losing.
+			var refusal outcome
+			answeredAdmitted := false
+			for i := 0; i < 6; i++ {
+				o := readOneFrame(s.c, s.to)
+				if o.env == nil {
+					if refusal.env == nil {
+						refusal = o // closed / silent, with no coded frame for the refusal
+					}
+					break
+				}
+				if ridOf(o.env) == admitted {
+					answeredAdmitted = true
+				} else if refusal.env == nil {
+					refusal = o
+				}
+				if answeredAdmitted && refusal.env != nil {
+					break
+				}
+			}
+			return refusal, survived(answeredAdmitted)
+		},
+	},
 }
 
 // ── grading ──────────────────────────────────────────────────────────────────────────
@@ -474,6 +570,50 @@ func grade(a arm, cr caseResult, o outcome, surv *bool) string {
 		return fmt.Sprintf("no — OVER-REFUSAL: a clean close at a frame boundary was answered "+
 			"%d %s. There was no refusal here; D2's distinction has been deleted rather than "+
 			"implemented.", cr.Status, cr.Code)
+	}
+
+	// D8 grades the BOUNDED-CLOSE rule, whose obligation is conditional, so it cannot be
+	// graded by code alone. `surv` here carries "the ADMITTED request received its
+	// response" — deliberately overloaded on that field and stated here because a reader
+	// who assumed the D4/D5 meaning ("the connection survived") would mis-read every row.
+	//
+	// THE ORDER OF THESE BRANCHES IS THE INSTRUMENT. A peer that answers both frames and
+	// then closes is CONFORMANT (nothing admitted was outstanding), and grading it as a
+	// defect would redden every strictly sequential peer in the cohort — the class this
+	// repo keeps paying for, where a control constructs an input shape only one
+	// architecture can satisfy.
+	if a.id == "D8_admitted_request_in_flight_at_the_refusal" {
+		admittedAnswered := surv != nil && *surv
+		want := wantCode["D5_cbor_tag_in_a_data_field"]
+		switch {
+		case !admittedAnswered && o.env == nil:
+			// Neither arrived. The antecedent is gone: we cannot tell a peer that ended an
+			// admitted request from one that never read the first frame. P0 already proves
+			// the dial works, so this is reported and NOT graded as this rule's defect.
+			return "inconclusive — neither the admitted request nor the refusal was " +
+				"answered, so this arm's antecedent (something admitted and outstanding) " +
+				"was never established. Read D5 for the refusal half; this is not evidence " +
+				"about the bounded close"
+		case !admittedAnswered:
+			return fmt.Sprintf("no — the refusal was answered %d %s and the ADMITTED "+
+				"request never got a response: the close ended a request the peer had "+
+				"already admitted, which §4.9(c) owed a response and §4.10 forbids "+
+				"degrading. This is the bounded-close MUST, not a code defect",
+				cr.Status, cr.Code)
+		case o.env == nil:
+			return "no — the admitted request was answered and the refusal was NOT: that " +
+				"is D5's drop, measured here on a multiplexed connection. The bounded-close " +
+				"rule is not what failed"
+		case cr.Status == want.status && cr.Code == want.code:
+			return "yes — the admitted request kept its response and the refusal was coded " +
+				"correctly. Whether the peer then closed is its own choice: at that point " +
+				"nothing admitted was outstanding, which §4.11 permits in those words"
+		default:
+			return fmt.Sprintf("yes (bounded close held) — the admitted request kept its "+
+				"response; the refusal's code is %d %s where its cause is assigned %d %s, "+
+				"which is D5's row and is counted there, not twice",
+				cr.Status, cr.Code, want.status, want.code)
+		}
 	}
 
 	want := wantCode[a.id]

@@ -66,9 +66,11 @@ codec floor, and boot with `--seed` → `LISTENING`.)
 
 ```
 ./run-s2.sh                 # codec corpus 69/69 + crypto accept-path + uint64 boundary
-./run-s3.sh                 # foundation self-test 20/20 + two-peer loopback smoke 6/6
+./run-s3.sh                 # foundation self-test 20/20 + the §1.4 PD-2 gate test + loopback smoke 6/6
+./run-s3.sh pd2             # §1.4's PD-2 outbound sub-dispatch gate alone (wire-invisible rule)
 ./run-s4.sh                 # validate-peer --profile core (0 FAIL @ oracle cc1970f)
-./run-origination-core.sh   # §10.2 dispatch_outbound_reentry (Go entity-peer as B)
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 ```
 
 ## Publish

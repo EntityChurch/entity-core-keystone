@@ -51,12 +51,16 @@ FROM registry.fedoraproject.org/fedora@sha256:6e1245e9a4a72ec879b9d681ebb464a6e9
 COPY containers/koji-fetch.sh /usr/local/bin/koji-fetch.sh
 RUN chmod +x /usr/local/bin/koji-fetch.sh \
     && koji-fetch.sh gcc 15.3.1 1.fc43 \
+        cpp:ba6af3406aa4af56d7ed293aac32e2c2f6b645d04414f915cfce0f381dedf69c \
+        libgomp:e71fd02a6c63a469af8e3e82ed8c46a79876dbf89fbc35f9a533a52c9f936208 \
         gcc:5361a544a8412eecfdfb1dc117749b637bfcd19de41eaa9468f94cade6cf1824 \
         libasan:aae22be593238a4192919a7ed44f79b90d3ab551d36e36edfacad246ae791e6c \
         libubsan:cdb8babf852bbea9d574241bd402fb34d5c0544289e8142cdf516245251c83fd \
     && koji-fetch.sh binutils 2.45.1 5.fc43 \
         binutils:a3971b2f8c7b97b8f6e7000223226dc47d4ef8fa0d5b585791a3cf1f9f975431 \
     && koji-fetch.sh cmake 3.31.11 1.fc43 \
+        cmake-data:1e136dbdf5f385e8f98cee9a83ea6d4933b265fcfea7d53b55eedb7989313732 \
+        cmake-filesystem:8f21fbcc0a6af3d421d75a60ea8d34225a1c158964d0cc548efc2810bf274a3b \
         cmake:80995529b25b1b695505279389010679d4f517364d9dfac2fa0fcd6efda5c2a2 \
     && koji-fetch.sh libsodium 1.0.22 1.fc43 \
         libsodium:cb0c2c0df9e9bfa778848c717d218954b769c84a0abc6ba717edaa6a8ff035fa \

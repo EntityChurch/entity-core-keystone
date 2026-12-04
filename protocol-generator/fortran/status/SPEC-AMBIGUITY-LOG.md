@@ -351,3 +351,54 @@ best-guess or a measured resolution. Final disposition of all 18 entries:
 (no arch action):** A-FTN-011 / A-FTN-015 / A-FTN-016 / A-FTN-017 (gfortran/Fortran-family +
 raw-socket traps). **All other items are operator-local, resolved.** No spec-vs-oracle
 divergence surfaced at S4 (every S4 fix was a peer bug derived from the spec).
+
+---
+
+# Sweep `0.8.2.25` → `0.8.2.31` (2026-09-27) — §1.4's PD-2 gate
+
+Two new entries, raised while applying
+`protocol-generator/shared/lifecycle/SWEEP-RECIPE-0.8.2.25-to-31.md`. The S5 section above is a
+dated record and is left exactly as written.
+
+## A-FTN-019: §1.4's relaxing-credential four-dimension `[MUST]` is NOT implemented (deliberate)
+
+**V8 section:** §1.4, the Presented arm — a relaxing credential *"must additionally authorize the
+request on its own four dimensions `[MUST]`"*
+**Profile field:** none (dispatch-layer behaviour)
+**Your guess / finding:** `cap_target_minted_relaxation` checks §1.4's five clauses (target /=
+local · chain rooted at the target · not revoked · leaf grantee is local · at least one grant
+entry) and then takes the credential's first grant entry's `peers` scope as the relaxation. It
+does **not** additionally run the credential's own four dimensions against the request. That is a
+real `[MUST]` and it is knowingly unmet here.
+**Rationale:** it is unmet in `ruby`, `typescript` and `python` as well, and is registered
+upstream as **`F86` (arch, open)**. Implementing it on this peer alone would make `fortran` refuse
+an input 25 other peers accept — a cohort partition, which is the mistake `entity-core-py` already
+corrected this repo on. Waiting on the ratified fix is the conformant-cohort choice, and recording
+it is what keeps it from reading as an oversight.
+**Escalation:** arch — already carried by `F86`; **no new packet**, this is the per-peer log entry
+(`tcl` filed `A-TCL-009`, `rexx` `A-RX-015`).
+
+## A-FTN-020: the recipe's named R3 evidence test is INERT on this peer's shape too
+
+**V8 section:** §1.4 `[MUST]` (`0.8.2.18`) — Dimension 1's handler pattern is the target uri's
+peer-relative path
+**Profile field:** none
+**Your guess / finding:** `cap_peer_relative_of` returns at its leading-`'/'` guard for a
+peer-relative input, so the recipe's originally-suggested assertion
+`f('system/protocol/connect') == 'system/protocol/connect'` **never reaches the conditional
+strip** and stays green with the strip made unconditional. The discriminating input is an
+**ABSOLUTE** path whose first segment is not a peer-id: `f('/system/protocol/connect')`. Both
+cases are in `test/s3_selftest.f90` and the inert one is labelled as such in place, so a later
+reader cannot mistake it for the evidence.
+**Rationale:** this is the recipe's own FIELD CORRECTION **C1** (found on `io`, whose `ruby`-shaped
+`peer_relative_of` has the same early return) — confirmed here on a third, independently written
+shape, which is what promotes it from "one peer's quirk" to a property of the function's natural
+form. **An inert test is worse than no test: it certifies the absence of the thing it was written
+to find.**
+**Escalation:** research — a durable authoring lesson about guard-ordering in early-return
+helpers; no spec gap. Applied, not owed.
+
+| ID | Escalation owner | State |
+|---|---|---|
+| **A-FTN-019** | **arch (via `F86`)** | **Open upstream, deliberately unimplemented here.** Cohort-consistent with `ruby` / `typescript` / `python`; revisit when `F86` lands. |
+| A-FTN-020 | research | Closed (durable lesson) — recipe C1 confirmed on a third shape; both the discriminating and the inert case are in the self-test, the latter labelled. |

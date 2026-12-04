@@ -331,12 +331,11 @@ variable seen-n
   \ M4: >= K distinct valid signatures
   root gmap arr lens nvar count-valid-sigs k >= ;
 
-\ verify-single-root ( root arr lens nvar local-a local-u -- flag )  §5.5 root-at-local: the
-\ single-sig granter's peer_id == local.
-: verify-single-root { root arr lens nvar la lu -- flag }
-  arr lens nvar la lu root granter-peer-of-cap { pa pu }
-  pu 0= if false exit then                             \ unresolvable granter -> not root-at-local
-  pa pu la lu span-eq ;
+\ (§5.5 root-at-local used to live here as `verify-single-root`. It is now the local-frame case
+\ of verify-root-ok below, which the PD-2 work made a parameter of the expected root granter —
+\ and the word is gone rather than kept as a wrapper, because a second copy of root trust is a
+\ second copy that drifts, and this is the exact check §1.4 warns can be made to "look
+\ implemented and deny everything".)
 
 \ ── per-link attenuation (§5.5): a child's grants MUST be a subset of the parent's. We take
 \ the pragmatic subset check the cohort converged on: each child grant's include patterns are
@@ -498,54 +497,146 @@ variable seen-n
   VERDICT-ALLOW ;
 
 \ ── §5.5 full chain verification -> VERDICT-ALLOW / VERDICT-AUTHZ / VERDICT-UNRES ──
-\ verify-chain ( cap arr lens nvar local-a local-u -- verdict )
-: verify-chain { cap arr lens nvar la lu -- verdict }
-  cap arr lens nvar collect-chain 0= if VERDICT-AUTHZ exit then
-  chain-root { root }
+\
+\ THE EXPECTED ROOT GRANTER IS A PARAMETER, NOT THE LOCAL PEER (§1.4 [MUST], 0.8.2.18).
+\ §1.4's PD-2 presented arm evaluates a credential "end to end in the granter's — the
+\ target's — frame", and §5.5's root-trust rule (`the single-sig root's granter must be the
+\ local peer`) rejects every target-minted root outright. So the frame peer is split from
+\ the verifying peer and PARAMETERIZED — never forked, because a second copy of a chain walk
+\ is a second copy that drifts. Everything else (per-link signatures, grantee resolution,
+\ temporal validity, attenuation, caveats) is unchanged, and `verify-chain` below keeps its
+\ old meaning exactly by passing `local` for both, so no existing call site is edited.
+\
+\ AND THE TELL FOR GETTING IT WRONG, in §1.4's own words: an implementation that passes its
+\ own peer id on this path "has an arm that looks implemented and denies everything: it
+\ satisfies the refusal case and fails the acceptance case" — which is why the test beside this
+\ drives BOTH arms (test/pd2.fs t-quorum: R7's refusal and R8(c)'s acceptance).
+
+\ verify-root-ok ( root arr lens nvar local-a local-u root-a root-u -- flag )  §5.5 root trust
+\ in the named frame.
+\
+\ ⛔ A MULTI-SIGNATURE (K-of-N) ROOT NEVER RELAXES DIMENSION 4 (§1.4 [MUST], 0.8.2.19). When
+\ the expected root peer is not the local peer the quorum arm is REFUSED OUTRIGHT and the
+\ quorum validation is not run at all. "Minted by the target" means the target SOLELY minted
+\ it — a single-signature root whose `granter` resolves to the target. A K-of-N root is a
+\ GROUP's authority: its co-signers authorized it too, so it is not the target's sole
+\ decision, and treating a constituent as the granter would let any one signer's target
+\ confer the whole group's grant.
+\
+\ THIS IS A COMPOSITION BUG, NOT A CODING ERROR, and it is why the guard lives here rather
+\ than inside verify-multisig-root. §5.5's multisig branch accepts a root when the FRAME peer
+\ is among the signers AND has signed — correct for its original purpose, a peer verifying
+\ its OWN group root in the LOCAL frame. Repurposing that frame parameter re-scopes every
+\ check that reads it, and those readers are listed nowhere: a K-of-2 credential merely
+\ INCLUDING the target then passed the root check and relaxed Dimension 4.
+: verify-root-ok { root arr lens nvar la lu ra ru -- flag }
   root cap-is-multisig if
-    root arr lens nvar la lu verify-multisig-root 0= if VERDICT-AUTHZ exit then
-  else
-    root arr lens nvar la lu verify-single-root 0= if VERDICT-AUTHZ exit then
+    ra ru la lu span-eq 0= if false exit then          \ quorum: LOCAL frame only
+    root arr lens nvar la lu verify-multisig-root exit
   then
+  arr lens nvar la lu root granter-peer-of-cap { pa pu }
+  pu 0= if false exit then                             \ unresolvable granter -> no root trust
+  pa pu ra ru span-eq ;
+
+\ verify-chain-rooted-at ( cap arr lens nvar local-a local-u root-a root-u -- verdict )
+: verify-chain-rooted-at { cap arr lens nvar la lu ra ru -- verdict }
+  cap arr lens nvar collect-chain 0= if VERDICT-AUTHZ exit then
+  chain-root arr lens nvar la lu ra ru verify-root-ok 0= if VERDICT-AUTHZ exit then
   chain-n @ 0 ?do
     i  chain-arr i cells + @  arr lens nvar la lu  verify-link { v }
     v VERDICT-ALLOW <> if v unloop exit then
   loop
   VERDICT-ALLOW ;
 
+\ verify-chain ( cap arr lens nvar local-a local-u -- verdict )  the root-at-local spelling,
+\ byte-for-byte the previous behaviour (Forth has no default arguments; the delegating word
+\ IS the default).
+: verify-chain { cap arr lens nvar la lu -- verdict }
+  cap arr lens nvar la lu la lu verify-chain-rooted-at ;
+
+\ ── §1.4's three spellings of one address -> the PEER-RELATIVE path ──
+\
+\ peer-relative-of ( uri-a uri-u -- ra ru )  §1.4 admits three spellings of one address —
+\ "system/tree", "/<peer>/system/tree" and "entity://<peer>/system/tree". This maps all three
+\ onto the peer-relative form: drop the scheme, then drop the first path segment ONLY IF that
+\ segment is a peer_id. The answer is a SUB-SPAN of the input (no copy, no scratch), so it
+\ stays valid exactly as long as the input does.
+\
+\ THE STRIP IS CONDITIONAL AND THAT IS THE WHOLE RULE. An unconditional strip turns a
+\ peer-relative "system/protocol/connect" into "protocol/connect" and makes every self-minted
+\ grant unusable WHILE THE HANDSHAKE STAYS GREEN — the standing defect this peer and
+\ smalltalk both carried. What it cost here: the handlers dimension compared "tree" against a
+\ grant naming "system/tree", so ANY caller-supplied grant written the way §3.7 and §6.2 write
+\ them was denied 403. It stayed invisible because the shipped seed policy and the oracle's own
+\ caps grant handlers as "*", which is vacuous over the value: the dimension passed for a
+\ reason unrelated to what it compares. §1.4's PD-2 block needs the same form for Dimension 1,
+\ because a grant names HANDLERS and a handler pattern never carries a peer segment.
+\
+\ ⛔ THE DISCRIMINATING INPUT IS AN ABSOLUTE PATH WHOSE FIRST SEGMENT IS NOT A PEER-ID.
+\ The obvious test — f("system/protocol/connect") == "system/protocol/connect" — is INERT: it
+\ returns at the leading-'/' guard one line above the peer-id test and never reaches the
+\ conditional at all. The case that reaches it is f("/system/tree") == "system/tree", and
+\ test/pd2.fs t-peer-relative drives both.
+\
+\ THE SCHEME LOSES EIGHT BYTES, NOT NINE, ON PURPOSE. "entity://X/p" normalizes to "/X/p"
+\ (§1.4 / the cohort's normalize_uri): the slash that closes the authority marker becomes the
+\ leading slash of the absolute path. Dropping all nine leaves "X/p", which reads as
+\ already-peer-relative and silently KEEPS the peer segment — a wrong answer that no probe
+\ reports, because a too-loose Dimension 1 match succeeds.
+: peer-relative-of { ua uu -- ra ru }
+  ua uu s" entity://" str-starts if ua 8 + uu 8 - to uu to ua then   \ -> "/<peer>/<path>"
+  ua uu s" /" str-starts 0= if ua uu exit then                       \ already peer-relative
+  ua 1+ uu 1- to uu to ua                                            \ past the leading '/'
+  ua uu 0 slash-from { i }
+  i 0< if
+    ua uu seg-is-peerid? if ua uu + 0 exit then    \ "/<peer>" alone -> empty remainder
+    ua uu exit                                      \ "/<seg>" , not a peer_id -> keep it
+  then
+  ua i seg-is-peerid? 0= if ua uu exit then         \ NOT a peer_id: the segment is the path
+  ua i 1+ +  uu i 1+ - ;
+
+\ ── §6.8's handler-grant key, tolerant of either pattern spelling ──
+\ grant-path-for ( pat-a pat-u -- ga gu )  /<local>/system/capability/grants/<pattern>, with a
+\ leading "/<local>/" stripped off `pattern` first if it carries one.
+\
+\ THE TOLERANCE IS THE POINT. §6.6's tree walk answers an ABSOLUTE pattern because store keys
+\ are absolute (resolve-handler probes peer-abs), while the grant path is built from the
+\ PEER-RELATIVE one. The two are one segment apart, and concatenating the wrong one yields a
+\ DOUBLED peer segment whose lookup misses, fails closed as "no handler grant", and is
+\ indistinguishable at the wire from a genuine authority refusal.
+\
+\ F62 IS THE REASON THIS IS NOT A SECOND KEY SPACE: the string built here is byte-identical to
+\ the one handlers.fs writes (`s" system/capability/grants/" <pat> cap-cat peer-abs`) for both
+\ the bootstrap own-grant (bind-own-grant) and the wire register op's WRITE 3 (reg-write-grant).
+\ Three writers, one reader, one key. test/pd2.fs t-own-grant closes the loop by READING BACK
+\ what bootstrap bound, through this word.
+create gpf-buf 1024 allot
+\ grant-pattern-rel ( pat-a pat-u -- ra ru )  the pattern with a leading "/<local>/" removed.
+: grant-pattern-rel { pa pu -- ra ru }
+  pa pu s" /" str-starts 0= if pa pu exit then
+  id-peerid { la lu }
+  pu lu 2 + <= if pa pu exit then
+  pa 1+ lu la lu compare 0<> if pa pu exit then       \ first segment is not our peer_id
+  pa lu 1+ + c@ [char] / <> if pa pu exit then        \ ... and is not a whole segment
+  pa lu 2 + +  pu lu 2 + - ;
+: grant-path-for { pa pu -- ga gu }
+  pa pu grant-pattern-rel { ra ru }
+  0 { c }
+  [char] / gpf-buf c! 1 to c
+  id-peerid gpf-buf c + swap dup { l } move  c l + to c
+  s" /system/capability/grants/" gpf-buf c + swap dup { s2 } move  c s2 + to c
+  ra gpf-buf c + ru move  c ru + to c
+  gpf-buf c ;
+
 \ ── §5.2 permission scope check (the resolved cap covers op + handler) ──
 
-\ exec-handler-path ( exec -- ha hu )  the exec.uri stripped of "entity://<peer>/" (or a
-\ leading "/<peer>/") down to the bare handler path — the §6.6 resolved handler pattern.
-\
-\ THE LEADING SEGMENT IS DROPPED ONLY WHEN THE URI WAS ADDRESSED. §1.4 admits three
-\ spellings of one address — "system/tree", "/<peer>/system/tree" and
-\ "entity://<peer>/system/tree" — and this word used to drop the first segment
-\ unconditionally, so the BARE spelling came back as "tree". That is the spelling
-\ validate-peer and every wire probe send.
-\
-\ What it cost: the handlers dimension then compared "tree" against a grant naming
-\ "system/tree", so ANY caller-supplied grant written the way §3.7 and §6.2 write them was
-\ denied 403 — a self-minted token presented straight back to this peer could not authorize
-\ anything. It stayed invisible because the shipped seed policy and the oracle's own caps
-\ grant handlers as "*", which is vacuous over the value: the dimension passed for a reason
-\ unrelated to what it compares.
-\
-\ dispatch.fs's uri->handler-path already had exactly this discipline, and its comment
-\ already explained why the unconditional strip is wrong — in another file, 400 lines away,
-\ loaded after this one, so the two could not share a word. They are kept in step by naming
-\ each other rather than by a require.
-2variable ehp-span
-variable ehp-addressed
-: exec-handler-path { exec -- ha hu }
-  false ehp-addressed !
-  exec exec-uri ehp-span 2!
-  ehp-span 2@ s" entity://" str-starts if ehp-span 2@ 9 /string ehp-span 2! true ehp-addressed ! then
-  ehp-span 2@ s" /" str-starts if ehp-span 2@ 1 /string ehp-span 2! true ehp-addressed ! then
-  ehp-addressed @ 0= if ehp-span 2@ exit then   \ bare: already a handler path
-  ehp-span 2@ 0 slash-from { i }
-  i 0< if ehp-span 2@ exit then
-  ehp-span 2@ i 1+ /string ;
+\ exec-handler-path ( exec -- ha hu )  the §6.6 resolved handler pattern for an inbound EXECUTE
+\ — one call into peer-relative-of above, NOT a private copy of the strip. It used to carry its
+\ own, which is how this peer shipped the unconditional-strip defect in one file while
+\ dispatch.fs's uri->handler-path carried the correct discipline 400 lines away, unable to
+\ share a word because Forth resolves names at compile time and that file loads later. One
+\ implementation, three readers (this, the PD-2 gate's Dimension 1, and §6.3's cpp-hpat).
+: exec-handler-path ( exec -- ha hu )  exec-uri peer-relative-of ;
 
 \ ── §5.2 `peers` grant dimension (0.8.1, peers-grant-dimension-oracle-gap remediation) ──
 \ extract-peer ( uri-a uri-u local-a local-u -- peer-a peer-u )  target_peer per spec line
@@ -731,6 +822,126 @@ create revchk-hex 160 allot
   cap arr lens nvar collect-chain if                        \ else check the chain root
     chain-root ent-hash marker-at-hash? exit
   then false ;
+
+\ ══ §1.4's PD-2 gate: check_permission BEFORE a locally-originated sub-dispatch LEAVES ══
+\
+\ ⛔ THE DEFECT THIS CLOSES IS WIRE-INVISIBLE, and §6.8 says so in terms: "the defect is
+\ wire-invisible, because both readings produce a well-formed response and differ only in
+\ which authority was consulted." The oracle's dispatch_outbound_reentry check going green is
+\ NOT evidence for any of the four words below; test/pd2.fs is (R16).
+\
+\ ONE GATE AND ONE EXEMPTION, in §1.4's own words. The EXECUTING HANDLER'S GRANT is the gate,
+\ on all four dimensions (§6.8), evaluated in the LOCAL frame, with Dimension 1's pattern the
+\ target uri's PEER-RELATIVE path. A valid capability MINTED BY THE TARGET PEER, naming this
+\ peer as `grantee`, relaxes Dimension 4 — AND ONLY Dimension 4. "The target answers WHERE;
+\ the handler's grant still answers WHAT."
+\
+\ ⭐ AND THE ONLY DISCRIMINATING VECTOR: the two obvious ones (both sources agree -> allow, no
+\ source -> refuse) pass a peer whose credential path BYPASSES the grant, so what separates a
+\ COMPOSE from a BYPASS is a VALID CREDENTIAL PRESENTED TO A HANDLER WHOSE OWN GRANT DOES NOT
+\ COVER THE REQUEST -> MUST REFUSE. One such row PER DIMENSION, or a deleted dimension goes
+\ unmeasured: Dimension 3's resource target is derived from the same peer-relative target as
+\ Dimension 1's pattern, so with both narrow, deleting Dimension 1 entirely leaves every case
+\ green (Dimension 3 answers for both). test/pd2.fs decouples them.
+
+\ cred-grantee-is-local? ( cap arr lens nvar -- flag )  does the LEAF `grantee` resolve (§3.6)
+\ to an identity whose peer_id is the LOCAL peer? §1.4 reads `granter` at the chain ROOT and
+\ `grantee` at the LEAF — "reading `granter` at the leaf accepts only the unattenuated grant
+\ and refuses every narrowing of it, inverting every other attenuation rule here."
+\
+\ THE ID_HASH COMPARISON IS TRIED FIRST AND IT IS NOT AN OPTIMIZATION. A `grantee` is the
+\ content_hash of a system/peer entity and id-idhash is the content_hash of OURS, so the two
+\ tests are equivalent — but the resolving one needs our own peer entity to be reachable, and
+\ this peer never store-puts it. Depending on resolution here would make a legitimate reentry
+\ fail closed whenever the counterpart did not happen to include the grantee it minted for.
+: cred-grantee-is-local? { cap arr lens nvar -- flag }
+  cap cap-grantee dup 0= if 2drop false exit then { ga gu }
+  ga gu id-idhash compare 0= if true exit then         \ our own id_hash, resolution-free
+  arr lens nvar ga gu resolve-peer-of-hash id-peerid span-eq ;
+
+\ target-minted-relaxation ( cred arr lens nvar local-a local-u target-a target-u
+\                           -- scope-mtv relaxed? )
+\ What `peers` scope does this credential relax Dimension 4 to, if any?
+\
+\ ⚠ THE PAIR IS TWO CELLS ON PURPOSE. A scope of 0 with relaxed? TRUE is a legitimate RESULT
+\ — "relaxes to the target itself", an absent `peers` dimension being the ordinary reentry
+\ shape "you may dispatch back to me" (§1.4: evaluated in the dispatcher's frame instead,
+\ §5.2's default resolves to {include:[the dispatcher]} and "the arm refuses every credential
+\ it exists to accept"). A single-value return collapses that into "relaxes nothing", which is
+\ the absent-vs-present conflation in the direction that REFUSES A VALID REENTRY.
+\
+\ EVERY CLAUSE IS REQUIRED AND FAILING ANY RELAXES NOTHING — it is NOT an error and does not
+\ refuse the dispatch; §1.4: "A credential failing any of these is not presented authority, and
+\ the sub-dispatch is decided on the handler's grant alone, unrelaxed."
+\
+\ ⚠ CLAUSE 1 IS UNOBSERVABLE WITH A FOREIGN-MINTED FIXTURE — with target == local the root
+\ frame is local too, so root trust already refuses a target-minted chain. The input that
+\ discriminates it is a SELF-minted credential presented with target == local, which without
+\ clause 1 verifies and relaxes: test/pd2.fs t-relaxation drives exactly that.
+: target-minted-relaxation { cred arr lens nvar la lu ta tu -- scope relaxed }
+  cred 0= if 0 false exit then
+  ta tu la lu span-eq if 0 false exit then                  \ 1. nothing to relax
+  cred arr lens nvar la lu ta tu verify-chain-rooted-at
+    VERDICT-ALLOW <> if 0 false exit then                    \ 2. root == target, not a quorum
+  cred arr lens nvar cap-revoked? if 0 false exit then       \ 3. not revoked (§5.1)
+  cred arr lens nvar cred-grantee-is-local? 0= if 0 false exit then   \ 4. leaf grantee == us
+  cred token-grants dup 0= if drop 0 false exit then { ga }
+  ga tv-count 0= if 0 false exit then                       \ 5. at least one grant entry
+  ga 0 tv-array-elem dup 0= if drop 0 false exit then { g0 }
+  g0 c@ [char] m <> if 0 false exit then
+  g0 s" peers" grant-scope  true ;                           \ 0 => the target itself
+
+\ osd-resource-of ( rel-a rel-u -- ta tu )  the resource target the sub-dispatch touches: the
+\ DOWNSTREAM handler entity, "system/handler/<relTarget>".
+create osd-res-buf 1024 allot
+: osd-resource-of { ra ru -- ta tu }
+  s" system/handler/" osd-res-buf swap dup { pu } move
+  ra osd-res-buf pu + ru move
+  osd-res-buf pu ru + ;
+
+\ osd-entry-ok? ( local-a local-u target-a target-u pat-a pat-u op-a op-u grant-entry
+\                 relax-scope relaxed? -- flag )  all four dimensions of ONE grant entry.
+\ Extracted so the loop in check-outbound-sub-dispatch carries no loop-body locals.
+: osd-entry-ok? { la lu ta tu hpa hpu opa opu g rs relaxed -- flag }
+  g 0= if false exit then
+  g c@ [char] m <> if false exit then
+  \ 1. handlers, PATH-kind, against the PEER-RELATIVE target pattern (§1.4 [MUST], 0.8.2.18:
+  \    "a remote peer's handler table is not resolvable from the dispatching peer", so the
+  \    resolved pattern the §6.6 walk supplies on a LOCAL sub-dispatch does not exist here and
+  \    the check §5.2 obliges would otherwise have no defined input).
+  la lu hpa hpu g s" handlers" grant-scope SCOPE-PATH matches-scope 0= if false exit then
+  \ 2. operations, ID-kind (§5.2 / F40 — no §5.4 path transforms on an id-scope dimension).
+  la lu opa opu g s" operations" grant-scope SCOPE-ID matches-scope 0= if false exit then
+  \ 3. resources over the downstream handler entity, BOTH FRAMES LOCAL.
+  la lu la lu g  hpa hpu osd-resource-of  resource-target-covered? 0= if false exit then
+  \ 4. peers — and an ABSENT `peers` scope defaults to {include:[local_peer_id]} (§3.6) and is
+  \    STILL CHECKED. §1.4: "Implementations MUST NOT conclude from the inbound path's
+  \    invariant that the dimension is inert and MUST NOT skip the check on an absent `peers`
+  \    field; doing so authorizes a foreign namespace under a grant nobody scoped for one."
+  g s" peers" grant-scope { ps }
+  ps 0<> if
+    la lu ta tu ps SCOPE-ID matches-scope if true exit then
+  else
+    ta tu la lu span-eq if true exit then
+  then
+  \ The relaxation is consulted ONLY here and ONLY after 1-3 have passed: a credential is not
+  \ a grant, and with no handler grant covering 1-3 there is nothing to supply them.
+  relaxed 0= if false exit then
+  rs 0= if true exit then                       \ absent `peers` on the credential -> the target
+  la lu ta tu rs SCOPE-ID matches-scope ;
+
+\ check-outbound-sub-dispatch ( local-a local-u target-a target-u pat-a pat-u op-a op-u
+\                              handler-grant relax-scope relaxed? -- flag )
+\ PURE: the store reads, the clock, the revocation read and the target_peer derivation all
+\ belong to the caller (validate.fs) — the predicate has no business knowing about connections.
+: check-outbound-sub-dispatch { la lu ta tu hpa hpu opa opu grant rs relaxed -- flag }
+  grant 0= if false exit then
+  grant token-grants dup 0= if drop false exit then { ga }
+  ga tv-count { n }
+  n 0 ?do
+    la lu ta tu hpa hpu opa opu  ga i tv-array-elem  rs relaxed  osd-entry-ok?
+    if true unloop exit then
+  loop  false ;
 
 \ ── §6.2 request/delegate mint-bounded check (fills the handlers.fs deferred word) ──
 \ one-grant-bounded? ( local-a local-u child-grant parent-grants-atv -- flag )  is child-grant a

@@ -310,6 +310,49 @@ Cap_ExtractPeer: procedure expose EC.
   if Cap_IsPeerId(first) then return first
   return local_peer
 
+/* Cap_PeerRelativeOf -- the PEER-RELATIVE path component of a target uri (§1.4 PD-2,
+ * [MUST] 0.8.2.18). §1.4 admits three spellings of one address -- `system/tree`,
+ * `/{peer}/system/tree` and `entity://{peer}/system/tree` -- and the PD-2 gate wants the
+ * peer-relative form for BOTH Dimension 1's handler pattern and the resource target,
+ * because a grant names HANDLERS and a handler pattern never carries a peer segment.
+ * Matching a grant against the absolute or schemed form matches nothing, SILENTLY, and
+ * at the wire that reads as an authority refusal.
+ *
+ * THE FIRST SEGMENT IS DROPPED ONLY WHEN IT IS A PEER_ID, and that condition is the
+ * whole of the routine's risk. An unconditional strip turns a peer-relative
+ * `system/protocol/connect` into `protocol/connect` and makes every self-minted grant
+ * unusable WHILE THE HANDSHAKE STAYS GREEN -- the standing defect on `smalltalk` and
+ * `forth`. Cap_IsPeerId is the same >=46-Base58-character test §5.4 canonicalization
+ * uses, so the two cannot disagree about what a peer segment is. */
+Cap_PeerRelativeOf: procedure expose EC.
+  parse arg uri
+  p = Cap_NormalizeUri(uri)
+  if \_sw(p, '/') then return p
+  body = substr(p, 2)
+  slash = pos('/', body)
+  if slash == 0 then first = body
+  else first = substr(body, 1, slash - 1)
+  if \Cap_IsPeerId(first) then return body
+  if slash == 0 then return ''
+  return substr(body, slash + 1)
+
+/* Cap_GrantPathFor -- the store key of a handler's OWN grant (§6.8:
+ * `system/capability/grants/{pattern}`), tolerant of `pattern` arriving ABSOLUTE or
+ * peer-relative.
+ *
+ * The tolerance is the point and it is not defensive coding: §6.6's tree walk
+ * (_resolve_handler) answers an ABSOLUTE pattern because store keys are absolute, while
+ * a grant path is written from the peer-relative one. The two are one segment apart, and
+ * concatenating the wrong one yields a DOUBLED peer segment whose lookup misses, fails
+ * closed as "no handler grant", and is indistinguishable at the wire from a genuine
+ * authority refusal. Both spellings MUST map to the same key. */
+Cap_GrantPathFor: procedure expose EC.
+  parse arg local_peer, pattern
+  pfx = '/' || local_peer || '/'
+  rel = pattern
+  if _sw(pattern, pfx) then rel = substr(pattern, length(pfx) + 1)
+  return '/' || local_peer || '/system/capability/grants/' || rel
+
 Cap_CheckResourceScope: procedure expose EC.
   parse arg local_peer, granter_peer, resource, s
   targets = Ecf_TextList(resource, 'targets')
@@ -742,22 +785,67 @@ Cap_ChainExceedsDepth: procedure expose EC.
     current = parent; depth = depth + 1
   end
 
-/* §5.5 chain verification -> ALLOW / DENY (may set EC.!EXC UNRESOLVABLE_GRANTEE -> 401). */
+/* §5.5 chain verification -> ALLOW / DENY (may set EC.!EXC UNRESOLVABLE_GRANTEE -> 401).
+ *
+ * DELEGATES, and the delegation is what keeps the two readings one walk: every existing
+ * call site means "rooted at the LOCAL peer" and classic Rexx has no default argument, so
+ * the four-argument name stays and supplies the fifth. A second copy of a chain walk is a
+ * second copy that drifts (§1.4 PD-2 needs the same walk in a different frame, not a fork). */
 Cap_VerifyChain: procedure expose EC.
   parse arg local_peer, store_h, capability, included
+  return Cap_VerifyChainRootedAt(local_peer, local_peer, store_h, capability, included)
+
+/* Cap_VerifyChainRootedAt -- Cap_VerifyChain with the expected ROOT granter named
+ * separately from the VERIFYING peer (§1.4 PD-2, [MUST] 0.8.2.18).
+ *
+ * §1.4's presented-authority arm needs exactly this: the credential it evaluates is
+ * minted by the TARGET peer, so root-trust is relaxed away from the local peer and
+ * "the presented capability is evaluated end to end in the granter's -- the target's --
+ * frame". Every other clause (per-link signatures, grantee resolution, temporal
+ * validity, attenuation, caveats) is UNCHANGED; only the root-granter comparison moves.
+ * §1.4 names the tell for getting it backwards: an implementation that passes its own
+ * peer id on this path "has an arm that looks implemented and denies everything -- it
+ * satisfies the refusal case and fails the acceptance case", so both arms must be driven.
+ *
+ * `granter` is read at the chain ROOT and `grantee` at the LEAF, and the asymmetry is
+ * deliberate (0.8.2.18): a credential the target granted and the holder then re-attenuated
+ * is still a credential the target minted, and "reading `granter` at the leaf accepts only
+ * the unattenuated grant and refuses every narrowing of it".
+ *
+ * ⛔ A MULTI-SIGNATURE ROOT NEVER RELAXES DIMENSION 4 ([MUST] 0.8.2.19), so in a FOREIGN
+ * frame the quorum arm is refused OUTRIGHT and the quorum validation is not run at all.
+ * *Minted by the target* means the target SOLELY minted it -- a single-signature root whose
+ * `granter` resolves to the target. A K-of-N root is a GROUP's authority: its co-signers
+ * authorized it too, so it is not the target's sole decision, and treating a constituent
+ * as the granter would let any one signer's target confer the group's grant.
+ *
+ * THIS IS A COMPOSITION BUG, NOT A CODING ERROR, and it was live in every implementation.
+ * _verify_multisig_root accepts a root when the FRAME peer is among the signers and has
+ * signed -- correct for its original purpose, a peer verifying its OWN group root in the
+ * LOCAL frame. Repurposing the frame parameter re-scoped that branch silently, and a
+ * K-of-2 credential merely INCLUDING the target then passed the root check. The
+ * discriminating input is a CO-SIGNED root, never an unsigned one: at K-of-N with N>K a
+ * root the target genuinely signed alongside others still is not its sole authority, so a
+ * peer that probes only *listed but not signed* finds it correctly refused and wrongly
+ * concludes the branch is sound. */
+Cap_VerifyChainRootedAt: procedure expose EC.
+  parse arg local_peer, root_peer, store_h, capability, included
   if \_collect_chain(capability, included, store_h) then return 'DENY'
   chain = EC.!CHAIN
   nn = Lst_Count(chain)
   root = Lst_Item(chain, nn)
   root_th = Cap_MultiGranterOf(root)
-  if root_th \== '' then root_ok = _verify_multisig_root(local_peer, included, store_h, root, EC.!MG_SIGNERS, root_th)
+  if root_th \== '' then do
+    if root_peer \== local_peer then root_ok = 0
+    else root_ok = _verify_multisig_root(local_peer, included, store_h, root, EC.!MG_SIGNERS, root_th)
+  end
   else do
     rgh = Ent_Bytes(root, 'granter')
     g = ''
     if rgh \== '' then g = Cap_Resolve(included, store_h, rgh)
     pk = ''
     if g \== '' then pk = Ent_Bytes(g, 'public_key')
-    root_ok = (pk \== '' & Id_PeerIdOfPubkey(pk) == local_peer)
+    root_ok = (pk \== '' & Id_PeerIdOfPubkey(pk) == root_peer)
   end
   if \root_ok then return 'DENY'
 
@@ -847,3 +935,125 @@ Cap_VerifyRequest: procedure expose EC.
   if \(grantee \== '' & grantee == author_h) then return 'AUTHZ_DENY'
   if Cap_IsRevoked(local_peer, store_h, cap, included) then return 'AUTHZ_DENY'
   return 'ALLOW'
+
+/* ══ §1.4 PD-2: outbound sub-dispatch authorization ══
+ *
+ * THE DEFECT THIS CLOSES IS WIRE-INVISIBLE, in §6.8's own words: "both readings produce a
+ * well-formed response and differ only in which authority was consulted". So the gate
+ * below is measured by test/pd2.rex, never by a green oracle check -- the two obvious wire
+ * vectors (both sources agree -> allow, no source -> refuse) are exactly the two that pass
+ * a peer whose credential path bypasses the grant.
+ *
+ * The relaxation is a PAIR, packed the same way Cap_EffectiveTargets packs its own: a
+ * '1'/'0' flag byte then the scope. A lone scope return would collapse "relaxes to the
+ * target" (a legitimate absent-`peers` result) into "relaxes nothing" -- the
+ * absent-vs-present conflation in the direction that REFUSES a valid reentry. On this
+ * substrate that is not a stylistic point: an absent scope and an empty one are both the
+ * empty string. Read it with Relax_Ok / Relax_Scope, never by length. */
+Relax_None: procedure
+  return '0'
+Relax_Ok: procedure
+  parse arg r
+  return (left(r, 1) == '1')
+Relax_Scope: procedure
+  parse arg r
+  return substr(r, 2)
+
+/* Cap_TargetMintedRelaxation -- "what `peers` scope does this credential relax Dimension 4
+ * to, if any" (§1.4). EVERY clause is required and failing ANY ONE relaxes NOTHING: it is
+ * not an error and it does not refuse the dispatch -- "a credential failing any of these is
+ * not presented authority, and the sub-dispatch is decided on the handler's grant alone,
+ * unrelaxed."
+ *
+ *   1. target_peer \== local_peer          (the default already covers this peer)
+ *   2. the chain verifies ROOTED AT THE TARGET (so: chain valid, root granter resolves to
+ *      the target, and not a multi-signature root -- Cap_VerifyChainRootedAt)
+ *   3. not revoked
+ *   4. the LEAF `grantee` resolves to an identity whose peer_id is the LOCAL peer
+ *   5. it carries at least one grant entry
+ *
+ * The value is that grant's `peers` scope, or {include: [target_peer]} WHERE `peers` IS
+ * ABSENT -- absent means the granter, which is the ordinary reentry shape "you may dispatch
+ * back to me", and a target-minted grant ordinarily carries no `peers` field at all.
+ *
+ * ⚠ THE THROW FLAG IS SAVED AND RESTORED, and on this substrate that is load-bearing.
+ * Cap_VerifyChain* raises UNRESOLVABLE_GRANTEE through EC.!EXC (A-RX-010: no cross-CALL
+ * SYNTAX), and Peer_Dispatch maps a set EC.!EXC to 401 AFTER the handler has returned --
+ * so a credential that merely fails this SPECULATIVE verification would rewrite the
+ * handler's own 403 into a 401 about a request nobody made. Clause 2 failing is a verdict
+ * here, not an exception, and the flag must leave this routine exactly as it arrived.
+ *
+ * NOT IMPLEMENTED HERE, and recorded rather than silently skipped: §1.4 also requires the
+ * credential's OWN four dimensions to authorize the request ([MUST]: "its own `handlers`,
+ * `operations`, `peers` and `resources` dimensions authorize the request (§5.2)"). The
+ * sweep recipe's clause list omits it and no swept peer implements it, so implementing it
+ * here alone would make this peer the cohort's only refuser on an input nothing else
+ * refuses. Routed as a finding instead; the gate below is strictly the handler-grant half,
+ * which is the half §6.8 makes the ceiling. */
+Cap_TargetMintedRelaxation: procedure expose EC.
+  parse arg local_peer, target_peer, store_h, cred, included
+  if cred == '' then return Relax_None()
+  if target_peer == local_peer then return Relax_None()
+  save_exc = EC.!EXC
+  save_det = EC.!EXCDETAIL
+  call Throw_Clear
+  v = Cap_VerifyChainRootedAt(local_peer, target_peer, store_h, cred, included)
+  EC.!EXC = save_exc
+  EC.!EXCDETAIL = save_det
+  if v \== 'ALLOW' then return Relax_None()
+  if Cap_IsRevoked(local_peer, store_h, cred, included) then return Relax_None()
+  gh = Ent_Bytes(cred, 'grantee')
+  if gh == '' then return Relax_None()
+  ge = Cap_Resolve(included, store_h, gh)
+  if ge == '' then return Relax_None()
+  pk = Ent_Bytes(ge, 'public_key')
+  if pk == '' then return Relax_None()
+  if Id_PeerIdOfPubkey(pk) \== local_peer then return Relax_None()
+  gs = Cap_GrantsOfToken(cred)
+  if Lst_Count(gs) == 0 then return Relax_None()
+  peers = Grant_Peers(Lst_Item(gs, 1))
+  if peers == '' then peers = Scope_Make(Lst_Add('', target_peer), '')
+  return '1' || peers
+
+/* Cap_CheckOutboundSubDispatch -- the four-dimension gate §1.4 [MUST]s BEFORE a
+ * locally-originated sub-dispatch leaves the peer, evaluated in the LOCAL frame on the
+ * EXECUTING HANDLER's own grant.
+ *
+ * ONE GATE AND ONE EXEMPTION, in §1.4's words: "The executing handler's grant is the gate,
+ * on all four dimensions (§6.8). A valid credential minted by the TARGET peer relaxes
+ * Dimension 4 -- and only Dimension 4 -- to the peers that credential covers... The target
+ * answers *where*; the handler's grant still answers *what*."
+ *
+ *   D1 `handlers`   -- the PEER-RELATIVE target pattern (Cap_PeerRelativeOf), path-kind
+ *   D2 `operations` -- the operation name, id-kind
+ *   D3 `resources`  -- Cap_CheckResourceScope for system/handler/{relTarget}, both frames local
+ *   D4 `peers`      -- target_peer, where an ABSENT scope defaults to {include:[local]} and
+ *                      IS STILL CHECKED; or the relaxation covers target_peer
+ *
+ * A CREDENTIAL IS NOT A GRANT: with no handler grant there is nothing to supply D1-D3, so
+ * the relaxation is consulted ONLY at step 4 and only after 1-3 have passed. That ordering
+ * IS the COMPOSE, and the BYPASS it is distinguished from is a peer that treats the
+ * credential as a standalone authorizer and steers past its own grant (§6.8's
+ * confused-deputy substitution). The discriminating vector is a VALID credential presented
+ * to a handler whose own grant does NOT cover the request -> MUST refuse.
+ *
+ * `resource` is NOT guarded for absence, unlike Cap_CheckPermission's D3: the caller
+ * constructs it from the target, so an empty one is a caller defect and denying is the
+ * fail-closed reading. Every store read, the clock and the revocation read belong to the
+ * caller -- this routine is pure so the test can drive it without a peer. */
+Cap_CheckOutboundSubDispatch: procedure expose EC.
+  parse arg local_peer, target_peer, handler_pattern, operation, handler_grant, resource, relax
+  grants = Cap_GrantsOfToken(handler_grant)
+  do i = 1 to Lst_Count(grants)
+    g = Lst_Item(grants, i)
+    if \Cap_MatchesScope(local_peer, handler_pattern, Grant_Handlers(g), 'path') then iterate
+    if \Cap_MatchesScope(local_peer, operation, Grant_Operations(g), 'id') then iterate
+    if \Cap_CheckResourceScope(local_peer, local_peer, resource, Grant_Resources(g)) then iterate
+    peers = Grant_Peers(g)
+    if peers == '' then peers = Scope_Make(Lst_Add('', local_peer), '')
+    if Cap_MatchesScope(local_peer, target_peer, peers, 'id') then return 1
+    if Relax_Ok(relax) then do
+      if Cap_MatchesScope(local_peer, target_peer, Relax_Scope(relax), 'id') then return 1
+    end
+  end
+  return 0

@@ -37,6 +37,7 @@ module entity_core_ent
   public :: ent_make, ent_absent, ent_type, ent_hash, ent_data, ent_data_map
   public :: ent_to_cbor, ent_of_cbor
   public :: ent_text, ent_bytes, ent_uint, ent_field, ent_map_field, ent_entity_field
+  public :: ent_entity_list_field
   public :: hash_eq, hash_is_zero
 
 contains
@@ -175,6 +176,53 @@ contains
     call ent_of_cbor(m, r, stat)
     if (stat /= EC_OK) r%present = .false.
   end function ent_entity_field
+
+  ! Decode an ARRAY of nested entities at `key`, falling back to the SINGULAR spelling at
+  ! `singular` as a list of ONE (GUIDE-CONFORMANCE §7a.1's transitional reentry carriers,
+  ! 0.8.2.19).
+  !
+  ! A ZERO-LENGTH RESULT MEANS ABSENT, and it covers all four ways of getting there: the key
+  ! is absent AND so is the singular; the value is not an array and the singular is absent; a
+  ! member is not an entity MAP; a member does not DECODE (a mis-carried content_hash, which
+  ! ent_of_cbor reports as EC_HASH_MISMATCH). NEVER A SILENTLY SHORTER LIST -- the caller's
+  ! all-or-none count (cap_reentry_arm) would then read a PARTIAL credential as a complete
+  ! one, which is the arm that presents a half-built authority as if it verified.
+  !
+  ! ⚠ THE DISCRIMINATOR IS ONE GOOD MEMBER PLUS ONE BAD ONE. With a single malformed member
+  ! both readings -- "reject the array" and "skip the bad member" -- answer the empty list, so
+  ! a one-member fixture proves nothing. The self-test drives good+bad, and drives each of the
+  ! three rejection branches separately, because one malformed shape exercises only one.
+  subroutine ent_entity_list_field(e, key, singular, out)
+    type(entity_t),              intent(in)  :: e
+    character(len=*),            intent(in)  :: key, singular
+    type(entity_t), allocatable, intent(out) :: out(:)
+    type(ecf_value_t) :: v, it
+    type(entity_t)    :: d, one
+    integer :: i, n, stat
+    v = ent_field(e, key)
+    if (v%vkind == EV_ARRAY) then
+      n = arr_count(v)
+      allocate(out(n))
+      do i = 1, n
+        it = arr_item(v, i)
+        if (it%vkind /= EV_MAP) then
+          deallocate(out); allocate(out(0)); return
+        end if
+        call ent_of_cbor(it, d, stat)
+        if (stat /= EC_OK .or. .not. d%present) then
+          deallocate(out); allocate(out(0)); return
+        end if
+        out(i) = d
+      end do
+      return
+    end if
+    one = ent_entity_field(e, singular)
+    if (one%present) then
+      allocate(out(1)); out(1) = one
+    else
+      allocate(out(0))
+    end if
+  end subroutine ent_entity_list_field
 
   ! ── hash helpers ──
   logical function hash_eq(a, b)

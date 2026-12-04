@@ -17,7 +17,7 @@ source [file join [file dirname [info script]] ecf.tcl]
 
 namespace eval ::entity::core::entity {
     namespace export make of_cbor to_cbor type hash data raw_data \
-        text bytes uint field mapfield entity_field
+        text bytes uint field mapfield entity_field entity_list_field
 }
 
 # construct a materialized entity, computing the §9.1 content_hash (format 0x00)
@@ -77,4 +77,33 @@ proc ::entity::core::entity::entity_field {e key} {
     set m [mapfield $e $key]
     if {$m eq ""} { return "" }
     return [of_cbor $m]
+}
+
+# decode an ARRAY of nested entities at $key, falling back to the SINGULAR spelling at
+# $singular as a list of ONE (GUIDE-CONFORMANCE §7a.1's transitional reentry carriers,
+# 0.8.2.19).
+#
+# A MALFORMED ARRAY IS REPORTED AS ABSENT, NEVER AS A SILENTLY SHORTER LIST. A member that
+# is not a map, or that does not decode as an entity, empties the whole result -- because
+# the caller's all-or-none presence test would otherwise read a PARTIAL credential as a
+# complete one, which is the reading §7a.1 rules out. ecf::maplist would have dropped such
+# a member quietly, which is why this does not use it.
+#
+# An empty result and an absent field are the same value here and that is correct at this
+# seam: §7a.1 counts an EMPTY array as absent, so the two need no discriminator (contrast
+# effective_targets, where they do).
+proc ::entity::core::entity::entity_list_field {e key singular} {
+    set v [field $e $key]
+    if {[lindex $v 0] eq "array"} {
+        set out {}
+        foreach item [lindex $v 1] {
+            if {[lindex $item 0] ne "map"} { return {} }
+            if {[catch {of_cbor $item} d]} { return {} }
+            lappend out $d
+        }
+        return $out
+    }
+    set one [entity_field $e $singular]
+    if {$one eq ""} { return {} }
+    return [list $one]
 }

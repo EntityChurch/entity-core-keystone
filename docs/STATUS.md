@@ -1,10 +1,356 @@
 # entity-core-keystone — status
 
-_Updated: 2026-09-17 · oracle pin: the 778-check set `7aa6f3de…` · spec snapshot vendored: **`v0.8.2.31`** · spec snapshot implemented: **`0.8.2.31`** on the 26 maintained-tier rows, **`0.8.2.25`** on the other 20_
+_Updated: 2026-09-27 · oracle pin: the 778-check set `7aa6f3de…` · spec snapshot vendored: **`v0.8.3`** (the released text; `0.8.2.32` was the last four-component mark and `0.8.3` is its text) · spec snapshot implemented: **`0.8.2.31`** on the 26 maintained-tier rows, **`0.8.2.25`** on the other 20_
 
 > **Two spec facts, deliberately apart.** The vendored snapshot is what peers are WRITTEN against; the ORACLE pin is what turns a row red, and it moves on its own schedule. `v0.8.2.28` stays **vendored-and-never-implemented on purpose** — `.29` withdraws text `.28` carries, so a `.28` sweep would implement a shape already retracted. `spec_pin` is gated per peer (`tools/spec-pin-gate.py`).
 >
 > ⚠ **A `0.8.2.31` pin means SWEPT to `.31`, not that every `.31` rule is implemented.** Six behaviour items are outstanding cohort-wide and **none of them is gated by the pinned 778-check set**, so a `0F` row is silent about all six: `resolve_peer_scope` (0 of 46 name it; not driven), §7a.1b's per-call `deadline_ms` `[MUST]` (**0 of 46** — a wire field, so the name IS the property), §4.6 step 3's binding-not-form test, §4.11's bounded close, tag policy at any nesting depth (`pa-probe` `D5`), and `501`-only-after-`check_permission` (a confidentiality property; the `go` vanguard passes the candidate oracle's check for it, cohort unknown until driven). Enumerated per item in `CONFORMANCE-MATRIX.md` footnote ¹⁴.
+
+## 2026-09-27: the spec was released as `0.8.3` under us — vendored, measured at zero cost, and the pin vocabulary is now gated
+
+**The `0.8.2` revision series closed and nothing on our side knew.** `entity-core-protocol` cut
+`0.8.3` on 2026-09-22: the fourth component is a development-only marker and **the operator strips it
+at a release cut** — their changelog says so in those words, and notes `0.8.0.x` was stripped at
+`0.8.2` the same way. So `0.8.2.32` is the last four-component mark that will ever exist and `0.8.3`
+**is** its text. Development resumes at `0.8.3.N`.
+
+**`protocol-generator/shared/spec-data/v0.8.3/` is stamped** — the three normative documents copied
+byte-for-byte from the released tip, each hashed from the source blob and compared before acceptance.
+`ENTITY-CBOR-ENCODING.md` and `ENTITY-NATIVE-TYPE-SYSTEM.md` are **byte-identical** to `v0.8.2.31`
+(established by digest, not by their `Version:` headers — the standing `F79` rule).
+
+**The `.31 → 0.8.3` delta costs the cohort NOTHING, and that is an accounting rather than a
+reassurance.** One file changed: 6 hunks, **32 added / 28 removed** lines. **26 of the 32 added lines
+are exactly their removed line plus `**§X is the normative home and this row is a restatement
+(0.8.2.32).**`** — proven by normalizing the clause away and matching the two sets, 26 of 26, **0
+lines unexplained in either direction**. The remaining six: the version header, two `>` paragraphs in
+§9.1's preamble, and three repaired cross-references in §"Envelope"'s `included` note (`§1057` was a
+line number sitting in a section-number slot). **New `[MUST]` obligations: zero.** So there is no
+`0.8.3` sweep, and `spec_pin` stays `0.8.2.31` on 26 rows / `0.8.2.25` on 20.
+
+⭐ **`.32` is a self-application fold and it is OURS — `KS-87`/`F87`, filed 2026-09-16 and ruled the
+day arch read it.** `.31` added the rule *a row that restates a rule stated elsewhere NAMES that
+section as its normative home* and applied it to the two rows it was investigating; `.32` applies it
+to the other 25. **The fold went further than our finding**, reaching a 26th row in §1.11 *Boundary
+Conformance* — a second normative floor our ask never named. Recorded with the weight of a catch,
+because it is a correction against us.
+
+**Two vocabulary hazards a comparator cannot see, now gated in `tools/spec-pin-gate.py` (check 4 +
+`CLOSED_SERIES`, 8 plants, all caught):**
+
+- **`0.8.2.32` is LEVEL with `0.8.3`, not behind it.** As integer tuples `(0,8,2,32) < (0,8,3)`, so
+  an un-normalized column reports a peer swept to `.32` as behind one swept to `0.8.3` — **a peer
+  penalised for spelling.** Ordering now runs on a canonical form; the roster-vs-matrix equality
+  check still compares the literal strings, because two copies of one fact that disagree on spelling
+  are still drifting.
+- **`0.8.2.33` and up are an ERROR.** Such a value names a revision that cannot exist *and sorts
+  above `0.8.3`*, so left alone it silently becomes the cohort pin every other row is reported
+  behind: the output would read as a 45-peer backlog caused by one typo.
+
+⛔ **And the sentence in `AGENTS.md` naming the newest vendored snapshot is now gated against the
+directory listing, because it has rotted TWICE** — it read *"`v0.8.2` is the current pin"* through
+four snapshots and a cohort sweep, then held `v0.8.2.31` across a release that renumbered the spec.
+Both times **every gated number was correct throughout.** That is the whole shape: a pin is a claim,
+and the sentence stating it rots while the numbers hold. Second occurrence is this repo's promotion
+bar, so it stopped being something a reader is asked to remember.
+
+**Two of the six ungated `.31` behaviour items re-measured, with a control** — `deadline_ms` **0 of
+46** and `resolve_peer_scope` **0 of 46 name it** (behaviour not driven; a peer could canonicalize
+inline without the name, and that distinction is kept). *The first cut of this measurement walked
+`protocol-generator/*/src/` and examined **41** of 46 — `swift` keeps source in `Sources/`,
+`elixir`/`ruby`/`dart` in `lib/`, `prolog` in `prolog/`. The answer did not change, which is exactly
+why it is written down: a sweep can be wrong about its population and right about its result, and
+nothing in the output tells them apart. The re-run declares its exclusions and carries a positive
+control — `capability_denied` reaches **44 of 46**, the two misses being the `rust-wasm` seams that
+delegate to `../rust`.* ⚠ One of the six, **`501`-only-after-`check_permission`**, now publishes in
+`0.8.3`'s notes under *"Changed in ways that can break an existing caller"*; our cohort state for it
+is **`unknown` on 46 peers**, and closing it is ours.
+
+**The arch channel is reconciled and stable, and that is now a two-sided claim.** Arch opened
+`TRACKER-entity-core-keystone.md` on 2026-09-17 **on our own ask**, and their §5 Standing records that
+nothing of theirs blocks them, that they are signed off on the design and not the measurement, and
+that they owe — in their stated order — the `KS-40`…`KS-62` set, then a `.32` packet to us. **Their
+channel finding explains the whole backlog: 14 of our 18 open asks were filed as `HANDOFF-TO-ARCH-*`
+while their inbox gate globbed `ROUTING-*` under `docs/status/`.** They fixed the reader the same
+session; the backlog had never been re-presented through it, so a packet doing exactly that is
+drafted and **held** — their cadence rule is *route on a body of rulings, not because a session
+ended*, and the send is the operator's call.
+
+**All seven counterpart watermarks moved, and the method is the load-bearing half.** Every checkout
+was verified current by `git ls-remote refs/heads/dev` against the remote — the claim a fetch
+establishes, without writing to a sibling's tree. **Nothing addressed to us is dated after
+2026-09-17 anywhere in the estate**; the whole ecosystem went quiet at the release boundary, and
+arch's own `-17-a` calls itself *"the last ruling packet before release mode."* Three trackers
+carried a stale note that a counterpart had no committed `docs/outbox/` — all three now do
+(`entity-core-go` 130, `entity-system-generator` 43, `entity-core-formalization` 24,
+`entity-system-conformance` 15). **`TRACKER-entity-system-conformance.md`'s watermark said `09-14`
+while its own body recorded and closed their `09-16-a`** — the index understating what had been read,
+which is the opposite direction from the usual failure and just as wrong.
+
+### The peer catch-up: 8 of 20 pinned to `0.8.2.31`, and what the sweep actually IS
+
+**Oracles built and anchor-matched** (`78db4a9`, fingerprint `8261a033…`, check set `866ef058…`), and
+the rig was proven before anything was touched: `python` re-measured **778 · 335P/336W/0F/107S**,
+identical to its tracked report.
+
+**Three peers moved `0.8.2.25` → `0.8.2.31`, each verified per-check rather than asserted:**
+`rust-wasm`, `rust-wasm-wasmtime` and `node-red`, all **778 · 335P/336W/0F/107S with 0 of 778
+severities moved**. They are the three peers whose protocol payload is *delegated*: `rust-wasm` and
+its wasmtime twin compile `../rust` unmodified (their Makefile's target depends on `../rust/src/*.rs`,
+so the inheritance is mechanical, not asserted), and `node-red` delegates the §6.5 dispatch engine to
+the compiled TS peer, which its harness rebuilds unconditionally. Both parents are swept. The wasmtime
+peer needed `make aot` — the plain `peer` target produces `peer.wasm` and its harness runs
+`out/peer.cwasm`, so a `make peer` alone leaves the AOT artifact missing and the peer exits before
+listening.
+
+**Then two HAND-AUTHORED peers, swept by the recipe and verified the same way — `tcl` and `rexx`, both
+`778 · 0F` with `0 of 778` severities moved.** Each landed all 16 rules with its own executed gate
+(`tcl` 69 cases, `rexx` 55) and each was **plant-proven**: named defects in a scratch copy had to turn
+named cases red — `tcl` 17 of 17 caught. **Then three more, measured the same way** — `sql` (16/16, 55
+checks, plant-verified), `fortran` (15 + 1 N/A, 53 assertions, its own gate floor raised 18 → 71) and
+`oz` (15 + 1 N/A, 40 cases, four per-dimension rows; `328P/343W/0F/107S`, matching its own baseline
+exactly). **12 remain**, and the counter only moves on a verified census: a pin does not move on a
+worker's report.
+
+**Eight of those twelve are swept in source and awaiting measurement** — `forth`, `datalog`, `unison`,
+`apl`, `pd`, `wasm-wat`, `smalltalk` and `turbowarp`, each with its own gate authored (`pd`'s is a
+65-case known-answer test compiled from its real external, with the verdict placed on the Pure Data
+canvas so the refusal is discharged by graph topology rather than by a string in C; `turbowarp` owed
+only the gate, because it loads its whole protocol engine from a peer that is already swept).
+**Not one of the eight has been compiled or run**, so none of them is a number: the recipe's own meta-lesson is that a worker's green
+suite is not a measurement, and it was earned by `io` passing 96 of its own cases and 29 of 29 planted
+defects before its census came back red. `io` itself is swept and owed a quiet lane; `smalltalk`'s
+measurement is blocked on a toolchain image that does not build.
+
+⛔ **And the recipe is the artifact the sweep is actually producing.** Thirteen peers swept against it
+have returned **36 defects in the recipe itself**, seven of them reached independently by two or more
+workers — most in its EVIDENCE tests rather than its rules, which is the failure that matters: a rule
+whose test is inert certifies the absence of the thing it was written to find. The heaviest are a
+URI-normalization rule that never stated its own ordering (so a peer silently keeps the peer segment,
+and the correction's own replacement test does not catch it), a "narrow the scaffold grant" rule that
+is a *create* rather than a *narrow* on any peer whose handlers were installed without one, a missing
+bundle member without which a peer fails closed on every legitimate credential, and a "wire the exit
+code" instruction that a shell pipeline silently discards — each indistinguishable, from the outside,
+from correct behaviour. The sharpest single one: a scaffold grant minted **before** the peer derives
+its identity is granted by all zeroes and signed by an unkeyed seed, so it satisfies the rule that
+says the grant must never be absent, matches no caller, and refuses every outbound sub-dispatch with
+a correct-looking `403` — while nothing fails at startup and nothing reports an error.
+
+⛔ **AND THAT RULE EARNED ITSELF IMMEDIATELY. `io` passed 96 of its own cases and 29 of 29 planted
+defects, and its census came back `314P/337W/20F` — which I reported as a regression, and it was not
+one.** No crash: later checks answer in 2–3 ms on the same port, the harness's two stderr/exception
+dump guards printed nothing, and the mechanism is `src/Transport.io`'s silent 60-second idle close,
+committed a month before the sweep. The oracle holds ONE session and leaves it silent through the whole
+concurrency phase; whether that crosses 60 s is host speed. A quiet re-run of the same swept code
+scored `334P/337W/0F/107S`, **identical to io's committed pre-sweep row**. Detail and the three
+discriminators: [`memory/CENSUS-AND-REPORTS.md`](agents/memory/CENSUS-AND-REPORTS.md).
+⚠ **Measurement, not sweeping, is the bottleneck on this host — and it fails in two independent ways.**
+`rexx`'s first census returned **737 of 778** with `budget_exhausted` seven times and four
+`universal_address_space` checks simply absent, while its summary line still read like a result; it
+verified clean at a **stated 25-minute budget** (517 s elapsed). `io`'s row is **VOID** here rather
+than a result, and its pin is owed a quiet lane. The box runs 1.8–3.4× slower than the numbers those
+per-peer budgets were calibrated against.
+
+⛔ **AND THE SWEEP IS NOT WHAT ITS NAME SAYS. The `.25 → .31` arc did not implement the `.29`/`.30`/
+`.31` rules.** Derived from the four sweep commits and checked independently: `0.8.2.29` and
+`0.8.2.30` are cited **zero times** across them, and `resolve_peer_scope` appears in **0 of 46** peer
+source trees. **Ten of the eleven items in `v0.8.2.31/MANIFEST.md`'s own "changes a peer could have to
+act on" checklist appear in no swept peer's diff** — including `501`-after-`check_permission`, §4.11's
+bounded close, tag depth, §4.6's binding-not-form test, flat `peers:` IdScope and `ping`-is-not-core.
+What the 26 actually got is the **`.17`–`.19` arc**: §1.4's PD-2 gate on the outbound sub-dispatch
+seam, §7a.1 plural reentry carriers, the §7a.2a merged `included` bundle, and the §6.8 narrow scaffold
+grant — **16 rules, three pairs of which must not be split.** It was a *backlog* sweep, occasioned by
+`.31` discovering that §9.1 had published a superseded discriminator for eight revisions.
+⇒ So a `0.8.2.31` pin means **swept, not implemented**, exactly as this file already said — now with
+the mechanism behind it. The recipe is written up at
+`protocol-generator/shared/lifecycle/SWEEP-RECIPE-0.8.2.25-to-31.md`; it is **not** in `spec-data/`,
+because that tree is a verbatim architecture-authored snapshot and a derived recipe has no business
+there.
+
+⚠ **The screen that separates swept from unswept is one grep, and it is clean: `reentry_granters`
+(§7a.1's plural carrier, a wire field name) is present in all 26 swept peers and absent in all 20
+unswept.** For the three delegating peers it lives in the parent, which is the inheritance claim
+stated precisely. **The rule's own behaviour is NOT visible to the pinned 778-check set** — §6.8 says
+the confused-deputy defect is invisible on the wire, and `arc-probe` files the PD-2 arm under
+`notDriven` — so a green census proves *no regression*, never *the rule landed*. The discriminating
+vector is a valid credential presented to a handler whose own grant does not cover the request, and
+nothing in the pinned set sends it. The 20 will therefore end up on exactly the same evidentiary
+footing as the 26, which is the goal and also the limit.
+
+### The cold build ran for the first time since 2026-08-28 and found two broken recipes
+
+**Final state: 45 of 46 images build from scratch. Four recipes were broken; three are fixed and
+verified by rebuild, one is an open decision.** The first monolithic run was stopped deliberately after
+~6.5 h (see the timing note below) and the rest were driven in named batches of five or six, each
+taking two to four minutes — `KEEP=1` throughout, because the default prunes what it just built.
+
+| image | mechanism | state |
+|---|---|---|
+| `datalog-toolchain` | exact pin on a library, macro sibling unpinned; a `Cargo.lock` the comment claimed and that did not exist | ✅ fixed, rebuilt **OK 44 s** |
+| `cobol-toolchain` | a file moved between packages upstream; unversioned soname let the floating sibling win | ✅ fixed, rebuilt **OK 37 s** |
+| `swift-toolchain` | the signing-key URL now serves gzip under `text/plain` with no `Content-Encoding` | ✅ fixed, rebuilt **OK 66 s** |
+| `pharo-toolchain` | `…-stable.zip` is a rolling pointer and upstream republished it; **our digest caught it** | ⛔ **open — a supply-chain acceptance decision, not a mechanical fix** |
+
+⛔ **`pharo` is the one thing this pass will not decide on its own.** `vm.zip: FAILED` is the digest
+check doing its job: `https://files.pharo.org/get-files/130/pharo-vm-Linux-x86_64-stable.zip` now
+serves different bytes (sha256 `e8ba5574`, 70,494,313 B) than the pinned sha256 `b4b344a8`. **The path publishes
+only rolling names** — listed it: every Linux artifact there is `-stable` or `-latest`, with no
+versioned or archival URL — so re-pinning means accepting a new 70 MB VM binary sight-unseen, and it
+will rot again at the next republish. That is the same class the Koji migration exists to remove, and
+this upstream offers no immutable coordinate to migrate to. **Recorded as a disclosed limitation
+rather than papered over by chasing digests.**
+⬜ *`dart-toolchain` also fetches through a URL containing `stable`, and it is NOT this problem: the
+path pins an exact version (`3.11.6`), so the artifact is immutable and the word is a channel name.
+That distinction is why no "flag rolling URLs" gate rule was added — it would cry wolf on `dart`, and a
+control with a known false positive trains people to ignore it.*
+
+⛔ **`datalog-toolchain` — FIXED and verified the same session (rebuilt: OK in 44 s).**
+`cannot find function run_rule in module ascent::internal`, with **not one byte of the recipe
+changed** — the registry had. The crate pins `ascent = "=0.8.0"`, an exact pin on the **library**,
+and nothing pinned `ascent_macro`: cargo paired a newly-published macro 0.8.1 with the 0.8.0 library
+and the `ascent!` expansion referenced a symbol that exists only in 0.8.1. **The crate's own comment
+claimed the closure was handled** — *"Cargo.lock (full transitive pin) is generated at build and
+recorded at S2"* — and **no `Cargo.lock` existed in that directory**, while the selftest's fallback
+arm re-resolved everything from crates.io on every cold build. The lockfile is now committed
+(ascent, ascent_base, ascent_macro all at 0.8.0) and both arms build `--locked`. **A claimed
+lockfile is not a lockfile**, and the tree already did this correctly one layer down: the same
+Containerfile does `cargo fetch --locked` against the *peer's* real lock.
+
+⛔ **`cobol-toolchain` — FIXED and verified (rebuilt: OK in 37 s). A third rot mechanism, and the
+pin group was "complete" by the audit's own definition.**
+*"file `/usr/bin/cobcrun` conflicts between attempted installs of gnucobol-3.2-8.fc43 and
+libcob-3.2-11.fc43."* The recipe pins `gnucobol 3.2 8.fc43` and never mentions `libcob` — it did not
+have to, because at `-8` that file lived in `gnucobol`. Between `-8` and `-11` Fedora moved
+`/usr/bin/cobcrun` into the separate `libcob` package, and because gnucobol's dependency on libcob is
+an **unversioned soname**, dnf satisfies it from the rolling repo at the newest NVR — so the pinned
+package and the floating one own the same path. **Nothing in the recipe changed; the sibling's file
+layout did.** Beside the two mechanisms `cold-build-gate.sh` documents (an NVR vanishing, a base tag
+republished), this is the third. Closed by pinning `libcob` at the same NVR.
+
+⛔ **AND CHASING THAT FOUND THE REAL DEFECT: ONE PARSER MADE BOTH PIN AUDITS LIE, IN OPPOSITE
+DIRECTIONS.** `tools/koji-pin.py` parsed recorded pins with a single `re.search` per logical line —
+but every recipe fetches several packages in one `RUN`, and every such line opens
+`chmod +x /usr/local/bin/koji-fetch.sh &&`, so **the first match was the chmod's argument** and the
+tokens captured as (source, version, release) were `&&`, `koji-fetch.sh`, `gcc`. Measured parse-only
+over the live tree: **0 of 98 recorded RPM pins across 16 images landed in a well-formed group.**
+From that one cause:
+
+- **`verify` was false-RED on every pin in the tree** — building `…/&&/koji-fetch.sh/gcc/…`, getting
+  404s, printing `GONE` for all 98 with the mangled NVR visible in the message. An audit that screams
+  about everything is read as broken and stops being run, which is how it survived.
+- **`closure` was false-GREEN** — its `resolve_url` guard returned None and it `continue`d, printing
+  *"0 incomplete pin group(s)"* **after examining nothing.**
+
+**Repaired: iterate every invocation, VALIDATE the parse rather than trust position, and assert
+`examined == recorded` against a count taken by a different code path.** After the repair `verify`
+reports **98 of 98 checked, 0 bad** — green for the first time.
+
+⛔ **And the repaired `closure`, driven across the tree, found 18 INCOMPLETE pin groups on 7 images
+that nothing had ever reported** — 101 pins examined of 101 recorded: `ada` 4, `riscv64` 3, `cpp` 3,
+`asm-arm64` 3, `c` 2, `asm-x86_64` 2, `nim` 1. **Every one is latent rot**: the images build today
+because dnf can still satisfy the unpinned sibling from the rolling repo, and each turns into
+`nothing provides X = <the NVR you pinned>` the day that repo moves — which reads as rot and is not.
+The dominant misses are the ones no reader would guess from the pin list: **`cpp` and `libgomp` (5
+images each, required by the pinned `gcc`)** and **`cmake-data`/`cmake-filesystem` (4 each)**. All 18
+are now pinned at their group's own NVR with digests fetched from Koji, and `containers-gate` is
+green across all 46 recipes.
+
+⚠ **THE CLOSURE IS A FIXPOINT AND ONE PASS IS NOT THE ANSWER — 18 → 2 → 1 → 0 over four passes,
+closing at 133 pins examined of 133 recorded, which is the first time this tree's RPM closure has been
+complete.** Each package you pin
+brings *its own* version-locked requires into scope for the first time: pinning `glibc` surfaced
+`glibc-common`, pinning `clang-libs` surfaced `clang-resource-filesystem` and `llvm-libs`, pinning
+`llvm-libs` surfaced `llvm-filesystem`. **Every pass is honest and none of them is the size of the
+job.** Run it to zero; a single pass tells you about one layer of a graph.
+
+⛔ **A third cold-build failure surfaced in batch two — `swift-toolchain` — and it is the sharpest of
+the three. FIXED, rebuilt OK in 66 s.** `gpg: no valid OpenPGP data found`, *after* the tarball's own
+sha256 passed. `https://swift.org/keys/all-keys.asc` now answers **200 `text/plain` with gzip bytes**
+(magic `1f 8b`) and **no `Content-Encoding: gzip`**, so curl does not decompress and `gpg --import` is
+handed a compressed stream. Nothing rotted and no pin moved: an upstream CDN changed how it serves a
+file whose name still ends `.asc`. Three lessons, and the third has teeth:
+**(1)** `curl … | gpg --import -` with no `pipefail` reports a curl failure as gpg's exit 2, which
+sends the reader to the wrong end — it sent me there. **(2)** A 200 is not the content you asked for:
+my first diagnostic fetched the URL, counted 12,782 bytes and called the key fine; the bytes were
+gzip. **(3)** ⛔ **The trust anchor was the one download in that image with NO pin** — the tarball had
+a digest *and* a signature, while the key that signature is checked against arrived over the network
+with nothing asserting what it was, so the signature was worth today's DNS. Now pinned by the sha256
+of the decompressed armored keyring (21,975 B, 10 keys).
+⚠ **`containers-gate` scored that fetch as verified, because its unit is the logical LINE** — the same
+`RUN` carried `sha256sum -c` and `gpg --verify`, so one verified download laundered the others.
+**Measured before touching the gate: exactly one line in the tree fetches several URLs under a single
+verification, and it is `apl`'s `curl A || curl B || curl C` mirror fallback for one artifact**, where
+one digest is correct. So the rule holds in practice and its *scope* is the thing to remember: it asks
+whether a verification exists on the line, never whether every fetch on it is verified.
+
+**Verified by rebuilding, not by reading: 6 of the 7 patched images built from scratch, 0 failed** —
+`ada` 34 s · `asm-arm64` 70 s · `asm-x86_64` 19 s · `c` 22 s · `cpp` 39 s · `riscv64` 30 s, about
+3.5 min for the six, which is also the measurement that says the earlier 6.5 h was almost entirely one
+image. **`nim` is the seventh and is verified differently, stated plainly rather than folded in:** a
+full rebuild is 5 h 40 m, and the expensive step (Nim from source) sits *after* the layer that changed,
+so a cached rebuild would not have avoided it either. Instead the **pin layer alone** was extracted to
+a generated probe Containerfile and built `--no-cache` — which is exactly the thing that changed, and
+it succeeds. That is weaker than the other six (it does not prove the whole image still builds) and it
+is recorded as weaker.
+⬜ *This entry previously said `closure` missed cobol because "a control keyed on what you declared
+cannot see what you omitted." That was written before the audit was run. Run, the truth was worse —
+it had examined nothing at all — and the cobol shape is outside its question for a third reason:
+`gnucobol`'s soname dependency is not version-locked, so the repaired audit still does not see it.
+The control for the control failed too: the first `recorded_pin_count` counted `FROM …@sha256:` as a
+pin, so every image read as short by one and sent me hunting a parser bug that was not there.*
+
+⚠ **`make images-cold` is not a 35-minute job, and `AGENTS.md` said it was.** On a 12-core / 15 GiB
+host under unrelated load, 28 images took **~6.5 h** and **`nim-toolchain` alone took 20,401 s —
+5 h 40 m.** Nothing was wrong; the estimate was a property of one host and was stated as a property
+of the gate. Corrected there, with the operational half: **named batches, and `KEEP=1`.** A
+monolithic run also competes with the census for the same cores, and a starved peer reads as a peer
+defect.
+
+⇒ **This is our own half of `entity-system-conformance`'s `X11`** (*"10 peers and 3 toolchain images
+do not build on a fresh machine"*) beginning to be answered with a list rather than a count: **2 of
+the first 28 fail, one already closed.** The remaining 18 images are owed, in batches.
+
+### The catch-up starts with the instrument the backlog was missing — `pa-probe` `D8`
+
+**The `.25 → 0.8.3` gap, decomposed rather than counted.** 230 added / 64 removed lines in the core
+protocol, 35 added lines carrying `[MUST]` — but 32 of the added lines are a removed line *extended*,
+so the genuinely-new text is 200 lines carrying **29** new `[MUST]`s, and reading them, most are
+normative-home declarations. **Roughly 10–11 are behaviour-bearing, and 6 of those are the items
+outstanding cohort-wide anyway**, so the 20-peer-specific gap is about **4–5 rules**: flat `peers:`
+IdScope, `ping` unimplemented → `501` not `400`, `400 non_canonical_ecf` not conformant on the framing
+arm, `400 hash_mismatch` at the decode boundary, and BROAD-RESULT default → `400 path_required`.
+
+⚠ **And on every instrument we own, the 20 measure identical to the 26** (2026-09-17: census 46/46
+`0F`, `arc-probe` all 46, `pa-probe` 46 reported / 43 at 0 of 6). So this backlog is real and
+**ungated** — nothing turns red while it sits, which is the condition under which it rots.
+
+**§4.11's bounded close had no instrument at all, and now it does.** `pa-probe` gains
+**`D8_admitted_request_in_flight_at_the_refusal`**: an admitted EXECUTE and a forbidden-tag frame
+**pipelined in one write**, because the obligation exists only while something is outstanding and a
+probe that waited for the first answer would dismantle its own antecedent.
+
+⭐ **The grading is the design, and it avoids this repo's most expensive recurring trap — an
+instrument whose input shape only one architecture can satisfy.** A strictly sequential peer answers
+frame 1, refuses frame 2, and at that moment **nothing admitted is outstanding**, so closing is
+conformant *in the rule's own words*. An arm graded on *"did it close"* would redden every
+single-threaded peer in the cohort and call it a spec violation. The discriminator is the narrower one
+the rule states — **did the ADMITTED request get its response** — with a distinct verdict for D5's
+drop (counted there, not twice) and an explicit `inconclusive` where neither frame was answered, since
+that removes the antecedent rather than failing the rule. Correlation is by `request_id`, never by
+arrival order: a demultiplexing peer may answer the second frame first.
+
+⚠ **`N of 6` and `N of 7` are not comparable.** The owed count is derived from the arms, so it moved
+when `D8` landed; every committed per-peer report and every published *"0 of 6"* predates it. Same
+rule as a check-set digest, same reason. *(Also corrected here: two present-tense lines in this file
+still called `pa-probe` a six-arm probe.)*
+
+*(The probe compiles and vets clean — measured in a container, because there is no host Go. A first
+attempt reported `BUILD+VET OK` from a shell where `go: command not found` twice and an `&&` fired off
+a successful `head`: a vacuous green produced while adding an instrument whose whole subject is
+vacuous greens.)*
+
+**Unchanged by any of this:** all 46 peers at `778 · 0F`, the oracle pin, the matrix, every axis. No
+peer source moved.
 
 ## 2026-09-17: the doc standard, adopted — `AGENTS.md` is 508 KiB → 26 KiB and nothing was deleted
 
@@ -245,7 +591,8 @@ against the pre-refresh tree compared **35 788 checks and found 3 severities mov
 
 **That is the honest shape of this arc and it is worth stating plainly: the rules the sweep landed
 are almost entirely ungated by the executed check set.** Conformance-green did not and could not
-measure them, which is why `tools/pa-probe` (§4.11, six arms + two controls) and `tools/arc-probe`
+measure them, which is why `tools/pa-probe` (§4.11, six arms + two controls then; **seven since 2026-09-27**)
+and `tools/arc-probe`
 (the §5 scope algebra, 15 rows) exist and why neither ever enters a published number. `smalltalk`
 carries one **disclosed gap** rather than a pass — Pharo cannot write a half-closed socket, so
 §4.11's truncation refusal is detected and undeliverable (`A-ST-018`, traced).
@@ -265,8 +612,9 @@ code belongs to the **cause** rather than to the class. §4.9(c)'s deliver-or-si
 to requests the peer *admits* and reaches none of those inputs, which is why §4.11 exists.
 
 **The executed check set has no vector on that surface**, so it is measured by
-`tools/pa-probe` — six arms, two controls, per-peer JSON, and it never enters a published number.
-Baseline when the nine were measured: **5 or 6 of 6 arms owed on every one of them.**
+`tools/pa-probe` — **seven** arms, two controls, per-peer JSON, and it never enters a published
+number. Baseline when the nine were measured: **5 or 6 of 6 arms owed on every one of them** — at six
+arms, and `N of 6` is not comparable to `N of 7`.
 
 ✅ **DRIVEN ACROSS THE WHOLE ROSTER FOR THE FIRST TIME, 2026-09-16 — 46 of 46 reported, all
 `trusted`, report-age span 0.22 h** (single-age by construction: the directory was moved aside

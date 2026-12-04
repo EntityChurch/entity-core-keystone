@@ -31,6 +31,17 @@ newConn _ =
   ctr = io2.MVar.new 0
   Conn est non hp ob ctr
 
+-- The per-request PURE verdict inputs, built ONCE in `dispatchOutcome` and THREADED
+-- downward rather than re-derived. §6.3's path check and §1.4's PD-2 outbound gate must ask
+-- about the same snapshot §5.2 did, and a second derivation is a second thing that can
+-- disagree with the first (N8: the verdict is a pure function of a resolver + a
+-- revocation-membership predicate + a supplied nowMs, so timing cannot perturb it).
+type DispCtx =
+  { dcNow : Nat
+  , dcResolve : Bytes -> Optional Entity
+  , dcRevoked : Bytes -> Boolean
+  , dcIncluded : [(Bytes, Entity)] }
+
 -- ── outcome ───────────────────────────────────────────────────────────────────
 
 type Outcome = { ocStatus : Nat, ocResult : Entity, ocIncluded : [(Bytes, Entity)] }
@@ -125,6 +136,18 @@ mintToken p granteeHash parent grants =
 -- two. On this peer that also preserves the A-PD-016 ms-precision property.
 mintTokenAt : Peer -> Nat -> Bytes -> Optional Bytes -> [Value] -> Optional Nat ->{IO} (Entity, Entity)
 mintTokenAt p createdAt granteeHash parent grants expiresAt =
+  token = buildToken p createdAt granteeHash parent grants expiresAt
+  sgn = signEntity (Peer.pIdentity p) token
+  (token, sgn)
+
+-- The token ENTITY, without the detached signature. Split out of `mintTokenAt` so the
+-- §6.8 own-grant binds below can reuse the one construction rather than restating it --
+-- nothing verifies a handler grant's signature (it is a self-issued entity in the peer's
+-- own store), and on THIS substrate every Ed25519 signature is a hand-rolled scalar
+-- multiplication, so paying one per bootstrap handler at every boot is the A-UN-017
+-- mistake in miniature.
+buildToken : Peer -> Nat -> Bytes -> Optional Bytes -> [Value] -> Optional Nat -> Entity
+buildToken p createdAt granteeHash parent grants expiresAt =
   base =
     [ (VText "granter", VBytes (Identity.idHash (Peer.pIdentity p)))
     , (VText "grantee", VBytes granteeHash)
@@ -136,9 +159,40 @@ mintTokenAt p createdAt granteeHash parent grants expiresAt =
   withParent = match parent with
     Some ph -> withExpiry :+ (VText "parent", VBytes ph)
     None -> withExpiry
-  token = makeEntity "system/capability/token" (VMap withParent)
-  sgn = signEntity (Peer.pIdentity p) token
-  (token, sgn)
+  makeEntity "system/capability/token" (VMap withParent)
+
+-- ── §6.8 a handler's OWN grant (R14) ──────────────────────────────────────────
+
+-- The authority a handler spends when it dispatches ONWARD, as distinct from any
+-- capability a caller presents. §6.8 row 1: an access in service of a caller's request
+-- needs the caller's verified capability AND this grant, and BOTH must pass. §6.8
+-- (0.8.2.24) [MUST]: the grant "is never absent", the grant entity must exist at
+-- `system/capability/grants/{pattern}`, a missing or invalid one is `permission_denied`,
+-- falling back to the caller's capability is forbidden, and "A HANDLER WITH NO VALID GRANT
+-- DOES NOT RUN."
+--
+-- ⛔ NARROW FOR `dispatch-outbound`, AND THE NARROWNESS IS A MEASUREMENT PROPERTY, NOT A
+-- SECURITY ONE. GUIDE-CONFORMANCE §7a.1's scaffold contract: with a WIDE grant, consulting
+-- it and skipping it give the same answer on every input, so the confused-deputy
+-- discriminator cannot fire and A BYPASS READS AS CONFORMANT.
+--
+-- ⚠ An EMPTY grant and a WIDE grant fail in OPPOSITE directions and both look fine. Empty
+-- -> the gate refuses the legitimate probe and the smoke goes red immediately (loud,
+-- easy). Wide -> the gate accepts everything, the smoke goes green, and the BYPASS test
+-- cannot fire. The second is the one that ships. `peers` is deliberately ABSENT so
+-- Dimension 4 defaults to {include: [local]} and is still CHECKED.
+--
+-- A table rather than a special case, so every handler's answer is in one place: the empty
+-- list is right for a handler that never dispatches onward and wrong for one that does.
+ownGrantsFor : Text -> [Value]
+ownGrantsFor pattern =
+  if pattern == "system/validate/dispatch-outbound" then
+    [ grantV
+        ["system/validate/echo"]
+        ["system/handler/system/validate/echo"]
+        ["echo"]
+        None ]
+  else []
 
 -- ── §6.9a seed policy ─────────────────────────────────────────────────────────
 
@@ -175,24 +229,42 @@ bumpCounter conn =
   putMVar (Conn.cOutCounter conn) (cur + 1)
   cur + 1
 
+entityPairs : [Entity] -> [(Bytes, Entity)]
+entityPairs es = List.map (e -> (Entity.ehash e, e)) es
+
+-- The §6.13(b) seam. The authority is NULLABLE (R12): on §1.4's AMBIENT arm the outgoing
+-- EXECUTE omits the `capability` FIELD ENTIRELY -- an empty hash will not do, because §5.2
+-- reads a present field resolving to nothing as an UNRESOLVABLE capability (401) rather
+-- than an absent one, and the two take different verdicts. `makeExecute` takes
+-- `Optional Bytes` for exactly this.
+--
+-- The granters and signatures are PLURAL (§7a.1): a K-of-N root is a group's authority and
+-- driving §1.4's multi-signature-root rule needs two granter identities and two signatures,
+-- which a single-credential carrier cannot express.
 outboundDispatch :
-  Peer -> Conn -> Text -> Text -> Entity -> Optional Value -> Entity -> Entity -> Entity
-  ->{IO} Optional Envelope
-outboundDispatch p conn uri operation params resource capability granterPeer capabilitySignature =
+  Peer -> Conn -> Text -> Text -> Entity -> Optional Value -> Optional Entity -> [Entity]
+  -> [Entity] ->{IO} Optional Envelope
+outboundDispatch p conn uri operation params resource mcapability granterPeers capSignatures =
   match Ref.read (Conn.cOutbound conn) with
     None -> None
     Some send ->
       n = bumpCounter conn
       requestId = "out-" Text.++ (Nat.toText n)
+      capHash = match mcapability with
+        Some c -> Some (Entity.ehash c)
+        None -> None
       exec = makeExecute requestId uri operation params resource
-               (Identity.idHash (Peer.pIdentity p)) (Entity.ehash capability)
+               (Identity.idHash (Peer.pIdentity p)) capHash
       execSig = signEntity (Peer.pIdentity p) exec
+      credCarried = match mcapability with
+        None -> []
+        Some capability ->
+          (Entity.ehash capability, capability)
+            +: (entityPairs (granterPeers List.++ capSignatures))
       included =
-        [ (Entity.ehash capability, capability)
-        , (Entity.ehash granterPeer, granterPeer)
-        , (Identity.idHash (Peer.pIdentity p), Identity.idPeerEntity (Peer.pIdentity p))
-        , (Entity.ehash capabilitySignature, capabilitySignature)
-        , (Entity.ehash execSig, execSig) ]
+        credCarried List.++
+          [ (Identity.idHash (Peer.pIdentity p), Identity.idPeerEntity (Peer.pIdentity p))
+          , (Entity.ehash execSig, execSig) ]
       send (Envelope exec included)
 
 -- ── connect handler (§4.1 / §4.6) ─────────────────────────────────────────────
@@ -780,7 +852,7 @@ doRegister p pattern req =
   tokPair = mintToken p (Identity.idHash (Peer.pIdentity p)) None (registerScope req manifest)
   token = fst2 tokPair
   sgn = snd2 tokPair
-  bind (Peer.pStore p) (absPath p ("system/capability/grants/" Text.++ pattern)) token
+  bind (Peer.pStore p) (grantPathFor (Peer.pLocal p) pattern) token
   bind (Peer.pStore p) (absPath p ("system/signature/" Text.++ (hexOf (Entity.ehash token)))) sgn
   ifaceData = [(VText "pattern", VText pattern), (VText "name", VText name), (VText "operations", operations)]
   ifaceE = makeEntity "system/handler/interface" (VMap ifaceData)
@@ -811,7 +883,7 @@ unregisterHandler : Peer -> Entity ->{IO} Outcome
 unregisterHandler p exec = match registerPatternOf exec with
   None -> errMsg 400 "invalid_resource" "unregister requires system/handler/{pattern} target"
   Some pattern ->
-    grantPath = absPath p ("system/capability/grants/" Text.++ pattern)
+    grantPath = grantPathFor (Peer.pLocal p) pattern
     _ = match getAt (Peer.pStore p) grantPath with
       Some token ->
         unbind (Peer.pStore p) (absPath p ("system/signature/" Text.++ (hexOf (Entity.ehash token))))
@@ -846,30 +918,137 @@ wrapRelay env =
   relayData = [(VText "status", VUInt status), (VText "result", resultCbor)]
   okOc (makeEntity "primitive/any" (VMap relayData))
 
-doDispatchOutbound : Peer -> Conn -> Entity ->{IO} Outcome
-doDispatchOutbound p conn prm =
+-- §7a.1's PLURAL reentry carriers, with the SINGULAR spelling read as an array of one.
+--
+-- ⛔ THE SINGULAR FALLBACK IS TRANSITIONAL AND ITS EXIT CONDITION IS NAMED. The pinned
+-- oracle sends the SINGULAR names, so a plural-only peer reads the triple as ABSENT there,
+-- takes the ambient arm and refuses -- measured on the `go` vanguard as 2 of 778 severities
+-- moving PASS -> FAIL. Remove the fallback when `tools/oracle-pin.env`'s `ref` names an
+-- oracle whose `dispatch-outbound` probe sends the plural carriers, AND NOT BEFORE.
+reentryGranters : Entity -> Optional [Entity]
+reentryGranters prm = match entityListField prm "reentry_granters" with
+  Some gs -> Some gs
+  None -> match entityField prm "reentry_granter" with
+    Some g -> Some [g]
+    None -> None
+
+reentryCapSignatures : Entity -> Optional [Entity]
+reentryCapSignatures prm = match entityListField prm "reentry_cap_signatures" with
+  Some ss -> Some ss
+  None -> match entityField prm "reentry_cap_signature" with
+    Some s -> Some [s]
+    None -> None
+
+-- An EMPTY ARRAY COUNTS AS ABSENT: it carries no credential, so it is a partial triple and
+-- not a presented one.
+nonEmptyList : Optional [a] -> Boolean
+nonEmptyList o = match o with
+  Some xs -> (List.size xs) > 0
+  None -> false
+
+countTruths : [Boolean] -> Nat
+countTruths bs = foldl (acc b -> if b then acc + 1 else acc) 0 bs
+
+-- §7a.2a's MERGED BUNDLE resolver. The credential, its granters and its signatures arrive
+-- NESTED IN `params` (ratified shape (a), in-band), so they are NOT in the parent
+-- envelope's `included`, and §5.5 resolves chain links out of `included` BY HASH. A
+-- verifier handed the bare envelope cannot resolve a single link, so every credential reads
+-- as invalid and the legitimate reentry is refused.
+--
+-- BOTH halves are extended -- the assoc list (`findSignature` walks it) AND the resolver
+-- (granter/grantee resolution goes by hash). Extending only one leaves the credential
+-- half-resolvable, which fails closed and reads at the wire as an authority refusal.
+--
+-- ⚠ A grep cannot tell you the keying is right AND THE WIRE CANNOT EITHER: the validator
+-- also carries the credential in the PARENT envelope, so a peer that keys the bundle wrongly
+-- still passes the wire probe -- working off a copy nobody put there (how the `python`
+-- vanguard passed mis-keyed). The bundle is keyed by CONTENT HASH here, exactly as the
+-- envelope keys `included`, and the peer's own suite drives the negative: drop the cap
+-- signature from the bundle and the chain MUST become unverifiable.
+bundleResolve :
+  [(Bytes, Entity)] -> (Bytes -> Optional Entity) -> Bytes -> Optional Entity
+bundleResolve bundle base h = match alLookupB h bundle with
+  Some e -> Some e
+  None -> base h
+
+doDispatchOutbound : Peer -> Conn -> DispCtx -> Text -> Entity ->{IO} Outcome
+doDispatchOutbound p conn ctx relPattern prm =
   target = optOr (textField prm "target") ""
   operation = optOr (textField prm "operation") ""
-  fields =
-    ( field prm "value"
-    , entityField prm "reentry_capability"
-    , entityField prm "reentry_granter"
-    , entityField prm "reentry_cap_signature" )
-  match fields with
-    (Some value, Some capability, Some granterPeer, Some capabilitySignature) ->
-      inner = makeEntity "primitive/any" value
-      resource = VMap [(VText "targets", VArray [VText ("system/handler/" Text.++ target)])]
-      menv = outboundDispatch p conn target operation inner (Some resource)
-               capability granterPeer capabilitySignature
-      match menv with
-        None -> errMsg 503 "no_outbound_seam" "no live reentry connection"
-        Some env -> wrapRelay env
-    _ -> errMsg 400 "invalid_params" "dispatch-outbound requires value + reentry authority"
+  mvalue = field prm "value"
+  mcapability = entityField prm "reentry_capability"
+  mgranters = reentryGranters prm
+  mcapSigs = reentryCapSignatures prm
+  -- THE TRIPLE IS ALL-OR-NONE (§7a.1): 3 present -> the PRESENTED arm, 0 -> the AMBIENT
+  -- arm, 1 or 2 -> 400 invalid_params. A partial credential is MALFORMED, not ambient --
+  -- reading it as ambient would silently downgrade the caller's intent. `value` missing is
+  -- its own separate 400. Nothing in the pinned check set drives this input.
+  nPresent = countTruths [isSome mcapability, nonEmptyList mgranters, nonEmptyList mcapSigs]
+  match mvalue with
+    None -> errMsg 400 "invalid_params" "dispatch-outbound requires value"
+    Some value ->
+      if (not (nPresent == 0)) && (not (nPresent == 3)) then
+        errMsg 400 "invalid_params" "dispatch-outbound reentry authority is all-or-none"
+      else
+        hasCred = nPresent == 3
+        mcred = if hasCred then mcapability else None
+        granterPeers = if hasCred then (optOr mgranters []) else []
+        capSignatures = if hasCred then (optOr mcapSigs []) else []
+        dispatchOutboundGated
+          p conn ctx relPattern target operation value mcred granterPeers capSignatures
 
-dispatchOutboundHandler : Peer -> Conn -> Entity ->{IO} Outcome
-dispatchOutboundHandler p conn exec = match entityField exec "params" with
+dispatchOutboundGated :
+  Peer -> Conn -> DispCtx -> Text -> Text -> Text -> Value -> Optional Entity -> [Entity]
+  -> [Entity] ->{IO} Outcome
+dispatchOutboundGated p conn ctx relPattern target operation value mcred granterPeers capSignatures =
+  -- §7a.1: [value] IS the outbound params data -- pass through, do NOT re-wrap.
+  inner = makeEntity "primitive/any" value
+  -- `target` arrives in any of §1.4's three spellings (the validator sends the SCHEMED
+  -- ABSOLUTE form). BOTH Dimension 1's handler pattern and the resource target want the
+  -- PEER-RELATIVE path: §1.4's PD-2 block says so for Dimension 1, and a resource target
+  -- carrying a scheme is not a path at all.
+  relTarget = peerRelativeOf target
+  resource = VMap [(VText "targets", VArray [VText ("system/handler/" Text.++ relTarget)])]
+  credEntities = match mcred with
+    None -> []
+    Some cred -> cred +: (granterPeers List.++ capSignatures)
+  bundle = (entityPairs credEntities) List.++ (DispCtx.dcIncluded ctx)
+  resolve2 = bundleResolve bundle (DispCtx.dcResolve ctx)
+  -- §1.4: `target_peer = extract_peer(uri, local_peer_id)`. WHERE THAT ANSWERS THE LOCAL
+  -- PEER -- because the uri arrived peer-relative -- fall back to the CONNECTION'S REMOTE,
+  -- which is the §6.11 reentry seam's actual destination. Without the fallback Dimension 4
+  -- is tested against the local peer and PASSES VACUOUSLY on the default {include: [local]}:
+  -- "the exemption would then never be exercised and a bypass would read as a compose."
+  -- Derived HERE and passed in -- the gate predicate has no business knowing about
+  -- connections.
+  uriPeer = extractPeer (Peer.pLocal p) target
+  mHello = Ref.read (Conn.cHelloPeer conn)
+  targetPeer = if uriPeer == (Peer.pLocal p) then optOr mHello uriPeer else uriPeer
+  -- §6.8: read the EXECUTING handler's OWN grant, and fail CLOSED when it is absent. Never
+  -- fall back to the presented credential -- that is the substitution §6.8 forbids.
+  match getAt (Peer.pStore p) (grantPathFor (Peer.pLocal p) relPattern) with
+    None -> errMsg 403 "capability_denied" ("no handler grant for " Text.++ relPattern)
+    Some ownGrant ->
+      allowed =
+        checkOutboundSubDispatch (Peer.pLocal p) targetPeer relTarget operation
+          (DispCtx.dcNow ctx) (DispCtx.dcRevoked ctx) resolve2 bundle ownGrant resource mcred
+      -- §7a.1a: the surfaced code is the AUTHORIZATION domain's. A transport- or
+      -- gateway-class code (503 / no_outbound_seam) would launder an authorization verdict
+      -- into a route fault, and the ambient and presented branches would then disagree
+      -- about what the same gate decided. 503 stays for the genuinely absent seam, below.
+      if not allowed then
+        errMsg 403 "capability_denied" "outbound sub-dispatch not authorized by the handler grant"
+      else
+        menv = outboundDispatch p conn target operation inner (Some resource)
+                 mcred granterPeers capSignatures
+        match menv with
+          None -> errMsg 503 "no_outbound_seam" "no live reentry connection"
+          Some env -> wrapRelay env
+
+dispatchOutboundHandler : Peer -> Conn -> DispCtx -> Text -> Entity ->{IO} Outcome
+dispatchOutboundHandler p conn ctx relPattern exec = match entityField exec "params" with
   None -> errMsg 400 "invalid_params" "dispatch-outbound requires a params entity"
-  Some prm -> doDispatchOutbound p conn prm
+  Some prm -> doDispatchOutbound p conn ctx relPattern prm
 
 -- ── §6.5 dispatcher-level signature ingestion (memory-primary discipline) ─────
 -- Ingest handler-discoverable signatures; SKIP the transient per-request EXECUTE
@@ -940,14 +1119,16 @@ stripLocal p pattern =
 -- `cap` and `pattern` are THREADED to the tree handler rather than re-derived there:
 -- §6.3 must ask about the same authority §5.2 did, and a second resolution is a second
 -- thing that can disagree with the first.
-routeHandler : Peer -> Conn -> Entity -> Entity -> Text -> Text ->{IO} Outcome
-routeHandler p conn exec cap pattern stripped = match stripped with
+routeHandler : Peer -> Conn -> DispCtx -> Entity -> Entity -> Text -> Text ->{IO} Outcome
+routeHandler p conn ctx exec cap pattern stripped = match stripped with
   "system/tree" -> treeHandler p (Some cap) pattern exec
   "system/capability" -> capabilityHandler p exec (Some cap)
   "system/handler" -> handlersHandler p exec
   "system/type" -> typesHandler p exec
   "system/validate/echo" -> echoHandler p exec
-  "system/validate/dispatch-outbound" -> dispatchOutboundHandler p conn exec
+  -- `stripped` IS the PEER-RELATIVE pattern §6.6 resolved, which is what §6.8's grant path
+  -- is keyed on; passing the absolute one would double the peer segment.
+  "system/validate/dispatch-outbound" -> dispatchOutboundHandler p conn ctx stripped exec
   _ -> errMsg 501 "no_handler_body" stripped
 
 -- ── §6.5 dispatch chain ────────────────────────────────────────────────────────
@@ -967,8 +1148,8 @@ mkRevoked treeSnap localPeer h =
   treeSnap ("/" Text.++ localPeer Text.++ "/system/capability/revocations/" Text.++ (hexOf h))
 
 dispatchAllowed :
-  Peer -> Conn -> Envelope -> Entity -> Text -> (Bytes -> Optional Entity) ->{IO} Outcome
-dispatchAllowed p conn env exec uri resolve =
+  Peer -> Conn -> Envelope -> Entity -> Text -> DispCtx ->{IO} Outcome
+dispatchAllowed p conn env exec uri ctx =
   path = canonicalize (Peer.pLocal p) (normalizeUri uri)
   if not ((extractPeer (Peer.pLocal p) path) == (Peer.pLocal p)) then
     errMsg 400 "invalid_request" "not local peer"
@@ -976,16 +1157,15 @@ dispatchAllowed p conn env exec uri resolve =
     None -> errMsg 404 "handler_not_found" path
     Some pattern -> match optIncludedResolve env (bytesField exec "capability") with
       None -> errOc 403 "capability_denied"
-      Some cap -> dispatchWithCap p conn env exec resolve pattern cap
+      Some cap -> dispatchWithCap p conn exec ctx pattern cap
 
 dispatchWithCap :
-  Peer -> Conn -> Envelope -> Entity -> (Bytes -> Optional Entity) -> Text -> Entity
-  ->{IO} Outcome
-dispatchWithCap p conn env exec resolve pattern cap =
-  granterPeer = optOr (resolveGranterPeerId resolve cap) (Peer.pLocal p)
+  Peer -> Conn -> Entity -> DispCtx -> Text -> Entity ->{IO} Outcome
+dispatchWithCap p conn exec ctx pattern cap =
+  granterPeer = optOr (resolveGranterPeerId (DispCtx.dcResolve ctx) cap) (Peer.pLocal p)
   match checkPermission (Peer.pLocal p) granterPeer exec cap pattern with
     VDeny -> errOc 403 "capability_denied"
-    VAllow -> routeHandler p conn exec cap pattern (stripLocal p pattern)
+    VAllow -> routeHandler p conn ctx exec cap pattern (stripLocal p pattern)
 
 dispatchOutcome : Peer -> Conn -> Envelope -> Entity -> Text ->{IO} Outcome
 dispatchOutcome p conn env exec uri =
@@ -997,6 +1177,7 @@ dispatchOutcome p conn env exec uri =
     resolve = mkResolve contentSnap (Envelope.eincluded env)
     revoked = mkRevoked treeSnap (Peer.pLocal p)
     t = nowMs ()
+    ctx = DispCtx t resolve revoked (Envelope.eincluded env)
     -- §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate used to
     -- sit below the §5.2 verdict, so a pre-establishment EXECUTE naming a FOREIGN namespace
     -- took the 401 an unauthenticated request takes. §4.7's own reason: "a 401 directs the
@@ -1011,7 +1192,7 @@ dispatchOutcome p conn env exec uri =
       RAuthnFail -> errOc 401 "authentication_failed"
       RAuthzDeny -> errOc 403 "capability_denied"
       RChainTooDeep -> errOc 400 "chain_depth_exceeded"
-      RAllow -> dispatchAllowed p conn env exec uri resolve
+      RAllow -> dispatchAllowed p conn env exec uri ctx
 
 -- §3.3: the server side ignores a non-EXECUTE root (None → no response frame).
 dispatch : Peer -> Conn -> Envelope ->{IO} Optional Envelope
@@ -1057,6 +1238,13 @@ installBootstrapHandlerOps p pattern name ops =
   interfaceE = makeEntity "system/handler/interface" (VMap ifaceData)
   ifacePath = "/" Text.++ (Peer.pLocal p) Text.++ "/system/handler/" Text.++ pattern
   bind (Peer.pStore p) ifacePath interfaceE
+  -- §6.8 [MUST]: the grant entity MUST EXIST at `system/capability/grants/{pattern}` and "a
+  -- handler with no valid grant does not run". This bind is the CEILING row 1 intersects
+  -- against, not bookkeeping -- and `ownGrantsFor` is what makes it narrow where it matters.
+  -- `grantPathFor` keys it so either spelling of the pattern finds it.
+  ownGrant =
+    buildToken p (nowMs ()) (Identity.idHash (Peer.pIdentity p)) None (ownGrantsFor pattern) None
+  bind (Peer.pStore p) (grantPathFor (Peer.pLocal p) pattern) ownGrant
 
 installBootstrapHandler : Peer -> Text -> Text ->{IO} ()
 installBootstrapHandler p pattern name = installBootstrapHandlerOps p pattern name []

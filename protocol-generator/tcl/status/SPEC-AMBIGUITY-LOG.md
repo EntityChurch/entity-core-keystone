@@ -193,3 +193,52 @@ spec defect surfaced — S3 is corroboration across the peer layer.
 **S3 verdict:** no spec-precision finding. The EIAS probe is clean corroboration end
 to end — the highest-value thing S3 could have surfaced (an under-specified core
 field kind) did not appear, which is itself the answer the profile was built to get.
+
+---
+
+## `0.8.2.25` → `0.8.2.31` sweep (§1.4 PD-2) — 2026-09-27
+
+Recorded while applying `protocol-generator/shared/lifecycle/SWEEP-RECIPE-0.8.2.25-to-31.md`
+(R1–R16). Behaviour derived from the recipe plus `spec-data/v0.8.3/ENTITY-CORE-PROTOCOL.md`
+§1.4 / §6.8; the three non-vendored rules (R1, R2, R13) come from `GUIDE-CONFORMANCE.md`
+§7a.1 / §7a.1a, which is arch-owned and pinned by hash rather than vendored.
+
+- **A-TCL-009 — §1.4's blockquote requires MORE of a relaxing credential than the recipe's
+  clause list asks for, and we followed the cohort.** §1.4's *one gate and one exemption*
+  blockquote says a target-minted credential *"relaxes Dimension 4 — and only Dimension 4 —
+  to the peers that credential covers, **and must additionally authorize the request on its
+  own four dimensions `[MUST]`**"*, and the paragraph below it repeats *"its own `handlers`,
+  `operations`, `peers` and `resources` dimensions authorize the request (§5.2)"*. The
+  recipe's **R9** enumerates five clauses and **that test is not among them**, and the peers
+  read for shape (`ruby`, `typescript`) do not perform it either — their relaxation helper
+  reads `grants.first.peers` and stops. So the cohort implements a **strictly weaker**
+  presented arm than §1.4's text: a credential the target minted for handler *X* relaxes
+  Dimension 4 for a dispatch to handler *Y*.
+  **Not a hole in the gate** — Dimensions 1–3 still come from the executing handler's own
+  grant, which is the confused-deputy ceiling and is unaffected. What is lost is the
+  *target's* own narrowing of what it will accept, which the target re-checks on arrival
+  anyway (it runs §5.2 against the same credential in its own frame). So the observable
+  cost is at worst a refusal that happens one hop later.
+  **Implemented to match the cohort deliberately**, and the divergence is marked at the site
+  (`src/capability.tcl`, `check_outbound_sub_dispatch`) rather than silently closed here: a
+  single peer enforcing a `[MUST]` twenty-five others do not would read as a peer defect in
+  the next census, and the fix belongs in the recipe and the cohort together. **Routing this
+  to architecture is owed and has not been done from this seat.**
+- **A-TCL-010 — R6's "mis-keyed bundle" hazard is only HALF observable on this peer, and the
+  half that is not is a property of `find_signature`.** §7a.2a's merged bundle must be keyed
+  by content hash. On this peer the **granter** and **grantee** entries genuinely are keyed
+  reads (`cap_resolve` matches `lindex $pair 0`), so mis-keying them fails the chain closed
+  and `test/pd2.tcl` pins it. The **signature** entry is not: `find_signature` scans the
+  bundle's *values* for a `system/signature` whose own `target` field matches, so a signature
+  carried under any key at all still resolves. A planted mis-key on the signature entry
+  therefore turns nothing red here. Recorded rather than "fixed" — the scan is conformant
+  (§3.5 makes the signature discoverable by its target), and rewriting it to a keyed lookup
+  to make a test fire would be changing the peer to suit the test.
+- **No new spec-precision finding from the EIAS probe.** The one substrate-shaped decision
+  the sweep forced was **R9's pair return**, and §1.4 does not specify a return shape. In Tcl
+  an absent value and an empty one are the same value (A-TCL-007), so *"relaxes to the
+  target"* — a legitimate empty scope — and *"relaxes nothing"* are indistinguishable in a
+  lone return. The recipe already names the pair as the requirement; on this substrate it is
+  not merely tidier, it is the only way to have the distinction at all. That is the same
+  shape as `effective_targets`' two-empties discriminator (N11) one layer up, which is now
+  **twice** on this peer — so it is a substrate property, not a one-off.

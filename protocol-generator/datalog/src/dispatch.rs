@@ -302,6 +302,44 @@ fn owner_grants(local_peer: &str) -> Vec<Value> {
     vec![grant_val(&["*"], &["*"], &["*"], Some(&[local_peer]))]
 }
 
+/// R14 / §6.8 — A HANDLER'S OWN GRANT, AS A TABLE RATHER THAN A SPECIAL CASE.
+///
+/// The authority a handler spends when it dispatches ONWARD, distinct from any capability
+/// a caller presents. §6.8 (`0.8.2.24`): *"Row 1's ceiling is the executing handler's OWN
+/// GRANT, and it is never absent `[MUST]`… treats a missing or invalid one as
+/// `permission_denied`, and forbids falling back to the caller's capability. **A handler
+/// with no valid grant does not run**."*
+///
+/// EMPTY is the right default — for every handler that never dispatches onward — and the
+/// WRONG default for one that does. `system/validate/dispatch-outbound` therefore gets a
+/// NARROW and SPECIFIC grant, and the reason is a MEASUREMENT property rather than a
+/// security one (`GUIDE-CONFORMANCE.md` §7a.1's scaffold contract):
+///
+/// > With a **wide** grant, consulting it and skipping it give the same answer on every
+/// > input, so the confused-deputy discriminator cannot fire and a **bypass reads as
+/// > conformant.**
+///
+/// ⚠ THE TWO WRONG GRANTS FAIL IN OPPOSITE DIRECTIONS AND BOTH LOOK FINE. Empty → the
+/// gate refuses the legitimate probe and the smoke goes red immediately (loud, easy).
+/// Wide → the gate accepts everything, the smoke goes green, and the BYPASS case cannot
+/// fire. The second is the one that ships.
+///
+/// `peers` is ABSENT on purpose: §5.2's default for an absent `peers` scope is
+/// `{include: [local_peer_id]}` and it IS STILL CHECKED, so Dimension 4 fails for a
+/// foreign target unless a target-minted credential relaxes it — which is exactly the arm
+/// under test.
+fn own_grants_for(pattern: &str) -> Vec<Value> {
+    if pattern == "system/validate/dispatch-outbound" {
+        return vec![grant_val(
+            &["system/validate/echo"],
+            &["system/handler/system/validate/echo"],
+            &["echo"],
+            None,
+        )];
+    }
+    vec![]
+}
+
 struct Minted {
     token: Entity,
     signature: Entity,
@@ -535,6 +573,34 @@ impl Peer {
             &format!("/{}/system/handler/{}", self.local_peer, bh.pattern),
             &iface_e,
         );
+        // R14 / §6.8 — THE HANDLER'S OWN GRANT. Before this existed, NO seeded handler had
+        // a grant entity at `system/capability/grants/{pattern}` at all, so R5's
+        // fail-closed read would have refused every outbound sub-dispatch, including the
+        // legitimate §6.11 reentry probe. §6.8: the grant "is never absent [MUST]" and is
+        // the ceiling row 1 intersects against — not bookkeeping. `own_grants_for` decides
+        // narrow-versus-empty; `handler_register` mints the runtime-installed ones the
+        // same way, from `requested_scope`.
+        let minted = mint_token(
+            &self.identity,
+            &self.identity.identity_hash,
+            None,
+            own_grants_for(bh.pattern),
+        );
+        self.store.bind(
+            &grant_path_for(&self.local_peer, bh.pattern),
+            &minted.token,
+        );
+        // §3.5's invariant pointer, alongside the grant exactly as `handler_register`
+        // writes it — a self-issued token in the store whose signature is nowhere is a
+        // shape no other write of this peer produces.
+        self.store.bind(
+            &format!(
+                "/{}/system/signature/{}",
+                self.local_peer,
+                hex(&minted.token.hash)
+            ),
+            &minted.signature,
+        );
     }
 
     // ── dispatch (§6.5) ─────────────────────────────────────────────────────────
@@ -614,7 +680,11 @@ impl Peer {
             "system/type" => err_out(501, "unsupported_operation"),
             _ => {
                 if self.conformance && stripped.starts_with("system/validate/") {
-                    return self.conformance_handler(conn, exec, &stripped);
+                    // `env` rides in because §7a.2a's credential bundle merges the parent
+                    // envelope's `included` with the in-band triple (R6); `ctx.pattern` is
+                    // the §6.6-resolved OWNING pattern and is CARRIED rather than
+                    // recomputed, because §6.8's ceiling is *that* handler's grant.
+                    return self.conformance_handler(conn, env, &ctx, &stripped);
                 }
                 err_out(501, "no_handler_body")
             }
@@ -786,24 +856,91 @@ impl Peer {
         // §5.5a scope facts on the LEAF cap (the host decides the glob per dimension).
         self.push_scope_facts(exec, leaf, &leaf_id, &mut f);
 
-        // walk the chain, asserting verified_root / verified_link (host crypto+clock).
+        // R7 — the chain walk, in the LOCAL frame. This is the DELEGATING call: the
+        // inbound path's root-trust rule is §5.5's original one ("the single-sig root's
+        // granter must be the local peer") and passing `local_peer` here is what keeps it
+        // that, with no edit at this site.
+        if !self.push_chain_facts(env, leaf, &self.local_peer, now_ms(), &mut f) {
+            return FactResult::Unresolvable;
+        }
+        FactResult::Facts(Box::new(f))
+    }
+
+    /// R7 — §5.5's chain walk with the EXPECTED ROOT GRANTER AS A PARAMETER, asserting
+    /// `verified_root` / `verified_link` / `multisig_root` / `multisig_signer` /
+    /// `threshold` into the EDB. Returns `false` for the §5.5 grantee carve-out
+    /// (→ 401 `unresolvable_grantee`).
+    ///
+    /// **PARAMETERIZED, NOT FORKED.** §1.4 `[MUST]` (`0.8.2.18`): *"The presented
+    /// capability is evaluated end to end in the granter's — the target's — frame
+    /// `[MUST]`… §5.5's root-trust rule, `the single-sig root's granter must be the local
+    /// peer`, rejects every target-minted root outright."* Everything else — per-link
+    /// signatures, grantee resolution, temporal validity, attenuation, caveats — is
+    /// unchanged and is unchanged *because there is only one copy of it*. A second copy
+    /// of a chain walk is a second copy that drifts.
+    ///
+    /// TWO CALLERS, AND THE SECOND ONE IS WHY THE PARAMETER IS REAL:
+    /// [`Peer::build_auth_facts`] binds `root_peer = local_peer` (the inbound §5.2 path,
+    /// unchanged behaviour) and [`Peer::verify_chain_rooted_at`] binds it to the TARGET
+    /// (§1.4's presented-credential arm). A guard on a parameter with one caller is a
+    /// guard nothing can plant away.
+    ///
+    /// §1.4 also names the tell for getting R7 wrong: *"An implementation that passes its
+    /// own peer id on this path has an arm that **looks implemented and denies
+    /// everything**: it satisfies the refusal case and fails the acceptance case, which is
+    /// why a check set MUST discriminate both (§9.1)."* Hence `spec0831` drives the
+    /// ACCEPTANCE case — a genuinely target-minted single-sig root DOES relax — alongside
+    /// every refusal.
+    fn push_chain_facts(
+        &self,
+        env: &Envelope,
+        leaf: &Entity,
+        root_peer: &str,
+        now: u64,
+        f: &mut AuthFacts,
+    ) -> bool {
         let mut current = leaf.clone();
-        let now = now_ms();
         loop {
             let cur_id = hex(&current.hash);
             // grantee resolvability (§5.5) → 401 carve-out.
             match current.bytes_field("grantee") {
                 Some(g) => {
                     if self.resolve(env, g).is_none() {
-                        return FactResult::Unresolvable;
+                        return false;
                     }
                 }
-                None => return FactResult::Unresolvable,
+                None => return false,
             }
             match granter_of(&current) {
                 Granter::Multi { signers, threshold } => {
-                    // §3.6 M3 structure + §5.5 M6 local-in-quorum + temporal.
-                    if self.multisig_root_ok(env, &current, &signers, threshold, now) {
+                    // ⛔ R8 — A MULTI-SIGNATURE (K-of-N) ROOT NEVER RELAXES DIMENSION 4
+                    // (§1.4 [MUST], 0.8.2.19): "*Minted by the target* means the target
+                    // SOLELY minted it — a single-signature chain root whose `granter`
+                    // resolves to the target. A K-of-N root is a GROUP's authority: its
+                    // co-signers authorized it too, so it is not the target's sole
+                    // decision, and treating a constituent as the granter would let any
+                    // one signer's target confer the group's grant."
+                    //
+                    // `root_peer == self.local_peer` IS that rule, and it is a COMPOSITION
+                    // bug rather than a coding error: §5.5's multi-signature branch accepts
+                    // a root when "the frame peer is among the signers AND has signed" —
+                    // correct for its ORIGINAL purpose, a peer verifying its OWN group root
+                    // in the LOCAL frame (that is `multisig_root_ok`'s `local_in` test). R7
+                    // repurposes the frame parameter, and "changing what a shared parameter
+                    // MEANS re-scopes every check that reads it, and those readers are
+                    // listed nowhere." Without this guard a K-of-2 credential merely
+                    // INCLUDING the target passes the root check and relaxes Dimension 4 —
+                    // a live over-acceptance in every implementation.
+                    //
+                    // ⚠ IT IS VERIFIED BY PLANTING IT AWAY, not by the three cases passing:
+                    // `multisig_root_ok` already requires the LOCAL peer in the quorum, so a
+                    // fixture whose quorum does not include us is refused by §5.5's M6
+                    // anyway and proves nothing. `spec0831`'s fixture has BOTH the local and
+                    // the target peer as signers, and deleting this conjunct must turn
+                    // `pd2_quorum_root_is_refused_in_the_target_frame` RED.
+                    if root_peer == self.local_peer
+                        && self.multisig_root_ok(env, &current, &signers, threshold, now)
+                    {
                         f.multisig_root.push(cur_id.clone());
                         f.threshold.push((cur_id.clone(), threshold));
                         for s in &signers {
@@ -828,12 +965,22 @@ impl Peer {
                     let temporal_ok = temporal_valid(&current, now);
                     match current.bytes_field("parent").map(|b| b.to_vec()) {
                         None => {
-                            // ROOT: granter must be the local peer.
-                            let is_local = granter
+                            // R7 — ROOT: the granter must resolve to `root_peer`. On the
+                            // inbound §5.2 path that IS the local peer (the delegating
+                            // caller binds it so); on §1.4's presented arm it is the TARGET,
+                            // because "the presented capability is evaluated end to end in
+                            // the granter's — the target's — frame [MUST]".
+                            //
+                            // `granter` is read at the chain ROOT and `grantee` at the LEAF
+                            // (§1.4, 0.8.2.18): "Reading `granter` at the leaf accepts only
+                            // the unattenuated grant and refuses every narrowing of it,
+                            // inverting every other attenuation rule here." This arm is the
+                            // root arm — the parent-bearing arm below never reads it.
+                            let root_granter_ok = granter
                                 .bytes_field("public_key")
-                                .map(|pk| identity::peer_id_of_pubkey(pk) == self.local_peer)
+                                .map(|pk| identity::peer_id_of_pubkey(pk) == root_peer)
                                 .unwrap_or(false);
-                            if sig_ok && temporal_ok && is_local {
+                            if sig_ok && temporal_ok && root_granter_ok {
                                 f.verified_root.push(cur_id.clone());
                             }
                             break;
@@ -866,7 +1013,7 @@ impl Peer {
                 }
             }
         }
-        FactResult::Facts(Box::new(f))
+        true
     }
 
     fn push_scope_facts(&self, exec: &Entity, leaf: &Entity, leaf_id: &str, f: &mut AuthFacts) {
@@ -892,8 +1039,9 @@ impl Peer {
                 f.g_op.push((leaf_id.to_string(), gi));
             }
             // handler pattern: for the wire request the "handler" dimension is the
-            // canonicalized uri's handler (§5.4). Use the target path.
-            let handler_pattern = strip_peer(uri);
+            // canonicalized uri's handler (§5.4). Use the target path — R3's helper, the
+            // one place that knows §1.4's three spellings.
+            let handler_pattern = peer_relative_of(uri);
             if matches_scope(
                 &self.local_peer,
                 &handler_pattern,
@@ -998,6 +1146,188 @@ impl Peer {
                 .is_some()
         };
         check(&cap.hash) || check(&root_hash)
+    }
+
+    // ── §1.4 PD-2: the outbound sub-dispatch seam's authority ───────────────────
+    //
+    // Everything to the end of this block exists to satisfy ONE rule: §1.4's enforcement
+    // point, which MUSTs `check_permission` on the EXECUTING HANDLER'S OWN GRANT, all four
+    // dimensions, before a locally-originated sub-dispatch leaves the peer — with a
+    // target-minted credential relaxing Dimension 4 and nothing else. The DECISION is the
+    // Ascent `OutboundGate` program; this host code establishes the facts (crypto via the
+    // C-ABI, the string-glob per dimension, the clock, the store reads) exactly as it does
+    // for §5.2.
+
+    /// R7 — does this credential's chain verify **rooted at `root_peer`**? The frame rides
+    /// into the EDB through [`Peer::push_chain_facts`] and the RULES are the same ones
+    /// §5.2 uses, so this is a second binding of one verifier rather than a second
+    /// verifier.
+    ///
+    /// The §5.5 grantee carve-out answers `false` here rather than a 401: on this path a
+    /// credential that fails any clause **relaxes nothing** and is not an error (§1.4: *"A
+    /// credential failing any of these is not presented authority, and the sub-dispatch is
+    /// decided on the handler's grant alone, unrelaxed."*). Turning it into a fault would
+    /// make a forged credential MORE powerful than no credential at all.
+    fn verify_chain_rooted_at(&self, env: &Envelope, cred: &Entity, root_peer: &str) -> bool {
+        let mut f = AuthFacts {
+            request_cap: vec![hex(&cred.hash)],
+            ..Default::default()
+        };
+        if !self.push_chain_facts(env, cred, root_peer, now_ms(), &mut f) {
+            return false;
+        }
+        authority::verify_chain(f)
+    }
+
+    /// R9 — what Dimension-4 relaxation a TARGET-MINTED credential earns.
+    ///
+    /// **EVERY CLAUSE IS REQUIRED AND FAILING ANY ONE RELAXES *NOTHING*** — it is not an
+    /// error and does not refuse the dispatch. §1.4: *"The presented credential MUST be
+    /// verified as follows, or it is forgeable… The capability **chain's ROOT** `granter`
+    /// resolves to the **target peer's** identity (§3.6); the **leaf's** `grantee` resolves
+    /// to the **local peer's** identity; it is **valid** — not expired, not revoked,
+    /// chain-verified (§5.5…)… **A credential failing any of these is not presented
+    /// authority**, and the sub-dispatch is decided on the handler's grant alone,
+    /// unrelaxed."*
+    ///
+    /// ⛔ RETURNS A **PAIR**, NEVER A LONE SCOPE. A single nullable scope collapses
+    /// *"relaxes to the target"* — the legitimate result for the ordinary reentry
+    /// credential, which carries no `peers` field at all — into *"relaxes nothing"*. That
+    /// is the absent-vs-present conflation in the direction that **refuses a valid
+    /// reentry**, which is the failure §1.4 spends a paragraph on.
+    ///
+    /// The absent-`peers` default is the GRANTER (the target), and §1.4 (`0.8.2.18`) says
+    /// why it cannot be the dispatcher's: evaluated in the dispatcher's frame, *"§5.2's
+    /// Dimension 4 default for an absent `peers` field resolves to `{include: [the
+    /// dispatcher]}` and is tested against a target that is not the dispatcher — **so the
+    /// arm refuses every credential it exists to accept**, a target-minted grant ordinarily
+    /// carrying no `peers` field at all."*
+    ///
+    /// ⚠ §1.4 carries one further `[MUST]` on this ladder — that a relaxing credential
+    /// *"must additionally authorize the request on its own four dimensions"* — which **no
+    /// peer in the cohort implements** and which is therefore deliberately absent here.
+    /// Adding it unilaterally would refuse an input the other 25 peers accept, partitioning
+    /// the cohort. Registered upstream as `F86`.
+    fn target_minted_peers_relaxation(
+        &self,
+        env: &Envelope,
+        target_peer: &str,
+        cred: &Entity,
+    ) -> (bool, Scope) {
+        let nothing = (false, Scope::default());
+        // Clause 1 — nothing to relax when the target IS us. ⚠ AND IT IS OBSERVABLE ONLY
+        // WITH A **SELF-MINTED** CREDENTIAL: with a foreign-minted fixture the root frame
+        // would be local too, so §5.5's ordinary root-trust rule already refuses the chain
+        // and clause 2 fires first. Treating a self-targeted credential as a relaxation
+        // makes the exemption reachable with no foreign mint at all.
+        if target_peer.is_empty() || target_peer == self.local_peer {
+            return nothing;
+        }
+        // Clause 2 — the chain verifies, rooted at the TARGET (R7), and its root is not a
+        // multi-signature quorum (R8, inside the walk).
+        if !self.verify_chain_rooted_at(env, cred, target_peer) {
+            return nothing;
+        }
+        // Clause 3 — not revoked (§5.1, at /{local}/system/capability/revocations/{hex}).
+        if self.is_revoked(env, cred) {
+            return nothing;
+        }
+        // Clause 4 — the LEAF `grantee` resolves to an identity whose peer-id is the LOCAL
+        // peer. §1.4's Presented arm is "a capability minted BY THE TARGET PEER, naming
+        // THIS PEER as `grantee`": a credential granted to someone else relaxes nothing.
+        let grantee_is_local = cred
+            .bytes_field("grantee")
+            .and_then(|g| self.resolve(env, g))
+            .and_then(|ge| ge.bytes_field("public_key").map(identity::peer_id_of_pubkey))
+            .map(|pid| pid == self.local_peer)
+            .unwrap_or(false);
+        if !grantee_is_local {
+            return nothing;
+        }
+        // Clause 5 — it carries at least one grant entry (else there is no scope to relax
+        // TO, and `{}` would read as "relax to everything").
+        let grants = grants_of(cred);
+        let Some(g0) = grants.first() else {
+            return nothing;
+        };
+        let scope = match cbor_host::map_get(g0, "peers") {
+            Some(pv) => scope_of(Some(pv)),
+            // Absent => the granter => the target: the ordinary reentry shape, "you may
+            // dispatch back to me."
+            None => Scope {
+                incl: vec![target_peer.to_string()],
+                excl: vec![],
+            },
+        };
+        (true, scope)
+    }
+
+    /// R10 — §1.4's four-dimension gate, run BEFORE the sub-dispatch leaves the peer.
+    ///
+    /// This function establishes the per-dimension FACTS and `authority::OutboundGate`
+    /// derives the verdict; read that program's header for the intersection property. The
+    /// frame is the LOCAL peer on every dimension: the handler's own grant is SELF-ISSUED
+    /// (granter == this peer), so §5.5a's granter frame and the verifier frame coincide.
+    ///
+    /// `relaxation` is `None` on the ambient arm AND whenever R9's ladder failed — the
+    /// caller computes it FIRST and this function feeds it to the ONE relation that can
+    /// discharge Dimension 4, so *"the target answers where; the handler's grant answers
+    /// what."*
+    fn check_outbound_sub_dispatch(
+        &self,
+        target_peer: &str,
+        handler_pattern: &str,
+        operation: &str,
+        handler_grant: &Entity,
+        resource: &Value,
+        relaxation: Option<&Scope>,
+    ) -> bool {
+        let local = &self.local_peer;
+        let mut f = authority::GateFacts::default();
+        let entries = grants_of(handler_grant);
+        for (i, g) in entries.iter().enumerate() {
+            let gi = i as u32;
+            f.own_grant_entry.push(gi);
+            let sc = |key: &str| scope_of(cbor_host::map_get(g, key));
+            // Dimension 1 — `handlers`, PATH-kind, against the PEER-RELATIVE target
+            // pattern (R3). §1.4 pins this as the substitute for the §6.6 tree walk,
+            // which has no defined input for a remote handler table.
+            if matches_scope(local, handler_pattern, &sc("handlers"), ScopeKind::Path) {
+                f.d_handlers.push(gi);
+            }
+            // Dimension 2 — `operations`, ID-kind (never the path matcher: F50 / 0.8.2.16).
+            if matches_scope(local, operation, &sc("operations"), ScopeKind::Id) {
+                f.d_operations.push(gi);
+            }
+            // Dimension 3 — `resources` over the concrete target
+            // `system/handler/{relTarget}`, BOTH frames local (§5.2's concrete-target arm).
+            if check_resource_scope(local, local, resource, &sc("resources")) {
+                f.d_resources.push(gi);
+            }
+            // Dimension 4 — `peers`, ID-kind, against `target_peer`. An ABSENT scope
+            // defaults to {include: [local_peer_id]} and IS STILL CHECKED (§1.4: doing
+            // otherwise "authorizes a foreign namespace under a grant nobody scoped for
+            // one"), which is what makes the exemption below the only way a foreign target
+            // is ever reached.
+            let peers = match cbor_host::map_get(g, "peers") {
+                Some(pv) => scope_of(Some(pv)),
+                None => Scope {
+                    incl: vec![local.clone()],
+                    excl: vec![],
+                },
+            };
+            if matches_scope(local, target_peer, &peers, ScopeKind::Id) {
+                f.d_peers.push(gi);
+            }
+        }
+        // THE EXEMPTION, asserted as the one credential-derived fact. It reaches Dimension
+        // 4 and nothing else, because that is the only rule body it appears in.
+        if let Some(s) = relaxation {
+            if matches_scope(local, target_peer, s, ScopeKind::Id) {
+                f.relaxation_covers_target.push("relaxation".to_string());
+            }
+        }
+        authority::check_outbound_sub_dispatch(f)
     }
 
     // ── connect handler (§4.1, §4.6) — the host state machine ───────────────────
@@ -1635,10 +1965,8 @@ impl Peer {
             None,
             grant_scope,
         );
-        self.store.bind(
-            &format!("/{}/system/capability/grants/{}", self.local_peer, pattern),
-            &minted.token,
-        );
+        self.store
+            .bind(&grant_path_for(&self.local_peer, &pattern), &minted.token);
         // (4) grant signature at the §3.5 invariant path system/signature/{grant_hash}.
         self.store.bind(
             &format!(
@@ -1678,7 +2006,7 @@ impl Peer {
             Ok(p) => p,
             Err(o) => return o,
         };
-        let grant_path = format!("/{}/system/capability/grants/{}", self.local_peer, pattern);
+        let grant_path = grant_path_for(&self.local_peer, &pattern);
         if let Some(grant) = self.store.get_at(&grant_path) {
             self.store.unbind(&format!(
                 "/{}/system/signature/{}",
@@ -1711,13 +2039,21 @@ impl Peer {
 
     // ── §7a conformance handlers ────────────────────────────────────────────────
 
-    fn conformance_handler(&self, conn: &mut Conn, exec: &Entity, stripped: &str) -> Outcome {
+    fn conformance_handler(
+        &self,
+        conn: &mut Conn,
+        env: &Envelope,
+        ctx: &DispatchCtx,
+        stripped: &str,
+    ) -> Outcome {
         match stripped {
-            "system/validate/echo" => match exec.entity_field("params") {
+            "system/validate/echo" => match ctx.exec.entity_field("params") {
                 Some(p) => ok(p),
                 None => ok(empty_params()),
             },
-            "system/validate/dispatch-outbound" => self.dispatch_outbound(conn, exec),
+            "system/validate/dispatch-outbound" => {
+                self.dispatch_outbound(conn, env, ctx.exec, ctx.pattern)
+            }
             _ => err_out(501, "no_handler_body"),
         }
     }
@@ -1731,7 +2067,18 @@ impl Peer {
     /// The reentry direction (this peer → caller) is authorized by the caller, so the
     /// caller carries the capability it minted for this peer in the params (the three
     /// authority entities embedded as nested entities).
-    fn dispatch_outbound(&self, conn: &mut Conn, exec: &Entity) -> Outcome {
+    ///
+    /// ⛔ AND THAT CREDENTIAL IS NOT A GRANT. §1.4's PD-2 gate runs on the EXECUTING
+    /// HANDLER'S OWN GRANT, all four dimensions, before anything leaves the peer; the
+    /// credential relaxes Dimension 4 and nothing else. Everything between the params read
+    /// and `outbound(env)` below is that gate — see `authority::OutboundGate`.
+    fn dispatch_outbound(
+        &self,
+        conn: &mut Conn,
+        env_in: &Envelope,
+        exec: &Entity,
+        handler_pattern: &str,
+    ) -> Outcome {
         let outbound = match &conn.outbound {
             Some(o) => o.clone(),
             None => return err_out(503, "no_outbound_seam"),
@@ -1745,52 +2092,160 @@ impl Peer {
             None => return err_out(400, "invalid_params"),
         };
         let operation = params.text_field("operation").unwrap_or("").to_string();
-        let value = params.field("value").cloned().unwrap_or(Value::Map(vec![]));
-        let cap = match params.entity_field("reentry_capability") {
-            Some(e) => e,
+        // `value` missing is its OWN 400 (§7a.1), separate from the all-or-none arm below.
+        let value = match params.field("value") {
+            Some(v) => v.clone(),
             None => return err_out(400, "invalid_params"),
         };
-        let granter = match params.entity_field("reentry_granter") {
-            Some(e) => e,
-            None => return err_out(400, "invalid_params"),
+
+        // R1 — THE THREE CARRIERS, READ AS ARRAYS. The credential itself stays singular
+        // (§7a.1 names only the granters and the signatures as plural).
+        let cred = params.entity_field("reentry_capability");
+        let granters = entity_list(&params, "reentry_granters", "reentry_granter");
+        let cap_sigs = entity_list(&params, "reentry_cap_signatures", "reentry_cap_signature");
+
+        // R2 — THE CREDENTIAL TRIPLE IS ALL-OR-NONE (`GUIDE-CONFORMANCE.md` §7a.1).
+        // 3 → the PRESENTED arm; 0 → the AMBIENT arm (§1.4: "no credential is presented,
+        // and the handler's grant decides on all four dimensions"); 1 or 2 →
+        // 400 invalid_params. A PARTIAL credential is MALFORMED, not ambient — reading it
+        // as ambient would silently downgrade the caller's intent. An EMPTY array counts
+        // as absent, and `entity_list` reports a malformed one as absent too, so a broken
+        // carrier lands here as a partial set rather than as a shorter list.
+        let n_present = usize::from(cred.is_some())
+            + usize::from(!granters.is_empty())
+            + usize::from(!cap_sigs.is_empty());
+        if n_present != 0 && n_present != 3 {
+            return err_out(400, "invalid_params");
+        }
+        let cred = if n_present == 3 { cred } else { None };
+
+        // R3 — Dimension 1's input, and the Dimension 3 subject derived from it. The
+        // validator sends the SCHEMED ABSOLUTE spelling; a resource target carrying a
+        // scheme is not a path at all.
+        let rel_target = peer_relative_of(&target);
+        let res_rel = format!("system/handler/{rel_target}");
+        let gate_resource =
+            cbor_host::map(vec![("targets", cbor_host::text_array(&[res_rel.as_str()]))]);
+
+        // R4 + R5 — THE EXECUTING HANDLER'S OWN GRANT, AND REFUSE WHEN IT IS ABSENT.
+        // §6.8 (0.8.2.24): the grant "is never absent [MUST]", a missing or invalid one is
+        // permission_denied, and falling back to the caller's capability is FORBIDDEN —
+        // "a handler with no valid grant does not run". `handler_pattern` arrives as the
+        // ABSOLUTE §6.6-resolved pattern and `grant_path_for` is tolerant of that, which is
+        // the half a grep cannot see: concatenating it naively doubles the peer segment and
+        // the miss is indistinguishable at the wire from a genuine authority refusal.
+        //
+        // ⚠ THE GRANT'S SIGNATURE IS NOT VERIFIED HERE, and no peer in the cohort verifies
+        // it: this is an ABSENCE check, which is what R5's references actually implement.
+        // The token is self-issued and read back out of our own store.
+        let own_grant_path = grant_path_for(&self.local_peer, handler_pattern);
+        let own_grant = match self.store.get_at(&own_grant_path) {
+            Some(g) if g.typ == "system/capability/token" => g,
+            _ => return err_out(403, "capability_denied"),
         };
-        let cap_sig = match params.entity_field("reentry_cap_signature") {
-            Some(e) => e,
-            None => return err_out(400, "invalid_params"),
+
+        // R6 — MERGE THE IN-BAND CREDENTIAL BUNDLE INTO `included` BEFORE VERIFYING.
+        // §7a.2a (ratified shape (a), in-band): the credential, its granters and its
+        // signatures arrive NESTED IN `params`, not in `envelope.included`. §5.5's
+        // verification resolves chain links out of `included` BY HASH and §5.8 has the
+        // authority chain travelling there, so a verifier handed the envelope alone cannot
+        // resolve a single link and EVERY credential reads as invalid — the legitimate
+        // reentry refused.
+        //
+        // ⚠ THE WIRE CANNOT CHECK THIS. The validator ALSO carries the credential in the
+        // parent envelope, so a peer that builds the bundle with the wrong keys still
+        // passes the probe — working off a copy nobody put there (how the `python` vanguard
+        // passed with a mis-keyed bundle). The key discipline is structural here rather
+        // than a convention to remember: this peer implements §1.8 MECHANISM (b) — every
+        // nested entity is re-materialized through `Entity::make`, which RECOMPUTES the
+        // content hash from {type, data} and rejects a carried one that disagrees — so
+        // `e.hash` is the only key there is and a mis-keyed entry is unrepresentable.
+        let mut bundle = env_in.clone();
+        if let Some(c) = &cred {
+            for e in std::iter::once(c).chain(granters.iter()).chain(cap_sigs.iter()) {
+                bundle.included.insert(e.hash.clone(), e.clone());
+            }
+        }
+
+        // R11 — `target_peer = extract_peer(uri, local_peer_id)`, WITH the §6.11 fallback.
+        // Where the uri arrived PEER-RELATIVE it names no peer, so `extract_peer` answers
+        // the LOCAL peer and Dimension 4 would pass VACUOUSLY on the default
+        // {include: [local]} — "the exemption would then never be exercised and a bypass
+        // would read as a compose." The seam's actual destination is the connection's
+        // remote, the identity it greeted as. Derived HERE, at the call site: the gate
+        // predicate has no business knowing about connections.
+        let mut target_peer = extract_peer(&self.local_peer, &target).to_string();
+        if target_peer == self.local_peer {
+            if let Some(hp) = &conn.hello_peer_id {
+                target_peer = hp.clone();
+            }
+        }
+
+        // R9 — COMPUTED FIRST AND CONSULTED LAST, so no credential can stand in for
+        // Dimensions 1-3. The pair, not a lone scope.
+        let (relaxed, relax_scope) = match &cred {
+            Some(c) => self.target_minted_peers_relaxation(&bundle, &target_peer, c),
+            None => (false, Scope::default()),
         };
+
+        // R10 + R13 — THE GATE, and its refusal is an AUTHORIZATION verdict.
+        // `GUIDE-CONFORMANCE.md` §7a.1a: a transport- or gateway-class code (the 503
+        // no_outbound_seam above) would launder an authorization verdict into a route
+        // fault, and the ambient and presented branches would then disagree about what the
+        // same gate decided. 503 stays for a genuinely absent seam.
+        if !self.check_outbound_sub_dispatch(
+            &target_peer,
+            &rel_target,
+            &operation,
+            &own_grant,
+            &gate_resource,
+            if relaxed { Some(&relax_scope) } else { None },
+        ) {
+            return err_out(403, "capability_denied");
+        }
 
         conn.out_counter += 1;
         let rid = format!("reentry-{}", conn.out_counter);
         // §7a.1: the `value` field IS the outbound params data — pass it through.
         let inner = Entity::make("primitive/any", value);
-        let tgt = format!("system/handler/{target}");
-        let resource = cbor_host::map(vec![("targets", cbor_host::text_array(&[tgt.as_str()]))]);
-        let exec_out = Entity::make(
-            "system/protocol/execute",
-            Value::Map(vec![
-                (Key::Text("request_id".into()), cbor_host::text(&rid)),
-                (Key::Text("uri".into()), cbor_host::text(&target)),
-                (Key::Text("operation".into()), cbor_host::text(&operation)),
-                (Key::Text("params".into()), inner.to_cbor()),
-                (
-                    Key::Text("author".into()),
-                    cbor_host::bytes(&self.identity.identity_hash),
-                ),
-                (Key::Text("capability".into()), cbor_host::bytes(&cap.hash)),
-                (Key::Text("resource".into()), resource),
-            ]),
-        );
+        // THE RESOURCE THE GATE CHECKED IS THE RESOURCE THAT GOES ON THE WIRE — the same
+        // value, not a second derivation. This used to be `system/handler/{target}` with
+        // `target` the FULL uri, yielding `system/handler/entity://{peer}/system/validate/
+        // echo`: not a path at all, coverable only by a wildcard resources scope, and
+        // silently refused by any target whose reentry credential is NARROW (which R15 says
+        // it must be). Re-deriving it here would also let the gate check one subject while
+        // the wire carried another.
+        let resource = gate_resource;
+        // R12 — ON THE AMBIENT ARM THE `capability` FIELD IS OMITTED ENTIRELY. An empty
+        // hash will NOT do: §5.2 makes a PRESENT field resolving to nothing an
+        // UNRESOLVABLE capability, which takes 401 unresolvable_grantee — a different
+        // verdict from the absent-capability path. (Key ORDER is not a concern here: every
+        // entity is canonicalized by the codec seam, which sorts.)
+        let mut out_pairs = vec![
+            (Key::Text("request_id".into()), cbor_host::text(&rid)),
+            (Key::Text("uri".into()), cbor_host::text(&target)),
+            (Key::Text("operation".into()), cbor_host::text(&operation)),
+            (Key::Text("params".into()), inner.to_cbor()),
+            (
+                Key::Text("author".into()),
+                cbor_host::bytes(&self.identity.identity_hash),
+            ),
+            (Key::Text("resource".into()), resource),
+        ];
+        if let Some(c) = &cred {
+            out_pairs.push((Key::Text("capability".into()), cbor_host::bytes(&c.hash)));
+        }
+        let exec_out = Entity::make("system/protocol/execute", Value::Map(out_pairs));
         let exec_sig = self.identity.sign_entity(&exec_out);
-        let env = Envelope::with_included(
-            exec_out,
-            vec![
-                cap,
-                granter,
-                self.identity.peer_entity.clone(),
-                cap_sig,
-                exec_sig,
-            ],
-        );
+        // §5.8 chain re-inclusion: on the PRESENTED arm the credential, EVERY granter and
+        // EVERY cap signature travel with the request, each keyed by its recomputed hash.
+        let mut included = vec![self.identity.peer_entity.clone(), exec_sig];
+        if let Some(c) = cred {
+            included.push(c);
+            included.extend(granters);
+            included.extend(cap_sigs);
+        }
+        let env = Envelope::with_included(exec_out, included);
         let resp = match outbound(env) {
             Some(r) => r,
             None => return err_out(504, "outbound_no_response"),
@@ -1959,31 +2414,124 @@ fn extract_peer<'a>(local_peer: &'a str, uri: &'a str) -> &'a str {
         local_peer
     }
 }
-/// The handler-relative path of a request URI: the peer segment removed, if present.
+/// R3 — §1.4's THREE SPELLINGS OF ONE ADDRESS, mapped onto the PEER-RELATIVE path:
+/// `system/tree` · `/{peer}/system/tree` · `entity://{peer}/system/tree`. Drop the
+/// scheme, then drop the first path segment **only if that segment is a peer-id**.
 ///
-/// The `entity://` form has NO leading slash after the scheme -- `entity://{peer}/rest`
-/// -- so `strip_prefix('/')` fails on it and the peer segment was never removed. The
-/// resulting "handler pattern" was `{peer}/system/capability`, which canonicalizes to
-/// `/{local}/{peer}/system/capability` and cannot be covered by a concrete handlers scope
-/// naming `system/capability`.
+/// §1.4 `[MUST]` (`0.8.2.18`): *"On an outbound sub-dispatch, Dimension 1's handler
+/// pattern is the peer-relative path component of the target uri `[MUST]`… A remote
+/// peer's handler table is not resolvable from the dispatching peer… so the resolved
+/// pattern the §6.6 tree walk supplies on a local sub-dispatch does not exist here, and
+/// the check §5.2 obliges would otherwise have no defined input."* The failure class is
+/// named too: *"Leaving the substitute to the implementation is a silent-ALLOW
+/// divergence: one that is too permissive passes every probe, because a sub-dispatch
+/// that succeeds cannot report that the grant was read too loosely."*
 ///
-/// A bare `*` covers it, which is why this stayed invisible: every self-issued and
-/// open-grants capability carries `handlers: ["*"]`, and 753 of 755 checks pass on those.
-/// It surfaces only for a cap whose handlers scope is CONCRETE -- exactly the bounded cap
-/// the CAP-5 probe presents -- and the failure then reads as a mint bug ("over-long ttl_ms
-/// rejected instead of clamping") rather than as URI parsing.
-fn strip_peer(uri: &str) -> String {
-    let body = uri.strip_prefix("entity://").unwrap_or(uri);
-    // Both spellings reach here: `/peer/rest` (absolute path) and `peer/rest` (what the
-    // entity:// scheme leaves behind). Strip the leading slash if there is one, then test
-    // the first segment.
-    let rest = body.strip_prefix('/').unwrap_or(body);
-    if let Some(i) = rest.find('/') {
-        if is_peer_id(&rest[..i]) {
-            return rest[i + 1..].to_string();
-        }
+/// ⛔ THE STRIP IS CONDITIONAL AND THAT IS THE WHOLE FUNCTION. An UNCONDITIONAL strip
+/// turns a peer-relative `system/protocol/connect` into `protocol/connect` and makes
+/// every self-minted grant unusable WHILE THE HANDSHAKE STAYS GREEN — the standing
+/// defect on `smalltalk` and `forth`.
+///
+/// ⚠ AND THE DISCRIMINATING INPUT IS AN **ABSOLUTE** PATH WHOSE FIRST SEGMENT IS NOT A
+/// PEER-ID, never the bare relative form. `f("system/protocol/connect")` returns at the
+/// leading-slash guard one line in and never reaches the peer-id test at all, so a test
+/// built on it certifies nothing — it stays green with the strip made unconditional.
+/// `f("/system/protocol/connect")` is the input that reaches the test.
+///
+/// THE LEADING SLASH GOES WITH THE PEER SEGMENT, whether or not there was one to strip.
+/// This function used to answer `/system/protocol/connect` for that input — an absolute
+/// path, which `canonicalize` then leaves alone, so it was compared against a grant
+/// pattern canonicalized to `/{local}/system/protocol/connect` and matched NOTHING. That
+/// is over-denial on a legal spelling, invisible to every probe that sends either of the
+/// other two.
+///
+/// HISTORY (the other half of the same function): the `entity://` form has no leading
+/// slash after the scheme, so an implementation that reached for `strip_prefix('/')`
+/// first never removed the peer segment from it. The resulting "handler pattern" was
+/// `{peer}/system/capability`, canonicalizing to `/{local}/{peer}/system/capability`,
+/// which no concrete `handlers` scope naming `system/capability` can cover. A bare `*`
+/// covers it, which is why it stayed invisible: every self-issued and open-grants
+/// capability carries `handlers: ["*"]`. It surfaced only for a CONCRETE handlers scope —
+/// exactly the bounded cap the CAP-5 probe presents — and read as a mint bug rather than
+/// as URI parsing.
+pub fn peer_relative_of(uri: &str) -> String {
+    // ⛔ NORMALIZE THE SCHEME FIRST, BEFORE THE "already relative" TEST. `entity://{peer}/rest`
+    // leaves NO leading slash behind, so reaching for `strip_prefix('/')` on the raw uri
+    // classifies the schemed form as ALREADY PEER-RELATIVE and never strips the peer segment
+    // — which is exactly the defect recorded below. `normalize_uri` turns it into the
+    // absolute spelling, leaving one shape to reason about.
+    let normalized = normalize_uri(uri);
+    if !normalized.starts_with('/') {
+        // Genuinely peer-relative: nothing to strip, and no first-segment test to run — a
+        // relative path's first segment is a handler namespace, never a peer.
+        return normalized;
     }
-    body.to_string()
+    let rest = &normalized[1..];
+    match rest.find('/') {
+        Some(i) if is_peer_id(&rest[..i]) => rest[i + 1..].to_string(),
+        // A single-segment absolute path that IS a peer id addresses the peer root.
+        None if is_peer_id(rest) => String::new(),
+        _ => rest.to_string(),
+    }
+}
+
+/// R4 — the store key of a handler's OWN grant (§6.8:
+/// `system/capability/grants/{pattern}`), **tolerant of `pattern` arriving absolute or
+/// peer-relative**.
+///
+/// The tolerance is the point and a grep cannot see it: §6.6's tree walk answers an
+/// ABSOLUTE pattern because store keys are absolute (`resolve_handler` returns
+/// `/{local}/system/validate/dispatch-outbound`), while the grant path is built from the
+/// peer-relative one. Concatenating the wrong one yields a DOUBLED peer segment whose
+/// lookup **misses, fails closed as "no handler grant", and is indistinguishable at the
+/// wire from a genuine authority refusal.**
+pub fn grant_path_for(local_peer: &str, pattern: &str) -> String {
+    let prefix = format!("/{local_peer}/");
+    let rel = pattern.strip_prefix(&prefix).unwrap_or(pattern);
+    format!("/{local_peer}/system/capability/grants/{rel}")
+}
+
+/// R1 — read a reentry credential carrier as an **ARRAY of nested entities**, the plural
+/// key first, the SINGULAR spelling accepted as an array of ONE
+/// (`GUIDE-CONFORMANCE.md` §7a.1, `0.8.2.19`).
+///
+/// The plural is what makes §1.4's multi-signature-root rule drivable at all: *"a K-of-N
+/// root is a **group's** authority: its co-signers authorized it too"*, and driving that
+/// input needs TWO granter identities and TWO signatures, which a single-credential
+/// carrier cannot express.
+///
+/// AN ARRAY WHOSE MEMBERS DO NOT ALL DECODE IS REPORTED AS **ABSENT** (empty), never as a
+/// silently shorter list — a short list would quietly change which authority the gate is
+/// asked about, and the all-or-none count in the caller would then read a broken carrier
+/// as a deliberate ambient dispatch. (⚠ The discriminator for that rule is one GOOD member
+/// plus one BAD one: with a single malformed member both readings answer the empty list.)
+///
+/// ⛔ THE SINGULAR FALLBACK IS TRANSITIONAL AND ITS EXIT CONDITION IS NAMED. The pinned
+/// oracle sends the **singular** names; a plural-only peer reads the triple as absent
+/// there, takes the ambient arm and refuses — measured on the `go` vanguard as 2 of 778
+/// severities moving PASS → FAIL. Remove the fallback when `tools/oracle-pin.env`'s `ref`
+/// names an oracle whose `dispatch-outbound` probe sends the plural carriers, and NOT
+/// BEFORE.
+fn entity_list(params: &Entity, plural: &str, singular: &str) -> Vec<Entity> {
+    if let Some(v) = params.field(plural) {
+        let Value::Array(items) = v else {
+            return vec![]; // not an array → absent
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            match crate::model::entity_of_cbor(it) {
+                Ok(e) => out.push(e),
+                // ONE member that does not decode makes the WHOLE carrier absent.
+                Err(_) => return vec![],
+            }
+        }
+        return out;
+    }
+    // TRANSITIONAL — see above.
+    match params.entity_field(singular) {
+        Some(e) => vec![e],
+        None => vec![],
+    }
 }
 
 fn matches_pattern(path: &str, pattern: &str) -> bool {
@@ -2322,7 +2870,8 @@ fn grant_subset(
 /// (AUTHZ-ATTENUATION-FOREIGN-GRANTER-1 / -DEEP / -WILDCARD-LEAF).
 ///
 /// All three were reported as PASSING before 2026-08-28, and not because this was right:
-/// `strip_peer` mishandled the `entity://` form, so the handlers dimension never matched a
+/// `peer_relative_of` (then named `strip_peer`) mishandled the `entity://` form, so the
+/// handlers dimension never matched a
 /// concrete scope and the requests were denied one rung earlier for an unrelated reason.
 /// Fixing that exposed these. A wrong denial had been standing in for a missing check.
 fn is_attenuated(
@@ -3065,5 +3614,800 @@ mod spec0825 {
             None,
         );
         assert_eq!((st, code.as_str()), (400, "ambiguous_resource"));
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 0.8.2.31 — §1.4's PD-2 GATE on the outbound sub-dispatch seam, plus the two things
+// that make it non-vacuous (§6.8's narrow scaffold grant) and drivable (§7a.1's plural
+// carriers).
+//
+// ⛔ THIS MODULE IS THE ONLY THING THAT MEASURES ANY OF IT. §6.8: *"the defect is
+// wire-invisible, because both readings produce a well-formed response and differ only in
+// which authority was consulted."* The oracle's `dispatch_outbound_reentry` and
+// `t1_2_concurrent_reentry` checks going green is NOT evidence — `tools/arc-probe` files
+// the PD-2 arm under `notDriven` because driving it needs a second peer. Deleting a test
+// here does not turn a number red; it **silently stops measuring a security rule**, which
+// is why `run-s3.sh` asserts the COUNT as well as the exit code.
+//
+// Every test name is prefixed `pd2_` so `run-s3.sh`'s step can select exactly this set.
+// ─────────────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod spec0831 {
+    use super::*;
+
+    const OUTBOUND_PATTERN: &str = "system/validate/dispatch-outbound";
+
+    /// A conformance-enabled peer (the §7a `system/validate/*` handlers, and with them the
+    /// narrow scaffold grant R14 installs).
+    fn local(seed: u8) -> Peer {
+        Peer::create(CreateOptions {
+            seed: [seed; 32],
+            conformance: true,
+            ..Default::default()
+        })
+    }
+
+    /// Another peer's identity — the TARGET of the sub-dispatch. Only its keypair and its
+    /// `system/peer` entity are needed: the target is never running in these tests, which
+    /// is the point (§1.4's gate is evaluated entirely locally, before anything leaves).
+    fn remote(seed: u8) -> Identity {
+        Identity::of_seed([seed; 32])
+    }
+
+    fn one_grant(
+        handlers: &[&str],
+        resources: &[&str],
+        operations: &[&str],
+        peers: Option<&[&str]>,
+    ) -> Vec<Value> {
+        vec![grant_val(handlers, resources, operations, peers)]
+    }
+
+    /// The ORDINARY reentry credential: minted BY the target, naming the local peer as
+    /// `grantee`, narrow, and with **no `peers` scope** — so R9's absent-`peers` default
+    /// resolves to the granter and means "you may dispatch back to me."
+    ///
+    /// ⛔ THE SESSION CAPABILITY IS THE WRONG CREDENTIAL (R15): its `granter` is the
+    /// responder rather than the target, so under R9 it relaxes nothing and the gate
+    /// refuses. Two peers' smokes in the cohort had been passing it all along.
+    fn target_minted(target: &Identity, local_peer: &Peer) -> (Entity, Entity) {
+        let m = mint_token(
+            target,
+            &local_peer.identity.identity_hash,
+            None,
+            one_grant(
+                &["system/validate/echo"],
+                &["system/handler/system/validate/echo"],
+                &["echo"],
+                None,
+            ),
+        );
+        (m.token, m.signature)
+    }
+
+    /// An envelope whose `included` carries exactly these entities, keyed by content hash
+    /// — the shape R6's merged bundle must produce.
+    fn bundle(entities: Vec<Entity>) -> Envelope {
+        Envelope::with_included(empty_params(), entities)
+    }
+
+    /// The params entity a `dispatch-outbound` EXECUTE carries. The triple rides as NESTED
+    /// entities (§7a.2a shape (a), in-band) and the two lists use the PLURAL spellings, so
+    /// driving through here exercises R1 and R6 together.
+    fn params(
+        target: &str,
+        operation: &str,
+        triple: Option<(&Entity, &Entity, &Entity)>,
+    ) -> Entity {
+        let mut kv: Vec<(&str, Value)> = vec![
+            ("target", cbor_host::text(target)),
+            ("operation", cbor_host::text(operation)),
+            ("value", Value::Map(vec![])),
+        ];
+        if let Some((cred, granter, sig)) = triple {
+            kv.push(("reentry_capability", cred.to_cbor()));
+            kv.push((
+                "reentry_granters",
+                Value::Array(vec![granter.to_cbor()]),
+            ));
+            kv.push((
+                "reentry_cap_signatures",
+                Value::Array(vec![sig.to_cbor()]),
+            ));
+        }
+        Entity::make("primitive/any", cbor_host::map(kv))
+    }
+
+    /// A connection with a live §6.11 seam that answers NOTHING. Reaching the seam is
+    /// therefore observable as `504 outbound_no_response`, which is how these tests say
+    /// "the gate ALLOWED" without a second peer on the wire.
+    fn conn_with_seam(remote_peer: &str) -> Conn {
+        let seam: Arc<OutboundFn> = Arc::new(|_req: Envelope| -> Option<Envelope> { None });
+        Conn {
+            hello_peer_id: Some(remote_peer.to_string()),
+            outbound: Some(seam),
+            ..Default::default()
+        }
+    }
+
+    /// Drive the handler body the way §6.5 does, with the ABSOLUTE §6.6-resolved pattern
+    /// (which is what makes R4's tolerance load-bearing rather than decorative).
+    fn drive(p: &Peer, conn: &mut Conn, pr: Entity) -> (u64, String) {
+        let exec = crate::host::make_execute(crate::host::ExecuteFields {
+            request_id: "d1",
+            uri: OUTBOUND_PATTERN,
+            operation: "dispatch",
+            params: pr,
+            resource: None,
+            author: None,
+            capability: None,
+        });
+        let env = Envelope::new(exec);
+        let abs_pattern = format!("/{}/{}", p.local_peer, OUTBOUND_PATTERN);
+        let out = p.dispatch_outbound(conn, &env, &env.root, &abs_pattern);
+        (
+            out.status,
+            out.result.text_field("code").unwrap_or("").to_string(),
+        )
+    }
+
+    /// Re-mint and re-bind the scaffold handler's OWN grant, so a BYPASS row can narrow one
+    /// dimension without touching the others.
+    fn rebind_own_grant(p: &Peer, grants: Vec<Value>) {
+        let m = mint_token(&p.identity, &p.identity.identity_hash, None, grants);
+        p.store
+            .bind(&grant_path_for(&p.local_peer, OUTBOUND_PATTERN), &m.token);
+    }
+
+    /// Run the gate against the peer's CURRENTLY BOUND own grant, exactly as
+    /// `dispatch_outbound` does — same resource derivation, same frames.
+    fn gate(
+        p: &Peer,
+        target_peer: &str,
+        rel_target: &str,
+        operation: &str,
+        relax: Option<&Scope>,
+    ) -> bool {
+        let own = p
+            .store
+            .get_at(&grant_path_for(&p.local_peer, OUTBOUND_PATTERN))
+            .expect("§6.8: the executing handler's own grant is never absent [MUST]");
+        let res_rel = format!("system/handler/{rel_target}");
+        let resource =
+            cbor_host::map(vec![("targets", cbor_host::text_array(&[res_rel.as_str()]))]);
+        p.check_outbound_sub_dispatch(target_peer, rel_target, operation, &own, &resource, relax)
+    }
+
+    fn id_scope(peers: &[&str]) -> Scope {
+        Scope {
+            incl: peers.iter().map(|s| s.to_string()).collect(),
+            excl: vec![],
+        }
+    }
+
+    // ── R3 — the peer-relative normalization, and its CONDITIONAL strip ────────
+
+    #[test]
+    fn pd2_peer_relative_of_strips_only_a_peer_id_first_segment() {
+        let pid = remote(3).peer_id;
+        // §1.4's THREE SPELLINGS OF ONE ADDRESS all map onto the peer-relative form.
+        assert_eq!(peer_relative_of("system/tree"), "system/tree");
+        assert_eq!(
+            peer_relative_of(&format!("/{pid}/system/tree")),
+            "system/tree"
+        );
+        assert_eq!(
+            peer_relative_of(&format!("entity://{pid}/system/tree")),
+            "system/tree"
+        );
+
+        // ⭐ THE DISCRIMINATING INPUT IS AN **ABSOLUTE** PATH WHOSE FIRST SEGMENT IS NOT A
+        // PEER-ID. The bare relative form (`system/protocol/connect`) returns at the
+        // leading-slash guard and NEVER REACHES the peer-id test, so a test built on it
+        // certifies nothing: plant the strip unconditional and it stays green.
+        assert_eq!(
+            peer_relative_of("/system/protocol/connect"),
+            "system/protocol/connect",
+            "an unconditional strip yields `protocol/connect` and makes every self-minted \
+             grant unusable while the handshake stays green"
+        );
+        assert_eq!(peer_relative_of("/system/tree"), "system/tree");
+        // The relative spelling is untouched (the `smalltalk`/`forth` defect's own input).
+        assert_eq!(
+            peer_relative_of("system/protocol/connect"),
+            "system/protocol/connect"
+        );
+        // A peer-id-only absolute path addresses the peer root: nothing is left.
+        assert_eq!(peer_relative_of(&format!("/{pid}")), "");
+    }
+
+    // ── R4 — the own-grant key, tolerant of either pattern spelling ────────────
+
+    #[test]
+    fn pd2_grant_path_for_accepts_both_pattern_spellings() {
+        let p = local(7);
+        let abs = format!("/{}/{}", p.local_peer, OUTBOUND_PATTERN);
+        let expected = format!(
+            "/{}/system/capability/grants/{}",
+            p.local_peer, OUTBOUND_PATTERN
+        );
+        assert_eq!(grant_path_for(&p.local_peer, OUTBOUND_PATTERN), expected);
+        // The ABSOLUTE spelling is what §6.6's tree walk answers, because store keys are
+        // absolute. Concatenating it naively DOUBLES the peer segment; the lookup then
+        // misses, fails closed as "no handler grant", and is indistinguishable at the wire
+        // from a genuine authority refusal.
+        assert_eq!(grant_path_for(&p.local_peer, &abs), expected);
+        assert!(!grant_path_for(&p.local_peer, &abs)
+            .contains(&format!("/{}/{}/", p.local_peer, p.local_peer)));
+        // And the key it answers is the one the peer actually bound.
+        assert!(p.store.get_at(&expected).is_some());
+    }
+
+    // ── R14 — the scaffold grant exists and is NARROW ──────────────────────────
+
+    #[test]
+    fn pd2_scaffold_grant_is_present_and_narrow() {
+        let p = local(7);
+        let g = p
+            .store
+            .get_at(&grant_path_for(&p.local_peer, OUTBOUND_PATTERN))
+            .expect("§6.8: 'a handler with no valid grant does not run' — it is never absent");
+        let grants = grants_of(&g);
+        assert_eq!(grants.len(), 1);
+        // ⚠ AN EMPTY GRANT AND A WIDE GRANT FAIL IN OPPOSITE DIRECTIONS AND BOTH LOOK FINE.
+        // Empty -> the gate refuses the legitimate probe and the smoke goes red immediately.
+        // Wide -> the gate accepts everything, the smoke goes green, and the BYPASS rows
+        // below cannot fire. The second is the one that ships, so the NARROWNESS is
+        // asserted rather than the mere existence.
+        let ops = scope_of(cbor_host::map_get(&grants[0], "operations"));
+        assert_eq!(ops.incl, vec!["echo".to_string()]);
+        let handlers = scope_of(cbor_host::map_get(&grants[0], "handlers"));
+        assert_eq!(handlers.incl, vec!["system/validate/echo".to_string()]);
+        // `peers` ABSENT is what makes Dimension 4 bite: §5.2's default is
+        // {include: [local_peer_id]} and it IS STILL CHECKED, so a foreign target is
+        // reachable ONLY through the exemption.
+        assert!(cbor_host::map_get(&grants[0], "peers").is_none());
+        // Every OTHER handler has a grant too, and EMPTY is the right default for one that
+        // never dispatches onward.
+        let echo = p
+            .store
+            .get_at(&grant_path_for(&p.local_peer, "system/validate/echo"))
+            .expect("every seeded handler gets a grant entity (§6.8)");
+        assert!(grants_of(&echo).is_empty());
+    }
+
+    // ── R10 — the four-dimension gate: ONE BYPASS ROW PER DIMENSION ────────────
+    //
+    // §1.4: *"A check set MUST discriminate a COMPOSE from a BYPASS: the two obvious
+    // vectors — both sources agree → allow, no source → refuse — are exactly the two that
+    // pass a peer whose credential path bypasses the grant. The discriminating vector is a
+    // **valid credential presented to a handler whose own grant does not cover the request
+    // → MUST refuse**."*
+    //
+    // ⛔ AND ONE SUCH ROW IS NOT ENOUGH. The Dimension-3 resource target is DERIVED from
+    // the same peer-relative target Dimension 1 uses, so a single bypass row can be
+    // answered by a dimension it does not name — measured twice in the cohort, where
+    // deleting a whole dimension reddened NOTHING. Hence four rows, with the grant's
+    // `handlers` and `resources` decoupled.
+
+    #[test]
+    fn pd2_compose_allows_and_the_ambient_local_target_also_allows() {
+        let p = local(7);
+        let b = remote(9);
+        // COMPOSE — both sources agree: the handler's grant covers the request on 1-3, and
+        // a valid target-minted credential relaxes Dimension 4 to the target.
+        assert!(gate(
+            &p,
+            &b.peer_id,
+            "system/validate/echo",
+            "echo",
+            Some(&id_scope(&[b.peer_id.as_str()]))
+        ));
+        // THE ANTECEDENT THAT KEEPS EVERY REFUSAL BELOW HONEST: with no credential at all
+        // and the LOCAL peer as target, Dimension 4's absent-scope default
+        // {include: [local]} is satisfied and the gate ALLOWS. Without this row a gate that
+        // simply denied everything would pass the whole rest of this module.
+        assert!(gate(&p, &p.local_peer, "system/validate/echo", "echo", None));
+    }
+
+    #[test]
+    fn pd2_bypass_dimension_1_handlers_refuses() {
+        let p = local(7);
+        let b = remote(9);
+        // The grant's `handlers` names a DIFFERENT handler while its `resources` still
+        // covers the one asked for — so Dimension 3 cannot answer for Dimension 1.
+        rebind_own_grant(
+            &p,
+            one_grant(
+                &["system/validate/other"],
+                &["system/handler/system/validate/echo"],
+                &["echo"],
+                None,
+            ),
+        );
+        assert!(!gate(
+            &p,
+            &b.peer_id,
+            "system/validate/echo",
+            "echo",
+            Some(&id_scope(&[b.peer_id.as_str()]))
+        ));
+    }
+
+    #[test]
+    fn pd2_bypass_dimension_2_operations_refuses() {
+        let p = local(7);
+        let b = remote(9);
+        // The SAME valid credential, an operation the handler's grant does not cover.
+        assert!(!gate(
+            &p,
+            &b.peer_id,
+            "system/validate/echo",
+            "put",
+            Some(&id_scope(&[b.peer_id.as_str()]))
+        ));
+    }
+
+    #[test]
+    fn pd2_bypass_dimension_3_resources_refuses() {
+        let p = local(7);
+        let b = remote(9);
+        // Mirror of the Dimension-1 row: `handlers` covers the target, `resources` does
+        // not. Decoupling the two is what makes both rows measure their own dimension.
+        rebind_own_grant(
+            &p,
+            one_grant(
+                &["system/validate/echo"],
+                &["system/handler/system/validate/other"],
+                &["echo"],
+                None,
+            ),
+        );
+        assert!(!gate(
+            &p,
+            &b.peer_id,
+            "system/validate/echo",
+            "echo",
+            Some(&id_scope(&[b.peer_id.as_str()]))
+        ));
+    }
+
+    #[test]
+    fn pd2_bypass_dimension_4_peers_refuses() {
+        let p = local(7);
+        let b = remote(9);
+        let c = remote(11);
+        // A credential that VERIFIES but whose `peers` scope covers a THIRD peer: the
+        // relaxation is real and still does not reach this target. "The target answers
+        // WHERE; the handler's grant answers WHAT" — and here neither answers this peer.
+        assert!(!gate(
+            &p,
+            &b.peer_id,
+            "system/validate/echo",
+            "echo",
+            Some(&id_scope(&[c.peer_id.as_str()]))
+        ));
+    }
+
+    #[test]
+    fn pd2_ambient_arm_refuses_a_foreign_target() {
+        let p = local(7);
+        let b = remote(9);
+        // No credential, a foreign target, and a grant naming no peers: §1.4's Ambient arm
+        // decides on the handler's grant alone and Dimension 4's default refuses.
+        assert!(!gate(&p, &b.peer_id, "system/validate/echo", "echo", None));
+    }
+
+    // ── R7 + R8 — the rooted-at chain verifier, and the quorum it must refuse ───
+
+    /// A §3.6 K-of-2 multi-granter ROOT whose signers are the LOCAL peer **and** the
+    /// target, both having signed.
+    ///
+    /// ⛔ BOTH SIGNERS ARE REQUIRED FOR THE FIXTURE TO PROVE ANYTHING. §5.5's M6 refuses a
+    /// quorum the local peer is not a member of, so a root co-signed by the target but NOT
+    /// including us is refused anyway and says nothing about R8. And the signature must be
+    /// real: a quorum that is merely *listed but not signed* is refused by the K-of-N count.
+    fn quorum_root(p: &Peer, b: &Identity) -> (Entity, Vec<Entity>) {
+        let granter = cbor_host::map(vec![
+            (
+                "signers",
+                Value::Array(vec![
+                    cbor_host::bytes(&p.identity.identity_hash),
+                    cbor_host::bytes(&b.identity_hash),
+                ]),
+            ),
+            ("threshold", Value::UInt(2)),
+        ]);
+        let token = Entity::make(
+            "system/capability/token",
+            Value::Map(vec![
+                (Key::Text("granter".into()), granter),
+                (
+                    Key::Text("grantee".into()),
+                    cbor_host::bytes(&p.identity.identity_hash),
+                ),
+                (
+                    Key::Text("grants".into()),
+                    Value::Array(one_grant(
+                        &["system/validate/echo"],
+                        &["system/handler/system/validate/echo"],
+                        &["echo"],
+                        None,
+                    )),
+                ),
+                (Key::Text("created_at".into()), Value::UInt(0)),
+            ]),
+        );
+        let sig_local = p.identity.sign_entity(&token);
+        let sig_b = b.sign_entity(&token);
+        let inc = vec![
+            p.identity.peer_entity.clone(),
+            b.peer_entity.clone(),
+            sig_local,
+            sig_b,
+        ];
+        (token, inc)
+    }
+
+    #[test]
+    fn pd2_quorum_root_is_refused_in_the_target_frame() {
+        let p = local(7);
+        let b = remote(9);
+        let (token, inc) = quorum_root(&p, &b);
+        let env = bundle(inc);
+
+        // (a) THE ANTECEDENT — the SAME quorum DOES verify in the LOCAL frame. Without it
+        // the refusal below is indistinguishable from "refuses everything", and a blanket
+        // "refuse any multi-sig" would pass. Measured twice in the cohort: with the guard
+        // subsumed by something else, PLANTING IT AWAY REDDENED NOTHING.
+        assert!(
+            p.verify_chain_rooted_at(&env, &token, &p.local_peer),
+            "§5.5's multi-signature branch accepts a root when the frame peer is among the \
+             signers and has signed — that is its original, LOCAL-frame purpose"
+        );
+
+        // (b) THE RULE — the same quorum rooted at the TARGET is refused OUTRIGHT, and the
+        // quorum validation is not run at all. §1.4 (0.8.2.19): "*Minted by the target*
+        // means the target SOLELY minted it… A K-of-N root is a GROUP's authority: its
+        // co-signers authorized it too."
+        //
+        // ⛔ DELETE `root_peer == self.local_peer` IN `push_chain_facts` AND THIS LINE MUST
+        // GO RED. That is the only verification this rule has.
+        assert!(
+            !p.verify_chain_rooted_at(&env, &token, &b.peer_id),
+            "a K-of-2 root merely INCLUDING the target must not pass the root check"
+        );
+
+        // …and therefore it relaxes NOTHING — the pair's first element, which is the half a
+        // single boolean verdict cannot report.
+        let (relaxed, _) = p.target_minted_peers_relaxation(&env, &b.peer_id, &token);
+        assert!(!relaxed, "relaxTo == none for a quorum-rooted credential");
+
+        // The gate's own verdict on that input: refused.
+        assert!(!gate(&p, &b.peer_id, "system/validate/echo", "echo", None));
+    }
+
+    #[test]
+    fn pd2_single_sig_target_minted_credential_does_relax() {
+        // (c) THE ACCEPTANCE CASE. §1.4 names the failure this catches: "An implementation
+        // that passes its own peer id on this path has an arm that LOOKS IMPLEMENTED AND
+        // DENIES EVERYTHING: it satisfies the refusal case and fails the acceptance case,
+        // which is why a check set MUST discriminate both (§9.1)."
+        let p = local(7);
+        let b = remote(9);
+        let (cred, sig) = target_minted(&b, &p);
+        let env = bundle(vec![cred.clone(), b.peer_entity.clone(), sig]);
+        assert!(p.verify_chain_rooted_at(&env, &cred, &b.peer_id));
+        let (relaxed, scope) = p.target_minted_peers_relaxation(&env, &b.peer_id, &cred);
+        assert!(relaxed);
+        // ABSENT `peers` resolves to the GRANTER — the target — not to the dispatcher.
+        // §1.4 (0.8.2.18): read in the dispatcher's frame instead, "the arm refuses every
+        // credential it exists to accept, a target-minted grant ordinarily carrying no
+        // `peers` field at all."
+        assert_eq!(scope.incl, vec![b.peer_id.clone()]);
+        assert!(gate(
+            &p,
+            &b.peer_id,
+            "system/validate/echo",
+            "echo",
+            Some(&scope)
+        ));
+    }
+
+    // ── R9 — the relaxation ladder, fail-closed on every clause ────────────────
+
+    #[test]
+    fn pd2_a_self_targeted_credential_relaxes_nothing() {
+        // ⭐ CLAUSE 1 IS OBSERVABLE ONLY WITH A **SELF-MINTED** CREDENTIAL. With a
+        // foreign-minted fixture and target == local, the root frame is local too, so
+        // §5.5's ordinary root-trust rule already refuses the chain and clause 2 fires —
+        // the test would pass with clause 1 deleted.
+        let p = local(7);
+        let m = mint_token(
+            &p.identity,
+            &p.identity.identity_hash,
+            None,
+            one_grant(&["*"], &["*"], &["*"], None),
+        );
+        let env = bundle(vec![
+            m.token.clone(),
+            p.identity.peer_entity.clone(),
+            m.signature,
+        ]);
+        // The chain genuinely verifies in this frame, so the refusal below is clause 1's
+        // and nothing else's.
+        assert!(p.verify_chain_rooted_at(&env, &m.token, &p.local_peer));
+        let (relaxed, _) = p.target_minted_peers_relaxation(&env, &p.local_peer, &m.token);
+        assert!(
+            !relaxed,
+            "nothing to relax when the target IS us — treating a self-targeted credential \
+             as a relaxation makes the exemption reachable with no foreign mint at all"
+        );
+    }
+
+    #[test]
+    fn pd2_a_credential_granted_to_someone_else_relaxes_nothing() {
+        // Clause 4: §1.4's Presented arm is "a capability minted BY THE TARGET PEER, naming
+        // THIS PEER as `grantee`".
+        let p = local(7);
+        let b = remote(9);
+        let c = remote(11);
+        let m = mint_token(
+            &b,
+            &c.identity_hash,
+            None,
+            one_grant(&["system/validate/echo"], &["*"], &["echo"], None),
+        );
+        let env = bundle(vec![
+            m.token.clone(),
+            b.peer_entity.clone(),
+            c.peer_entity.clone(),
+            m.signature,
+        ]);
+        // The chain itself is fine — only the grantee is wrong.
+        assert!(p.verify_chain_rooted_at(&env, &m.token, &b.peer_id));
+        let (relaxed, _) = p.target_minted_peers_relaxation(&env, &b.peer_id, &m.token);
+        assert!(!relaxed);
+    }
+
+    #[test]
+    fn pd2_a_credential_whose_signature_does_not_verify_relaxes_nothing() {
+        // …and it is NOT an error. §1.4: "A credential failing any of these is not presented
+        // authority, and the sub-dispatch is decided on the handler's grant alone,
+        // unrelaxed." An arm that turned a bad credential into a refusal would make a
+        // FORGED credential more powerful than no credential at all.
+        let p = local(7);
+        let b = remote(9);
+        let c = remote(11);
+        let (cred, _good_sig) = target_minted(&b, &p);
+        // A signature over the right target by the WRONG signer.
+        let bad_sig = c.sign_entity(&cred);
+        let env = bundle(vec![
+            cred.clone(),
+            b.peer_entity.clone(),
+            c.peer_entity.clone(),
+            bad_sig,
+        ]);
+        let (relaxed, _) = p.target_minted_peers_relaxation(&env, &b.peer_id, &cred);
+        assert!(!relaxed);
+        // The ambient verdict stands unchanged: refused by the handler's grant, not faulted.
+        assert!(!gate(&p, &b.peer_id, "system/validate/echo", "echo", None));
+    }
+
+    // ── R6 — the merged bundle, and the negative a grep cannot substitute for ──
+
+    #[test]
+    fn pd2_bundle_without_the_cap_signature_relaxes_nothing() {
+        // §5.5 resolves chain links out of `included` BY HASH. A verifier handed the bare
+        // envelope cannot resolve a single link, so every credential reads as invalid and
+        // the LEGITIMATE reentry is refused — which is why the bundle must be merged, and
+        // why the only sound check is the pair: it resolves out of the merged map, and it
+        // stops resolving when a member is removed.
+        let p = local(7);
+        let b = remote(9);
+        let (cred, sig) = target_minted(&b, &p);
+        let complete = bundle(vec![cred.clone(), b.peer_entity.clone(), sig]);
+        assert!(p.target_minted_peers_relaxation(&complete, &b.peer_id, &cred).0);
+        let no_sig = bundle(vec![cred.clone(), b.peer_entity.clone()]);
+        assert!(
+            !p.target_minted_peers_relaxation(&no_sig, &b.peer_id, &cred)
+                .0,
+            "drop the cap signature and the chain MUST become unverifiable"
+        );
+        let no_granter = bundle(vec![cred.clone()]);
+        assert!(
+            !p.target_minted_peers_relaxation(&no_granter, &b.peer_id, &cred)
+                .0,
+            "drop the granter identity and the root granter cannot be resolved"
+        );
+    }
+
+    // ── R1 + R2 + R5 + R11 + R12 + R13 — the handler body, end to end ──────────
+
+    #[test]
+    fn pd2_presented_arm_reaches_the_seam_through_the_plural_carriers() {
+        // One test for the whole in-band path: the PLURAL carriers parsed (R1), the triple
+        // counted as complete (R2), the bundle merged out of `params` (R6), the own grant
+        // resolved from the ABSOLUTE pattern (R4/R5), `target_peer` read off the uri (R11),
+        // and the gate ALLOWED — observable as the stub seam's 504 rather than a 403.
+        let p = local(7);
+        let b = remote(9);
+        let (cred, sig) = target_minted(&b, &p);
+        let mut conn = conn_with_seam(&b.peer_id);
+        let target = format!("entity://{}/system/validate/echo", b.peer_id);
+        let pr = params(&target, "echo", Some((&cred, &b.peer_entity, &sig)));
+        let (status, code) = drive(&p, &mut conn, pr);
+        assert_eq!(
+            (status, code.as_str()),
+            (504, "outbound_no_response"),
+            "the gate must ALLOW the legitimate target-minted reentry — a 403 here is R14's \
+             empty-grant failure mode and a 400 is R1 failing to read the plural carriers"
+        );
+    }
+
+    #[test]
+    fn pd2_bypass_on_the_wire_is_403_capability_denied() {
+        // R13: the SAME valid credential, an operation the handler's own grant does not
+        // cover. The refusal is an AUTHORIZATION verdict — never 503 `no_outbound_seam`,
+        // which would launder it into a route fault and make the ambient and presented
+        // branches disagree about what the same gate decided.
+        let p = local(7);
+        let b = remote(9);
+        let (cred, sig) = target_minted(&b, &p);
+        let mut conn = conn_with_seam(&b.peer_id);
+        let target = format!("entity://{}/system/validate/echo", b.peer_id);
+        let pr = params(&target, "put", Some((&cred, &b.peer_entity, &sig)));
+        assert_eq!(drive(&p, &mut conn, pr), (403, "capability_denied".into()));
+    }
+
+    #[test]
+    fn pd2_peer_relative_target_falls_back_to_the_connection_remote() {
+        // R11: on a PEER-RELATIVE uri there is no peer in the string, so
+        // `extract_peer` answers the LOCAL peer and Dimension 4 would pass VACUOUSLY on the
+        // default {include: [local]} — "the exemption would then never be exercised and a
+        // BYPASS WOULD READ AS A COMPOSE." With the fallback, the refusal arms still fire.
+        let p = local(7);
+        let b = remote(9);
+        let (cred, sig) = target_minted(&b, &p);
+        let mut conn = conn_with_seam(&b.peer_id);
+        // Peer-relative target + an operation the grant does not cover: must still refuse.
+        let pr = params("system/validate/echo", "put", Some((&cred, &b.peer_entity, &sig)));
+        assert_eq!(
+            drive(&p, &mut conn, pr),
+            (403, "capability_denied".into()),
+            "without the connection-remote fallback this input allows everything"
+        );
+        // And the covered operation on the same peer-relative target still ALLOWS, so the
+        // fallback is not simply denying the whole spelling.
+        let pr = params("system/validate/echo", "echo", Some((&cred, &b.peer_entity, &sig)));
+        assert_eq!(
+            drive(&p, &mut conn, pr),
+            (504, "outbound_no_response".into())
+        );
+    }
+
+    #[test]
+    fn pd2_absent_own_grant_refuses_with_403_not_503() {
+        // R5: §6.8 "a handler with no valid grant does not run" — and it MUST NOT fall back
+        // to the caller's capability, which is the substitution §6.8 forbids. A 503 here
+        // would say "no route" about an authority decision.
+        let p = local(7);
+        let b = remote(9);
+        let (cred, sig) = target_minted(&b, &p);
+        p.store
+            .unbind(&grant_path_for(&p.local_peer, OUTBOUND_PATTERN));
+        let mut conn = conn_with_seam(&b.peer_id);
+        let target = format!("entity://{}/system/validate/echo", b.peer_id);
+        let pr = params(&target, "echo", Some((&cred, &b.peer_entity, &sig)));
+        assert_eq!(drive(&p, &mut conn, pr), (403, "capability_denied".into()));
+    }
+
+    #[test]
+    fn pd2_partial_credential_triple_is_400_invalid_params() {
+        // R2: 3 -> presented, 0 -> ambient, 1 or 2 -> 400. A PARTIAL credential is
+        // MALFORMED, not ambient: reading it as ambient would silently downgrade the
+        // caller's intent, and reading it as presented would verify a chain with no
+        // signature. Nothing in the pinned 778-check set drives this input.
+        let p = local(7);
+        let b = remote(9);
+        let (cred, _sig) = target_minted(&b, &p);
+        let mut conn = conn_with_seam(&b.peer_id);
+        let target = format!("entity://{}/system/validate/echo", b.peer_id);
+
+        // credential alone (1 of 3)
+        let mut kv: Vec<(&str, Value)> = vec![
+            ("target", cbor_host::text(&target)),
+            ("operation", cbor_host::text("echo")),
+            ("value", Value::Map(vec![])),
+            ("reentry_capability", cred.to_cbor()),
+        ];
+        let pr = Entity::make("primitive/any", cbor_host::map(kv.clone()));
+        assert_eq!(drive(&p, &mut conn, pr), (400, "invalid_params".into()));
+
+        // credential + granters, no signatures (2 of 3)
+        kv.push((
+            "reentry_granters",
+            Value::Array(vec![b.peer_entity.to_cbor()]),
+        ));
+        let pr = Entity::make("primitive/any", cbor_host::map(kv));
+        assert_eq!(drive(&p, &mut conn, pr), (400, "invalid_params".into()));
+
+        // AN EMPTY ARRAY COUNTS AS ABSENT, so an empty granters list is partial, not
+        // present — and not a chain verified against nothing.
+        let pr = Entity::make(
+            "primitive/any",
+            cbor_host::map(vec![
+                ("target", cbor_host::text(&target)),
+                ("operation", cbor_host::text("echo")),
+                ("value", Value::Map(vec![])),
+                ("reentry_capability", cred.to_cbor()),
+                ("reentry_granters", Value::Array(vec![])),
+                ("reentry_cap_signatures", Value::Array(vec![])),
+            ]),
+        );
+        assert_eq!(drive(&p, &mut conn, pr), (400, "invalid_params".into()));
+    }
+
+    #[test]
+    fn pd2_a_malformed_member_makes_the_whole_carrier_absent() {
+        // R1: "an array whose members do not all decode is reported as ABSENT, never as a
+        // silently shorter list."
+        //
+        // ⭐ THE DISCRIMINATOR IS ONE GOOD MEMBER PLUS ONE BAD ONE. With a single malformed
+        // member both readings answer the empty list and the test says nothing; with
+        // [good, bad] the shorter-list reading answers [good] — a complete triple, which
+        // would verify a chain against a granter set the caller did not send.
+        let p = local(7);
+        let b = remote(9);
+        let (cred, sig) = target_minted(&b, &p);
+        let bad = Value::Map(vec![
+            (Key::Text("type".into()), cbor_host::text("system/peer")),
+            (Key::Text("data".into()), Value::Map(vec![])),
+            (
+                Key::Text("content_hash".into()),
+                cbor_host::bytes(&[0xffu8; 33]),
+            ),
+        ]);
+        let pr = Entity::make(
+            "primitive/any",
+            cbor_host::map(vec![
+                (
+                    "target",
+                    cbor_host::text(&format!("entity://{}/system/validate/echo", b.peer_id)),
+                ),
+                ("operation", cbor_host::text("echo")),
+                ("value", Value::Map(vec![])),
+                ("reentry_capability", cred.to_cbor()),
+                (
+                    "reentry_granters",
+                    Value::Array(vec![b.peer_entity.to_cbor(), bad]),
+                ),
+                ("reentry_cap_signatures", Value::Array(vec![sig.to_cbor()])),
+            ]),
+        );
+        let mut conn = conn_with_seam(&b.peer_id);
+        assert_eq!(
+            drive(&p, &mut conn, pr),
+            (400, "invalid_params".into()),
+            "a shorter-list reading would make this a COMPLETE triple and take the \
+             presented arm"
+        );
+    }
+
+    #[test]
+    fn pd2_value_missing_is_its_own_400() {
+        // §7a.1: `value` missing is a separate 400 from the all-or-none arm.
+        let p = local(7);
+        let b = remote(9);
+        let mut conn = conn_with_seam(&b.peer_id);
+        let pr = Entity::make(
+            "primitive/any",
+            cbor_host::map(vec![
+                ("target", cbor_host::text("system/validate/echo")),
+                ("operation", cbor_host::text("echo")),
+            ]),
+        );
+        assert_eq!(drive(&p, &mut conn, pr), (400, "invalid_params".into()));
     }
 }

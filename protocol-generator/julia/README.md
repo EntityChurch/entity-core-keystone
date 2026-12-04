@@ -151,8 +151,9 @@ loads.
 - **Type registry:** `test/typedefs_bytecheck.jl` → **53/53 byte-identical** to
   `type-registry-vectors.cbor`, rendered from the peer's own data model via multiple
   dispatch (not byte-ingest).
-- **Origination-core:** `run-origination-core.sh` vs the Go `entity-peer` reference →
-  **3/3 PASS** incl. `dispatch_outbound_reentry` (§6.11 live from the coroutine idiom).
+- **Origination-core:** **3/3 PASS** vs the Go `entity-peer` reference — measured when the probes
+  had their own harness; they now run inside `run-s4.sh` for every peer. Incl.
+  `dispatch_outbound_reentry` (§6.11 live from the coroutine idiom).
 - **Codec floor:** S2 `wire-conformance` = **71/71** byte-identical (V8 corpus).
 
 ## Publish

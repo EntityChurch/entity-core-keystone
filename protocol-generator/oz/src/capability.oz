@@ -26,8 +26,11 @@ export
    NowMs AddTtl TemporalFieldsRepresentable ParseScope ParseGrant GrantsOfToken MkGrant
    MatchesPattern MatchesScope CheckPermission CheckResourceScope CheckPathPermission
    Resolve ResolveGranterPeerId FindSignature
-   VerifyChain ChainExceedsDepth IsRevoked VerifyRequest GrantSubset
+   VerifyChain VerifyChainRootedAt ChainExceedsDepth IsRevoked VerifyRequest GrantSubset
    MaxChainDepth
+   %% §1.4 PD-2 — the outbound sub-dispatch seam
+   PeerRelativeOf GrantPathFor NoRelaxation TargetMintedPeersRelaxation
+   CheckOutboundSubDispatch
 define
    MaxChainDepth = 64
 
@@ -540,8 +543,35 @@ define
       {Go Cap 0}
    end
 
-   %% §5.5 chain verification -> 'ALLOW' | 'DENY' (may raise unresolvableGrantee)
+   %% §5.5 chain verification -> 'ALLOW' | 'DENY' (may raise unresolvableGrantee).
+   %%
+   %% Delegates to VerifyChainRootedAt with the root frame == the local peer, which is
+   %% §5.5's own root-trust rule. EVERY PRE-EXISTING CALL SITE KEEPS ITS MEANING WITH NO
+   %% EDIT -- Oz has no default arguments, so the wrapper IS the default (§1.4 PD-2, R7).
    fun {VerifyChain LocalPeer StoreH Capability Included}
+      {VerifyChainRootedAt LocalPeer LocalPeer StoreH Capability Included}
+   end
+
+   %% VerifyChain with the expected ROOT granter named SEPARATELY from the verifying peer
+   %% (§1.4, 0.8.2.18). The presented reentry credential of §1.4's PD-2 arm is minted by
+   %% the TARGET peer, so it is evaluated end to end in the granter's frame: root trust is
+   %% relaxed away from the local peer and NOTHING ELSE changes (per-link signatures,
+   %% grantee resolution, temporal validity, attenuation, caveats, §PR-8 per-link frames).
+   %% Parameterized rather than forked, because a second copy of a chain walk is a second
+   %% copy that drifts.
+   %%
+   %% ⛔ A MULTI-SIGNATURE ROOT NEVER RELAXES DIMENSION 4 (§1.4, 0.8.2.19). When RootPeer
+   %% differs from LocalPeer the K-of-N arm is REFUSED OUTRIGHT rather than verified.
+   %% *Minted by the target* means the target SOLELY minted it; a K-of-N root is a GROUP's
+   %% authority, so treating a constituent as the granter would let any one signer's target
+   %% confer the whole group's grant (E3/F66 over-acceptance).
+   %%
+   %% This is a COMPOSITION bug, not a coding error, and it is why the guard is here rather
+   %% than inside VerifyMultisigRoot: §5.5's quorum branch accepts a root when the FRAME
+   %% peer is among the signers and has signed -- correct for its original purpose, a peer
+   %% verifying its OWN group root in the LOCAL frame. Re-purposing that frame parameter
+   %% re-scoped every reader of it, and the readers are listed nowhere.
+   fun {VerifyChainRootedAt LocalPeer RootPeer StoreH Capability Included}
       Chain = {CollectChain Capability Included StoreH}
    in
       if Chain == absent then 'DENY'
@@ -549,12 +579,15 @@ define
          local
             Root = {List.last Chain}
             RootMg = {MultiGranterOf Root}
-            RootOk = if RootMg \= absent then {VerifyMultisigRoot LocalPeer Included StoreH Root RootMg}
+            RootOk = if RootMg \= absent then
+                        %% LOCAL FRAME ONLY -- see the header note (§1.4, 0.8.2.19).
+                        RootPeer == LocalPeer
+                        andthen {VerifyMultisigRoot LocalPeer Included StoreH Root RootMg}
                      else
                         local Rgh = {Ent.getBytes Root "granter"}
                               G = if Rgh \= absent then {Resolve Included StoreH Rgh} else absent end
                               Pk = if G \= absent then {Ent.getBytes G "public_key"} else absent end in
-                           Pk \= absent andthen {Id.peerIdOfPubkey Pk} == LocalPeer
+                           Pk \= absent andthen {Id.peerIdOfPubkey Pk} == RootPeer
                         end
                      end
             N = {Length Chain}
@@ -705,5 +738,203 @@ define
             end
          end
       end
+   end
+
+   %% ═════ §1.4 PD-2 — authorizing an OUTBOUND SUB-DISPATCH ═════
+   %%
+   %% One mechanism in five parts. §1.4: an implementation MUST evaluate check_permission
+   %% BEFORE a locally-originated sub-dispatch LEAVES the peer, on all four dimensions,
+   %% with target_peer = extract_peer(uri, local_peer_id). THERE IS ONE GATE AND ONE
+   %% EXEMPTION: the executing handler's OWN grant is the gate (§6.8), and a valid
+   %% capability minted BY THE TARGET relaxes Dimension 4 -- and only Dimension 4 -- to the
+   %% peers that credential covers. *The target answers WHERE; the handler's grant still
+   %% answers WHAT.*
+   %%
+   %% ⛔ THE DEFECT THIS CLOSES IS WIRE-INVISIBLE. §6.8 says so in terms: "both readings
+   %% produce a well-formed response and differ only in which authority was consulted."
+   %% A sub-dispatch that SUCCEEDS cannot report that the grant was read too loosely, so
+   %% the oracle's green dispatch_outbound rows are not evidence for any of this and
+   %% test/pd2.oz is.
+
+   %% R3 -- §1.4's three spellings of one address (`system/tree`, `/{peer}/system/tree`,
+   %% `entity://{peer}/system/tree`) onto the PEER-RELATIVE form a grant can match.
+   %%
+   %% §1.4 [MUST] (0.8.2.18): on an outbound sub-dispatch Dimension 1's handler pattern IS
+   %% the peer-relative path component of the target uri -- a remote peer's handler table is
+   %% not resolvable from here, so §6.6's resolved pattern does not exist and the §5.2 check
+   %% would have no defined input. Matching a grant against the absolute or schemed form
+   %% matches NOTHING, silently, and reads at the wire as an authority refusal.
+   %%
+   %% ⛔ THE FIRST SEGMENT IS DROPPED ONLY WHEN IT IS A PEER-ID, and that condition is the
+   %% half no grep can see. An UNCONDITIONAL strip turns a peer-relative
+   %% `system/protocol/connect` into `protocol/connect` and makes every self-minted grant
+   %% unusable WHILE THE HANDSHAKE STAYS GREEN -- the standing defect on `smalltalk` and
+   %% `forth`. The discriminating input is an ABSOLUTE path whose first segment is NOT a
+   %% peer-id (`/system/protocol/connect`): the peer-relative spelling returns at the
+   %% leading-slash guard above and never reaches this conditional, so a test built from it
+   %% is INERT and certifies the absence of the thing it was written to find.
+   fun {PeerRelativeOf Uri}
+      P = {Hp.normalizeUri Uri}
+   in
+      if {Not {Hp.startsWith P "/"}} then P
+      else
+         local
+            Body = {List.drop P 1}
+            fun {UpToSlash L}
+               case L of nil then nil
+               [] C|Cr then if C == &/ then nil else C|{UpToSlash Cr} end
+               end
+            end
+            %% absent (NOT nil) when there is no slash at all -- "" is nil in Oz, so a
+            %% nil sentinel here cannot be told from "the remainder is empty" (A-OZ-005).
+            fun {PastSlash L}
+               case L of nil then absent
+               [] C|Cr then if C == &/ then Cr else {PastSlash Cr} end
+               end
+            end
+         in
+            if {Not {Hp.isPeerId {UpToSlash Body}}} then Body
+            else
+               local Rest = {PastSlash Body} in
+                  if Rest == absent then nil else Rest end
+               end
+            end
+         end
+      end
+   end
+
+   %% R4 -- the store key of a handler's OWN grant (§6.8:
+   %% `system/capability/grants/{pattern}`), TOLERANT of the pattern arriving absolute or
+   %% peer-relative.
+   %%
+   %% §6.6's tree walk answers an ABSOLUTE pattern, because store keys are absolute, while
+   %% the grant path is built from the peer-relative one. The two are one segment apart and
+   %% concatenating the wrong one yields a DOUBLED peer segment whose lookup misses, fails
+   %% closed as "no handler grant", and is indistinguishable at the wire from a genuine
+   %% authority refusal.
+   fun {GrantPathFor LocalPeer Pattern}
+      Rel = {Hp.stripLocal LocalPeer Pattern}
+   in
+      {Append &/|LocalPeer {Append "/system/capability/grants/" Rel}}
+   end
+
+   %% R9 -- "what does this credential relax Dimension 4 to, if anything".
+   %%
+   %% THE PAIR IS THE POINT. `scope:absent` is a LEGITIMATE result -- a target-minted grant
+   %% ordinarily carries no `peers` field at all, and absent means "the granter", i.e. the
+   %% ordinary reentry shape *you may dispatch back to me*. A lone scope return would
+   %% collapse "relaxes to the target" into "relaxes nothing", which is the absent-vs-present
+   %% conflation of CAP-6a one layer up and in the direction that REFUSES A VALID REENTRY.
+   %% So the answer is relax(ok:Bool scope:Scope|absent) and `ok` is the only thing that
+   %% decides whether the relaxation is consulted.
+   fun {NoRelaxation} relax(ok:false scope:absent) end
+
+   %% Every clause is REQUIRED and failing any one relaxes NOTHING -- it is not an error and
+   %% does not by itself refuse the dispatch (§1.4: "a credential failing any of these is not
+   %% presented authority, and the sub-dispatch is decided on the handler's grant alone,
+   %% unrelaxed").
+   %%
+   %%   1. the target is not us            -- there is nothing to relax otherwise, and the
+   %%                                         discriminating fixture for this clause is a
+   %%                                         SELF-minted credential: with a foreign-minted
+   %%                                         one the root frame is local too, so root trust
+   %%                                         already refuses it and clause 1 is unobservable
+   %%   2. the chain verifies ROOTED AT THE TARGET  (R7, and not a multi-sig root -- R8)
+   %%   3. it is not revoked
+   %%   4. the LEAF `grantee` resolves to an identity whose peer-id is the LOCAL peer
+   %%   5. it carries at least one grant entry
+   %%
+   %% Clause 2 is wrapped: VerifyChainRootedAt RAISES entityCore(unresolvableGrantee) on a
+   %% link whose grantee cannot be resolved, which the §6.5 frame maps to 401. On THIS path
+   %% an unresolvable link is just a credential that did not verify, so the raise is caught
+   %% and read as DENY -- letting it escape would answer 401 for a request the handler's own
+   %% grant may well authorize ambiently.
+   %%
+   %% NOT IMPLEMENTED HERE, DELIBERATELY: §1.4 also requires a relaxing credential to
+   %% authorize the request on its OWN four dimensions [MUST]. No peer in the cohort
+   %% implements it (registered as F86 upstream, arch, open; logged as A-OZ-009). Adding it
+   %% unilaterally would partition the cohort -- one peer refusing an input the other 25
+   %% accept -- so it is logged, not landed.
+   fun {TargetMintedPeersRelaxation LocalPeer TargetPeer StoreH Cred Included Revoked}
+      Verdict = if TargetPeer == LocalPeer then 'DENY'
+                else
+                   try {VerifyChainRootedAt LocalPeer TargetPeer StoreH Cred Included}
+                   catch _ then 'DENY' end
+                end
+   in
+      if TargetPeer == LocalPeer then {NoRelaxation}
+      elseif Verdict \= 'ALLOW' then {NoRelaxation}
+      elseif Revoked then {NoRelaxation}
+      else
+         local Geh = {Ent.getBytes Cred "grantee"} in
+            if Geh == absent then {NoRelaxation}
+            else
+               local Ge = {Resolve Included StoreH Geh} in
+                  if Ge == absent then {NoRelaxation}
+                  else
+                     local Pk = {Ent.getBytes Ge "public_key"} in
+                        if Pk == absent orelse {Id.peerIdOfPubkey Pk} \= LocalPeer then
+                           {NoRelaxation}
+                        else
+                           case {GrantsOfToken Cred} of nil then {NoRelaxation}
+                           [] G|_ then relax(ok:true scope:G.peers)
+                           end
+                        end
+                     end
+                  end
+               end
+            end
+         end
+      end
+   end
+
+   %% R10 -- THE GATE. check_permission over the EXECUTING handler's own grant, all four
+   %% dimensions, in the LOCAL frame. Allow on the first grant entry that passes all four.
+   %%
+   %% ⭐ THE DISCRIMINATING VECTOR IS THE ONLY ONE THERE IS (§1.4): "a check set MUST
+   %% discriminate a COMPOSE from a BYPASS: the two obvious vectors -- both sources agree ->
+   %% allow, no source -> refuse -- are exactly the two that pass a peer whose credential
+   %% path bypasses the grant. The discriminating vector is a VALID CREDENTIAL PRESENTED TO
+   %% A HANDLER WHOSE OWN GRANT DOES NOT COVER THE REQUEST -> MUST REFUSE." And one such row
+   %% per DIMENSION, because the pattern and the resource target are DERIVED FROM THE SAME
+   %% peer-relative string: a four-case table with a single bypass row leaves whole
+   %% dimensions unmeasured (measured on `io` and `sql`, one deleted dimension each, nothing
+   %% reddened). test/pd2.oz carries four.
+   %%
+   %% Dimension 4's ABSENT default is checked, never skipped (§1.4): "a grant carrying no
+   %% `peers` scope defaults to {include: [local_peer_id]} and is STILL CHECKED...
+   %% implementations MUST NOT conclude from the inbound path's invariant that the dimension
+   %% is inert; doing so authorizes a foreign namespace under a grant nobody scoped for one."
+   %% The relaxation is consulted ONLY at step 4 and only after 1-3 have passed.
+   %%
+   %% Pure: the store reads, the clock and the revocation read all belong to the caller, and
+   %% `Relax` arrives already computed. TargetPeer likewise -- the predicate has no business
+   %% knowing about connections (R11).
+   fun {CheckOutboundSubDispatch LocalPeer TargetPeer HandlerPattern Operation
+                                 HandlerGrant Resource Relax}
+      Grants = {GrantsOfToken HandlerGrant}
+      fun {Go Gs}
+         case Gs of nil then false
+         [] G|Gr then
+            if {Not {MatchesScope LocalPeer HandlerPattern G.handlers path}} then {Go Gr}
+            elseif {Not {MatchesScope LocalPeer Operation G.operations id}} then {Go Gr}
+            elseif {CheckResourceScope LocalPeer LocalPeer Resource G.resources} == 'DENY' then {Go Gr}
+            else
+               local
+                  Peers = if G.peers == absent then scope(incl:[LocalPeer] excl:nil)
+                          else G.peers end
+               in
+                  if {MatchesScope LocalPeer TargetPeer Peers id} then true
+                  elseif Relax.ok andthen (Relax.scope == absent
+                                           orelse {MatchesScope LocalPeer TargetPeer
+                                                                Relax.scope id})
+                  then true
+                  else {Go Gr} end
+               end
+            end
+         end
+      end
+   in
+      {Go Grants}
    end
 end

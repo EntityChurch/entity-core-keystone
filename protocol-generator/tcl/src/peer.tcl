@@ -164,21 +164,37 @@ proc ::entity::core::peer::derive_seed_grants {h remote_peer remote_peer_id} {
 }
 
 # ── §6.13(b) handler-facing outbound dispatch (§6.11 reentry) ──
-proc ::entity::core::peer::outbound_dispatch {h conn_h uri operation params capability granter_peer cap_sig resource} {
+#
+# $granter_peers / $cap_sigs are PLURAL (GUIDE-CONFORMANCE §7a.1, 0.8.2.19) so a K-of-N
+# root can present every granter identity and every link signature: §1.4's
+# multi-signature-root rule cannot be DRIVEN with a single-credential carrier, because "a
+# K-of-N root is a GROUP's authority: its co-signers authorized it too". Every member goes
+# into `included` because §5.5's chain walk resolves granters and signers BY HASH out of
+# that map -- a granter left out is a link the verifier cannot reach.
+#
+# $capability EMPTY IS THE AMBIENT ARM: the outgoing EXECUTE then carries NO `capability`
+# field at all. AN EMPTY HASH WOULD NOT DO -- a present field resolving to nothing is an
+# UNRESOLVABLE capability under §5.2 (401 unresolvable_grantee), not an absent one, and the
+# two take different verdicts. make_execute already omits a field given "", so the arm is
+# one conditional rather than a second builder.
+proc ::entity::core::peer::outbound_dispatch {h conn_h uri operation params capability granter_peers cap_sigs resource} {
     variable P
     set ident [dict get $P($h) identity]
     set send [::entity::core::conn::get $conn_h outbound]
     if {$send eq ""} { return "" }
     set request_id "out-[::entity::core::conn::next_out_counter $conn_h]"
+    set cap_h [expr {$capability ne "" ? [::entity::core::entity::hash $capability] : ""}]
     set exec [::entity::core::wire::make_execute $request_id $uri $operation $params \
-        [dict get $ident id_hash] [::entity::core::entity::hash $capability] $resource]
+        [dict get $ident id_hash] $cap_h $resource]
     set exec_sig [::entity::core::identity::sign $ident $exec]
-    set included [list \
-        [::entity::core::envelope::inc $capability] \
-        [::entity::core::envelope::inc $granter_peer] \
-        [::entity::core::envelope::inc [dict get $ident peer_entity]] \
-        [::entity::core::envelope::inc $cap_sig] \
-        [::entity::core::envelope::inc $exec_sig]]
+    set included {}
+    if {$capability ne ""} {
+        lappend included [::entity::core::envelope::inc $capability]
+        foreach e $granter_peers { lappend included [::entity::core::envelope::inc $e] }
+        foreach e $cap_sigs      { lappend included [::entity::core::envelope::inc $e] }
+    }
+    lappend included [::entity::core::envelope::inc [dict get $ident peer_entity]]
+    lappend included [::entity::core::envelope::inc $exec_sig]
     return [{*}$send [::entity::core::envelope::make $exec $included]]
 }
 
@@ -373,6 +389,37 @@ proc ::entity::core::peer::_op_spec {input output} {
     return [::entity::core::ecf::map {*}$kv]
 }
 
+# A handler's OWN grant (§6.8) — the authority it spends when it dispatches ONWARD, as
+# distinct from any capability a caller presents. §6.8 row 1: an access in service of a
+# caller's request needs the caller's verified capability AND this grant, and BOTH must
+# pass.
+#
+# EMPTY for every handler that never dispatches onward; NARROW AND SPECIFIC for
+# `system/validate/dispatch-outbound` (GUIDE-CONFORMANCE §7a.1's scaffold contract). The
+# narrowness is a MEASUREMENT property, not a security one:
+#
+#   With a WIDE grant, consulting it and skipping it give the same answer on every input,
+#   so §1.4's confused-deputy discriminator cannot fire and A BYPASS READS AS CONFORMANT.
+#
+# ⚠ AN EMPTY GRANT AND A WIDE GRANT FAIL IN OPPOSITE DIRECTIONS AND BOTH LOOK FINE. Empty
+# → the gate refuses the legitimate reentry probe and the smoke goes red at once (loud,
+# easy). Wide → the gate accepts everything, the smoke goes green, and the BYPASS case
+# cannot fire. The second is the one that ships, which is why this is a TABLE keyed by
+# pattern rather than a default widened at the one call site that complained.
+#
+# `peers` is deliberately ABSENT so §5.2's Dimension 4 defaults to {include: [local]} and
+# IS STILL CHECKED — that default is what makes the ambient arm refuse a foreign target,
+# and it is what a target-minted credential relaxes.
+proc ::entity::core::peer::own_grants_for {pattern} {
+    if {$pattern ne "system/validate/dispatch-outbound"} { return {} }
+    # capability::grant takes {handlers resources operations ?peers?} — in THAT order.
+    return [list [::entity::core::capability::grant \
+        {system/validate/echo} \
+        {system/handler/system/validate/echo} \
+        {echo} \
+        ""]]
+}
+
 proc ::entity::core::peer::_bootstrap_handler_entities {h pattern name ops} {
     variable P
     set store_h [dict get $P($h) store]
@@ -388,7 +435,10 @@ proc ::entity::core::peer::_bootstrap_handler_entities {h pattern name ops} {
         [::entity::core::ecf::map pattern [::entity::core::ecf::tstr $pattern] \
             name [::entity::core::ecf::tstr $name] \
             operations [::entity::core::ecf::map {*}$operations]]]
-    set m [mint_token $h [dict get $ident id_hash] {} ""]
+    # §6.8: the grant MUST exist at `system/capability/grants/{pattern}`, "treats a missing
+    # or invalid one as permission_denied", and "a handler with no valid grant does not
+    # run" — so this bind is the ceiling row 1 intersects against, not bookkeeping.
+    set m [mint_token $h [dict get $ident id_hash] [own_grants_for $pattern] ""]
     ::entity::core::store::bind $store_h [abs $h "system/capability/grants/$pattern"] [dict get $m token]
 }
 

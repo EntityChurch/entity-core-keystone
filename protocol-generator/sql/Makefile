@@ -61,14 +61,16 @@ $(BUILD)/codec_test: src/test/codec_test.c $(BUILD)/ec_seam.o $(BUILD)/sqlite3.o
 authority-check: $(BUILD)/authority_test
 	$(BUILD)/authority_test
 
-$(BUILD)/authority_test: src/test/authority_test.c $(BUILD)/ec_seam.o $(BUILD)/sqlite3.o | $(BUILD)
+$(BUILD)/authority_test: src/test/authority_test.c src/host/pd2_paths.inc.c \
+                          $(BUILD)/ec_seam.o $(BUILD)/sqlite3.o | $(BUILD)
 	$(CC) $(CFLAGS) $(INCS) src/test/authority_test.c $(BUILD)/ec_seam.o $(BUILD)/sqlite3.o \
 	    $(LDFLAGS) $(LDLIBS) -o $@
 
 # S3 PEER — the C host imperative shell (sockets + §1.6 framing + frame-cap + §6.5 dispatch
 # scaffold + §4 handshake state machine + the SQLite store running the authored SQL verdict).
 peer: $(BUILD)/ec-sql-peer
-$(BUILD)/ec-sql-peer: src/host/peer.c src/host/handlers.inc.c $(BUILD)/ec_seam.o $(BUILD)/sqlite3.o | $(BUILD)
+$(BUILD)/ec-sql-peer: src/host/peer.c src/host/handlers.inc.c src/host/pd2_paths.inc.c \
+                      $(BUILD)/ec_seam.o $(BUILD)/sqlite3.o | $(BUILD)
 	$(CC) $(CFLAGS) $(INCS) src/host/peer.c $(BUILD)/ec_seam.o $(BUILD)/sqlite3.o \
 	    $(LDFLAGS) $(LDLIBS) -o $@
 

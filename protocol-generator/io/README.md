@@ -54,12 +54,23 @@ native tag `2026.04.20-native-final`; Socket + EntityCodec addons; the C-ABI cod
 
 ```
 ./run-s2.sh                 # S2: build the addon + wire corpus 71/71 gate
+./run-s3.sh                 # S3: the addon seam smoke + the PD-2 gate (see below)
 ./run-s4.sh                 # S4: validate-peer --profile core (the live gate)
 ./run-s4.sh -category connectivity
-./run-origination-core.sh   # §10.2 origination-core (Io A-role, Go B-role) 3/3
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 make s2                     # (inside the container) codec gate
+make pd2                    # (inside the container) the §1.4 PD-2 gate, 96 cases
+make unit                   # (inside the container) multisig accept path + both sweeps
 io src/main.io --port <p> --name <NAME> [--validate] [--debug-open-grants]
 ```
+
+`make pd2` (`test/sweep-0-8-2-31.io`) is the **only** thing that measures §1.4's PD-2
+gate on the outbound sub-dispatch seam: the rule has no wire-observable surface — §6.8,
+*"the defect is wire-invisible, because both readings produce a well-formed response and
+differ only in which authority was consulted"* — so a green `dispatch_outbound_*` in the
+S4 oracle is not evidence for it. It is a prerequisite of `make s2` and `make unit` and is
+driven directly by `run-s3.sh`, so it cannot rot unrun on either axis.
 
 `--name NAME` loads the persistent Ed25519 identity from
 `~/.entity/peers/NAME/keypair` (entity-core PEM = base64 of a 32-byte seed).

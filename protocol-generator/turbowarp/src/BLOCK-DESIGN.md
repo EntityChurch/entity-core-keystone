@@ -123,9 +123,27 @@ Getting to 0 F drove three fixes worth noting — each surfaced *because* the pi
 
 ## Honest boundary (what is NOT yet on the canvas)
 
-- **All five handler bodies are now authored** (§4 connect / echo / §6.3 tree / §6.2 handlers /
-  §6.2 capability). `run handler body` survives only as the **catch-all** for any handler that
-  resolves but isn't authored — nothing in the core surface hits it.
+- **Five of the six handler bodies are authored** (§4 connect / echo / §6.3 tree / §6.2 handlers /
+  §6.2 capability). ⚠ **The sentence that used to close this bullet — *"`run handler body`
+  survives only as the catch-all … nothing in the core surface hits it"* — was FALSE and is
+  withdrawn (2026-09-28).** `system/validate/dispatch-outbound` is registered whenever the peer
+  runs with `--validate`, it resolves through the §6.6 walk like any other handler, it is not one
+  of the five `route(...)` arms in the spine, and it therefore falls through to `run handler body`
+  on every request the oracle's `dispatch_outbound_*` checks drive. One handler in the core
+  surface hits the catch-all, and it is the one carrying §1.4's PD-2 authorization gate.
+- **§1.4's PD-2 gate is therefore DELEGATED, not authored** — the one authorization decision in
+  this peer that is not visible on the canvas, while `g_perm`'s §5.2 check right above it is. That
+  asymmetry is a real design gap and it is logged as `A-TW-pd2-canvas` in
+  `status/SPEC-AMBIGUITY-LOG.md` rather than quietly closed: pulling the gate onto the canvas means
+  authoring §1.4's *"one gate and one exemption"* as a guard ladder over two new seam blocks (the
+  relaxation verdict and the four-dimension predicate — both crypto/map work Scratch cannot hold),
+  and it is deliberately NOT done as part of the `0.8.2.31` sweep, because R5 warns that
+  re-resolving the grant *"invites the two to drift"* and R7 says *"parameterize; do not fork"*. A
+  canvas copy of the gate is a fork of the gate, on the one axis this peer does not gate.
+- **What the sweep added instead: `src/test/pd2.test.mjs`**, wired into `run-s3.sh` behind a tested
+  exit code *and* a pass-count floor. It drives the gate where it actually runs — including the
+  discriminating vector through this peer's own `run handler body` seam — because §6.8 says the
+  defect the gate closes is wire-invisible and no census can substitute for it.
 - **Concurrency:** the inbound hat processes one EXECUTE at a time (queue + single slot), which
   passes the oracle including §6.11 `t2_2_connection_churn` — *once the interpreter yields between
   hats* (see `harness/run-blocks.mjs`: a serial queue-drain flushes no responses until it finishes,

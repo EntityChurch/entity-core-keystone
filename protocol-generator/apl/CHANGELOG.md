@@ -3,6 +3,46 @@
 All notable changes to this peer. Format loosely follows Keep a Changelog; versions track
 the Entity Core protocol spec version explicitly.
 
+## [Unreleased]
+
+### `0.8.2.25` → `0.8.2.31` sweep — §1.4's PD-2 gate on the outbound sub-dispatch seam
+
+The arc is one mechanism, not eleven changes: `check_permission` on all four dimensions
+against the EXECUTING HANDLER'S OWN GRANT before a locally-originated sub-dispatch leaves the
+peer (§1.4, §6.8), plus the two things that make it non-vacuous (§6.8's narrow scaffold grant)
+and drivable (§7a.1's plural credential carriers).
+
+- **`src/capability.apl`** — `CapPeerRelativeOf` (§1.4's three uri spellings → the
+  peer-relative path, stripping a first segment ONLY when it is a peer-id); `CapGrantPathFor`
+  (the §6.8 own-grant key, tolerant of either pattern spelling); `VerifyChain` split into a
+  delegating wrapper over `VerifyChainRootedAt`, parameterized by the expected ROOT granter,
+  with a K-of-N root REFUSED OUTRIGHT in a foreign frame (a quorum is a group's authority, not
+  the target's sole decision); `CapTargetMintedRelaxation` (what Dimension 4 relaxes to,
+  fail-closed on every clause, returning the pair); `CapCheckOutboundSubDispatch` (the gate).
+- **`src/peer.apl`** — the `dispatch-outbound` handler reads the credential carriers as ARRAYS
+  with the singular spelling as an array of one, treats the triple as ALL-OR-NONE
+  (`400 invalid_params` on a partial set, and the AMBIENT arm is now reachable), resolves its
+  own grant and fails CLOSED when it is absent, merges the in-band credential bundle for chain
+  verification, derives `target_peer` from the uri with the connection's authenticated remote
+  as the fallback, runs the gate, and surfaces a refusal as **`403 capability_denied`** (never
+  a transport-class code). `OwnGrantsFor` gives `system/validate/dispatch-outbound` a NARROW
+  own grant (`echo` on `system/validate/echo`, `peers` deliberately ABSENT) and every other
+  handler an empty one. Also repaired: the outbound resource target was built from the RAW
+  uri, yielding `system/handler/entity://{peer}/…`.
+- **`src/ent.apl`** — `EntEntityList`, the array read behind the plural carriers. One member
+  that does not decode makes the whole carrier ABSENT, never a silently shorter list.
+- **`test/s3_selftest.apl`** — the local PD-2 suite, **the only thing that measures this rule**:
+  the defect is wire-invisible (§6.8: both readings produce a well-formed response and differ
+  only in which authority was consulted), so no census can substitute. One BYPASS row per
+  dimension with the pattern and the resource decoupled; the quorum test carries its local-frame
+  antecedent and its single-sig acceptance case; the relaxation's clause 1 is driven by a
+  SELF-minted credential, the only fixture on which it is observable. The suite now asserts a
+  **check-count floor**, because `make selftest` greps for a marker and a silently dropped test
+  function would leave that marker printed.
+
+**No conformance number is claimed for this change.** It has not been built or censused here —
+the peer's `spec_pin` moves on the coordinator's census and per-check diff, never on this entry.
+
 ## [0.1.0-pre] — 2026-07-12
 
 First pre-release. **Tracks ENTITY-CORE-PROTOCOL v0.8.0 (V8)** (core wire byte-unchanged

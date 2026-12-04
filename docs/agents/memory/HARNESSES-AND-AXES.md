@@ -10,6 +10,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
+- READINESS WAS A 10-SECOND BUDGET THAT FELL THROUGH SILENTLY, SO A SLOW START WAS MEASURED AS `connection refused` AND READ AS A CONFORMANCE FAIL — 18 harnesses
 - THE PEER'S DYING WORDS MAY NOT BE ON STDERR — CHECK WHICH STREAM THE RUNTIME USES BEFORE TRUSTING A CAPTURE THAT PRINTS NOTHING
 - A GATE MUST NOT REWRITE A COMMITTED ARTIFACT — and on 36 of 46 peers a bare `./run-s4.sh` DOES
 - RATIFIED — AN ARM WITH HARNESSES AND NO COHORT RUNNER IS ONE NOBODY IS MEASURING, AND "IT ISN'T PEER-SCOPED" IS WHY IT ESCAPED, NOT A REASON IT SHOULD HAVE
@@ -28,6 +29,33 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A UNIT THAT NOBODY RUNS GOES STALE UNDER A PEER THAT KEEPS GETTING FIXED, AND IT FAILS IN THE DIRECTION THAT LOOKS LIKE A PEER BUG
 
 ---
+
+- **READINESS WAS A 10-SECOND BUDGET THAT FELL THROUGH SILENTLY, SO A SLOW START WAS MEASURED AS
+  `connection refused` AND READ AS A CONFORMANCE FAIL.** RATIFIED 2026-09-27 across **18
+  harnesses**. Every one of them waited for the peer's `LISTENING` line with
+  `while [ "$i" -lt 100 ]; do … sleep 0.1; done` — **10 seconds** — and then simply *continued*,
+  launching the oracle whether the peer was up or not. There was a death check inside the loop
+  (`kill -0`, exits 1 with the peer's stderr) so a peer that CRASHED was reported honestly; a peer
+  that was merely **slow** was not, and that is the whole defect.
+  **Measured on this host:** `rust-wasm` censused as **4 checks / 1 FAIL —
+  `connectivity.tcp_connect: connection refused`** while the same peer, same commit, scored
+  **778 · 335P/336W/0F/107S** under its own documented invocation. Timed it: the peer needs
+  **~12 s** to listen, because WasmEdge JIT-compiles the module at startup (`compile start` →
+  `optimize done` is ~7 s of it). 12 > 10, so the oracle dialled a closed port.
+  ⚠ **Two wrong hypotheses first, and both were cheap to test and worth recording:** the census
+  caps memory at `CAP_MEM` (4 GiB) while `rust-wasm`'s harness header documents `--memory=6g`, so
+  "OOM before listen" looked obvious — **retested at 6 GiB, still failed.** Then CPU — but
+  `CAP_CPUS` already defaults to 4, the same as the successful run. **The answer came from timing
+  the thing, not from reading the caps.**
+  **Enforcement, and the second half is the one that matters:** the budget is now
+  `${READY_BUDGET_TICKS:-600}` (60 s, still bounded), **and the loop is followed by an explicit
+  check that refuses to run the oracle at all if `LISTENING` never appeared** — printing *"this is
+  a HARNESS/ENVIRONMENT result, not a conformance result"* plus the peer's stderr. Raising the
+  budget alone would have fixed this host and left the misattribution in place for a slower one.
+  ⇒ **The general rule: a readiness wait that expires must FAIL LOUDLY, never fall through.** An
+  instrument that proceeds against a dead port converts an environment problem into a
+  peer-shaped number, and `connection refused` is indistinguishable from a peer that cannot
+  serve. `turbowarp` is deliberately untouched — two loops, no `/tmp/host.out`, a different shape.
 
 - **THE PEER'S DYING WORDS MAY NOT BE ON STDERR — CHECK WHICH STREAM THE RUNTIME USES BEFORE
   TRUSTING A CAPTURE THAT PRINTS NOTHING.** Candidate (`io`, 2026-09-07; the cohort-wide

@@ -87,3 +87,62 @@ Legend: **[decision]** a build/profile choice · **[finding]** something the sub
   has zero vector coverage of the `peers` dimension (handoff §0), so this is the only guard —
   4 assertions, default-scope accept/reject + explicit include/exclude accept/reject, plus two
   `is_peer_id_seg` sanity checks.
+
+- **A-WAT-009 [finding + decision] — the `0.8.2.25 → 0.8.2.31` sweep: §1.4's PD-2 gate on the
+  outbound sub-dispatch seam.** Applied per
+  `shared/lifecycle/SWEEP-RECIPE-0.8.2.25-to-31.md`, corrections C1–C9 included. Before this,
+  `$serve_dispatch_outbound` resolved only the CALLER's capability (`$verify_cap`) and then
+  authored the outbound EXECUTE unconditionally: the EXECUTING HANDLER'S OWN GRANT was never
+  read, and §6.8's "a handler with no valid grant does not run" had nothing to enforce, because
+  the two §7a scaffold handlers had **no grant entity bound at all** — `$publish_validate` wrote
+  their interface entities and stopped. That is the §6.8 confused-deputy BYPASS in its plainest
+  form, and §6.8 says why it survived every probe: *"the defect is wire-invisible, because both
+  readings produce a well-formed response and differ only in which authority was consulted."*
+
+  Landed: R1 `$ent_list_field` (plural carriers, singular as a list of one, TRANSITIONAL until
+  the oracle re-pin) · R2 the all-or-none triple · R3 `$peer_relative_of` · R4
+  `$grant_path_for` · R5+R14 `$mint_own_grant` (a NARROW grant for `dispatch-outbound`, empty
+  for `echo`) + fail-closed resolution · R6 `$merge_bundle` · R7 `$verify_cap_rooted_at` ·
+  R8 the quorum guard · R9 `$target_minted_relax` · R10 `$check_outbound_sub_dispatch` ·
+  R11 `$extract_peer_of` + the connection-remote fallback · R12 the nullable `capability` ·
+  R13 403 `capability_denied` · R16 `src/pd2-test.wat` wired through `run-s2.sh`.
+
+  **Substrate finding — a startup-ordering bug the sweep exposed and did not create.**
+  `host.wat`'s `_start` called `$set_validate` (→ `$publish_validate`) **before**
+  `$seed_to_pubkey` / `$format_peer_id` / `$identity_hash`. That was harmless while the function
+  only published interface entities, which name no identity. R14 makes it mint a
+  `system/capability/token` whose `grantee`/`granter` are the identity hash at `0x440000` and
+  which is signed with the seed at `0x420000` — so in the old order it would have minted a grant
+  **granted by all zeroes, signed by an unkeyed seed**, and bound it at a real path: a grant that
+  EXISTS, satisfies §6.8's "never absent" check, and authorizes nothing. The `--validate` block
+  now sits below the identity derivation. **The general shape: a dormant ordering hazard is
+  invisible until something downstream starts reading the value, and it then presents as an
+  authorization bug rather than as a startup bug.**
+
+  **Decision — R7 parameterizes by the expected root PEER-ID, and keeps the old identity-hash
+  compare alongside it in the local frame.** `$verify_cap_rooted_at` compares the root granter's
+  peer_id (already at `0x9A0100`, derived by `$peerid_of` as the §5.5a frame) against the
+  expected root; when that root is the local peer it ALSO runs the original
+  `streq($grp, 0x440000)`. The two are equivalent — `identity_hash` is a pure function of the
+  ed25519 public key, so peer_id and identity hash are in bijection — but keeping both means the
+  parameterization provably cannot widen the default path. **This peer is where the §5.5 chain
+  walk was first built correctly and it was ported from here to the three assembly peers, so a
+  refactor of it is not a local change.** The recorded reason to be careful is this peer's own:
+  before it had a chain walk, ~10 `security` chain vectors passed **because it refused every
+  chain** — green for the wrong reason. `src/pd2-test.wat` therefore drives the ACCEPTANCE arm
+  (case 50) and the local-frame regression (case 52) beside every refusal.
+
+  **Decision — R4's key is PEER-RELATIVE here.** `$canon_path` declares `/{local}/P` and `P` the
+  same key and stores the peer-relative spelling, and `$serve_register` binds handler grants at
+  `system/capability/grants/{pattern}`. `$grant_path_for` matches the peer's own store, not the
+  recipe's literal `/{local}/…`; the tolerance requirement is unchanged and is tested (case 21).
+
+  **Decision — `params.operation` is now honoured** (defaulting to `echo`) and is forwarded to
+  the downstream EXECUTE. It was hardcoded. **The gate must authorize what actually leaves**, and
+  with the operation hardcoded Dimension 2's BYPASS row could never be driven from the wire. This
+  is the one change in the sweep with wire-visible potential; `c` already behaves this way.
+
+  **Owed: a census.** Everything above is verified by READING plus the offline `pd2-test`
+  assertions. The recipe's own meta-lesson applies — `io` passed 96 of its own cases and 29 of 29
+  planted defects and still crashed on the wire. A worker's green suite is not a measurement, and
+  `spec_pin` does not move on this entry.

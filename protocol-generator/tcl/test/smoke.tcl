@@ -116,19 +116,45 @@ set recho [session_execute $s2 "/$remote2/system/validate/echo" echo $payload]
 check "§7a echo -> 200" {[rstatus $recho] == 200}
 check "§7a echo returns params verbatim" {[rtype $recho] eq "primitive/any"}
 
-# §6.11 dispatch-outbound REENTRY: B originates an EXECUTE back over THIS inbound
-# connection to A; A's reader dispatches it. Outer 200 = the reentry round-tripped
-# end-to-end (nested vwait); the INNER verdict is A's §5.2 cap check (the cross-peer
-# reentry cap that makes it 200 is S4's validator surface).
+# §6.11 dispatch-outbound REENTRY: B (responder2) originates an EXECUTE back over THIS
+# inbound connection to A (initiator2); A's reader dispatches it. Outer 200 = the reentry
+# round-tripped end-to-end (nested vwait); the INNER status is A's own §5.2 verdict.
+#
+# ⛔ THE SESSION CAPABILITY IS THE WRONG CREDENTIAL, and it is what this probe used to send.
+# §1.4's Presented arm wants "a distinct capability minted BY THE TARGET PEER, naming THIS
+# peer as `grantee`". Here the dispatching peer is B and the TARGET is A, so the credential
+# must be minted by A. The session capability's granter is B — the responder — so under
+# §1.4's clause list it relaxes NOTHING and B's own PD-2 gate refuses the dispatch. It had
+# always been the wrong credential and nothing checked until the gate landed; two peers in
+# this cohort shipped exactly this defect, their probes standing in "to prove the seam
+# parses".
+#
+# NARROW, and with NO `peers` scope, so §5.2's Dimension 4 default resolves to the granter —
+# "you may dispatch back to me", which is the ordinary reentry shape.
+set reentry_grants [list [::entity::core::capability::grant \
+    {system/validate/echo} {system/handler/system/validate/echo} {echo} ""]]
+set rcred [::entity::core::peer::mint_token $initiator2 \
+    [dict get [::entity::core::peer::identity $responder2] id_hash] $reentry_grants ""]
+# PLURAL carriers (GUIDE-CONFORMANCE §7a.1): arrays, the single-granter case an array of one.
+# Our own harness drives the current spelling; the singular fallback the pinned oracle still
+# sends is covered by test/pd2.tcl.
 set reentry_params [::entity::core::entity::make primitive/any [::entity::core::ecf::map \
     target             [::entity::core::ecf::tstr system/validate/echo] \
     operation          [::entity::core::ecf::tstr echo] \
     value              [::entity::core::ecf::map ping [::entity::core::ecf::tint 7]] \
-    reentry_capability [::entity::core::entity::to_cbor [session_get $s2 capability]] \
-    reentry_granter    [::entity::core::entity::to_cbor [session_get $s2 granter_peer]] \
-    reentry_cap_signature [::entity::core::entity::to_cbor [session_get $s2 cap_signature]]]]
+    reentry_capability [::entity::core::entity::to_cbor [dict get $rcred token]] \
+    reentry_granters   [::entity::core::ecf::tarray [list \
+        [::entity::core::entity::to_cbor [dict get [::entity::core::peer::identity $initiator2] peer_entity]]]] \
+    reentry_cap_signatures [::entity::core::ecf::tarray [list \
+        [::entity::core::entity::to_cbor [dict get $rcred signature]]]]]]
 set rre [session_execute $s2 "/$remote2/system/validate/dispatch-outbound" dispatch $reentry_params]
 check "§6.11 dispatch-outbound reentry round-trips (B->A echo over inbound conn)" {[rstatus $rre] == 200}
+# THE INNER STATUS IS THE ASSERTION THAT CATCHES A WRONG CREDENTIAL. The outer 200 only says
+# B's handler answered; a credential A refuses still round-trips, as a nested 403. Asserting
+# the inner 200 is what makes this probe measure the arc rather than the plumbing.
+set rre_result [::entity::core::wire::response_result $rre]
+check "§6.11 reentry INNER status is 200 (A accepted the target-minted credential)" \
+    {[::entity::core::entity::uint $rre_result status] == 200}
 
 session_close $s2
 stop_listener $srv2

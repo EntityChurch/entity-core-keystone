@@ -1,6 +1,13 @@
 # The program — where keystone sits, what it owes, and how it ends
 
-_Updated 2026-09-05._
+_Updated 2026-09-27._
+
+> ⬜ **This file is the TRAJECTORY doc and it rotted while every gated number held** — the
+> revision before this one carried `v0.8.2.11` as the snapshot, S3 at 28 no-gate, the host contract
+> at 1 of 46 and `make lint` at 13 gates, all of them four to six weeks out of date. Re-measured
+> throughout below. The same class is now gated for `AGENTS.md`'s snapshot sentence
+> (`spec-pin-gate` check 4); nothing gates a prose table of counts, so **re-measure this page or do
+> not restate it.**
 
 **What this file is.** The single orientation document for keystone's **position and trajectory**:
 which seats it sits between, what flows each way, what is measured today, what is queued, and what
@@ -72,10 +79,10 @@ Correcting that is queued below, not done.
 | Peers at `778 · 0F` | **46 of 46**, zero FAILs anywhere |
 | Modal row | `335P/336W/0F/107S` — **27 peers share it exactly** |
 | Oracle pin | executed check-set digest `7aa6f3de…` (778 checks) |
-| Spec snapshot | `v0.8.2.11` (vendored; no peer regenerated against it yet) |
+| Spec snapshot | **`v0.8.3`** vendored 2026-09-27 — the RELEASED text (`0.8.2.32` was the last four-component mark; the component is stripped at a cut). Implemented: `0.8.2.31` on the 26 maintained-tier rows, `0.8.2.25` on the other 20. The `.31 → 0.8.3` delta is 26 authority pointers and adds **no obligation**, so there is no `0.8.3` sweep |
 | Committed reports at the pinned set | **46 / 46**, 0 stale |
 | Disclosed gaps behind a 0-FAIL row | **one, 46 entries** — `connectivity/connect_ping_before_hello` is allowlisted on every peer against **F59**, an upstream gate defect the reference peer reproduces. The entries come out when the §9.0 carve-out lands. *(This row read "none — the allowlist is empty" from 2026-09-03 until 2026-09-09, one day past the entries going in.)* |
-| `make lint` | green across **13** gates + 5 gate self-tests |
+| `make lint` | green across **15** gates + **8** gate self-tests (2026-09-27) |
 
 **The verification axes.** Every axis a number is published on needs a cohort runner *and* a gate;
 an axis with neither is an exclusion nobody declared.
@@ -84,7 +91,7 @@ an axis with neither is an exclusion nobody declared.
 |---|---|---|
 | **S4** conformance | 46 GREEN | `entity-core-go` oracle, pinned by digest |
 | **S2** codec / crypto-agility | 46 GREEN | architecture's vendored corpora |
-| **S3** loopback interop | 18 GREEN, 28 no-gate | **ours** — hand-written, no oracle behind it |
+| **S3** loopback interop | **39 GREEN, 7 no-gate** (2026-09-17 sweep; the 7 are named, not counted: `cobol` `asm-arm64` `asm-x86_64` `oz` `pd` `riscv64` `wasm-wat`) | **ours** — hand-written, no oracle behind it |
 | **origination** | folded into S4 — retired as a separate axis | the oracle's `-reference-peer` flag |
 | **FFI / codec C-ABI** | **GREEN, and newly gated** — `ffi-generator/c-abi/run-ffi-gate.sh` | mixed; see `ffi-generator/c-abi/status/FFI-ARM-STATE.md` |
 
@@ -196,10 +203,10 @@ peer have an extension seam." Decomposing the host contract against conformance 
 | A runtime-mutable dispatch container exists and **dispatch reads it** | wire `register` → `core_register_body_binding` + the four §11.6.1 path writes | **46 / 46 PASS, by execution** |
 | Reserved-pattern refusal | `core_register_reserved_refused` · `_publishes_nothing` | **46 / 46 PASS** |
 | A handler body resolves and dispatches | `validate_echo_dispatch` | **46 / 46 PASS** |
-| **A third party in a separate compilation unit, depending only on the published package, constructs a peer and installs a language-native body** | one host program per language | **1 / 46** |
-| The frame budget in force for the request is readable by a handler body | host-seam probe, across the packaging boundary | **1 / 46** |
-| Entity-native dispatch is delegable to an installed evaluator | same probe, with a decline/throw/fast-path control set | **1 / 46** |
-| Emit consumers fire in **registration order** (`SYSTEM-COMPOSITION` §2.2) | same probe — **no oracle category tests this anywhere** | **1 / 46** |
+| **A third party in a separate compilation unit, depending only on the published package, constructs a peer and installs a language-native body** | one host program per language | **3 / 46** — `rust` `typescript` `python`, certified by the contract suite; 43 `unknown` |
+| The frame budget in force for the request is readable by a handler body | host-seam probe, across the packaging boundary | **3 / 46** |
+| Entity-native dispatch is delegable to an installed evaluator | same probe, with a decline/throw/fast-path control set | **3 / 46** |
+| Emit consumers fire in **registration order** (`SYSTEM-COMPOSITION` §2.2) | same probe — **no oracle category tests this anywhere** | **3 / 46** |
 
 The oracle's own source says why the last row is different: *"the default body-binding seam is
 entity-native compute"* — the wire path installs a **declarative** body, never a language-native
@@ -208,8 +215,10 @@ callable. **So the open question is the packaging boundary and the native body, 
 **And it is the question source reading is worst at.** Of four peers nominated as satisfying the
 contract from source reads, **three were wrong**, each at a different boundary — class scope in C++,
 assembly scope in C#, and in `julia` a live exported entry point onto a container **nothing reads**.
-`typescript` is the only verified host; 45 peers are `unknown` and stay that way until a harness
-executes.
+**Three peers are verified hosts as of 2026-09-17** — `rust`, `typescript` and `python`, each
+certified by `tools/peer-contract/run.sh` (23/23 REQUIRED, 56/56 driver cases, and on `rust` 13 of 13
+planted defects caught). **43 peers are `unknown` and stay that way until a harness executes**, which
+is the rule this paragraph exists for and is unchanged by the count moving.
 
 **Two of the seven requirements are now closed on that peer, by execution.** The frame budget in
 force for a request is readable by a handler body — it was private to the transport, which made a
@@ -250,7 +259,8 @@ cannot express it.
   arch takes Ask 1, the oracle ships a vector on this surface and a Kind C check on it becomes a
   second source of truth for something already measured — so this is better decided *with* the arch
   conversation than before it.
-- **S3 has 28 no-gate peers**, and it is the one axis with no external authority — which is exactly
+- **S3 has 7 no-gate peers** (`cobol` `asm-arm64` `asm-x86_64` `oz` `pd` `riscv64` `wasm-wat`; it was
+  28 when this line was written), and it is the one axis with no external authority — which is exactly
   the axis whose checks have twice gone stale silently.
 - **The two FFI gaps** in §2.
 - **`AGENTS.md`'s relationship framing** (§1).

@@ -74,6 +74,14 @@ ARG SWIFT_ARCH=x86_64
 # sha256 of swift-6.2-RELEASE-fedora39.tar.gz from download.swift.org
 # (downloaded + verified 2026-06-14; size 1007917673 bytes).
 ARG SWIFT_SHA256="4bcec3ee16406e0a764a158595572d857ed0ca0143d4ac3ce7f874d1a5534508"
+# sha256 of the DECOMPRESSED, ascii-armored Swift signing keyring (21,975 B, 10 keys),
+# fetched and checked 2026-09-27. ⛔ THE TRUST ANCHOR WAS THE ONE DOWNLOAD IN THIS IMAGE
+# WITH NO PIN, which is the wrong way round: the tarball's signature check is only worth
+# as much as the key it is checked against, and that key arrived over the network with
+# nothing asserting what it was. `tools/containers-gate.py` scored it as verified because
+# its unit is the LOGICAL LINE and this RUN also contains `sha256sum -c` and
+# `gpg --verify` — so one verified download launders every other download beside it.
+ARG SWIFT_KEYS_SHA256="07c0c26f4a96a2eafbeebcfbd1c128a1c4dcf840f9e71f0886ff291921f4ad8f"
 
 RUN set -eux; \
     base="https://download.swift.org/swift-6.2-release/${SWIFT_PLATFORM}/${SWIFT_TAG}"; \
@@ -84,9 +92,23 @@ RUN set -eux; \
     # 1) exact sha256 pin (defense-in-depth; checked first, fail-closed).
     echo "${SWIFT_SHA256}  ${tarball}" | sha256sum -c -; \
     # 2) cryptographic signature check against the Swift project signing keys.
-    #    Import all published Swift keys, then refresh from the keyserver to pick up
-    #    revocations, then verify the detached .sig. Fail-closed if verify fails.
-    curl -fsSL https://swift.org/keys/all-keys.asc | gpg --import -; \
+    #    ⛔ FETCHED TO A FILE, DECOMPRESSED IF NEEDED, AND PINNED — 2026-09-27. This read
+    #    `curl -fsSL …/all-keys.asc | gpg --import -` and broke cold-build with
+    #    `gpg: no valid OpenPGP data found`. The URL now answers 200 `text/plain` with
+    #    GZIP BYTES (magic 1f 8b) and NO `Content-Encoding: gzip`, so curl has no reason to
+    #    decompress and gpg is handed a gzip stream. Nothing here rotted: an upstream CDN
+    #    changed how it serves a file whose name still ends `.asc`.
+    #    The `| gpg --import -` pipe also hid which half failed — without `pipefail` a curl
+    #    failure surfaces as gpg exit 2, which sends the reader to the wrong end.
+    curl -fsSL -o /tmp/swift-keys.raw https://www.swift.org/keys/all-keys.asc; \
+    if gzip -t /tmp/swift-keys.raw 2>/dev/null; then \
+        gunzip -c /tmp/swift-keys.raw > /tmp/swift-keys.asc; \
+    else \
+        cp /tmp/swift-keys.raw /tmp/swift-keys.asc; \
+    fi; \
+    echo "${SWIFT_KEYS_SHA256}  /tmp/swift-keys.asc" | sha256sum -c -; \
+    gpg --import /tmp/swift-keys.asc; \
+    rm -f /tmp/swift-keys.raw /tmp/swift-keys.asc; \
     gpg --verify "${tarball}.sig" "${tarball}"; \
     mkdir -p /opt/swift; \
     tar -C /opt/swift --strip-components=2 -xzf "${tarball}"; \

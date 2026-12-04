@@ -77,6 +77,10 @@ module entity_core_peer
   public :: peer_create, peer_local, peer_listen, peer_serve, peer_shutdown
   public :: peer_dial, sess_execute, sess_execute_async, sess_await, sess_response
   public :: peer_random_bytes
+  ! §6.8's handler-grant table. Public so the offline self-test can assert the
+  ! dispatch-outbound scaffold grant is NARROW -- the stronger of the two checks R14 names,
+  ! and a measurement property rather than a preference (see the function's own comment).
+  public :: peer_own_grants_for
 
 contains
 
@@ -141,10 +145,39 @@ contains
     im = v_map_put(im, 'name', v_text(name))
     im = v_map_put(im, 'operations', operations)
     call store_bind(g_store, peer_abs('system/handler/' // pattern), ent_make('system/handler/interface', im))
-    ! grants marker
-    m = mint_token(g_ident%id_hash, v_arr_empty(), null_hash())
+    ! §6.8's handler grant. NOT bookkeeping: "Row 1's ceiling is the executing handler's OWN
+    ! GRANT, and it is never absent [MUST]… A handler with no valid grant does not run."
+    ! peer_own_grants_for keeps it a TABLE rather than a special case.
+    m = mint_token(g_ident%id_hash, peer_own_grants_for(pattern), null_hash())
     call store_bind(g_store, peer_abs('system/capability/grants/' // pattern), m%token)
   end subroutine reg_handler
+
+  ! A handler's OWN grant (§6.8) -- the authority it spends when it dispatches ONWARD, as
+  ! distinct from any capability a caller presents. EMPTY for every handler that never
+  ! dispatches onward; NARROW AND SPECIFIC for system/validate/dispatch-outbound.
+  !
+  ! ⛔ THE NARROWNESS IS A MEASUREMENT PROPERTY, NOT A SECURITY ONE (GUIDE-CONFORMANCE §7a.1's
+  ! scaffold contract): with a WIDE grant, consulting it and skipping it give the same answer
+  ! on every input, so §6.8's confused-deputy discriminator cannot fire and A BYPASS READS AS
+  ! CONFORMANT.
+  !
+  ! ⚠ AN EMPTY GRANT AND A WIDE GRANT FAIL IN OPPOSITE DIRECTIONS AND BOTH LOOK FINE. Empty ->
+  ! the gate refuses the legitimate reentry probe and the smoke goes red immediately (loud,
+  ! easy). Wide -> the gate accepts everything, the smoke goes green, and the BYPASS test
+  ! cannot fire. The second is the one that ships, which is why this is a literal include list
+  ! and not `*`.
+  !
+  ! `peers` is DELIBERATELY ABSENT so §5.2's Dimension 4 defaults to {include: [local]} and is
+  ! STILL CHECKED -- that default is what the target-minted credential's relaxation has to
+  ! overcome, and a `peers: *` here would make the exemption untestable.
+  function peer_own_grants_for(pattern) result(a)
+    character(len=*), intent(in) :: pattern
+    type(ecf_value_t) :: a
+    a = v_arr_empty()
+    if (pattern /= 'system/validate/dispatch-outbound') return
+    a = v_arr_add(a, cap_grant('system/validate/echo', &
+                               'system/handler/system/validate/echo', 'echo', ''))
+  end function peer_own_grants_for
 
   subroutine bootstrap()
     type(ecf_value_t) :: ops, floor, owner_g, dg, pe
@@ -457,7 +490,10 @@ contains
     case (R_TYPE);       oc = hnd_type(operation, env)
     case (R_CAPABILITY); oc = hnd_capability(operation, env, caller_cap)
     case (R_ECHO);       oc = hnd_echo(operation, env)
-    case (R_DISPATCH_OUTBOUND); oc = hnd_dispatch_outbound(slot, operation, env, caller_cap, granter_peer)
+    ! `pattern` is threaded in here too, and for the same reason as R_TREE: §6.8's handler
+    ! grant is keyed BY the pattern §6.6's walk resolved, so re-deriving it would be a second
+    ! thing that can disagree with the first.
+    case (R_DISPATCH_OUTBOUND); oc = hnd_dispatch_outbound(slot, operation, env, caller_cap, pattern)
     case default;        oc = out_err(501, 'unsupported_operation', '')
     end select
   end function call_handler
@@ -1390,20 +1426,20 @@ contains
   ! and pumps the single serve loop reentrantly until the reply correlates by request_id
   ! (§6.11). Nested calls (concurrent reentry, t1_2) recurse on the same pump — safe because
   ! each level awaits its own unique 'out-N' rid in the per-connection pending table.
-  function hnd_dispatch_outbound(slot, operation, env, caller_cap, granter_peer) result(oc)
+  function hnd_dispatch_outbound(slot, operation, env, caller_cap, pattern) result(oc)
     integer,          intent(in) :: slot
-    character(len=*), intent(in) :: operation, granter_peer
+    character(len=*), intent(in) :: operation, pattern
     type(envelope_t), intent(in) :: env
     type(entity_t),   intent(in) :: caller_cap
     type(outcome_t) :: oc
-    type(entity_t)    :: params, rcap, rgranter, rcap_sig, inner, exec, exec_sig
-    type(ecf_value_t) :: value, inner_data, resource, om, resv
+    type(entity_t)    :: params, rcap, inner, exec, exec_sig, own_grant
+    type(ecf_value_t) :: value, inner_data, resource, om, resv, relax_scope
     type(envelope_t)  :: out_env, resp
-    type(entity_t), allocatable :: inc(:)
-    character(len=:), allocatable :: target, op, rid
-    integer(int8), allocatable :: frame(:), payload(:)
-    logical :: ok, found, has_val
-    integer :: io, status
+    type(entity_t), allocatable :: inc(:), rgranters(:), rcap_sigs(:), bundle(:)
+    character(len=:), allocatable :: target, op, rid, rel_target, target_peer, uri_peer, hello_pid
+    integer(int8), allocatable :: frame(:), payload(:), cap_ref(:)
+    logical :: ok, found, has_val, has_cred, have_relax
+    integer :: io, status, arm, j, k, nb
 
     if (operation /= 'dispatch') then; oc = out_err(501, 'unsupported_operation', operation); return; end if
     params = ent_entity_field(env%root, 'params')
@@ -1414,13 +1450,32 @@ contains
     op       = ent_text(params, 'operation')
     has_val  = m_has(ent_data_map(params), 'value')
     value    = ent_field(params, 'value')
-    rcap     = ent_entity_field(params, 'reentry_capability')
-    rgranter = ent_entity_field(params, 'reentry_granter')
-    rcap_sig = ent_entity_field(params, 'reentry_cap_signature')
-    if (len(target) == 0 .or. .not. has_val .or. .not. rcap%present &
-        .or. .not. rgranter%present .or. .not. rcap_sig%present) then
-      oc = out_err(400, 'invalid_params', 'dispatch-outbound requires value + reentry authority'); return
+    ! GUIDE-CONFORMANCE §7a.1: PLURAL carriers [0.8.2.19]. ARRAYS, and the single-granter case
+    ! is an array of ONE. They were singular, which made §1.4's multi-signature-root rule
+    ! ungateable on the wire: driving it needs TWO granter identities and TWO signatures, and a
+    ! single-credential carrier cannot express that input.
+    !
+    ! ⛔ THE SINGULAR FALLBACK IS TRANSITIONAL AND ITS EXIT CONDITION IS NAMED. The pinned
+    ! oracle sends the SINGULAR names; a plural-only peer reads the triple as absent there,
+    ! takes the ambient arm and refuses -- measured on the `go` vanguard as 2 of 778 severities
+    ! moving PASS -> FAIL. Accepting both keeps this peer 0-FAIL at BOTH check sets. Remove the
+    ! fallback when tools/oracle-pin.env's `ref` names an oracle whose dispatch-outbound probe
+    ! sends the PLURAL carriers, and not before.
+    rcap = ent_entity_field(params, 'reentry_capability')
+    call ent_entity_list_field(params, 'reentry_granters', 'reentry_granter', rgranters)
+    call ent_entity_list_field(params, 'reentry_cap_signatures', 'reentry_cap_signature', rcap_sigs)
+    if (len(target) == 0 .or. .not. has_val) then
+      oc = out_err(400, 'invalid_params', 'dispatch-outbound requires target + value'); return
     end if
+    ! §7a.1: the credential triple is ALL-OR-NONE. 3 -> the PRESENTED arm; 0 -> the AMBIENT
+    ! arm; 1 or 2 -> 400 invalid_params, because a partial credential is MALFORMED, not
+    ! ambient -- reading it as ambient would silently downgrade a caller's intent. An EMPTY
+    ! ARRAY counts as absent, which is why the arm is selected from COUNTS.
+    arm = cap_reentry_arm(rcap%present, size(rgranters), size(rcap_sigs))
+    if (arm == RA_INVALID) then
+      oc = out_err(400, 'invalid_params', 'dispatch-outbound reentry authority is all-or-none'); return
+    end if
+    has_cred = (arm == RA_PRESENTED)
     ! §7a.1 generic relay: `value` is the downstream params data, forwarded VERBATIM.
     if (val_is_map(value)) then
       inner_data = value
@@ -1431,12 +1486,116 @@ contains
     ! the reentry connection IS the inbound connection this handler runs on.
     io = c_io(slot)
     if (io == 0) then; oc = out_err(503, 'no_outbound_seam', 'no live section 6.11 reentry connection'); return; end if
-    resource = wire_resource_target('system/handler/' // target)
+    ! `target` arrives as any of §1.4's three spellings and the validator sends the SCHEMED
+    ! ABSOLUTE form. Both Dimension 1's handler pattern and the resource target want the
+    ! PEER-RELATIVE path: §1.4's PD-2 block says so for Dimension 1, and a resource target
+    ! carrying a scheme is not a path at all. The outbound EXECUTE still carries `target`
+    ! VERBATIM -- it is the remote peer's address, not our pattern.
+    rel_target = cap_peer_relative_of(target)
+    resource = wire_resource_target('system/handler/' // rel_target)
+
+    ! ── §1.4 PD-2: the gate, BEFORE the sub-dispatch leaves the peer ──────────────────
+    ! §6.8 `[MUST]`: the executing handler's OWN grant is row 1's ceiling and "is never
+    ! absent"; a missing or invalid one is permission_denied and falling back to the caller's
+    ! capability is forbidden -- "a handler with no valid grant does not run".
+    !
+    ! RE-READ FROM THE STORE, and on this peer that is the ONLY option rather than a drift
+    ! risk: dispatch_inner resolves the CALLER's capability and never the handler's own grant,
+    ! so there is nothing resolved upstream to carry down. If that ever changes, thread it
+    ! through call_handler the way `pattern` and `caller_cap` already are.
+    !
+    ! Absence is what is checked. The grant's own signature is NOT verified here -- no peer in
+    ! the cohort does, so "invalid -> refuse" is honestly only "absent -> refuse" on this
+    ! surface, and claiming otherwise would be an overclaim about an unimplemented check.
+    own_grant = store_get_at(g_store, cap_grant_path_for(g_local, pattern))
+    if (.not. own_grant%present) then
+      oc = out_err(403, 'capability_denied', 'no handler grant for ' // pattern); return
+    end if
+    ! §7a.2a (ratified shape (a), in-band): the credential, its granters and its signatures
+    ! arrive NESTED IN `params`, NOT in envelope.included -- so a verifier handed the bare
+    ! envelope cannot resolve a single chain link and EVERY credential would read as invalid.
+    ! Merge them into one bundle and hand THAT to the chain verifier.
+    !
+    ! ⚠ NEITHER A GREP NOR THE WIRE CAN CHECK THIS. The validator ALSO carries the credential
+    ! in the parent envelope, so a peer that builds the bundle wrongly still passes the wire
+    ! probe -- working off a copy nobody put there. That is how the `python` vanguard passed
+    ! with a mis-keyed bundle. The self-test therefore asserts positively that the credential
+    ! resolves out of the bundle AND negatively that dropping the cap signature makes the
+    ! chain unverifiable.
+    !
+    ! §7a.2a's KEY-DISCIPLINE half has no referent on this peer, and that is a substrate fact
+    ! rather than a shortcut: `included` here is a plain ARRAY of materialized entities and
+    ! cap_resolve matches on ent_hash(inc(i)) -- the hash RECOMPUTED from {type, data} by
+    ! ent_make -- so there is no wire-supplied key to get wrong (§1.8 mechanism (b)).
+    nb = 0
+    if (allocated(env%inc)) nb = size(env%inc)
+    if (has_cred) then
+      allocate(bundle(nb + 1 + size(rgranters) + size(rcap_sigs)))
+    else
+      allocate(bundle(nb))
+    end if
+    if (nb > 0) bundle(1:nb) = env%inc
+    if (has_cred) then
+      k = nb + 1
+      bundle(k) = rcap
+      do j = 1, size(rgranters); k = k + 1; bundle(k) = rgranters(j); end do
+      do j = 1, size(rcap_sigs); k = k + 1; bundle(k) = rcap_sigs(j); end do
+    end if
+    ! §1.4: `target_peer = extract_peer(uri, local_peer_id)`. The validator sends the absolute
+    ! form, so the uri names the target. WHERE IT ANSWERS THE LOCAL PEER -- because the uri
+    ! arrived PEER-RELATIVE and there is no peer in it -- fall back to the connection's remote
+    ! peer id, which is the §6.11 reentry seam's actual destination. Without the fallback
+    ! Dimension 4 is tested against the LOCAL peer and PASSES VACUOUSLY on the default
+    ! {include: [local]}: "the exemption would then never be exercised and a bypass would read
+    ! as a compose." Derived HERE and passed in, never inside the gate predicate -- the
+    ! predicate has no business knowing about connections.
+    uri_peer = cap_extract_peer(g_local, target)
+    target_peer = uri_peer
+    hello_pid = trim(c_hello_pid(slot))
+    if (uri_peer == g_local .and. len(hello_pid) > 0) target_peer = hello_pid
+    have_relax = .false.
+    relax_scope%vkind = EV_ABSENT
+    if (has_cred) then
+      call cap_target_minted_relaxation(g_local, target_peer, g_store, rcap, bundle, &
+                                        have_relax, relax_scope)
+    end if
+    if (.not. cap_check_outbound_sub_dispatch(g_local, target_peer, rel_target, op, &
+                                              own_grant, resource, have_relax, relax_scope)) then
+      ! §7a.1a: the surfaced code is the AUTHORIZATION domain's. A transport- or gateway-class
+      ! code (503 / 502 / no_outbound_seam) would launder an authorization verdict into a route
+      ! fault, and the ambient and presented branches would then disagree about what the same
+      ! gate decided. 503 no_outbound_seam stays for the genuinely absent seam, above.
+      oc = out_err(403, 'capability_denied', 'outbound sub-dispatch not authorized by the handler grant')
+      return
+    end if
+    ! ─────────────────────────────────────────────────────────────────────────────────
+
     rid  = 'out-' // itoa(next_rid_ctr())
-    exec = wire_make_execute(rid, target, op, inner, g_ident%id_hash, ent_hash(rcap), resource)
+    ! §5.2 / R12: on the AMBIENT arm the outgoing EXECUTE omits `capability` ENTIRELY. A
+    ! present field resolving to nothing is an UNRESOLVABLE capability (401
+    ! unresolvable_grantee), not an absent one, and the two take different verdicts.
+    ! wire_make_execute omits the key for a zero-length hash, so the empty-hash trap is closed
+    ! by construction here.
+    if (has_cred) then; cap_ref = ent_hash(rcap); else; cap_ref = null_hash(); end if
+    exec = wire_make_execute(rid, target, op, inner, g_ident%id_hash, cap_ref, resource)
     exec_sig = id_sign(g_ident, exec)
-    allocate(inc(5))
-    inc(1) = rcap; inc(2) = rgranter; inc(3) = g_ident%peer_entity; inc(4) = rcap_sig; inc(5) = exec_sig
+    ! Every granter and every signature goes into `included`, because §5.5's chain walk
+    ! resolves granters and signers BY HASH out of that map -- a granter left out is a link the
+    ! verifier on the other side cannot reach. Sized from the lists rather than fixed at 5, so
+    ! a K-of-N credential travels whole.
+    if (has_cred) then
+      allocate(inc(2 + 1 + size(rgranters) + size(rcap_sigs)))
+      inc(1) = rcap
+      k = 1
+      do j = 1, size(rgranters); k = k + 1; inc(k) = rgranters(j); end do
+      do j = 1, size(rcap_sigs); k = k + 1; inc(k) = rcap_sigs(j); end do
+      inc(k+1) = g_ident%peer_entity
+      inc(k+2) = exec_sig
+    else
+      allocate(inc(2))
+      inc(1) = g_ident%peer_entity
+      inc(2) = exec_sig
+    end if
     out_env = env_make(exec, inc)
     ! send on the SAME connection + reentrant pump until the reply (§6.11 out-of-order demux).
     call tr_pending_register(rid)

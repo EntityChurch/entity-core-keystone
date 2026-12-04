@@ -100,7 +100,8 @@ gem build entity_core_protocol.gemspec
 ./run-s4.sh
 ```
 
-`run-s4.sh` / `run-origination-core.sh` are the standing reproducers; they build the Go oracle from
+`run-s4.sh` is the standing reproducer — it carries the origination-core probes too, since that
+separate harness was retired 2026-09-03. It builds the Go oracle from
 the pinned `entity-core-go @75c532e` via `git archive` into a temp dir **outside** the oracle tree
 (no writes ever land in `entity-core-go`) and run everything in one `--network=none` container.
 

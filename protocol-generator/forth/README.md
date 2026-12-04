@@ -92,7 +92,9 @@ podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work \
   entity-core-keystone/forth-toolchain:latest \
   protocol-generator/forth/run-s2.sh
 
-# S3 — peer machinery: foundation self-test 20/20 + two-peer loopback smoke 6/6
+# S3 — peer machinery: foundation self-test 20/20 + the §1.4 PD-2 outbound-sub-dispatch gate
+#      test (`make pd2`, the only thing that measures a wire-invisible rule) + the two-peer
+#      loopback smoke 6/6
 podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work \
   entity-core-keystone/forth-toolchain:latest \
   protocol-generator/forth/run-s3.sh
@@ -103,10 +105,8 @@ podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work \
   entity-core-keystone/forth-toolchain:latest \
   protocol-generator/forth/run-s4.sh
 
-# Origination-core §10.2 dispatch_outbound_reentry (Forth target + Go entity-peer reference, 3/3)
-podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work \
-  entity-core-keystone/forth-toolchain:latest \
-  protocol-generator/forth/run-origination-core.sh
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 ```
 
 The S4/origination oracles (`output/s4-oracles/{validate-peer,entity-peer}`) are

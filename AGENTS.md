@@ -105,7 +105,8 @@ distinction is stated precisely or not at all.
   `tools/containers-gate.py` (in `make lint`, offline, ~0.1 s) — no rolling pins, every base
   digest-pinned, every download digest-verified. `make images-audit` (network, no build) — every
   recorded pin still resolves, still hashes, still carries its closure. **`make images-cold`
-  (`--no-cache`, all 46, ~35 min) — the only one that asks the adopter's question.** The first
+  (`--no-cache`, all 46) — the only one that asks the adopter's question.** ⚠ **Not a 35-minute job:
+  run NAMED BATCHES with `KEEP=1`, or it prunes what you built** (`nim` alone: 5 h 40 m) — the first
   two passing means the recipes are well-formed, NOT that they work, and **none of the three
   asks whether the recipe still fits the tree — only running a peer does.** Run the cold build
   before any release and whenever `containers/` changes.
@@ -212,9 +213,13 @@ Two conformance **oracles** are ground truth (built from `entity-core-go`, see B
   §6.11 reentry checks were only ever asked of the peers that happened to have a harness;
   they are now part of the ordinary census for all 46. Without the reference peer up, a
   single-peer `run-s4` honest-SKIPs them — and a skip counts as a failure.
-  ⚠ **24 peer `README.md` files still print the deleted command**, along with the per-peer
-  `status/` reports. The reports are dated evidence and are correct as written; the READMEs
-  are a live wrong instruction and are owed a corrective pass.
+  ✅ **The corrective pass is DONE (2026-09-27): 23 `README.md`, 3 `LOAD.md`, 3 `run-s4.sh` comments,
+  5 `Makefile` dist lists, 3 `profile.toml` fields, `rust/Cargo.toml`'s include list and
+  `cpp/CMakeLists.txt`** — 36 mentions. ⚠ **The first sweep claimed DONE at 26 and had grepped
+  `.md`/`.sh`/`.yml` only**, so it missed every BUILD file — including five `make dist` targets that
+  `cp` a deleted file (three hid it behind `|| true`). **A corrective pass is scoped by file type and
+  the type list is the thing that goes stale**; grep the tree, then subtract what is deliberate. The
+  per-peer `status/` reports and the matrix's dated rows still name it and are **correct as written**.
 
 **No green report → no publish** (the shared standard's conformance gate).
 
@@ -226,7 +231,10 @@ Per-language layout under `protocol-generator/<lang>/`: `src/` (generated source
 `run-s4.sh`.
 
 Shared, language-agnostic — `protocol-generator/shared/`: `spec-data/<version>/` (pinned
-spec snapshot — **`v0.8.2.31` is the newest vendored**, and what the cohort IMPLEMENTS is
+spec snapshot — **`v0.8.3` is the newest vendored**, the first RELEASED text since `v0.8.2`:
+`0.8.2.32` was the last four-component mark and `0.8.3` IS its text (the component is stripped at a
+cut; development resumes at `0.8.3.N`), so a `0.8.2.NN` pin is NOT behind it by arithmetic and the
+`.31 → 0.8.3` delta is 26 authority pointers adding no obligation. What the cohort IMPLEMENTS is
 **`0.8.2.31` on the 26 MAINTAINED-tier rows and `0.8.2.25` on the other 20** (`spec_pin` per peer,
 gated by `tools/spec-pin-gate.py`, which reports the 20 with a count rather than failing). ⚠ **A
 `.31` pin means SWEPT to `.31`, NOT that every `.31` rule is implemented — six behaviour items are
@@ -235,8 +243,8 @@ about all six; they are enumerated per item in `CONFORMANCE-MATRIX.md` footnote 
 (`resolve_peer_scope`, §7a.1b's `deadline_ms` `[MUST]` at **0 of 46**, §4.6 step 3's
 binding-not-form test, §4.11's bounded close, tag depth, and `501`-only-after-`check_permission`).
 **`v0.8.2.28` stays vendored-and-never-implemented on purpose** — `.29` withdraws text `.28`
-carries, so a `.28` sweep implements a shape already retracted. `v0.8.2.11`, `v0.8.2.3`, `v0.8.2`
-and `v0.8.0` are retained as point-in-time pins; `v7.*` retired at the V8 cutover. **The two are separate facts and
+carries, so a `.28` sweep implements a shape already retracted. `v0.8.2.31` (what the 26 rows
+implement), `v0.8.2.11`, `v0.8.2.3`, `v0.8.2` and `v0.8.0` are retained as point-in-time pins; `v7.*` retired at the V8 cutover. **The two are separate facts and
 the gap between them is deliberate**: a snapshot is what peers are *written against*, and vendoring
 runs AHEAD of implementation on purpose after `v0.8.2.25` was vendored *behind* it (its `MANIFEST.md`
 records that as a provenance defect — *"the correct order is vendor, then implement"*). Neither is
@@ -244,17 +252,14 @@ the **oracle** pin, which is what peers are *measured* against and moves indepen
 ⚠ **DIFF A SNAPSHOT BY DIGEST, NEVER BY ITS `Version:` HEADER.** `ENTITY-NATIVE-TYPE-SYSTEM.md` is
 `4.2.1` at both `v0.8.2.25` and `v0.8.2.28` and its CONTENT MOVED (`043fc80d…` → `cb0a63e2…`, §10.2's
 signature basis). That is `entity-system-conformance`'s `F79`, and the header is not *wrong* — it is
-merely *unchanged*, so nothing reports an error. ⬜ *This paragraph itself read "`v0.8.2` is the
-current pin as of 2026-08-21 … no peer has been regenerated against `v0.8.2` yet" until 2026-09-16,
-i.e. four snapshots and a whole cohort sweep out of date, with every gated number correct throughout
-— the standing rule that **a pin is a claim and the sentence stating it rots while the numbers hold**,
-landing in this file. ⚠ The sentence that used to close this note — *"`coherence-gate` check 6 gates
-pin paragraphs in published prose; `AGENTS.md` is not a published surface and is not in its scope"* —
-**was false in both clauses and is withdrawn (2026-09-17).** `AGENTS.md` is declared in
-`CANONICAL-DOCS.toml`, ships on public `master`, and is **not** in `PIN_EXEMPT`, so check 6 has been
-gating this file all along. The exempt set is `docs/{status,archive,outbox}/`, `CHANGELOG.md`,
-`research/`, and the dated research trees under `protocol-generator/shared/` — all of them dated
-records that must not be back-edited. That is the whole list; read it, do not remember it.*
+merely *unchanged*, so nothing reports an error. ⬜ *This paragraph has rotted TWICE — `v0.8.2`
+four snapshots stale, then `v0.8.2.31` across a release that renumbered the spec, with every gated
+number correct throughout: **a pin is a claim, and the sentence stating it rots while the numbers
+hold.** Second occurrence, so the claim above is now GATED against the directory listing
+(`spec-pin-gate` check 4, which also errors on a `0.8.2.33`+ pin — it would sort ABOVE `0.8.3` and
+become the cohort pin every row reads as behind). `coherence-gate` check 6 gates this file too —
+declared, on public `master`, not in `PIN_EXEMPT`; the exempt set is `docs/{status,archive,outbox}/`,
+`CHANGELOG.md`, `research/` and the dated research trees under `protocol-generator/shared/`.*
 `GUIDE-CONFORMANCE.md` is pinned BY HASH in the snapshot's `MANIFEST.md` — it stays out of
 `spec-data/` (non-normative, arch-owned) but "operator-carried" meant unpinned, and peers derive
 their whole conformance scaffolding from it), `lifecycle/` (S1–S5 phase prompts),

@@ -50,7 +50,8 @@ library; rebuild it from source with `make s4peer` (writes `/tmp/rexx-peer.rex`)
 ./run-s2.sh                 # codec corpus 69/69
 ./run-s3.sh                 # two-peer loopback smoke 8/8 + foundation self-test 31/31
 ./run-s4.sh                 # validate-peer --profile core (0 FAIL @ oracle cc1970f)
-./run-origination-core.sh   # §10.2 two-peer origination probe (Go entity-peer as B)
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 ```
 
 ## Publish

@@ -13,6 +13,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - CURRENT STATE 2026-08-21 — the `c1b0708` re-pin IS landed; M1 is 5/5 at 0-FAIL
 - BRING ONE OR TWO PEERS ALL THE WAY TO THE TARGET BEFORE SWEEPING 45 — IT IS THE ONLY THING THAT ANSWERS "IS THE TEXT IMPLEMENTABLE AS WRITTEN", AND IT PAYS FOR ITSELF IN ONE CORRECTION
 - RATIFIED, SECOND OCCURRENCE AND FIRST IN A GATE — A SELECTOR KEYED ON ONE SPELLING OF A CONVENTION ACCUSES THE COMMITS THAT DEVIATE FROM IT, AND THE DEVIANTS ARE THE ONES THAT HAD A REASON TO
+- THIRD OCCURRENCE, AND IT IS A MEASUREMENT RATHER THAN A SELECTOR — A COHORT GREP KEYED ON `<peer>/src/` EXAMINES 41 OF 46, AND THE FIVE IT CANNOT SEE ARE THE FIVE WITH AN IDIOMATIC SOURCE ROOT
 - A READ-LOOP FIX IS NOT INHERITED BY A PEER THAT REIMPLEMENTS THE READ LOOP — and depending on the crate that holds the fix looks exactly like inheriting it
 
 ---
@@ -142,6 +143,30 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   different AXIS of the same convention** — the second occurrence was a missing *word* (`tranche`),
   the third a missing *position*. A pattern that must be loosened twice is measuring the convention's
   spelling rather than its meaning.
+
+- **THIRD OCCURRENCE OF THE SPELLING CLASS IN A NEW PLACE, 2026-09-27 — A COHORT GREP KEYED ON
+  `<peer>/src/` EXAMINES 41 OF 46, AND THE FIVE IT CANNOT SEE ARE THE FIVE WITH AN IDIOMATIC SOURCE
+  ROOT.** The three occurrences above are all *selectors* (a gate choosing commits, a harness
+  choosing argv); this one is a **measurement**, which is worse, because a selector that misses
+  prints a wrong verdict while a measurement that misses prints a **plausible number**. Measuring the
+  two name-is-the-property `.31` items (`deadline_ms`, `resolve_peer_scope`), the first cut walked
+  `protocol-generator/*/src/` and reported `0 of 46`. The true population was **41**: `swift` keeps
+  source in `Sources/`, `elixir` / `ruby` / `dart` in `lib/`, `prolog` in `prolog/` + `c/`. **The
+  answer did not change — both items really are 0 — which is exactly why this is worth an entry: a
+  sweep can be wrong about its population and right about its result, and nothing in the output
+  distinguishes that from having asked all 46.**
+  **Enforcement, and it is a habit rather than a gate because the greps are one-off: a cohort grep
+  publishes its EXCLUSION SET and carries a POSITIVE CONTROL, or its zero is unpublishable.** The
+  re-run walked each peer's whole tree minus `status/`, `arch/`, `reference/` and `*.md` (prose that
+  names these very fields, i.e. the false-positive direction), and swept `capability_denied` as the
+  control: **44 of 46**, the two misses being `rust-wasm` and `rust-wasm-wasmtime`, thin seams that
+  delegate to `../rust` and legitimately hold no authority strings. That is what makes the zero a
+  measurement instead of a shrug — *examined 44 trees that have source, found none* is a different
+  claim from *found none*.
+  ⚠ **And name the limit the control cannot reach:** a peer may implement `resolve_peer_scope`'s
+  canonicalization inline without ever writing the name, so that row is reported as *0 of 46 NAME it,
+  behaviour not driven* — never as *0 of 46 implement it*. `deadline_ms` is the opposite case and the
+  reason both were measured this way: it is a **wire field**, so the name IS the property.
 
 - **A READ-LOOP FIX IS NOT INHERITED BY A PEER THAT REIMPLEMENTS THE READ LOOP — and depending on
   the crate that holds the fix looks exactly like inheriting it.** RATIFIED 2026-09-14 (the §6.3

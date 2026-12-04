@@ -355,18 +355,80 @@ def cmd_resolve(root: Path, target: str | None, do_all: bool) -> int:
     return emit(p)
 
 
+PIN_PAIR = re.compile(r"([A-Za-z0-9._+-]+):([0-9a-f]{64})")
+# A Fedora release token: 8.fc43, 1.fc43, 5.fc43.1 … Used to REFUSE a parse rather than to
+# find one, which is the direction that matters — see koji_groups().
+RELEASE_TOKEN = re.compile(r"^\d[\w.+~]*\.fc\d+$")
+INVOCATION = re.compile(r"koji-fetch\.sh\s+")
+
+
 def koji_groups(cf: Path):
-    """Every (source, ver, rel) -> [binary names] already recorded in a Containerfile."""
+    """Every (source, ver, rel) -> [binary names] already recorded in a Containerfile.
+
+    ⛔ REWRITTEN 2026-09-27, AND THE OLD VERSION MADE BOTH AUDITS LIE — IN OPPOSITE
+    DIRECTIONS, FROM ONE DEFECT.
+
+    It did `re.search(r"koji-fetch\\.sh\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(.*)$", line)` on each
+    logical line. Two things were wrong and each alone was fatal:
+
+      1. `re.search` takes the FIRST match in the line, and every recipe here fetches
+         several packages inside ONE `RUN` — so all of them are one logical line and only
+         the first invocation was ever parsed.
+      2. Every one of those RUN lines opens with `chmod +x /usr/local/bin/koji-fetch.sh &&`,
+         so the first literal `koji-fetch.sh` in the line is the CHMOD'S ARGUMENT. The three
+         tokens captured after it were `&&`, `koji-fetch.sh`, `gcc` — parsed as
+         (source, version, release) — and `rest` then swept up every `name:sha256` pair in
+         the whole RUN under that nonsense NVR.
+
+    Measured before the fix, parse-only, over the live tree: **0 of 143 recorded pins across
+    45 images landed in a well-formed group.** The two consumers then diverged:
+
+      * `verify` built `…/&&/koji-fetch.sh/gcc/x86_64/gcc-koji-fetch.sh-gcc.rpm`, got a 404
+        and printed `GONE` for **every pin in the tree** — false RED, so loud it reads as a
+        catastrophe and (being unusable) stops being run.
+      * `closure` called `resolve_url(name, "koji-fetch.sh", "gcc")`, got None, and hit its
+        `continue` — **false GREEN**, printing `0 incomplete pin group(s)` after examining
+        nothing. That is the dangerous half, and it is why `cobol-toolchain`'s missing
+        `libcob` sibling was never reported by the control that exists for exactly it.
+
+    THE REWRITE: iterate EVERY invocation in the line, and VALIDATE the parse instead of
+    trusting position. A candidate is accepted only if its release token looks like a Fedora
+    release and at least one `name:sha256` pair follows it — so the chmod's argument, which
+    is followed by `&&`, cannot be read as a fetch. Where a line holds several invocations,
+    each one's pairs are cut at the NEXT invocation so they cannot bleed across groups.
+    """
     groups = []
     for line in logical_lines(cf.read_text()):
-        m = re.search(r"koji-fetch\.sh\s+(\S+)\s+(\S+)\s+(\S+)\s+(.*)$", line)
-        if not m:
-            continue
-        src, ver, rel, rest = m.groups()
-        names = [s.group(1) for s in re.finditer(r"([A-Za-z0-9._+-]+):([0-9a-f]{64})", rest)]
-        if names:
-            groups.append((src, ver, rel, names))
+        starts = [m.end() for m in INVOCATION.finditer(line)]
+        for i, pos in enumerate(starts):
+            end = starts[i + 1] if i + 1 < len(starts) else len(line)
+            seg = line[pos:end]
+            toks = seg.split()
+            if len(toks) < 3:
+                continue
+            src, ver, rel = toks[0], toks[1], toks[2]
+            if not RELEASE_TOKEN.match(rel):
+                continue  # the chmod's argument, or a form this parser does not know
+            names = [m.group(1) for m in PIN_PAIR.finditer(seg)]
+            if names:
+                groups.append((src, ver, rel, names))
     return groups
+
+
+def recorded_pin_count(cf: Path) -> int:
+    """How many `name:sha256` RPM pins the FILE contains, independent of the parser.
+
+    The examined-zero-things control for the parser above: if the groups it returns do not
+    account for every pin in the file, it is reading less than the file records and both
+    audits are reporting on a subset they never name.
+
+    ⚠ `sha256` is EXCLUDED, and the first cut of this control did not exclude it: every
+    Containerfile opens `FROM …@sha256:<64 hex>`, which matches the pin shape exactly. That
+    made the control report every image short by exactly one and sent the reader looking for
+    a parser bug that was not there. A control that counts a DIFFERENT population from the
+    thing it audits reads as a defect in the audited thing.
+    """
+    return len([m for m in PIN_PAIR.finditer(cf.read_text()) if m.group(1) != "sha256"])
 
 
 def cmd_closure(root: Path) -> int:
@@ -379,10 +441,14 @@ def cmd_closure(root: Path) -> int:
     invisible until the repo advances. Four images shipped in that state.
     """
     bad = 0
+    examined = 0
+    recorded = 0
     tmp = Path(tempfile.mkdtemp(prefix="kojiclosure-"))
     try:
         for cf in containerfiles(root):
+            recorded += recorded_pin_count(cf)
             for src, ver, rel, names in koji_groups(cf):
+                examined += len(names)
                 have = set(names)
                 for name in names:
                     got = resolve_url(name, ver, rel)
@@ -405,7 +471,15 @@ def cmd_closure(root: Path) -> int:
                         have.update(missing)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    print(f"\n{bad} incomplete pin group(s)")
+    # Same control as verify, for the same reason and with sharper history: THIS command
+    # printed "0 incomplete pin group(s)" while every candidate fell through its
+    # resolve_url() guard, so the clean verdict was a report on an empty scan. A count that
+    # is checked against a different code path is what makes the zero mean something.
+    print(f"\n{examined} pin(s) examined of {recorded} recorded; {bad} incomplete pin group(s)")
+    if examined != recorded or examined == 0:
+        print(f"CONTROL FAILED: examined {examined}, Containerfiles record {recorded}. "
+              f"A closure verdict over pins it never parsed is the defect this audit had.")
+        return 1
     return 1 if bad else 0
 
 
@@ -417,15 +491,21 @@ def cmd_verify(root: Path) -> int:
     """
     bad = 0
     checked = 0
+    recorded = 0
+    # ONE PARSER, and that is part of the fix. This function used to carry its own copy of
+    # the invocation regex, so the defect described in koji_groups() had to be found twice;
+    # the two copies were identical, which is the only reason the symptoms looked unrelated
+    # (this one false-RED on every pin, the closure one false-GREEN on all of them).
     for cf in containerfiles(root):
-        text = cf.read_text()
-        for line in logical_lines(text):
-            m = re.search(r"koji-fetch\.sh\s+(\S+)\s+(\S+)\s+(\S+)\s+(.*)$", line)
-            if not m:
-                continue
-            src, ver, rel, rest = m.groups()
-            for spec in re.finditer(r"([A-Za-z0-9._+-]+):([0-9a-f]{64})", rest):
-                name, want = spec.group(1), spec.group(2)
+        recorded += recorded_pin_count(cf)
+        for src, ver, rel, names in koji_groups(cf):
+            pairs = {m.group(1): m.group(2)
+                     for line in logical_lines(cf.read_text())
+                     for m in PIN_PAIR.finditer(line) if m.group(1) in names}
+            for name in names:
+                want = pairs.get(name)
+                if want is None:
+                    continue
                 checked += 1
                 url = f"{KOJI}/{src}/{ver}/{rel}/x86_64/{name}-{ver}-{rel}.x86_64.rpm"
                 if not head_ok(url):
@@ -440,7 +520,19 @@ def cmd_verify(root: Path) -> int:
                     print(f"MISMATCH {cf.parent.name}: {name}-{ver}-{rel}\n"
                           f"         recorded {want}\n         actual   {got}")
                     bad += 1
-    print(f"\n{checked} koji pins checked, {bad} bad")
+    # THE EXAMINED-ZERO-THINGS CONTROL, and this audit is why it is not optional: for weeks
+    # it printed a verdict about pins it had never resolved. `checked` must account for every
+    # pin the FILES record, counted by a different code path (recorded_pin_count).
+    print(f"\n{checked} koji pins checked of {recorded} recorded, {bad} bad")
+    if checked != recorded:
+        print(f"CONTROL FAILED: the audit examined {checked} pins and the Containerfiles "
+              f"record {recorded}. A verdict over a subset it cannot name is not an audit.")
+        return 1
+    if checked == 0:
+        print("CONTROL FAILED: zero pins examined. Either the tree moved or the parser is "
+              "blind again; a clean report from an empty scan is the failure this line exists "
+              "to prevent.")
+        return 1
     return 1 if bad else 0
 
 

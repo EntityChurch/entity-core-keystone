@@ -120,3 +120,27 @@ peer_id from the public key assuming Ed25519 and comparing yields `401
 identity_mismatch` — but the spec wants `400 unsupported_key_type`. Fix: decode the
 claimed peer_id's varint `key_type` (Peerid.parse) and treat any value ≠ 0x01 as an
 unsupported key_type (the Rexx A-RX precedent). **Escalation:** none — settled.
+
+## A-OZ-009 🔺 — §1.4's relaxing credential is never tested against the request it relaxes for (`F86`)
+
+**V7 section:** §1.4 (the PD-2 presented-authority arm) / §5.2
+**Profile field:** n/a (a cohort-wide unimplemented `[MUST]`, not a substrate choice)
+**Finding:** §1.4 requires a relaxing credential to *"additionally authorize the
+request on its own four dimensions `[MUST]`"*. `Cap.targetMintedPeersRelaxation`
+(`src/capability.oz`) does **not** implement it: like every other peer in the cohort
+it gates the relaxation on chain-verifies-rooted-at-the-target, grantee-resolves-to-
+local, not-revoked and grants-non-empty, then hands back the first grant entry's
+`peers` scope — the credential is never checked against the operation, handler,
+resource or peer of the request it is relaxing for. The direction is
+**OVER-ACCEPTANCE**: a target-minted credential covering anything at all relaxes
+Dimension 4 for **every** request. It is invisible to the pinned check set by
+construction (§6.8 states the confused-deputy defect is not wire-observable, and
+`tools/arc-probe` files the PD-2 arm under `notDriven`), so no green row speaks to it.
+**Deliberately NOT diverged.** Being the one peer enforcing a `[MUST]` the other 25
+ignore would partition the cohort, which is the mistake this repo has already been
+corrected on. Logged, not landed — and the omission is stated in the comment on the
+function itself rather than only here, so the next reader of the code meets it.
+**Escalation:** already registered upstream as **`F86`** (arch, open) by the sweep that
+found it; this entry is the per-peer record, the sibling of the other swept peers'.
+Owed from arch: a ruling on whether the clause binds as written and, if it does, a
+vector — because nothing we run can see it.

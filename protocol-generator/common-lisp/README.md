@@ -69,8 +69,8 @@ ASDF resolves `ironclad` from disk. There is **no host SBCL dependency**.
 # SBCL host run together inside the common-lisp-toolchain image, sharing one loopback, offline.
 ./run-s4.sh
 
-# Origination-core reentry probe (§6.11 / §10.2) — CL target + Go entity-peer reference, 3/3
-./run-origination-core.sh
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 ```
 
 The S4/origination oracles (`output/s4-oracles/{validate-peer,entity-peer}`) are `CGO_ENABLED=0`

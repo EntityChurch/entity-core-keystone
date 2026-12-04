@@ -10,6 +10,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
+- AN EXACT PIN ON A LIBRARY SAYS NOTHING ABOUT ITS MACRO SIBLING, AND A LOCKFILE A COMMENT CLAIMS IS NOT A LOCKFILE
+- A PINNED PACKAGE'S FILES CAN BE TAKEN OVER BY AN UNPINNED SIBLING THE RESOLVER IS FREE TO UPGRADE — a third rot mechanism, and the pin group was "complete" by the audit's definition
+- ONE PARSER DEFECT MADE BOTH PIN AUDITS LIE, IN OPPOSITE DIRECTIONS, AND THE FALSE-GREEN HALF IS THE ONE THAT MATTERED
+- THE PIN CLOSURE IS A FIXPOINT AND ONE PASS IS NOT THE ANSWER — each newly pinned package brings its own version-locked requires into scope (18 → 2 → 1 → 0)
+- A `.asc` URL THAT ANSWERS 200 WITH GZIP BYTES AND NO `Content-Encoding`, AND THE TRUST ANCHOR WAS THE ONE DOWNLOAD IN THAT IMAGE WITH NO PIN
+- `make images-cold` IS NOT A 35-MINUTE JOB, AND THAT NUMBER WAS A PROPERTY OF ONE HOST
 - A blanket `
 - A STALE-BUILD-ARTIFACT CARRIER YOU HAVE NOT MET YET IS THE ONE THAT WILL READ AS "THE FIX DID NOT REACH THIS PEER"
 - AN ENUMERATED IGNORE LIST FAILS OPEN, AND THE OMISSION IS ALWAYS THE NEWEST ARTIFACT
@@ -22,6 +28,133 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - AN IMAGE NOBODY REBUILDS FROM SCRATCH IS NOT A RECIPE, IT IS A LOCAL ACCIDENT — and the layer cache is what hides that from the machine that authored it
 
 ---
+
+- **AN EXACT PIN ON A LIBRARY SAYS NOTHING ABOUT ITS MACRO SIBLING, AND A LOCKFILE A COMMENT
+  CLAIMS IS NOT A LOCKFILE.** `datalog-toolchain` failed cold-build 2026-09-27 with
+  `cannot find function run_rule in module ascent::internal`, and **not one byte of the recipe had
+  changed** — the registry had. `containers/datalog-toolchain/gogate/Cargo.toml` pins
+  `ascent = "=0.8.0"`, an exact pin on the **library**; nothing pinned `ascent_macro`, so cargo paired
+  a freshly-published `ascent_macro 0.8.1` with the 0.8.0 library and the `ascent!` expansion
+  referenced a symbol that exists only in 0.8.1. **The crate's own comment said the closure was
+  handled** — *"Cargo.lock (full transitive pin) is generated at build and recorded at S2, mirroring
+  the rust peer"* — and **there was no `Cargo.lock` in that directory at all.** The selftest then ran
+  `cargo build --release --offline 2>/dev/null || cargo build --release`, whose fallback arm
+  re-resolves the whole transitive set from crates.io on every cold build.
+  **Enforcement: the lockfile is COMMITTED beside the crate (ascent, ascent_base and ascent_macro all
+  at 0.8.0) and both arms of the selftest carry `--locked`**, which turns a drifted lock into a build
+  failure instead of a silent re-resolution. Verified by rebuilding that one image: **OK in 44 s.**
+  ⇒ **The general rule, and the tree already obeys it one layer down** (line 136 of the same
+  Containerfile does `cargo fetch --locked` against the *peer's* real `Cargo.lock`): an image that
+  vendors a dependency closure derives it from a lockfile ON DISK, never from a restatement of the
+  top-level pins — and **a comment describing a lockfile that does not exist is the most expensive
+  form of this, because it reads as the control being present.**
+
+- **A PINNED PACKAGE'S FILES CAN BE TAKEN OVER BY AN UNPINNED SIBLING THE RESOLVER IS FREE TO
+  UPGRADE — A THIRD ROT MECHANISM, AND THE PIN GROUP WAS "COMPLETE" BY THE AUDIT'S DEFINITION.**
+  `cobol-toolchain`, same cold build, same day: *"file /usr/bin/cobcrun conflicts between attempted
+  installs of gnucobol-3.2-8.fc43 and libcob-3.2-11.fc43."* The recipe koji-fetches
+  `gnucobol 3.2 8.fc43` and never mentions `libcob` — it did not have to, because at `-8` that file
+  lived in `gnucobol`. Between `-8` and `-11` Fedora moved `/usr/bin/cobcrun` into the separate
+  `libcob` package, and because gnucobol's dependency on libcob is an **unversioned soname**, dnf
+  satisfies it from the rolling repo at the newest NVR — so the pinned package and the floating one
+  own the same path. **Nothing in the recipe changed; the sibling's file layout did.** Beside the two
+  mechanisms `cold-build-gate.sh` documents (a superseded NVR vanishing, a base tag republished),
+  this is the third.
+  **Enforcement: pin the sibling at the same NVR** (`libcob:0ee1bbae…` at 3.2-8.fc43) so the local
+  RPM satisfies the soname. Verified by rebuilding that one image: **OK in 37 s.**
+  ⚠ **AND THE AUDIT THAT SOUNDS LIKE IT COVERS THIS DOES NOT — CHECKED, NOT ASSUMED.**
+  `koji-pin.py closure` asks *"does a pinned RPM have a VERSION-LOCKED require that is not pinned"*,
+  and `gnucobol-3.2-8`'s `locked_requires` is **empty**: a soname is not version-locked, so this
+  failure is outside the question the audit asks. Repairing the audit (below) did not make it see
+  this, and it is worth knowing which control covers which shape rather than assuming a
+  closely-named one covers yours. *(An earlier revision of this entry asserted the audit "did not
+  catch it" because a control keyed on what you declared cannot see what you omitted. That sentence
+  was written before the audit was run — and when it was run, the real reason was worse and is the
+  entry below.)*
+
+- **ONE PARSER DEFECT MADE BOTH PIN AUDITS LIE, IN OPPOSITE DIRECTIONS, AND THE FALSE-GREEN HALF IS
+  THE ONE THAT MATTERED.** `tools/koji-pin.py` parsed recorded pins with
+  `re.search(r"koji-fetch\.sh\s+(\S+)\s+(\S+)\s+(\S+)\s+(.*)$", line)` over joined logical lines.
+  Two independent faults, each alone fatal: **`re.search` takes only the FIRST match**, while every
+  recipe fetches several packages inside one `RUN` (one logical line); and every such line opens
+  `chmod +x /usr/local/bin/koji-fetch.sh &&`, so **the first literal `koji-fetch.sh` in the line is
+  the chmod's argument** — the three tokens captured as (source, version, release) were `&&`,
+  `koji-fetch.sh`, `gcc`.
+  **Measured, parse-only, over the live tree: 0 of 98 recorded RPM pins across 16 images landed in a
+  well-formed group.** The two consumers then diverged from that single cause:
+  * **`verify` went false-RED on everything** — it built `…/&&/koji-fetch.sh/gcc/x86_64/gcc-koji-fetch.sh-gcc.rpm`,
+    got 404s, and printed `GONE` for every pin in the tree. The mangled NVR was *printed in the
+    message* and had been for weeks. An audit that screams about everything gets read as broken and
+    stops being run, which is how it survived.
+  * **`closure` went false-GREEN** — `resolve_url(name, "koji-fetch.sh", "gcc")` returned None and
+    hit a `continue`, so it printed `0 incomplete pin group(s)` **after examining nothing.**
+  **Enforcement, and there are three parts because the defect had three enablers:** iterate EVERY
+  invocation per line rather than the first; **validate the parse instead of trusting position** (a
+  candidate is accepted only if its release token looks like `\d…\.fcNN` and at least one
+  `name:sha256` pair follows, so the chmod's argument cannot parse as a fetch); and both commands now
+  assert **examined == recorded**, where `recorded` is counted by a *different* code path
+  (`recorded_pin_count`) — a zero or a shortfall is a CONTROL FAILED, not a clean report.
+  After the repair: `verify` reports **98 pins checked of 98 recorded, 0 bad** — green for the first
+  time — and `closure`, driven across the tree, reports **101 pins examined of 101 recorded and 18
+  INCOMPLETE pin groups on 7 images**: `ada` 4, `riscv64` 3, `cpp` 3, `asm-arm64` 3, `c` 2,
+  `asm-x86_64` 2, `nim` 1. **Every one is latent rot** — the images build today because dnf can still
+  satisfy the unpinned sibling from the rolling repo, and each becomes `nothing provides X = <the NVR
+  you pinned>` the day that repo moves past it, which reads as rot and is not. The dominant misses are
+  the ones a reader would never guess from the pin list: `cpp` and `libgomp` (5 images each, required
+  by the pinned `gcc`) and `cmake-data`/`cmake-filesystem` (4 each). All 18 are now pinned at their
+  group's own NVR, digests fetched from Koji.
+  ⬜ **The control for the control also failed first, and in the same family:** the initial
+  `recorded_pin_count` counted `FROM …@sha256:<64 hex>` as a pin, so every image read as short by
+  exactly one and sent the reader hunting a parser bug that was not there. **A control that counts a
+  different population from the thing it audits reads as a defect in the audited thing.**
+
+- **THE PIN CLOSURE IS A FIXPOINT AND ONE PASS IS NOT THE ANSWER.** `koji-pin.py closure` inspects the
+  version-locked requires of the packages that are *pinned*, so **every package you add brings its own
+  requires into scope for the first time.** Measured across four passes on 2026-09-27, fixing
+  everything reported each time: **18 → 2 → 1 → 0**, closing at **133 pins examined of 133
+  recorded** — the first time this tree's RPM closure has been complete — pinning `glibc` surfaced `glibc-common`; pinning
+  `clang-libs` surfaced `clang-resource-filesystem` and `llvm-libs`; pinning `llvm-libs` surfaced
+  `llvm-filesystem`. **Each pass is honest and none of them is the answer.**
+  **Enforcement: run it to a fixpoint — re-run after every batch of pins and stop when it reports
+  zero**, which is also the only state in which its exit code means what a reader assumes. A single
+  pass that reports "N incomplete" has told you about one layer of a graph, and treating N as the size
+  of the job is the arithmetic mistake this repo keeps finding in cohort claims.
+
+- **A `.asc` URL THAT ANSWERS 200 WITH GZIP BYTES AND NO `Content-Encoding`, AND THE TRUST ANCHOR WAS
+  THE ONE DOWNLOAD IN THAT IMAGE WITH NO PIN.** `swift-toolchain` failed cold-build 2026-09-27 with
+  `gpg: no valid OpenPGP data found` — after the tarball's own sha256 had **passed**.
+  `https://swift.org/keys/all-keys.asc` (Apple CDN, per the `Via:` header) now returns **gzip** bytes
+  (magic `1f 8b`) under `Content-Type: text/plain` with **no `Content-Encoding: gzip`**, so curl has no
+  reason to decompress and `gpg --import` is handed a compressed stream. Nothing rotted and no pin
+  moved: an upstream changed how it serves a file whose name still ends `.asc`.
+  **Three separate lessons, and the third is the one with teeth:**
+  1. **Fetch to a file and detect, do not pipe.** `curl … | gpg --import -` without `pipefail` turns a
+     curl failure into gpg's exit 2, which sends the reader to the wrong end of the pipeline — and did.
+  2. **A 200 is not the content you asked for.** The first diagnostic run here fetched the URL, counted
+     **12,782 bytes**, and concluded the key was fine; the bytes were gzip. *Count-plus-status is not
+     an identity check.*
+  3. ⛔ **The trust anchor was unpinned while the thing it authenticates was pinned twice.** The
+     tarball had `SWIFT_SHA256` *and* a GPG signature; the KEY that signature is checked against
+     arrived over the network with nothing asserting what it was, so the signature check was worth
+     exactly as much as today's DNS. Now pinned by the sha256 of the decompressed armored keyring
+     (`SWIFT_KEYS_SHA256`, 21,975 B, 10 keys). Verified by rebuild: **OK in 66 s.**
+  ⚠ **And `tools/containers-gate.py` scored that fetch as verified**, because its unit is the LOGICAL
+  LINE: the same `RUN` contained `sha256sum -c` and `gpg --verify`, so one verified download laundered
+  every other download beside it. **Measured before changing anything: exactly ONE line in the tree
+  fetches multiple URLs under a single verification token, and it is `apl-toolchain`'s
+  `curl A || curl B || curl C` mirror fallback for one artifact** — where a single digest is correct,
+  because whichever mirror answers produces the file that is then checked. So the gate's rule is right
+  in practice today and its SCOPE is still the thing to remember: it asks "is there a verification on
+  this line", never "is every fetch on this line verified".
+
+- **`make images-cold` IS NOT A 35-MINUTE JOB, AND THAT NUMBER WAS A PROPERTY OF ONE HOST.**
+  `AGENTS.md` carried *"all 46, ~35 min"*. Measured 2026-09-27 on a 12-core / 15 GiB host carrying
+  unrelated load: **28 images took ~6.5 h, and `nim-toolchain` alone took 20,401 s — 5 h 40 m.**
+  Nothing was wrong; the estimate was never a property of the gate.
+  **Enforcement is procedural and it is two flags: run NAMED BATCHES** — `tools/cold-build-gate.sh
+  <img> …` — **and pass `KEEP=1`, because the default PRUNES every image it just built.** A
+  monolithic run on a constrained host also competes with the census for the same cores, and the
+  repo's own rule is one census at a time: a starved peer reads as a peer defect.
 
 - **A blanket `**/bin/` gitignore rule with a per-peer allowlist silently swallows a new
   peer's entrypoint if nobody adds its exception.** Found 2026-08-17 (W-REGISTER-GUARD

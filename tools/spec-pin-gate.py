@@ -42,6 +42,20 @@ WHAT IT CHECKS
   3. BEHIND THE COHORT. Peers whose pin is not the newest declared revision are REPORTED with
      a count, not failed — a gate held permanently red by disclosed backlog gets ignored,
      which is worse than no gate (written down three times in AGENTS.md before this file).
+  4. THE NEWEST VENDORED SNAPSHOT, AND THE SENTENCE IN `AGENTS.md` THAT NAMES IT. The directory
+     listing of `protocol-generator/shared/spec-data/` is the fact; the prose is a claim about
+     it. ERROR if they disagree, or if the sentence cannot be found at all.
+
+     WHY THIS ONE IS A GATE AND NOT A NOTE: that sentence has rotted TWICE. It read "`v0.8.2`
+     is the current pin" through four snapshots and a whole cohort sweep, and then held
+     `v0.8.2.31` across a release that renumbered the spec to `0.8.3`. Both times every GATED
+     number was correct throughout — which is the point. A pin is a claim, and the sentence
+     stating it rots while the numbers hold. Second occurrence in a different shape is this
+     repo's promotion bar, so it stops being a thing a reader is asked to remember.
+
+     The implementation gap (newest VENDORED vs newest IMPLEMENTED) is REPORTED, never failed:
+     vendoring deliberately runs ahead of implementation, so a gap is the discipline working.
+     What is checked is that the gap is STATED CORRECTLY.
 
   `--since <ref>`  THE SWEEP RECONCILIATION, and it is the check that would have caught the
      two unswept peers. It is a SET DIFFERENCE, not a measurement:
@@ -76,6 +90,44 @@ UNKNOWN = "unknown"
 # leading `v`: the matrix published `v0.8.0` for months and the bare form is what the
 # snapshot directories and every routing packet use.
 REVISION = re.compile(r"^\d+\.\d+(?:\.\d+){0,2}$")
+
+# THE 0.8.2 SERIES IS CLOSED, AND THE COMPARATOR CANNOT SEE THE EQUIVALENCE THAT CLOSED IT.
+# `0.8.2.32` and `0.8.3` are THE SAME TEXT. The fourth component is an in-flight marker that lets
+# core text move without inventing a release number, and the operator STRIPS it at the cut — the
+# source repo's changelog says so in those words, and says `0.8.0.x` was stripped at `0.8.2` the
+# same way. Measured here when `v0.8.3/` was vendored: the released file differs from the `.32`
+# fold by two lines, one of which is the version header.
+#
+# Two consequences, and each needs a rule rather than a reader who happens to remember:
+#
+#   1. A row pinned `0.8.2.32` is LEVEL with one pinned `0.8.3`, not behind it. Compared as
+#      integer tuples (0,8,2,32) < (0,8,3), so an un-normalized column reports the `.32` peer as
+#      behind the cohort — a peer penalised for spelling.
+#   2. `0.8.2.33` and up name revisions that CANNOT EXIST. Worse than merely wrong: such a value
+#      sorts ABOVE `0.8.3`, so it silently becomes the `top` every other row is reported behind,
+#      and the report reads as a 45-peer backlog caused by one typo. That is this gate's own
+#      failure mode — a hand-maintained value nothing objected to — aimed at the version
+#      vocabulary instead of at the column.
+#
+# Deliberately NOT generalized to `0.8.0.x`: that series is closed too, but its last mark was
+# never recorded here and inventing a bound would be the same mistake in the other direction.
+CLOSED_SERIES = {"0.8.2": (32, "0.8.3")}
+SERIES_MARK = re.compile(r"^(\d+\.\d+\.\d+)\.(\d+)$")
+
+
+def canonical(pin):
+    """A pin as the RELEASED vocabulary spells it. `0.8.2.32` -> `0.8.3`; everything else as-is.
+
+    Used for ORDERING only. The roster-vs-matrix equality check compares the literal strings on
+    purpose: two copies of one fact that disagree on spelling are still drifting, and a
+    normalizing comparison there would hide it.
+    """
+    m = SERIES_MARK.match(pin)
+    if m and m.group(1) in CLOSED_SERIES:
+        last, released = CLOSED_SERIES[m.group(1)]
+        if int(m.group(2)) == last:
+            return released
+    return pin
 
 # Display names in §1 that do not normalize to their directory. Kept in step with
 # tools/coherence-gate.py's copy by hand; both are three entries and a rename would break
@@ -170,11 +222,61 @@ def matrix_specs(text=None):
 
 
 def newest(pins):
-    """The highest revision present, as a sort key over integer components."""
-    vals = [p for p in pins if REVISION.match(p)]
+    """The highest revision present, as a sort key over integer components.
+
+    Ordering runs on canonical() so a closed series' last mark does not sort below the release
+    that renamed it — see CLOSED_SERIES.
+    """
+    vals = [canonical(p) for p in pins if REVISION.match(p)]
     if not vals:
         return None
     return max(vals, key=lambda v: tuple(int(x) for x in v.split(".")))
+
+
+SPEC_DATA = REPO / "protocol-generator" / "shared" / "spec-data"
+AGENTS = REPO / "AGENTS.md"
+SNAPSHOT_DIR = re.compile(r"^v(\d+\.\d+(?:\.\d+){0,2})$")
+# The claim in AGENTS.md's spec-data paragraph. Matched loosely after the version so the
+# sentence can keep saying whatever else it needs to about the snapshot.
+AGENTS_CLAIM = re.compile(r"\*\*`v(\d+\.\d+(?:\.\d+){0,2})` is the newest vendored")
+
+
+def vendored(root=None):
+    """Every snapshot directory name, as bare revisions. Ordered newest-first by canonical()."""
+    root = root or SPEC_DATA
+    vals = []
+    for p in sorted(root.iterdir() if root.is_dir() else []):
+        m = SNAPSHOT_DIR.match(p.name)
+        if p.is_dir() and m:
+            vals.append(m.group(1))
+    return sorted(vals, key=lambda v: tuple(int(x) for x in canonical(v).split(".")), reverse=True)
+
+
+def check_vendored(agents_text=None, root=None):
+    """Check 4. Returns (errors, reports, n_snapshots)."""
+    errors, reports = [], []
+    snaps = vendored(root)
+    if not snaps:
+        return ([f"{SPEC_DATA}: no v<revision>/ snapshot directories found. Either the tree "
+                 f"moved or this check is reading the wrong place — it must never pass by "
+                 f"examining zero things."], [], 0)
+    newest_vendored = snaps[0]
+    text = agents_text if agents_text is not None else AGENTS.read_text(encoding="utf-8")
+    m = AGENTS_CLAIM.search(text)
+    if not m:
+        errors.append(
+            "AGENTS.md: the sentence naming the newest vendored snapshot is GONE or reworded "
+            "past this check (wanted: **`v<revision>` is the newest vendored). The claim is "
+            "gated because it has rotted twice; if the wording must change, change the regex "
+            "in the same commit."
+        )
+    elif m.group(1) != newest_vendored:
+        errors.append(
+            f"AGENTS.md: claims **`v{m.group(1)}`** is the newest vendored snapshot; the "
+            f"directory listing says **`v{newest_vendored}`**. The prose has rotted — this is "
+            f"the third occurrence of that shape and the reason this check exists."
+        )
+    return errors, reports, len(snaps)
 
 
 def check(roster, specs):
@@ -192,6 +294,18 @@ def check(roster, specs):
                 f"tools/peer-tiers.tsv:{lineno}  {peer}: spec_pin {pin!r} is neither a "
                 f"revision (0.8.2.25) nor '{UNKNOWN}'."
             )
+        else:
+            m = SERIES_MARK.match(pin)
+            if m and m.group(1) in CLOSED_SERIES:
+                last, released = CLOSED_SERIES[m.group(1)]
+                if int(m.group(2)) > last:
+                    errors.append(
+                        f"tools/peer-tiers.tsv:{lineno}  {peer}: spec_pin {pin!r} names a "
+                        f"revision that cannot exist — the {m.group(1)} series CLOSED at "
+                        f".{last}, whose text was released as {released!r}. Left alone it "
+                        f"sorts above {released} and becomes the cohort pin every other row "
+                        f"is reported behind."
+                    )
 
     declared = {p: v for _, p, v in roster}
     for peer, (lineno, cell) in sorted(specs.items()):
@@ -215,7 +329,7 @@ def check(roster, specs):
 
     top = newest(declared.values())
     if top:
-        behind = sorted(p for p, v in declared.items() if v != top)
+        behind = sorted(p for p, v in declared.items() if canonical(v) != top)
         for p in behind:
             reports.append(f"  {p}: {declared[p]}  (cohort is at {top})")
     return errors, reports, len(roster)
@@ -292,6 +406,8 @@ def run(quiet=False):
     roster = read_roster()
     specs = matrix_specs()
     errors, reports, n = check(roster, specs)
+    v_errors, _, n_snaps = check_vendored()
+    errors = errors + v_errors
 
     if errors:
         print("spec-pin-gate: FAIL")
@@ -301,13 +417,22 @@ def run(quiet=False):
     if not quiet or reports:
         # Print the COUNT, always. A gate that examined zero things prints the same word
         # as one that examined forty-six.
-        print(f"spec-pin-gate: {n} roster row(s) examined, {len(specs)} matrix row(s) matched")
+        print(f"spec-pin-gate: {n} roster row(s) examined, {len(specs)} matrix row(s) matched, "
+              f"{n_snaps} vendored snapshot(s) listed")
+        snaps = vendored()
+        top = newest({v for _, _, v in roster})
+        if snaps and top and canonical(snaps[0]) != canonical(top):
+            # REPORTED, never failed: vendor-then-implement is the discipline, so a gap here is
+            # the order being kept. What the gate refuses is a gap stated wrongly.
+            print(f"  REPORT — newest VENDORED snapshot is v{snaps[0]}; newest IMPLEMENTED pin "
+                  f"is {top}. Vendoring runs ahead on purpose.")
         if reports:
             print(f"  REPORT — {len(reports)} peer(s) behind the cohort spec pin (tracked "
                   f"backlog, not a failure):")
             for r in reports:
                 print(r)
-        print("PASS — every peer declares a spec pin and the matrix agrees with the roster.")
+        print("PASS — every peer declares a spec pin, the matrix agrees with the roster, and "
+              "AGENTS.md names the snapshot the directory actually holds.")
     return 0
 
 
@@ -360,6 +485,66 @@ def self_test():
     thin = {k: v for k, v in base_specs.items() if k != victim}
     errs, _, _ = check(base_roster, thin)
     expect("plant: roster peer missing from the matrix", errs, True)
+
+    # Plant 5 — a mark beyond the closed series' last. `0.8.2.33` cannot exist, and if it is
+    # tolerated it sorts above 0.8.3 and becomes the cohort pin every other row is behind.
+    impossible = re.sub(r"^(go\tM1\t[^\t]+)\t[^\t]+\t", r"\1\t0.8.2.33\t", roster_src,
+                        count=1, flags=re.M)
+    assert impossible != roster_src, "plant 5 did not apply"
+    errs, _, _ = check(read_roster(impossible), base_specs)
+    # Filtered to THIS arm's message: the plant also drifts go's roster cell from its matrix
+    # cell, so an unfiltered `errors > 0` would pass on the wrong error.
+    expect("plant: revision beyond the closed series (0.8.2.33)",
+           [e for e in errs if "cannot exist" in e], True)
+
+    # Control for plant 5, and it is the half that would rot silently: the LAST mark of the
+    # closed series is LEVEL with the release that renamed it. A row pinned `0.8.2.32` beside
+    # rows pinned `0.8.3` must NOT be reported behind — canonical() is the only thing making
+    # that true, so a regression here reads as an ordinary backlog line and nothing fails.
+    if canonical("0.8.2.32") != "0.8.3" or canonical("0.8.2.31") != "0.8.2.31":
+        ok = False
+        print("  [FAIL] canonical(): the closed-series alias is not applied as specified")
+    else:
+        print("  [ok ] canonical(): 0.8.2.32 == 0.8.3, 0.8.2.31 unchanged")
+    level = {"a": "0.8.2.32", "b": "0.8.3"}
+    top = newest(level.values())
+    behind = [p for p, v in level.items() if canonical(v) != top]
+    if top != "0.8.3" or behind:
+        ok = False
+        print(f"  [FAIL] closed-series equivalence: top={top!r} behind={behind}")
+    else:
+        print("  [ok ] closed-series equivalence: 0.8.2.32 is level with 0.8.3, none behind")
+
+    # --- check 4: the newest vendored snapshot vs the prose that names it ----------------
+    agents_src = AGENTS.read_text(encoding="utf-8")
+    errs, _, n_snaps = check_vendored(agents_src)
+    expect("clean tree: AGENTS.md names the newest vendored snapshot", errs, False)
+    if n_snaps < 2:
+        ok = False
+        print(f"  [FAIL] vendored(): listed {n_snaps} snapshot(s) — this check must not pass "
+              f"by examining zero or one")
+    else:
+        print(f"  [ok ] population: {n_snaps} vendored snapshot(s) listed, newest "
+              f"v{vendored()[0]}")
+
+    # Plant 6 — the prose goes stale, which is the defect this check was promoted from. Written
+    # as the ACTUAL historical wording so the plant is the real event and not a caricature.
+    stale = AGENTS_CLAIM.sub("**`v0.8.2.31` is the newest vendored", agents_src, count=1)
+    assert stale != agents_src, "plant 6 did not apply"
+    errs, _, _ = check_vendored(stale)
+    expect("plant: AGENTS.md names a stale snapshot", errs, True)
+
+    # Plant 7 — the sentence is reworded past the check. A claim nothing can find is a claim
+    # nothing gates, and it reads exactly like a clean scan.
+    gone = AGENTS_CLAIM.sub("**the newest vendored snapshot", agents_src, count=1)
+    errs, _, _ = check_vendored(gone)
+    expect("plant: the claim sentence is reworded past the regex", errs, True)
+
+    # Plant 8 — the directory is empty / read from the wrong place.
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        errs, _, _ = check_vendored(agents_src, Path(td))
+        expect("plant: no snapshot directories found (examined-zero-things)", errs, True)
 
     # --- the --since set difference, driven directly ------------------------------------
     # Three peers: `a` swept and recorded, `b` swept and NOT recorded, `c` recorded with no

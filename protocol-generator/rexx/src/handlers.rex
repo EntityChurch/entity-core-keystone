@@ -686,25 +686,148 @@ Hnd_Echo: procedure expose EC.
   if p == '' then return Out_Err(400, 'invalid_params', 'echo requires params')
   return Out_Ok(p, '')
 
+/* Hnd_EntityListField -- decode an ARRAY of nested entities at `key`, falling back to the
+ * SINGULAR spelling as a list of ONE (GUIDE-CONFORMANCE §7a.1's transitional carriers,
+ * 0.8.2.19).
+ *
+ * The plural carriers exist because §1.4's multi-signature-root rule cannot be DRIVEN with
+ * a single-credential carrier: "a K-of-N root is a group's authority: its co-signers
+ * authorized it too", and expressing that input needs two granter identities and two
+ * signatures.
+ *
+ * ⛔ THE SINGULAR FALLBACK IS TRANSITIONAL AND ITS EXIT CONDITION IS NAMED: the pinned
+ * oracle sends the SINGULAR names, so a plural-only peer reads the triple as ABSENT there,
+ * takes the ambient arm and refuses -- measured on the `go` vanguard as 2 of 778 severities
+ * moving PASS -> FAIL. Remove it when tools/oracle-pin.env's `ref` names an oracle whose
+ * dispatch-outbound probe sends the plural carriers, and not before.
+ *
+ * AN ARRAY WHOSE MEMBERS DO NOT ALL DECODE IS REPORTED AS ABSENT ('', the empty packed
+ * list) -- never as a silently shorter list, because the all-or-none count below would then
+ * read a MALFORMED credential set as a complete one. The decode throw is swallowed for the
+ * same reason Cap_TargetMintedRelaxation swallows its own: EC.!EXC is mapped to a status at
+ * the dispatch top (A-RX-010), so letting it escape would answer a caller's malformed array
+ * with 400 hash_mismatch instead of the 400 invalid_params §7a.1 assigns it. */
+Hnd_EntityListField: procedure expose EC.
+  parse arg e, key, singular
+  v = Ent_Field(e, key)
+  if v \== '' & Tv_Tag(v) == 'a' then do
+    out = ''
+    do i = 1 to Ecf_ArrCount(v)
+      it = Ecf_ArrItem(v, i)
+      if Tv_Tag(it) \== 'm' then return ''
+      save_exc = EC.!EXC
+      save_det = EC.!EXCDETAIL
+      call Throw_Clear
+      d = Ent_OfCbor(it)
+      bad = (EC.!EXC \== '' | d == '')
+      EC.!EXC = save_exc
+      EC.!EXCDETAIL = save_det
+      if bad then return ''
+      out = Lst_Add(out, d)
+    end
+    return out
+  end
+  one = Ent_EntityField(e, singular)
+  if one == '' then return ''
+  return Lst_Add('', one)
+
+/* Hnd_DispatchOutbound -- the §7a.1 relay handler, and the site of §1.4's PD-2 gate.
+ *
+ * THE GATE IS THE POINT OF THIS HANDLER, not the relay. §1.4 [MUST]s check_permission
+ * BEFORE a locally-originated sub-dispatch leaves the peer, on all four dimensions, against
+ * THIS handler's own grant (§6.8) -- with a target-minted credential relaxing Dimension 4
+ * and nothing else. Consulting only the presented credential is the §6.8 confused-deputy
+ * bypass, and it is wire-invisible: both readings produce a well-formed response. */
 Hnd_DispatchOutbound: procedure expose EC.
   parse arg peer_h, operation, ctx
   if operation \== 'dispatch' then return Out_Err(501, 'unsupported_operation', operation)
   p = _hparams(ctx)
   if p == '' then return Out_Err(400, 'invalid_params', 'dispatch-outbound requires a params entity')
+  local = Peer_LocalPeer(peer_h)
+  store_h = Peer_Store(peer_h)
   target = Ent_Text(p, 'target')
   op = Ent_Text(p, 'operation')
   value = Ent_Field(p, 'value')
   cap = Ent_EntityField(p, 'reentry_capability')
-  granter = Ent_EntityField(p, 'reentry_granter')
-  cap_sig = Ent_EntityField(p, 'reentry_cap_signature')
-  if \(value \== '' & cap \== '' & granter \== '' & cap_sig \== '') then return Out_Err(400, 'invalid_params', 'dispatch-outbound requires value + reentry authority')
+  granters = Hnd_EntityListField(p, 'reentry_granters', 'reentry_granter')
+  cap_sigs = Hnd_EntityListField(p, 'reentry_cap_signatures', 'reentry_cap_signature')
+  /* A missing `value` is its own refusal, separate from the triple below: a relay with
+     nothing to relay is malformed whichever authority arm was selected. */
+  if value == '' then return Out_Err(400, 'invalid_params', 'dispatch-outbound requires value')
+  /* THE CREDENTIAL TRIPLE IS ALL-OR-NONE (§7a.1). 3 present -> the PRESENTED arm; 0 -> the
+     AMBIENT arm; 1 or 2 -> 400 invalid_params. A partial credential is MALFORMED, not
+     ambient -- reading it as ambient would silently downgrade a caller's intent. An empty
+     array counts as absent (Lst_Count 0), which is also what a malformed one decodes to. */
+  n_present = 0
+  if cap \== '' then n_present = n_present + 1
+  if Lst_Count(granters) > 0 then n_present = n_present + 1
+  if Lst_Count(cap_sigs) > 0 then n_present = n_present + 1
+  if n_present \== 0 & n_present \== 3 then return Out_Err(400, 'invalid_params', 'dispatch-outbound reentry authority is all-or-none')
+  if n_present == 0 then do
+    cap = ''; granters = ''; cap_sigs = ''
+  end
   /* §7a.1 generic relay: `value` is the downstream params data, forwarded VERBATIM. */
   vm = Ecf_AsMap(value)
   if vm \== '' then inner_data = vm
   else inner_data = Ecf_Map('value', value)
   inner = Ent_Make('primitive/any', inner_data)
-  resource = Wire_ResourceTarget('system/handler/' || target)
-  resp = Peer_OutboundDispatch(peer_h, Ctx_Conn(ctx), target, op, inner, cap, granter, cap_sig, resource)
+  /* `target` arrives as any of §1.4's three spellings (the validator sends the SCHEMED
+     ABSOLUTE form). Dimension 1 and the resource target both want the PEER-RELATIVE path --
+     §1.4's PD-2 block says so for Dimension 1, and a resource target carrying a scheme is
+     not a path at all. */
+  rel_target = Cap_PeerRelativeOf(target)
+  resource = Wire_ResourceTarget('system/handler/' || rel_target)
+  /* §6.8 [MUST] (0.8.2.24): "Row 1's ceiling is the executing handler's OWN GRANT, and it is
+     never absent... A handler with no valid grant does not run." Absent -> refuse, and never
+     fall back to the presented credential, which is the substitution §6.8 forbids. The
+     pattern arrives ABSOLUTE from §6.6's tree walk; Cap_GrantPathFor is tolerant of both
+     spellings because concatenating the wrong one doubles the peer segment and misses. */
+  own_grant = Store_GetAt(store_h, Cap_GrantPathFor(local, Ctx_HandlerPattern(ctx)))
+  if own_grant == '' then return Out_Err(403, 'capability_denied', 'no handler grant for ' || Ctx_HandlerPattern(ctx))
+  /* §7a.2a (ratified shape (a), in-band): the credential, its granters and its signatures
+     arrive NESTED IN PARAMS, so they are NOT in the envelope's `included` and a verifier
+     handed that alone cannot resolve a single link -- every credential would read as invalid
+     and the legitimate reentry would be refused. Merge them into a bundle.
+     ON THIS SUBSTRATE THE BUNDLE CANNOT BE MIS-KEYED: `included` is a packed LIST of entity
+     strings and Cap_Resolve scans it by Ent_Hash(e), so appending the entity IS keying it by
+     content hash. That is the one mistake the wire could not see (the validator also carries
+     the credential in the parent envelope, so a mis-keyed bundle passes the probe while
+     working off a copy nobody put there -- how the `python` vanguard passed). */
+  bundle = Ctx_Included(ctx)
+  if cap \== '' then do
+    bundle = Lst_Add(bundle, cap)
+    do i = 1 to Lst_Count(granters)
+      bundle = Lst_Add(bundle, Lst_Item(granters, i))
+    end
+    do i = 1 to Lst_Count(cap_sigs)
+      bundle = Lst_Add(bundle, Lst_Item(cap_sigs, i))
+    end
+  end
+  /* §1.4: target_peer = extract_peer(uri, local_peer_id). WHERE THAT ANSWERS THE LOCAL PEER
+     -- a peer-relative uri carries no peer at all -- the §6.11 seam's actual destination is
+     the connection's remote, so that is the fallback. Without it Dimension 4 is tested
+     against the local peer and passes VACUOUSLY on the default {include:[local]}: "the
+     exemption would then never be exercised and a bypass would read as a compose." Derived
+     here and passed in, never inside the gate -- the predicate has no business knowing
+     about connections. */
+  uri_peer = Cap_ExtractPeer(local, target)
+  target_peer = uri_peer
+  if uri_peer == local then do
+    hello_pid = Conn_Get(Ctx_Conn(ctx), 'hello_peer_id')
+    if hello_pid \== '' then target_peer = hello_pid
+  end
+  /* Computed before the gate and consulted only at its Dimension 4, so no credential can
+     stand in for Dimensions 1-3. A credential failing any clause relaxes NOTHING and is not
+     an error (Cap_TargetMintedRelaxation). */
+  relax = Cap_TargetMintedRelaxation(local, target_peer, store_h, cap, bundle)
+  if \Cap_CheckOutboundSubDispatch(local, target_peer, rel_target, op, own_grant, resource, relax) then do
+    /* §7a.1a: the refusal surfaces in the AUTHORIZATION domain. A transport- or
+       gateway-class code (503 no_outbound_seam) would launder an authorization verdict into
+       a route fault, and the ambient and presented branches would then disagree about what
+       the same gate decided. The 503 below stays for a genuinely absent seam. */
+    return Out_Err(403, 'capability_denied', 'outbound sub-dispatch not authorized by the handler grant')
+  end
+  resp = Peer_OutboundDispatch(peer_h, Ctx_Conn(ctx), target, op, inner, cap, granters, cap_sigs, resource)
   if resp == '' then return Out_Err(503, 'no_outbound_seam', 'no live section 6.11 reentry connection')
   root = Env_Root(resp)
   status = Ent_Uint(root, 'status')

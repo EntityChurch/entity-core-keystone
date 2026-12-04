@@ -5,9 +5,18 @@
 # gate stays dependency-sealed and offline (no reference peer needed; unlike Rexx there is no
 # co-process daemon — gforth owns the sockets + select loop + crypto in-process, A-FT-008).
 #
-#   ./run-s3.sh            # the full S3 gate: make s3 (selftest + smoke 6/6)
+#   ./run-s3.sh            # the full S3 gate: make s3 (selftest + pd2 + smoke 6/6)
 #   ./run-s3.sh smoke      # the two-peer loopback smoke only (6/6)
 #   ./run-s3.sh selftest   # the peer-layer foundation self-test only
+#   ./run-s3.sh pd2        # §1.4's PD-2 outbound sub-dispatch gate only
+#
+# ⛔ `pd2` IS THE ONLY THING THAT MEASURES §1.4's PD-2 GATE. §6.8 says the defect is
+# WIRE-INVISIBLE in terms — "both readings produce a well-formed response and differ only in
+# which authority was consulted" — so run-s4.sh's dispatch_outbound_* checks going green is NOT
+# evidence for it, and arc-probe files that arm under `notDriven` because it needs a second
+# peer. Dropping this step does not turn a number red; it silently stops measuring a security
+# rule. It is a prerequisite of `make s3`, so make reads its exit code; test/pd2.fs exits
+# non-zero on a failing case AND on a case count below its own declared floor.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -23,5 +32,6 @@ run() {
 case "${1:-all}" in
   smoke)    run "make smoke" ;;
   selftest) run "make selftest" ;;
+  pd2)      run "make pd2" ;;
   *)        run "make s3" ;;
 esac

@@ -103,10 +103,8 @@ podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --networ
   entity-core-keystone/prolog-toolchain:latest \
   protocol-generator/prolog/run-s4.sh
 
-# Origination-core reentry probe (§6.11 / §10.2) — Prolog target + Go entity-peer reference, 3/3
-podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work:Z -w /work \
-  entity-core-keystone/prolog-toolchain:latest \
-  protocol-generator/prolog/run-origination-core.sh
+# origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
+# the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 ```
 
 The S4/origination oracles (`output/s4-oracles/{validate-peer,entity-peer}`) are `CGO_ENABLED=0`

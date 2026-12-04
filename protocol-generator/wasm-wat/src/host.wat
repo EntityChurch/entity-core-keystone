@@ -305,14 +305,24 @@
     ;; CLI flags: --debug-open-grants → mint the * grant (grant-gated core ops authorize).
     (memory.init $flag_open (i32.const 0x450110) (i32.const 0) (i32.const 19))
     (if (call $scan_flag (i32.const 0x450110) (i32.const 19)) (then (call $set_open (i32.const 1))))
-    ;; --validate → arm the §7a conformance handlers (system/validate/echo + dispatch-outbound):
-    ;; publishes their interface entities and enables the reentrant dispatch-outbound dialer.
-    (memory.init $flag_validate (i32.const 0x450130) (i32.const 0) (i32.const 10))
-    (if (call $scan_flag (i32.const 0x450130) (i32.const 10)) (then (call $set_validate (i32.const 1))))
     (memory.init $seed (i32.const 0x420000) (i32.const 0) (i32.const 32))
     (if (call $seed_to_pubkey (i32.const 0x420000) (i32.const 0x420100)) (then (call $exit (i32.const 20))))
     (if (call $format_peer_id (i32.const 0x420100) (i32.const 0x420200) (i32.const 128) (i32.const 0x4202F0)) (then (call $exit (i32.const 21))))
     (if (call $identity_hash (i32.const 0x420100) (i32.const 0x440000)) (then (call $exit (i32.const 22))))
+    ;; --validate → arm the §7a conformance handlers (system/validate/echo + dispatch-outbound):
+    ;; publishes their interface entities, MINTS EACH HANDLER'S OWN §6.8 GRANT, and enables the
+    ;; reentrant dispatch-outbound dialer.
+    ;;
+    ;; ⚠ MOVED BELOW THE IDENTITY DERIVATION, and the move is required rather than tidy. This
+    ;; block used to sit above `$seed_to_pubkey`, which was harmless only while $publish_validate
+    ;; published interface entities alone — those name no identity. It now also mints the §6.8
+    ;; self-issued grant for each scaffold handler, whose `grantee`/`granter` are the local
+    ;; identity hash at 0x440000 and which is signed with the seed at 0x420000. Run in the old
+    ;; order it would have minted a grant granted by ALL ZEROES, signed by an unkeyed seed, and
+    ;; bound it at a real path — a grant that exists, looks present to §6.8's "never absent"
+    ;; check, and authorizes nothing.
+    (memory.init $flag_validate (i32.const 0x450130) (i32.const 0) (i32.const 10))
+    (if (call $scan_flag (i32.const 0x450130) (i32.const 10)) (then (call $set_validate (i32.const 1))))
 
     ;; init connection table (all free)
     (local.set $i (i32.const 0))

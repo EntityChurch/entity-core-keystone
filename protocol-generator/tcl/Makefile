@@ -19,7 +19,7 @@ STUB        := $(shell find /usr/lib64 /usr/lib -name 'libtclstub*.a' 2>/dev/nul
 SHIM        := src/ffi/libentitycorecrypto.so
 CORPUS      := ../shared/test-vectors/ecf-conformance/conformance-vectors.cbor
 
-.PHONY: all test sweep spike codec shim s3 smoke selftest clean
+.PHONY: all test sweep pd2 spike codec shim s3 smoke selftest clean
 all: test
 
 # Build the codec C-ABI (libentitycore_codec) if absent — its CMake, offline (libsodium
@@ -36,8 +36,9 @@ $(SHIM): src/ffi/entitycore_tcl.c | codec
 
 # Full pinned-corpus conformance gate (69 vectors, byte-identical) + the 0.8.2.25
 # sweep unit gate (the 3.3 ladder, 6.3's path check + listing filter, 5.4's sentinel
-# scoping, 5.5a's scope typing, and 4.11's code-belongs-to-the-cause table).
-test: shim sweep
+# scoping, 5.5a's scope typing, and 4.11's code-belongs-to-the-cause table) + the
+# 0.8.2.31 PD-2 gate.
+test: shim sweep pd2
 	LD_LIBRARY_PATH=$(CODEC_BUILD) $(TCLSH) test/conformance.tcl $(CORPUS) $(SHIM)
 
 # The 0.8.2.25 sweep unit gate. A separate target so it can be driven alone while
@@ -46,16 +47,29 @@ test: shim sweep
 sweep: shim
 	LD_LIBRARY_PATH=$(CODEC_BUILD) $(TCLSH) test/sweep_0_8_2_25.tcl $(SHIM)
 
+# The 0.8.2.31 PD-2 gate: §1.4's outbound sub-dispatch authorization, end to end through
+# the handler over a socket-free §6.11 seam.
+#
+# THIS IS THE ONLY THING THAT MEASURES THAT RULE. The defect it closes is WIRE-INVISIBLE
+# (§6.8: "both readings produce a well-formed response and differ only in which authority
+# was consulted"), so the oracle's `dispatch_outbound_*` checks going green is not evidence
+# for it. Deleting this prerequisite does not turn a number red; it silently stops measuring
+# a security rule -- which is why it is a prerequisite of BOTH `test` and `s3` rather than a
+# step somebody remembers to run, and why make's own exit code is the gate: a step whose
+# result is printed and not tested cannot go red.
+pd2: shim
+	LD_LIBRARY_PATH=$(CODEC_BUILD) $(TCLSH) test/pd2.tcl $(SHIM)
+
 # The high-risk-legs spike (pure Tcl, no crypto/shim needed).
 spike:
 	$(TCLSH) test/spike.tcl
 
 # ── S3 peer machinery ──
-# The S3 gate: the peer-layer foundation self-test + the two-peer loopback smoke
-# (handshake + 404 + authority-gated tree get + 8-way request_id demux + the §6.13
-# extensibility scenario). Loopback is intra-container 127.0.0.1 — works under
+# The S3 gate: the peer-layer foundation self-test + the §1.4 PD-2 gate + the two-peer
+# loopback smoke (handshake + 404 + authority-gated tree get + 8-way request_id demux + the
+# §6.13 extensibility scenario). Loopback is intra-container 127.0.0.1 — works under
 # --network=none, so the whole S3 gate stays dependency-sealed and offline.
-s3: selftest smoke
+s3: selftest pd2 smoke
 
 selftest: shim
 	LD_LIBRARY_PATH=$(CODEC_BUILD) $(TCLSH) test/s3_selftest.tcl $(SHIM)

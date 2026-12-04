@@ -80,6 +80,35 @@ NullHash←⍬
 ⍝ the included bundle for a minted grant: (token localPeer capSig).
 CapIncluded←{(1⊃⍵)(IdPeerEntity gIdent)(2⊃⍵)}
 
+⍝ §6.8: a handler's OWN GRANT — the authority it spends when it dispatches ONWARD, which is
+⍝ NOT the capability a caller presents. Row 1's ceiling *"is the executing handler's OWN
+⍝ GRANT, and it is never absent [MUST]"* (0.8.2.24): §6.8's dispatch-time validation requires
+⍝ the grant entity to exist at `system/capability/grants/{pattern}`, treats a missing or
+⍝ invalid one as denied, and FORBIDS falling back to the caller's capability —
+⍝ *"a handler with no valid grant does not run"*.
+⍝
+⍝ A TABLE, NOT A SPECIAL CASE. It stays EMPTY for every handler that never dispatches
+⍝ onward, and for `system/validate/dispatch-outbound` it is NARROW AND SPECIFIC. The
+⍝ narrowness requirement is GUIDE-CONFORMANCE §7a.1's scaffold contract, and its reason is a
+⍝ MEASUREMENT property rather than a security one:
+⍝
+⍝   With a WIDE grant, consulting it and skipping it give the same answer on every input, so
+⍝   the confused-deputy discriminator cannot fire and a BYPASS READS AS CONFORMANT.
+⍝
+⍝ ⚠ AN EMPTY GRANT AND A WIDE GRANT FAIL IN OPPOSITE DIRECTIONS AND BOTH LOOK FINE. Empty →
+⍝ the gate refuses the legitimate probe and the smoke goes red immediately (loud, easy).
+⍝ Wide → the gate accepts everything, the smoke goes green, and the BYPASS case cannot fire.
+⍝ The second is the one that ships.
+⍝
+⍝ `peers` IS DELIBERATELY ABSENT, not `*`: §5.2's Dimension-4 default for an absent scope is
+⍝ `{include: [local_peer_id]}` and it IS STILL CHECKED, which is exactly what makes a foreign
+⍝ target need the target-minted credential's relaxation to pass.
+∇Z←OwnGrantsFor pattern
+ Z←VArrEmpty
+ →(~pattern≡'system/validate/dispatch-outbound')/0
+ Z←VArrEmpty VArrAdd CapGrant('system/validate/echo')('system/handler/system/validate/echo')('echo')('')
+∇
+
 ∇pattern RegHandler a;routine;name;ops;hp;im;m
  routine←1⊃a ⋄ name←2⊃a ⋄ ops←3⊃a
  gHPattern←gHPattern,⊂pattern ⋄ gHRoutine←gHRoutine,routine
@@ -89,7 +118,7 @@ CapIncluded←{(1⊃⍵)(IdPeerEntity gIdent)(2⊃⍵)}
  im←im VmPut('name')(VText name)
  im←im VmPut('operations')ops
  (PeerAbs'system/handler/',pattern)StoreBind('system/handler/interface'EntMake im)
- m←MintToken(IdHash gIdent)(VArrEmpty)(NullHash)
+ m←MintToken(IdHash gIdent)(OwnGrantsFor pattern)(NullHash)
  (PeerAbs'system/capability/grants/',pattern)StoreBind 1⊃m
 ∇
 
@@ -303,7 +332,11 @@ OutOk←{(200)(1⊃⍵)(2⊃⍵)}
  ty:Z←HndType(op)(env) ⋄ →0
  cap:Z←HndCapability(op)(env)(callerCap) ⋄ →0
  e:Z←HndEcho(op)(env) ⋄ →0
- d:Z←fd HndDispatchOutbound(op)(env)(callerCap)(granterPeer)
+⍝ `pattern` — the ABSOLUTE resolved handler pattern §6.6's tree walk answers — is passed on
+⍝ because §6.8's own-grant lookup needs it. CapGrantPathFor tolerates either spelling; the
+⍝ absolute one is handed over deliberately, so the tolerance is EXERCISED by the live path
+⍝ rather than only by its unit test.
+ d:Z←fd HndDispatchOutbound(op)(env)(callerCap)(granterPeer)(pattern)
 ∇
 
 ⍝ ═══════════ MUST handlers ═══════════
@@ -484,7 +517,19 @@ OutOk←{(200)(1⊃⍵)(2⊃⍵)}
  k8:helloPid←idx⊃gConnHello
  →((0=≢helloPid)∨(0=≢claimed)∨(helloPid≡claimed))/k9
  Z←OutErr(401)('identity_mismatch')('') ⋄ →0
+⍝ §6.11/§1.4: the connection's REMOTE PEER ID, recorded from the AUTHENTICATED public key
+⍝ rather than from the hello's claim. It is the fallback `target_peer` for an outbound
+⍝ sub-dispatch whose uri arrived PEER-RELATIVE (see HndDispatchOutbound): on such a uri there
+⍝ is no peer to extract, so Dimension 4 would be tested against the LOCAL peer and pass
+⍝ vacuously on its `{include: [local]}` default — the exemption would never be exercised and
+⍝ a BYPASS WOULD READ AS A COMPOSE.
+⍝
+⍝ Written HERE, after k7/k8 have bound the claim to the key and to the hello: those two
+⍝ checks are what make `PeerIdOfPubkey pub` the same value the caller claimed, so this
+⍝ overwrite of the hello's copy cannot smuggle in an unverified id. It must not move above
+⍝ them, because k8 READS the hello's copy.
  k9:remotePeer←PeerEntityOfPubkey pub
+ gConnHello[idx]←⊂PeerIdOfPubkey pub
  grants←DeriveSeedGrants remotePeer(PeerIdOfPubkey pub)
  m←MintToken(EntHash remotePeer)(grants)(NullHash)
  gConnEstab[idx]←1
@@ -968,12 +1013,48 @@ OutOk←{(200)(1⊃⍵)(2⊃⍵)}
  hp:Z←OutOk0 p
 ∇
 
+⍝ §7a.1 R1: one reentry credential carrier read as a LIST. ⍺=params entity ;
+⍝ ⍵=(pluralKey singularKey).
+⍝
+⍝ The PLURAL key is authoritative wherever it is present AS AN ARRAY — including when it
+⍝ yields nothing, which is what makes a present-but-empty carrier count as ABSENT in the
+⍝ all-or-none test instead of silently reopening the singular spelling.
+⍝
+⍝ ⛔ THE SINGULAR FALLBACK IS TRANSITIONAL AND ITS EXIT CONDITION IS NAMED. The PINNED oracle
+⍝ sends the SINGULAR names; a plural-only peer reads the triple as absent there, takes the
+⍝ ambient arm and refuses — measured on the `go` vanguard as 2 of 778 severities moving
+⍝ PASS → FAIL. (go HEAD's probe sends the PLURAL names, which is why both must work today.)
+⍝ Remove the fallback when tools/oracle-pin.env's `ref` names an oracle whose
+⍝ dispatch-outbound probe sends the plural carriers, and NOT BEFORE.
+∇Z←e ReentryList ks;r;one
+ r←e EntEntityList 1⊃ks
+ Z←1⊃r
+ →(2⊃r)/0
+ one←e EntEntityField 2⊃ks
+ →(~EntPresent one)/0
+ Z←,⊂one
+∇
+
 ⍝ §6.13(b) handler-initiated outbound dispatch, exercised by the §7a.2a validate probe.
 ⍝ Originates an outbound EXECUTE on the SAME inbound connection (the reentry seam) and
 ⍝ pumps the serve loop reentrantly until the reply correlates by request_id (§6.11).
-∇Z←fd HndDispatchOutbound a;op;env;params;target;dop;value;rcap;rgranter;rcapsig;hasVal;innerData;inner;resource;rid;exec;execsig;inc;outenv;frame;pumped;taken;payload;resp;status;resv;om
- op←1⊃a ⋄ env←2⊃a ⋄ params←3⊃a   ⍝ params slot carries callerCap (unused); read from env
- →(op≡'dispatch')/ok
+⍝ ⍺=fd ; ⍵=(op env callerCap granterPeer handlerPattern).
+⍝
+⍝ ⛔ THIS IS THE §1.4 PD-2 ENFORCEMENT POINT. `check_permission` runs on all four dimensions
+⍝ against THIS HANDLER'S OWN GRANT before the sub-dispatch leaves the peer. Consulting only
+⍝ the presented credential here is §6.8's confused-deputy BYPASS, and it is WIRE-INVISIBLE:
+⍝ both readings produce a well-formed response and differ only in which authority was
+⍝ consulted. The gate's discriminator therefore lives in test/s3_selftest.apl, and the
+⍝ oracle's dispatch_outbound_* checks going green is NOT evidence for it.
+⍝
+⍝ ORDER MATTERS AND IS NOT THE OBVIOUS ONE:
+⍝   params read → R1 carriers → R2 all-or-none → own grant (fail closed) → merged bundle →
+⍝   target_peer → relaxation → THE GATE → only then the seam and the wire.
+⍝ Authorization precedes transport deliberately: a refusal must not depend on whether a
+⍝ reentry connection happens to exist, or one input answers 403 and 503 by timing.
+∇Z←fd HndDispatchOutbound a;op;env;hpat;params;target;dop;value;hasVal;rcap;granters;capsigs;nPresent;hasCred;relTarget;resource;ownPath;own;bundle;tp;rp;rel;relaxed;relax;capH;innerData;inner;rid;exec;execsig;inc;outenv;frame;pumped;taken;payload;resp;status;resv;om
+ op←1⊃a ⋄ env←2⊃a ⋄ hpat←5⊃a      ⍝ slots 3/4 are callerCap/granterPeer — the CALLER's
+ →(op≡'dispatch')/ok              ⍝ authority, which is NOT what this gate spends
  Z←OutErr(501)('unsupported_operation')(op) ⋄ →0
  ok:params←(EnvRoot env)EntEntityField'params'
  →(EntPresent params)/hp
@@ -982,21 +1063,106 @@ OutOk←{(200)(1⊃⍵)(2⊃⍵)}
  dop←params EntText'operation'
  hasVal←(EntDataMap params)MHas'value'
  value←params EntFieldV'value'
+ ⍝ R1 (§7a.1): the carriers are ARRAYS of nested entities; the singular spelling is an array
+ ⍝ of ONE, read only where the plural is absent. A K-of-N root cannot be PRESENTED at all
+ ⍝ through a singular carrier — driving §1.4's multi-signature-root rule needs two granter
+ ⍝ identities and two signatures — which is why the rename belongs to this arc.
  rcap←params EntEntityField'reentry_capability'
- rgranter←params EntEntityField'reentry_granter'
- rcapsig←params EntEntityField'reentry_cap_signature'
- →((0<≢target)∧hasVal∧(EntPresent rcap)∧(EntPresent rgranter)∧(EntPresent rcapsig))/args
- Z←OutErr(400)('invalid_params')('dispatch-outbound requires value + reentry authority') ⋄ →0
- args:innerData←(1+VIsMap value)⊃(VMapEmpty VmPut('value')value)(value)
+ granters←params ReentryList('reentry_granters')('reentry_granter')
+ capsigs←params ReentryList('reentry_cap_signatures')('reentry_cap_signature')
+ ⍝ R2 (§7a.1): the triple is ALL-OR-NONE. 3 → the PRESENTED arm, 0 → the AMBIENT arm,
+ ⍝ 1 or 2 → 400 invalid_params. A partial credential is MALFORMED, not ambient: reading it as
+ ⍝ ambient would silently downgrade the caller's intent. An EMPTY ARRAY counts as absent.
+ ⍝ Counted as a SUM OVER THE THREE PRESENCE BITS — the array idiom for "how many are here" —
+ ⍝ rather than as the conjunction this arm used to be: a conjunction cannot tell 0 from 2,
+ ⍝ and that distinction is the whole rule. (The old conjunction also made the triple
+ ⍝ MANDATORY, which refuses the AMBIENT arm at param validation. The pinned 778-check set
+ ⍝ contains no ambient probe at all — it declares `dispatch_outbound_reentry` and nothing
+ ⍝ else on this seam — so that was invisible there; a candidate oracle carrying the ambient
+ ⍝ probe reads a mandatory triple as UNMEASURED and SKIPs it, which counts as a failure.)
+ nPresent←(EntPresent rcap)+(0<≢granters)+(0<≢capsigs)
+ →((nPresent=0)∨(nPresent=3))/triple
+ Z←OutErr(400)('invalid_params')('dispatch-outbound: the reentry credential triple is all-or-none') ⋄ →0
+ ⍝ `value` missing is its own separate 400 (§7a.1), not folded into the triple's.
+ triple:→(hasVal)/hasv
+ Z←OutErr(400)('invalid_params')('dispatch-outbound requires value') ⋄ →0
+ hasv:→(0<≢target)/args
+ Z←OutErr(400)('invalid_params')('dispatch-outbound requires target') ⋄ →0
+ args:hasCred←nPresent=3
+ ⍝ R3: Dimension 1's handler pattern AND the resource target are both the PEER-RELATIVE path
+ ⍝ of the target uri. The validator sends the SCHEMED ABSOLUTE form; a grant never names a
+ ⍝ handler with a peer segment, and a resource target carrying a scheme is not a path at all.
+ ⍝ (This line also repairs a live defect: the resource used to be built from the RAW uri,
+ ⍝ yielding `system/handler/entity://{peer}/…`.)
+ relTarget←CapPeerRelativeOf target
+ resource←WireResourceTarget'system/handler/',relTarget
+ ⍝ R5 (§6.8 [MUST], 0.8.2.24): resolve the EXECUTING handler's OWN grant and REFUSE when it
+ ⍝ is absent. Never fall back to the presented credential — *"a handler with no valid grant
+ ⍝ does not run"*. A STORE READ is the only option here and is not a drift risk: this peer's
+ ⍝ dispatch layer resolves the CALLER's capability and never the handler's own grant, so
+ ⍝ there is no already-resolved value to carry.
+ ⍝ (The grant's SIGNATURE is not verified, and this comment says so rather than claiming
+ ⍝ "absent or invalid → refuse": the grant is self-issued and bound by this peer at handler
+ ⍝ install, and only its ABSENCE is checked.)
+ ownPath←CapGrantPathFor gLocal hpat
+ own←StoreGetAt ownPath
+ →(EntPresent own)/haveown
+ Z←OutErr(403)('capability_denied')('no handler grant at ',ownPath) ⋄ →0
+ ⍝ R6 (§7a.2a): the credential, its granters and its signatures arrive NESTED IN PARAMS, not
+ ⍝ in envelope.included, so the chain verifier is handed a MERGED bundle — §5.5 resolves chain
+ ⍝ links out of `included` BY HASH, and a verifier handed the bare envelope cannot resolve a
+ ⍝ single link: every credential would read as invalid and the legitimate reentry would be
+ ⍝ refused.
+ ⍝
+ ⍝ THE KEYING CANNOT BE WRONG HERE, AND THAT IS A PROPERTY OF THE SUBSTRATE RATHER THAN OF
+ ⍝ DILIGENCE: this peer's `included` is a VECTOR of materialized entities and CapResolve
+ ⍝ compares the RECOMPUTED content_hash (EntMake/EntOfCbor recompute and verify it — §1.8
+ ⍝ mechanism (b)), so there is no separate key that could disagree with the value. The
+ ⍝ mis-keyed-bundle defect that passed the wire probe on the `python` vanguard is
+ ⍝ unrepresentable in this model.
+ haveown:bundle←EnvInc env
+ →(~hasCred)/notcred
+ bundle←bundle,(⊂rcap),granters,capsigs
+ ⍝ R11 (§1.4): target_peer = extract_peer(uri, local_peer_id), WITH the connection's remote as
+ ⍝ the fallback where that answers the LOCAL peer — a peer-relative uri has no peer in it, so
+ ⍝ Dimension 4 would be tested against ourselves and pass vacuously on the
+ ⍝ `{include: [local]}` default: *"the exemption would then never be exercised and a bypass
+ ⍝ would read as a compose."* Derived HERE and passed in; the gate predicate has no business
+ ⍝ knowing about connections.
+ notcred:tp←gLocal CapExtractPeer target
+ →(~tp≡gLocal)/havetp
+ rp←ConnRemotePeer fd
+ →(0=≢rp)/havetp
+ tp←rp
+ ⍝ R9: what Dimension 4 relaxes to, fail-closed on every clause. Failing a clause is NOT an
+ ⍝ error and does NOT refuse the dispatch — the ambient arm then decides it on the handler
+ ⍝ grant alone, unrelaxed.
+ havetp:rel←CapTargetMintedRelaxation gLocal tp rcap bundle
+ relaxed←1⊃rel ⋄ relax←2⊃rel
+ ⍝ R10 + R13: the four-dimension gate, and its refusal is an AUTHORIZATION verdict —
+ ⍝ 403 capability_denied, never a transport- or gateway-class code. Surfacing 503 here would
+ ⍝ launder an authorization verdict into a route fault, and the ambient and presented branches
+ ⍝ would then disagree about what the same gate decided. The 503 below stays for a genuinely
+ ⍝ absent seam.
+ →(CapCheckOutboundSubDispatch gLocal tp relTarget dop own resource relaxed relax)/gated
+ Z←OutErr(403)('capability_denied')('outbound sub-dispatch not authorized by the handler grant') ⋄ →0
+ gated:innerData←(1+VIsMap value)⊃(VMapEmpty VmPut('value')value)(value)
  inner←'primitive/any'EntMake innerData
  →(fd≠0)/seam
  Z←OutErr(503)('no_outbound_seam')('no live section 6.11 reentry connection') ⋄ →0
- seam:resource←WireResourceTarget'system/handler/',target
- rid←'out-',⍕NextRidCtr
- exec←WireMakeExecute(rid)(target)(dop)(inner)(IdHash gIdent)(EntHash rcap)(resource)
+ ⍝ R12: on the AMBIENT arm the outgoing EXECUTE omits `capability` ENTIRELY. An EMPTY value
+ ⍝ will not do — §5.2 reads a present field resolving to nothing as an UNRESOLVABLE capability
+ ⍝ (401), a different verdict from an absent one. WireMakeExecute omits the field on an empty
+ ⍝ hash, so the nullable authority is expressed as the empty carrier, and `included` carries
+ ⍝ no credential entities on that arm either.
+ seam:rid←'out-',⍕NextRidCtr
+ capH←(1+hasCred)⊃(⍬)(EntHash rcap)
+ exec←WireMakeExecute(rid)(target)(dop)(inner)(IdHash gIdent)(capH)(resource)
  execsig←gIdent IdSign exec
- inc←(rcap)(rgranter)(IdPeerEntity gIdent)(rcapsig)(execsig)
- outenv←exec EnvMake inc
+ inc←(IdPeerEntity gIdent)(execsig)
+ →(~hasCred)/sendit
+ inc←((⊂rcap),granters,capsigs),inc
+ sendit:outenv←exec EnvMake inc
  TrPendRegister rid
  frame←FrameOf WireFrameOfEnvelope outenv
  zz←fd NetSend frame
@@ -1029,6 +1195,14 @@ OutOk←{(200)(1⊃⍵)(2⊃⍵)}
  lp:→(i≥≢gConnFd)/0
  i←i+1 ⋄ →((i⊃gConnFd)≠fd)/lp
  Z←i ⋄ →0
+∇
+
+⍝ the AUTHENTICATED remote peer id on `fd` ('' when the handshake has not established one).
+∇Z←ConnRemotePeer fd;idx
+ Z←''
+ idx←ConnSlot fd
+ →(idx=0)/0
+ Z←idx⊃gConnHello
 ∇
 
 ∇ConnOpen fd;s

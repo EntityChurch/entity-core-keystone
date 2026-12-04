@@ -791,15 +791,38 @@ proc ::entity::core::handlers::dispatch_outbound {peer_h operation ctx} {
     if {$operation ne "dispatch"} { return [err 501 unsupported_operation $operation] }
     set p [_params $ctx]
     if {$p eq ""} { return [err 400 invalid_params "dispatch-outbound requires a params entity"] }
+    set local [::entity::core::peer::local_peer $peer_h]
+    set store_h [::entity::core::peer::store $peer_h]
     set target [::entity::core::entity::text $p target]
     set op [::entity::core::entity::text $p operation]
     set value [::entity::core::entity::field $p value]
+    # GUIDE-CONFORMANCE §7a.1 (0.8.2.19): the reentry carriers are PLURAL — arrays of
+    # nested entities, the single-granter case being an array of ONE. They were singular,
+    # which made §1.4's multi-signature-root rule ungateable: driving that input needs two
+    # granter identities and two signatures, and a single-credential carrier cannot express
+    # it.
+    #
+    # ⛔ THE SINGULAR SPELLINGS STAY ACCEPTED AND THE EXIT CONDITION IS NAMED, because the
+    # rename is NOT independent of the oracle pin: the pinned oracle sends the SINGULAR
+    # names, so a plural-only peer reads the triple as absent there, takes the ambient arm
+    # and refuses (measured on the `go` vanguard as 2 of 778 severities moving PASS→FAIL).
+    # Remove the fallback when tools/oracle-pin.env's `ref` names an oracle whose
+    # dispatch-outbound probe sends the plural carriers, and not before.
     set cap [::entity::core::entity::entity_field $p reentry_capability]
-    set granter [::entity::core::entity::entity_field $p reentry_granter]
-    set cap_sig [::entity::core::entity::entity_field $p reentry_cap_signature]
-    if {!($value ne "" && $cap ne "" && $granter ne "" && $cap_sig ne "")} {
-        return [err 400 invalid_params "dispatch-outbound requires value + reentry authority"]
+    set granters [::entity::core::entity::entity_list_field $p reentry_granters reentry_granter]
+    set cap_sigs [::entity::core::entity::entity_list_field $p reentry_cap_signatures reentry_cap_signature]
+    if {$value eq ""} { return [err 400 invalid_params "dispatch-outbound requires value"] }
+    # THE TRIPLE IS ALL-OR-NONE (§7a.1). Three present selects the PRESENTED arm, three
+    # absent the AMBIENT arm, and a PARTIAL set is 400 invalid_params: a partial credential
+    # is MALFORMED, not ambient, and reading it as ambient would silently downgrade a
+    # caller's intent. An empty array counts as absent, and a missing `value` is its own
+    # separate 400 above.
+    set n_present [expr {($cap ne "") + ([llength $granters] ? 1 : 0) + ([llength $cap_sigs] ? 1 : 0)}]
+    if {$n_present != 0 && $n_present != 3} {
+        return [err 400 invalid_params "dispatch-outbound reentry authority is all-or-none"]
     }
+    set has_cred [expr {$n_present == 3}]
+    if {!$has_cred} { set cap ""; set granters {}; set cap_sigs {} }
     # §7a.1 generic relay: `value` is the downstream's params entity data and MUST be
     # forwarded VERBATIM, never re-wrapped (re-wrapping double-nests — the
     # non-conformant party the keystone matrix caught). uri = the bare target: the
@@ -807,9 +830,72 @@ proc ::entity::core::handlers::dispatch_outbound {peer_h operation ctx} {
     set value_map [::entity::core::ecf::asmap $value]
     set inner_data [expr {$value_map ne "" ? $value_map : [::entity::core::ecf::map value $value]}]
     set inner [::entity::core::entity::make primitive/any $inner_data]
-    set resource [::entity::core::wire::resource_target "system/handler/$target"]
+    # `target` arrives as any of §1.4's three spellings and the validator sends the SCHEMED
+    # ABSOLUTE form. Both Dimension 1's handler pattern and the resource target want the
+    # PEER-RELATIVE path — §1.4's PD-2 block says so for Dimension 1, and a resource target
+    # carrying a scheme is not a path at all. The outgoing uri stays the RAW target: the
+    # receiver canonicalizes it in its own frame.
+    set rel_target [::entity::core::capability::peer_relative_of $target]
+    set resource [::entity::core::wire::resource_target "system/handler/$rel_target"]
+
+    # ── §1.4 PD-2: the gate, BEFORE the sub-dispatch leaves the peer ──
+    #
+    # §6.8 [MUST] (0.8.2.24): "Row 1's ceiling is the executing handler's OWN GRANT, and it
+    # is never absent... treats a missing or invalid one as permission_denied, and FORBIDS
+    # FALLING BACK TO THE CALLER'S CAPABILITY. A handler with no valid grant does not run."
+    # `ctx.handler_pattern` is the ABSOLUTE pattern §6.6's tree walk answered and is carried
+    # rather than recomputed; grant_path_for is tolerant of that spelling.
+    set own_grant [::entity::core::store::get_at $store_h \
+        [::entity::core::capability::grant_path_for $local [dict get $ctx handler_pattern]]]
+    if {$own_grant eq ""} {
+        return [err 403 capability_denied "no handler grant for [dict get $ctx handler_pattern]"]
+    }
+    # §7a.2a (ratified shape (a), in-band): the credential, its granters and its signatures
+    # arrive NESTED IN PARAMS, not in envelope.included — so a verifier handed `ctx.included`
+    # alone cannot resolve a single link and EVERY credential reads as invalid. The merged
+    # bundle is keyed BY CONTENT HASH, the same way the envelope keys `included`, which is
+    # what envelope::inc guarantees by construction.
+    #
+    # ⚠ NEITHER A GREP NOR THE WIRE CAN CHECK THIS. The validator also carries the credential
+    # in the PARENT envelope, so a peer that builds the bundle with the wrong keys still
+    # passes the wire probe — it is working off a copy nobody put there. That is how the
+    # `python` vanguard passed with a mis-keyed bundle. test/pd2.tcl asserts the credential
+    # resolves OUT OF THE BUNDLE, plus the negative.
+    set bundle [dict get $ctx included]
+    if {$has_cred} {
+        lappend bundle [::entity::core::envelope::inc $cap]
+        foreach e $granters { lappend bundle [::entity::core::envelope::inc $e] }
+        foreach e $cap_sigs { lappend bundle [::entity::core::envelope::inc $e] }
+    }
+    # §1.4: target_peer = extract_peer(uri, local_peer_id). WHERE THAT ANSWERS THE LOCAL
+    # PEER the uri arrived peer-relative, there is no peer in it, and the §6.11 seam's
+    # actual destination is the connection's remote — so that is the fallback, and it is
+    # REQUIRED rather than defensive: without it Dimension 4 is tested against the local
+    # peer and passes vacuously on the default {include: [local]}, "the exemption would then
+    # never be exercised and a bypass would read as a compose".
+    set uri_peer [::entity::core::capability::extract_peer $local $target]
+    set target_peer $uri_peer
+    if {$uri_peer eq $local} {
+        set remote [::entity::core::conn::get [dict get $ctx conn] hello_peer_id]
+        if {$remote ne ""} { set target_peer $remote }
+    }
+    set have_relax 0
+    set relax_scope ""
+    if {$has_cred} {
+        set revoked [::entity::core::capability::is_revoked $local $store_h $cap $bundle]
+        lassign [::entity::core::capability::target_minted_peers_relaxation \
+                     $local $target_peer $store_h $cap $bundle $revoked] have_relax relax_scope
+    }
+    if {![::entity::core::capability::check_outbound_sub_dispatch $local $target_peer \
+              $rel_target $op $own_grant $resource $have_relax $relax_scope]} {
+        # §7a.1a: the surfaced code belongs to the AUTHORIZATION domain. A transport- or
+        # gateway-class code (503 / no_outbound_seam) would launder an authorization verdict
+        # into a route fault, and the ambient and presented branches would then disagree
+        # about what the same gate decided. The 503 below stays for a genuinely absent seam.
+        return [err 403 capability_denied "outbound sub-dispatch not authorized by the handler grant"]
+    }
     set resp [::entity::core::peer::outbound_dispatch $peer_h [dict get $ctx conn] \
-        $target $op $inner $cap $granter $cap_sig $resource]
+        $target $op $inner $cap $granters $cap_sigs $resource]
     if {$resp eq ""} { return [err 503 no_outbound_seam "no live section 6.11 reentry connection"] }
     set root [::entity::core::envelope::root $resp]
     set status [::entity::core::entity::uint $root status]

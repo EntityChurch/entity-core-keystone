@@ -341,3 +341,51 @@ the condition is knowable from four bytes with the connection intact.
 this.
 **Escalation:** **operator / substrate.** Not a spec ambiguity and not routed to architecture: the
 rule is clear and this peer cannot meet one clause of it on this runtime.
+
+## A-ST-019: §1.4's relaxing credential "must additionally authorize the request on its own four dimensions" is NOT implemented (0.8.2.25→.31 sweep, DELIBERATE COHORT PARITY)
+
+**V8 section:** §1.4, the PD-2 presented arm
+**Profile field:** — (a protocol rule, not a substrate one)
+**Finding:** §1.4's blockquote adds, to the five clauses the sweep recipe's R9 enumerates, that a
+relaxing credential *"must additionally authorize the request on its own four dimensions
+`[MUST]`"*. `EcCapAuthz>>targetMintedRelaxation:local:target:revoked:in:` implements the five and
+**not** the sixth: a credential that verifies, is unrevoked, names this peer as grantee and
+carries a grant entry relaxes Dimension 4 **without** its own `handlers`/`operations`/`resources`
+being tested against the request.
+
+**This is parity, not an oversight, and the distinction is the whole entry.** The clause is
+absent from every peer read for it (`ruby`, `typescript`, `python`, and the peers swept before
+this one), so implementing it here alone would make this peer refuse an input the rest of the
+cohort accepts — partitioning the cohort on an input the pinned oracle drives. The clause is
+registered upstream as **`F86`** against architecture; when it lands it lands cohort-wide.
+
+**What is NOT at risk:** the handler's own grant still answers all four dimensions for the
+request (§6.8), so the missing clause cannot widen `handlers`, `operations` or `resources` — it
+can only let a credential relax Dimension 4 on a request its own scopes do not cover.
+
+**Escalation:** **architecture (`F86`, open).** Implemented per the cohort; revisit on the
+ruling, not before.
+
+## A-ST-020: the §6.8 per-handler grant is bound for the `--validate` handlers ONLY (SCOPED, OWED)
+
+**V8 section:** §6.8 dispatch-time grant validation (0.8.2.24)
+**Profile field:** `[bootstrap]` handler registration
+**Finding:** §6.8 makes a handler's own grant mandatory at **every** dispatch — *"a handler with
+no valid grant does not run"* — and the cohort binds one (empty, for most) at every bootstrap
+handler. This peer binds one for `system/validate/echo` and
+`system/validate/dispatch-outbound` only (`EcPeer>>bindOwnGrantFor:`, called from
+`bootstrapWithSeed:` under `--validate`).
+
+**Why it is scoped:** those two are the only handlers this peer dispatches onward from, so they
+are the only ones whose grant anything reads; and every additional bound tree path is a
+wire-observable change (a listing under `/{local}/system/capability/grants/`) on a peer whose
+census is currently **blocked on its toolchain image** — the `pharo-toolchain` Pharo VM comes
+from a rolling URL whose content changed, so the sweep landing here could not be measured.
+Widening the binding to the bootstrap table is therefore **owed**, and belongs in the same change
+that re-measures the peer, where the move can be read per check rather than assumed.
+
+**What is NOT at risk today:** nothing reads a production handler's grant, because no production
+handler originates an outbound sub-dispatch. The gap is an unmet §6.8 obligation, not a live
+authorization defect.
+
+**Escalation:** **operator.** Reopen with the census that follows the image fix.
