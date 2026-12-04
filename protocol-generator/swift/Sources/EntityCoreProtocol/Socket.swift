@@ -124,13 +124,19 @@ public final class Socket: @unchecked Sendable {
     }
 
     /// Write a complete framed payload (blocking, serialized).
+    ///
+    /// `send(…, MSG_NOSIGNAL)`, never `write`: a write to a connection the remote has
+    /// already reset raises SIGPIPE, whose default action kills the whole HOST — every
+    /// connection, not this one. A client that sends two refusable frames and hangs up
+    /// with `SO_LINGER 0` took the peer down in three rounds (R-S1). With the flag the
+    /// write fails with EPIPE and only this connection ends.
     func writeFrame(_ envelopeBytes: [UInt8]) -> Bool {
         let framed = Wire.frame(envelopeBytes)
         return lock.withLock {
             var sent = 0
             while sent < framed.count {
                 let w = framed.withUnsafeBytes { ptr -> Int in
-                    write(fd, ptr.baseAddress!.advanced(by: sent), framed.count - sent)
+                    send(fd, ptr.baseAddress!.advanced(by: sent), framed.count - sent, Int32(MSG_NOSIGNAL))
                 }
                 if w <= 0 { return false }
                 sent += w

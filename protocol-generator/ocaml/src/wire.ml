@@ -81,7 +81,22 @@ let discard_exact (fd : Unix.file_descr) (n : int) : unit =
   in
   loop n
 
+(* A write to a connection the remote already reset raises SIGPIPE, whose DEFAULT
+   action kills the whole host -- every connection, not this one. A client that sends
+   two refusable frames and hangs up with SO_LINGER 0 took the peer down in three
+   rounds (R-S1). [Unix.write] has no MSG_NOSIGNAL, so the disposition is the only
+   lever: a DEFAULT one is upgraded to ignore, and the write then fails with EPIPE,
+   which every caller already treats as the connection ending. Checked at every write
+   rather than once at start-up, so nothing that resets the disposition later (an
+   embedder, a test) can reopen it; a handler someone installed on purpose is left
+   alone. *)
+let no_sigpipe_death () =
+  match Sys.signal Sys.sigpipe Sys.Signal_ignore with
+  | Sys.Signal_default | Sys.Signal_ignore -> ()
+  | installed -> Sys.set_signal Sys.sigpipe installed
+
 let write_frame (fd : Unix.file_descr) (payload : string) : unit =
+  no_sigpipe_death ();
   let len = String.length payload in
   let hdr = Bytes.create 4 in
   Bytes.set hdr 0 (Char.chr ((len lsr 24) land 0xff));

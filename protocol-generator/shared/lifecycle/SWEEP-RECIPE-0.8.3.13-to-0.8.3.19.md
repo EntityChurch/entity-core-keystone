@@ -128,6 +128,9 @@ canonicalization; drop the grant-embedded keys (the right column goes back to AL
 
 ### R-S1 — a peer survives a client that hangs up (not a spec rule; a crash)
 
+✅ **LANDED on ocaml and swift, 2026-10-01**, each with a unit test that runs under `SIG_DFL` and whose plant
+kills the run; both ALIVE after 300 rounds and `778 · 0F` at the pin, 0 of 778 moved. Owed by no other M1 peer.
+
 **FOUND 2026-10-01.** The client sends two complete garbage frames and closes with `SO_LINGER 0`. Each frame owes
 a coded refusal, so the peer writes twice. **ocaml and swift die after 3 rounds, at committed `HEAD` as well**,
 so this predates the `.13` sweep. go and haskell survive 300 rounds because their runtimes ignore SIGPIPE.

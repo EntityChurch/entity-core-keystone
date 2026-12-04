@@ -28,6 +28,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 165 -> 166 (2026-10-01): HangupTests (R-S1 of the 0.8.3.13-to-0.8.3.19 recipe) — a write to
+# a hung-up client must not SIGPIPE the host. It runs under SIG_DFL, so the plant reddens by killing the run.
 # RAISED 131 -> 165 (2026-10-01) with the 0.8.3.13 sweep's remaining non-held rules, 34 cases:
 # PeerScopeTests 12 (R-g), BindingTests 7 (R-i), TagAndOrderTests 5 (R-k 3, R-l 2),
 # BoundedCloseTests 2 (R-j), DeadlineTests 8 (R-h). As above, no oracle check gates any of
@@ -44,7 +46,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-165}"
+FLOOR="${SWIFT_TEST_FLOOR:-166}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

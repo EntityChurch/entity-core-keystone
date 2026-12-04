@@ -641,6 +641,7 @@ let () =
   M1_rules.r_l ~check;
   M1_rules.r_j ~check;
   M1_rules.r_h ~check;
+  M1_rules.r_s1 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks

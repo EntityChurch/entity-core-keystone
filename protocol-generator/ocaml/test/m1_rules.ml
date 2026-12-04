@@ -1113,3 +1113,24 @@ let r_h ~check =
   (* PLANT H6: map expiry to 503 no_outbound_seam. *)
   check "R-h expiry surfaces as 503 recv_timeout"
     (call ~expire:true (Some (Cbor.Uint 250L)) = (503, "recv_timeout"))
+
+(* SWEEP-RECIPE-0.8.3.13-to-0.8.3.19 R-S1 -- a peer survives a client that hangs up
+   while it still owes a frame. Not a spec rule; a crash. SIGPIPE is put back to its
+   DEFAULT first: r_j above sets it to ignore for the whole process, which is exactly
+   how a suite stops being able to see this. Under the default, a write path that does
+   not neutralize the signal kills this executable, and the floor check fails with it.
+   PLANT S1: delete the [no_sigpipe_death ()] call in [Wire.write_frame]. *)
+let r_s1 ~check =
+  Sys.set_signal Sys.sigpipe Sys.Signal_default;
+  let a, b = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  Unix.close b;
+  let epipe () =
+    match Wire.write_frame a "\xa0" with
+    | () -> false
+    | exception Unix.Unix_error (Unix.EPIPE, _, _) -> true
+  in
+  let first = epipe () in
+  let second = epipe () in
+  Unix.close a;
+  check "R-S1 a write to a hung-up client is EPIPE and the host survives"
+    (first || second)

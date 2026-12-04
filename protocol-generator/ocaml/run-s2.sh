@@ -52,8 +52,10 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 # `check` runs or the executable dies non-zero -- so there is no SKIP to count.
 #   175 = 80 before the sweep + 95 M1 rule checks (R-c 7, R-a 10, R-d 17, R-e 12, R-b 11;
 #         R-g 12, R-i 7, R-k 3, R-l 2, R-j 3, R-h 11; test/m1_rules.ml).
+#   176 = + R-S1 (2026-10-01, SWEEP-RECIPE-0.8.3.13-to-0.8.3.19): a write to a hung-up
+#         client must not SIGPIPE the host. Runs under SIG_DFL; its plant kills the run.
 #         Raise it in the commit that adds checks.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-175}"
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-176}"
 
 core() {
   local out
