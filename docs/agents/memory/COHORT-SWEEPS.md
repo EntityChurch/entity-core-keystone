@@ -16,7 +16,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - THIRD OCCURRENCE, AND IT IS A MEASUREMENT RATHER THAN A SELECTOR — A COHORT GREP KEYED ON `<peer>/src/` EXAMINES 41 OF 46, AND THE FIVE IT CANNOT SEE ARE THE FIVE WITH AN IDIOMATIC SOURCE ROOT
 - A READ-LOOP FIX IS NOT INHERITED BY A PEER THAT REIMPLEMENTS THE READ LOOP — and depending on the crate that holds the fix looks exactly like inheriting it
 - A CORRECTIVE PASS SCOPED BY FILE TYPE MISSES WHATEVER TYPE IS NOT ON THE LIST — the `run-origination-core.sh` retirement sweep
-- A BRIEF THAT SAYS "FOLLOW THE TEXT" GIVES NO INSTRUCTION WHEN THE TEXT DISAGREES WITH ITSELF — one builder of five picks the other clause and the cohort splits
+- RATIFIED, SECOND OCCURRENCE — PARALLEL BUILDERS SPLIT WHEREVER THE TEXT IS SILENT OR DISAGREES WITH ITSELF, AND ONLY A ROW PER PEER SHOWS WHO
 
 ---
 
@@ -195,14 +195,20 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   subtract what is deliberate. The per-peer `status/` reports and the matrix's dated rows still name
   the script and are correct as written.
 
-- **A BRIEF THAT SAYS "FOLLOW THE TEXT" GIVES NO INSTRUCTION WHEN THE TEXT DISAGREES WITH ITSELF** (2026-10-11,
-  revision-12 M1 round). The brief told five parallel builders *"if the text contradicts this brief, follow the text"*.
-  Landed §6.3 (`check_path_permission` in the local frame) and §5.5a's third surface (a handler-internal re-check in
-  the granter's frame) contradict each other. go, haskell and ocaml followed §6.3 and reported the leak as a spec
-  finding; swift followed §5.5a and fixed it — so M1 split on one rule, and the split was visible only because each
-  report was read in full. **swift has diverged on the §5.5a frame before** (the 2026-08-21 entry above), so this is
-  the same rule twice. **Mechanism:** "follow the text" presumes the text is one voice. **Do:** a brief says *"if two
-  clauses of the text disagree, stop on that item, do not choose, and report both clauses"*, and the coordinator
-  diffs the builders' reports for any behaviour one peer changed that the others did not. **Enforcement point: none
-  yet — a candidate.** The 10-11 brief (`output/scratch/rev12-m1-brief.md`) is gitignored, and there is no committed
-  brief template to put the sentence in. Promote it on a second split.
+- **RATIFIED, SECOND OCCURRENCE — PARALLEL BUILDERS SPLIT WHEREVER THE TEXT IS SILENT OR DISAGREES WITH ITSELF, AND
+  ONLY A ROW PER PEER SHOWS WHO.** *This entry used to read "a brief that says 'follow the text' gives no instruction
+  when the text disagrees with itself", a candidate with no enforcement point.*
+  **First (2026-10-11, revision 12):** §6.3 and §5.5a disagreed; go, haskell and ocaml followed one, swift the other.
+  **Second, in a wider shape (2026-10-13, 0.8.3.26):** five builders of revision 15 and then the session split on
+  six points — four where the text is SILENT (a dead entry's lifetime at the handshake, 3–2; how many session proofs;
+  closing a connection entity; the R3 ordering) and two where it DISAGREES (§4.2a vs §6.5's tree on a missing
+  `author`; §4.7's "501 in any state" vs §4.2's "no frame"). Every report stated its own choice accurately, and each
+  choice was defensible; the cohort was still split. When rows were written for one reading, the proof count went
+  red on go, haskell and swift, and the missing author on all five. **Mechanism:** each builder resolves a silent point locally and
+  correctly-looking; nothing compares five local resolutions. **Do:** the three steps in
+  `protocol-generator/shared/lifecycle/ORCHESTRATION.md` *"When several builders take the same rule in parallel"* —
+  ask for the list by name, diff it, then an alignment brief where every peer writes a row for the chosen reading
+  (`output/scratch/session-align-brief.md` was the first). **Enforcement point:** the alignment rows themselves, one
+  per peer per reading (e.g. go `TestRfExactlyOneSessionProof`, haskell `Rev15Spec`/`SessionPeerSpec` A1–A3, swift
+  `SessionAlignTests`), which hold each peer to the reading; the lifecycle paragraph is the process check, read by
+  every overseer. There is no gate that detects a NEW split — that remains the report diff.

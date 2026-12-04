@@ -62,6 +62,19 @@ A fresh sub-agent has none of the overseer's context, so brief it explicitly:
 - The boundaries: spec-data is immutable, oracles are never doctored, no writes
   outside the working tree, container-bound execution with the resource caps.
 
+## When several builders take the same rule in parallel
+
+Five builders reading one text will split wherever it is silent or disagrees with itself, and each split is
+invisible unless the reports are compared. So every parallel brief carries, and the overseer does, three things:
+
+1. **The brief asks for it by name:** *"Where the text does not decide, or two clauses disagree, choose the
+   fail-closed reading, name the sentence(s), and list it under 'where the text did not decide'."*
+2. **The overseer diffs those lists across the builders** before committing anything as cohort behaviour.
+3. **An alignment brief fixes one reading per split, and every builder writes a unit row asserting it** — first
+   checking what its peer does now. A row that goes red names the peer that diverged; a row green from the start
+   is evidence, not an assumption. The split also goes upstream as a finding: the alignment is M1's reading, not
+   the text's.
+
 ## The per-stage gates (advance only when the gate is green)
 
 | Stage | Sub-agent produces | Gate the overseer checks before advancing |

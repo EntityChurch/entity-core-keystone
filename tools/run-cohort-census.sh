@@ -46,6 +46,7 @@
 #   tools/run-cohort-census.sh --to-status go rust   # refresh TRACKED status reports
 #   tools/run-cohort-census.sh --to-status --tier M1,M2
 #   CONCURRENCY=2 tools/run-cohort-census.sh    # default 1 (see below)
+#   SESSION_TIERS=M1 (default)                  # tiers measured in encrypted-session mode (see session_for)
 #
 # CONCURRENCY defaults to 1, deliberately: every run-s4.sh bind-mounts the repo
 # root with `:Z` (an EXCLUSIVE SELinux relabel). Two containers relabeling the
@@ -133,6 +134,7 @@ run_direct_envjson() {
 run_podman() {
   local peer="$1"; local image="$2"; shift 2
   podman run $PODMAN_RUN_CAPS --rm "$@" ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
+    ${SESSION:+-e SESSION="$SESSION"} \
     -v "$REPO_ROOT":/work:Z "$image" \
     sh /work/protocol-generator/"$peer"/run-s4.sh -profile core \
     -json-out "$(jout_for "$peer")"
@@ -142,16 +144,44 @@ run_podman() {
 run_podman_timeout() {
   local peer="$1"; local image="$2"; local budget="$3"; shift 3
   podman run $PODMAN_RUN_CAPS --rm "$@" ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
+    ${SESSION:+-e SESSION="$SESSION"} \
     -v "$REPO_ROOT":/work:Z "$image" \
     sh /work/protocol-generator/"$peer"/run-s4.sh -profile core -timeout "$budget" \
     -json-out "$(jout_for "$peer")"
 }
 
+# ---------------------------------------------------------------------------
+# SESSION MODE IS A PROPERTY OF THE PEER'S TIER (added 2026-10-13, the 0.8.3.26 re-pin).
+#
+# Core 0.8.3.26 §4.0 has no plaintext mode: a peer built to it speaks ONLY the encrypted
+# session, so the validator AND the reference peer must both run `-session`. The shared
+# refpeer.sh does both when SESSION=1 is in the peer harness's environment. The 41 peers
+# below tier M1 are still built to a pre-session spec, speak plaintext only, and stay at
+# their retired pin by the tier policy -- running them with SESSION=1 would measure
+# nothing but a failed handshake.
+#
+# So the switch is per peer, derived from tools/peer-tiers.tsv: a peer whose tier is in
+# SESSION_TIERS (default "M1") runs with SESSION=1, every other peer runs with SESSION
+# unset, exactly as before. Set SESSION_TIERS="" to run everything plaintext, or widen it
+# ("M1,M2") as each tier is swept to the session. A caller-supplied SESSION is NOT read:
+# one global switch over a mixed roster is how half a census would fail its handshake.
+# The executed core check set differs between the two modes (the nonce-handshake
+# connectivity probes run only on a plaintext connection), so the mode is part of the pin.
+# ---------------------------------------------------------------------------
+SESSION_TIERS="${SESSION_TIERS-M1}"
+session_for() {  # prints 1 if $1's tier is in SESSION_TIERS, else nothing
+  awk -F'\t' -v p="$1" -v want="$SESSION_TIERS" '
+    /^#/ || /^peer\t/ || NF < 3 { next }
+    $1 == p { n=split(want, T, ","); for (i=1;i<=n;i++) if ($2==T[i]) { print 1; exit } }
+  ' "$REPO_ROOT/tools/peer-tiers.tsv"
+}
+
 census_one() {
   local peer="$1"
+  SESSION="$(session_for "$peer")"; export SESSION
   local log="$LOGS/$peer.log"
   local jout; jout="$(jout_for "$peer")"
-  echo "=== $peer starting $(date -u +%H:%M:%S) [dest=$DEST] ===" > "$log"
+  echo "=== $peer starting $(date -u +%H:%M:%S) [dest=$DEST${SESSION:+ session=1}] ===" > "$log"
   if [ "$DEST" = "probe" ]; then ORACLE="$(oracle_for "$peer")"; export ORACLE; fi
   # When this run started. Used below to tell "this run wrote a report" from "a report
   # from some EARLIER run is sitting there" -- see the STALE JSON branch.
@@ -328,8 +358,8 @@ census_one() {
     echo "$peer: rc=$rc NO JSON PRODUCED (see $log)"
   fi
 }
-export -f oracle_for census_one run_direct run_direct_envjson run_podman run_podman_timeout jout_for hostout_for
-export REPO_ROOT OUT LOGS PODMAN_RUN_CAPS DEST PROBE
+export -f session_for oracle_for census_one run_direct run_direct_envjson run_podman run_podman_timeout jout_for hostout_for
+export REPO_ROOT OUT LOGS PODMAN_RUN_CAPS DEST PROBE SESSION_TIERS
 export ORACLE REFPEER 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
@@ -488,7 +518,7 @@ if [ "${#PEERS[@]}" -eq 0 ]; then
   echo "census: nothing to run${TIER_SEL:+ for tier(s) $TIER_SEL} — every selected peer is already at $CUR_REF"
   exit 0
 fi
-echo "census: ${#PEERS[@]} peer(s)${TIER_SEL:+, tier(s) $TIER_SEL} @ oracle $CUR_REF${ORACLE:+ -- OVERRIDDEN: ORACLE=$ORACLE (the pin above is NOT what ran)}${REFPEER:+ REFPEER=$REFPEER}"
+echo "census: ${#PEERS[@]} peer(s)${TIER_SEL:+, tier(s) $TIER_SEL} @ oracle $CUR_REF${SESSION_TIERS:+ [session mode for tier(s) $SESSION_TIERS]}${ORACLE:+ -- OVERRIDDEN: ORACLE=$ORACLE (the pin above is NOT what ran)}${REFPEER:+ REFPEER=$REFPEER}"
 
 printf '%s\n' "${PEERS[@]}" | xargs -P "$CONCURRENCY" -I{} bash -c 'census_one "$@"' _ {}
 

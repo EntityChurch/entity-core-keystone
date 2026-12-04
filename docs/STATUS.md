@@ -696,12 +696,13 @@ evolving as spec amendments run through the generator.
 ## Conformance state
 
 **46 peers in the tree · 46 measured · 46 at 0-FAIL, at two pins by the tier policy:** tier M1 (5)
-at the current 798-check set `8c590c56…` (2026-10-05), all five `347P/336W/0F/115S`; the other 41 at
+at the current 828-check set `95578d3d…` (2026-10-13, encrypted-session mode), **0F on all five** —
+`372P/339W/0F/117S` on four, `373P/338W/0F/117S` on `lean`; the other 41 at
 the retired 778-check set `7aa6f3de…` (2026-09-08), whose modal row is `335P/336W/0F/107S`. The pin is
 a content digest, not a commit; `CONFORMANCE-MATRIX.md` §"The pin" carries the full anchor set and
 why. Nothing is carried forward from an earlier pin.
 
-**Tier M1 also implements the draft that follows `0.8.3.24`** (the post-`0.8.3.24` proposal, revision 1, to be folded as
+**Before the 0.8.3.26 fold, tier M1 implemented the draft that followed `0.8.3.24`** (the post-`0.8.3.24` proposal, revision 1, to be folded as
 `0.8.3.25`). That draft changes four refusal codes and one ordering:
 - a policy hex key is always a floor hash;
 - the experimental `0xFE` key type's peer-ids are readable on every peer;
@@ -711,10 +712,38 @@ why. Nothing is carried forward from an earlier pin.
 
 The five rows were re-measured afterwards on 2026-10-05 at the same `798 · 347P/336W/0F/115S`, with no check changing
 verdict. No check in the pinned set drives these rules, so each peer's own unit tests are the evidence for them, and a
-deliberately planted bug turns each test red. The declared spec stays `0.8.3.24` until the fold.
+deliberately planted bug turns each test red. The declared spec stayed `0.8.3.24` until the fold; it is now `0.8.3.26`.
 
-**The set moved on 2026-10-05 for tier M1: `797 → 798`.** The oracle now measures against spec snapshot
-`v0.8.3.23`, and M1's source is swept to `0.8.3.24`. Every moved check is attributed by category, both
+**Tier M1 went `828 · 2F` → `828 · 0F` later on 2026-10-13, with the executed set unchanged.** The
+oracle's maintainers corrected the two rows, and the five were re-measured, not copied, at the same
+828-check set `95578d3d…`: three verdicts moved, identically on all five —
+`handlers/handler_connect_operations_match` and `security/s15_register_token_revoked_handler_refused`
+FAIL → PASS, and `type_system/type_system_protocol_execute_response_match` WARN → PASS (the oracle
+stopped expecting a response field §3.3 does not define). `session_layer`, run by name, is now
+**27P/0F on all five**. `check_set_digest` moved `ad24dfcc…` → `00f9377e…`; the fingerprint did not.
+
+**The set moved on 2026-10-13 for tier M1: `798 → 828`.** The oracle now measures against spec snapshot
+`v0.8.3.26`, and M1's source implements the same revision — the first pin at which the two agree. At
+0.8.3.26 every connection is one mutually authenticated, encrypted session and there is no plaintext
+mode, so the validator and the reference peer run in session mode, and the executed set is a
+session-mode set. Attributed by category: 23 `connectivity` checks that probe the plaintext nonce
+handshake are not run on a session (the `session_layer` category drives the session's own, outside
+`--profile core`), and `handlers/core_register_unregister_signature_removed` is gone; 54 checks are
+added — 30 `security`, 9 `authz`, 3 `multisig`, 2 each in `capability`, `origination` and
+`type_system`, 1 each in `connectivity` and `handlers`, and 4 that SKIP under the core profile (3
+`tree_operations` rows and the `session_layer` placeholder), so skips go 115 → 117. In both sets,
+`authz_grantee_1` goes FAIL → PASS, `authz_revoked_1` SKIP → PASS and
+`handlers/handler_connect_operations_match` PASS → FAIL. **The five rows FAIL the same two checks**,
+both asserting text 0.8.3.26 no longer carries (`CONFORMANCE-MATRIX.md` footnote ¹⁵), reported to the
+oracle's maintainers. `session_layer`, run by name, is 26P/1F on all five, its one FAIL also an oracle
+row asserting a field the spec does not define. `core_gate_fingerprint` moved for the first time at
+any recorded pin, `8261a033…` → `2c0d1a0c…`, because the type floor gained
+`system/protocol/connect/session-proof`; the category set did not move. `check_set_digest` moved
+`8eb83ba0…` → `ad24dfcc…`. The 798-check set `8c590c56…` (2026-10-05; `344P/337W/2F/115S` on all five
+from 2026-10-12) was then-current.
+
+**The set moved on 2026-10-05 for tier M1: `797 → 798`.** The oracle then measured against spec snapshot
+`v0.8.3.23`, and M1's source was swept to `0.8.3.24`. Every moved check is attributed by category, both
 core: `peer_canonicalization` gained `peer_canon_2_sha256_form_is_not_a_peer_id` (all five M1 rows PASS)
 and lost `peer_canon_2_canonicalize_on_storage` (its rule was withdrawn at spec 0.8.3.21);
 `tree_operations` gained `merge_canonical_byte_fidelity` and `merge_noncanonical_ecf_refused` and lost
@@ -798,8 +827,8 @@ defect. `nim` was the only peer that already *had* a §5.6 ceiling, and having a
 worse than having none — it minted tokens that outlived their own authority by ten years and
 still returned `200`.
 
-**Publication rule is unchanged: "no green report → no publish."** Today it withholds nothing — all
-forty-six peers have a green report at the pin their row names (M1 at the 798-check pin, 2026-10-05; the other 41 at the then-current 778-check pin, 2026-09-08). Per [ADR-0012] they are **cohort-consistent, not independent
+**Publication rule is unchanged: "no green report → no publish."** Tier M1's five have a green report
+at the 828-check pin (2026-10-13), and the other 41 at the then-current 778-check pin (2026-09-08). Per [ADR-0012] they are **cohort-consistent, not independent
 convergence** — they share a generation lineage and, for the FFI-hybrid peers, one codec `.so`.
 
 ## The verification axes

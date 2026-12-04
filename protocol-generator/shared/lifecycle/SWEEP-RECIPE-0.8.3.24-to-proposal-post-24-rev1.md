@@ -11,7 +11,7 @@ snapshotted, they are built against and reported on, then folded as `0.8.3.25` +
 `ROUTING-2026-10-05-a-entity-core-go-the-cohort-converged-on-0-8-3-24-fourteen-readings-ruled-into-one-proposal-and-cp-16-d-is-in`
 §4. **Read the proposal's own text for each item, not this summary of it.**
 
-**Oracle:** go `ab75f1a` (`8eb83ba0…`, 798 checks); all five measure `798 · 347P/336W/0F/115S @ 8c590c56…`. No check in it
+**Oracle:** the then-current go `ab75f1a` (`8eb83ba0…`, 798 checks; retired 2026-10-13); all five measure `798 · 347P/336W/0F/115S @ 8c590c56…`. No check in it
 drives any item below (C-13…C-18 are asks to go), so the unit gates are the evidence.
 
 ## Build — what moves code

@@ -161,8 +161,8 @@ Two conformance **oracles** are ground truth (built from `entity-core-go`, see B
   (`strings .../validate-peer | grep <vector_name>`).
 - **The core-gate FINGERPRINT does not certify the gate — the CHECK-SET DIGEST does.**
   `core_gate_fingerprint` hashes *which categories run* and is blind to *what they assert*; new
-  hard checks land inside EXISTING core categories, so it has stayed byte-identical across five
-  pins. `oracle-bootstrap.sh` requires the fingerprint **and** `check_set_digest` to match
+  hard checks land inside EXISTING core categories, so it stayed byte-identical through seven
+  re-pins in a row (it first moved at the session re-pin, on a type-floor add). `oracle-bootstrap.sh` requires the fingerprint **and** `check_set_digest` to match
   before it says "nothing to do", and exits 3 rather than building a different oracle.
   **Attribute new checks BY CATEGORY against `coreProfileCategories`, never by commit message.**
 - **Never raise `-timeout` to make a red run green, and read the human output, not just the
@@ -231,10 +231,10 @@ Per-language layout under `protocol-generator/<lang>/`: `src/` (generated source
 `run-s4.sh`.
 
 Shared, language-agnostic — `protocol-generator/shared/`: `spec-data/<version>/` (pinned
-spec snapshot — **`v0.8.3.26` is the newest vendored**, unreleased `dev` text: `.25` (never vendored) plus the fold of the post-`.25` proposal A at revision 15 — the encrypted session. M1 is built to revision 14 of that proposal on top of `.24` and owes revision 15's rulings and the session; the other 41 catch up to `.26`, not to `.24`. `v0.8.3` is the released `0.8.2.32` text
+spec snapshot — **`v0.8.3.26` is the newest vendored**, unreleased `dev` text: `.25` (never vendored) plus the fold of the post-`.25` proposal A at revision 15 — the encrypted session. M1 implements `.26`, session included, and is measured at it (session mode); the other 41 catch up to `.26`, not to `.24`. `v0.8.3` is the released `0.8.2.32` text
 (the component is stripped at a cut), so a `0.8.2.NN` pin is NOT behind it by arithmetic; `.31 →
 0.8.3` is 26 authority pointers adding no obligation. What the cohort IMPLEMENTS is
-**`0.8.3.24` on the 5 M1 rows, `0.8.2.31` on 29 and `0.8.2.25` on 12** (`spec_pin` per peer, counts
+**`0.8.3.26` on the 5 M1 rows, `0.8.2.31` on 29 and `0.8.2.25` on 12** (`spec_pin` per peer, counts
 gated by `tools/spec-pin-gate.py`, which reports the 41 behind with a count rather than failing). ⚠ **A
 `.31` pin means SWEPT to `.31`, NOT that every `.31` rule is implemented — six behaviour items are
 outstanding on the 41 non-M1 rows (M1 has all six) and NONE is gated by the retired 778-check set

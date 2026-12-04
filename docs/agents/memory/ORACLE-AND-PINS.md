@@ -57,6 +57,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - `-category <name>` OVERRIDES the `--profile core` carve-out — a category driven directly is NOT the same measurement as that category inside a core run
 - NEVER ANCHOR THE `strings | grep` THAT CONFIRMS A CHECK COMPILED IN — Go packs string literals with no separator
 
+- THE ORACLE'S PROFILE CAN FILE A NEWLY-CORE AXIS AS AN EXTENSION, AND A CORE CENSUS THEN NEVER ASKS IT
 ---
 
 - **RATIFIED, FIFTH OCCURRENCE — PLAN AROUND IT: `core_gate_fingerprint` DOES NOT MOVE WHEN THE CORE
@@ -66,6 +67,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   removed**, and **13 are `catConnectivity`, a CORE category**; `profile.go` did not move, so the
   fingerprint stayed byte-identical at `8261a033…` for the fifth time in this exact shape. The
   executed core set goes **758 → 772**.
+  *(2026-10-13, the 0.8.3.26 session re-pin: the fingerprint MOVED for the first time at any recorded
+  pin, `8261a033… → 2c0d1a0c…`, on a TYPE-FLOOR add — `system/protocol/connect/session-proof` — with
+  the category set unchanged. Still plan around it: it moves on the floor, never on new checks.)*
+  **AND THE EXECUTED SET IS A FUNCTION OF THE RUN MODE, NOT ONLY OF THE BINARY (2026-10-13).** The
+  same `65e6b6d` validator runs 23 nonce-handshake `connectivity` probes on a plaintext connection and
+  not on a `-session` one, so `core_executed_check_set_digest` `95578d3d…` is a session-mode digest and
+  a plaintext run of the identical binary would be "not comparable" for a reason that is not a peer.
+  Enforcement: `run-cohort-census.sh` derives `SESSION=1` from the tier (`SESSION_TIERS`, default
+  `M1`), never from a global switch, and `check-set-gate.py` rejects a report run in the wrong mode
+  as a check-set deviation.
   **Two method notes, both of which cost time here.** (a) **A `.Declare("…")` grep is the wrong
   vocabulary** — `connectivity_conn_errors.go` is 774 new lines registering checks as `const name =
   "…"`, so a Declare-only scan reported **+4** where the truth was **+15**. Our own
@@ -81,7 +92,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - **A score is only a score if every peer was measured on the same checks — and that is now
   ENFORCED, not assumed.** `tools/check-set-gate.py` requires every report in a census to have
   executed the identical check set, pinned as `core_executed_check_set_digest` in
-  `tools/oracle-pin.env` (**`8c590c56…` = 798 checks @ `ab75f1a`**, re-pinned 2026-10-05 — the then-current `b210e9b3…` = 797 checks @ `765b37a` (2026-10-01) is retired, as is `7aa6f3de…` = 778 checks @ `78db4a9`, where the lower tiers stay by policy; the retired values are recorded
+  `tools/oracle-pin.env` (**`95578d3d…` = 828 checks @ `65e6b6d`, SESSION MODE**, re-pinned 2026-10-13 — the then-current `8c590c56…` = 798 checks @ `ab75f1a` (2026-10-05, plaintext) is retired, as are `b210e9b3…` = 797 checks @ `765b37a` (2026-10-01) and `7aa6f3de…` = 778 checks @ `78db4a9`, where the lower tiers stay by policy; the retired values are recorded
   as `retired_core_executed_check_set_digest*` in that same file — **no two are comparable, so never
   diff a row across a re-pin**. This sentence itself named the 755-check set as current for three
   flips; `coherence-gate` check 6 now gates the class and found it here), and hard-fails on any
@@ -529,3 +540,17 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   reads a compiled-in check as absent. `grep -o <name>` (unanchored) found all three. A false
   "not compiled in" would have sent us to rebuild a correct oracle. **Enforcement: the AGENTS.md
   recipe is unanchored (`strings … | grep <vector_name>`); keep it so, and use `grep -o` to count.**
+
+- **THE ORACLE'S PROFILE CAN FILE A NEWLY-CORE AXIS AS AN EXTENSION, AND A CORE CENSUS THEN NEVER ASKS IT**
+  (2026-10-13, the 0.8.3.26 session pin). At 0.8.3.26 the session is core (§4.0: *"There is no plaintext mode"*),
+  but go's validator still lists `session` and `session_layer` outside `--profile core`, as it did while the session
+  was a proposal. A `--profile core -session` census connects through the session, so it *exercises* it, yet it
+  runs none of the 27 `session_layer` checks: they appear as one SKIP placeholder, auto-allowlisted, and the Summary
+  reads like coverage. **Naming the category does not help under core** — `-profile core -category session_layer`
+  still answers *"outside --profile core"*; it takes `-profile full -category session_layer`, read for that
+  category's rows only. That run found a real lean defect (a request before the other end's CLOSE answered `503`)
+  that the pinned census could not see. **Mechanism:** the profile is the oracle's classification, frozen at the
+  revision it was written for; a fold that moves an axis into core does not move it in the oracle. **Do:** after any
+  fold, list each category the fold made normative and check its profile placement before trusting a core census;
+  run misplaced ones by name under `full` and record them beside the row (matrix footnote ¹⁵ does). **Enforcement
+  point: none yet** — routed to go (our `ROUTING-2026-10-13-a-…` §3 item 5) so the placement is fixed at the source.
