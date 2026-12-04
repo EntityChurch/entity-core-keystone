@@ -77,6 +77,7 @@ module EntityCore.Capability
     -- * path / pattern helpers (shared with the peer)
   , normalizeUri
   , canonicalize
+  , neverMatch
   , matchesPattern
   , ScopeKind (..)
   , matchesIdPattern
@@ -86,6 +87,7 @@ module EntityCore.Capability
   , extractPeer
   , firstSegment
   , findSignature
+  , findSignatureBySigner
     -- * §5.6 temporal ceiling (CAP-5 / CAP-6) + §6.2 CAP-6a ingest
   , addTtl
   , minDefined
@@ -978,6 +980,18 @@ findSignature target included =
   where
     lookupBy p = foldr (\x acc -> if p x then Just (snd x) else acc) Nothing
 
+-- | Amendment DRAFT 2, D-5: @find_signature_by_signer(root, author)@ — every
+-- @system/signature@ in @included@ whose @target@ is @target@ and whose @signer@ is
+-- @signer@, in any order. The caller accepts when ANY of them verifies.
+findSignatureBySigner :: ByteString -> ByteString -> [(ByteString, Entity)] -> [Entity]
+findSignatureBySigner target signer included =
+  [ e
+  | (_, e) <- included
+  , entType e == "system/signature"
+  , bytesField e "target" == Just target
+  , bytesField e "signer" == Just signer
+  ]
+
 -- | §5.5a per-link granter frame. Multi-sig root (no @granter@) → local frame;
 -- single-sig → derive from public_key; **preferred hard-fail** ('Nothing') on an
 -- unresolvable granter or a resolved entity with no public_key (never a silent
@@ -1396,19 +1410,20 @@ verifyRequest ctx resolve env =
   let exec = envRoot env
       included = envIncluded env
    in -- 2. signature / author — authentication class (→ 401).
-      case findSignature (entHash exec) included of
-        Nothing -> ReqAuthnFail
-        Just sgn ->
-          let authorH = bytesField exec "author"
-              signerOk = case (bytesField sgn "signer", authorH) of (Just s, Just a) -> s == a; _ -> False
-           in if not signerOk
-                then ReqAuthnFail
-                else case authorH >>= includedGet env of
-                  Nothing -> ReqAuthnFail
-                  Just author ->
-                    if not (verifySignature sgn author)
-                      then ReqAuthnFail
-                      else -- 3. capability / chain — authorization class (→ 403).
+      --
+      -- Amendment DRAFT 2, D-5 (a security ruling): ANY signature whose @target@ is
+      -- the root and whose @signer@ is the @author@ and that verifies suffices
+      -- ('findSignatureBySigner'); every other signature over the root, by anyone,
+      -- valid or forged, is ignored. Order-independent. Until DRAFT 2 the FIRST
+      -- signature over the root decided ('findSignature'), so a third party on a
+      -- @plain@ path denied an honest request (401) by adding any signature over
+      -- its root that sorted ahead of the author's.
+      let authorH = bytesField exec "author"
+       in case authorH >>= \a -> (,) a <$> includedGet env a of
+            Nothing -> ReqAuthnFail
+            Just (aH, author)
+              | not (any (`verifySignature` author) (findSignatureBySigner (entHash exec) aH included)) -> ReqAuthnFail
+              | otherwise -> -- 3. capability / chain — authorization class (→ 403).
                         case bytesField exec "capability" >>= includedGet env of
                           Nothing -> ReqAuthzDeny
                           Just capability

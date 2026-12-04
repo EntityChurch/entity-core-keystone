@@ -236,6 +236,17 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   checking our PIN first** — their own finding was weaker until they confirmed the rule was in text
   we had already adopted. Recorded as corroboration with the same weight as a catch; **checking the
   receiving seat's pin before grading a divergence is a rule worth taking from them.**
+  **Fourth shape, 2026-10-17 — the open question escalated all the way to the OPERATOR as a
+  multiple choice.** F135 (a zero leaf grantee: `401` or `403`?) was filed by us as *"unresolved"*,
+  carried by arch as Part C wording for `403`, carried by go as a choice for the operator, and put
+  to the operator by us as a pick-a-number question. **§3.9 decides it**: the zero value is
+  *"never a valid content hash"*, so it is not the *well-formed* grantee §5.2's `403` clause names,
+  and §5.2's own *"401 remains for one … malformed"* applies — which §5.5, §5.2a and §3.6 then say
+  outright. The operator's answer was *"what does the design entail … just reference what we
+  already have."* Four seats relayed the question and nobody traced the one adjective (*"well-formed"*)
+  the two clauses turn on. **Enforcement point:** a question routed to the operator or filed as
+  *"unresolved"* QUOTES the deciding text, or states the search that found none (the F51 rule) — a
+  choice offered with no quote is not routed. *Candidate check, not yet a gate.*
 
 - **A BOUND ON A DEFECT'S REACH CAN BE ENFORCED BY A FUNCTION'S CALLER, NOT BY THE FUNCTION — so a
   sweep over the matcher cannot find it, and a refutation built from that sweep is refuting the

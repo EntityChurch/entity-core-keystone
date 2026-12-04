@@ -221,3 +221,32 @@ so the §5.2 pseudocode stops reading as "403 for everything".
 
 **V7 section:** §6.13(b), §4.8, §6.11, §9.1 floor (v7.74 A2 erratum).
 **Correction:** A-OC-003-revised (S3) and the prior `transport.ml` header read the validate-peer `origination`-category skip under `--profile core` as a *capability-scope ruling* — "no handler initiates outbound; origination is extension-only under §9.0," so one-thread-per-connection sufficed. **v7.74 A2 corrects this at the spec level**: §4.8 + §6.11 (the outbound-from-handlers seam) are part of the §9.1 floor under **both** profiles; the category-skip is a single-peer test-harness limit, NOT a capability-scope ruling. F2 builds the seam from zero (OCaml had no client transport / reentry at all): `transport.ml` now demuxes EXECUTE_RESPONSE → pending-correlation by `request_id`, dispatches inbound EXECUTE on its own thread (§4.8 so a handler awaiting outbound does not block the reader), serializes writes, and exposes the per-connection outbound primitive via `Peer.conn.outbound` + the `Peer.outbound_dispatch` handler-facing closure. Present even though no core handler originates (§6.13(b)). The stale §9.0 deferral header is swept. Verified by the socketpair reentry test in `test/selftest.ml`. (A-OC-002 Ed448 gap is unaffected — still informational.)
+
+## A-OC-011: amendment DRAFT 2 (K-31-1) — two inputs its rulings leave open · ESCALATE: arch
+
+**Text:** `PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-ITSELF` DRAFT 2
+(entity-core-protocol `dev` @ `2afb584`, sha256 `3d213525…`), over vendored `v0.8.3.28`.
+
+1. **D-4, one cause with two codes.** *"hash format over every hash … the first failing
+   cause's code is emitted."* Hash format is ONE cause that answers two codes (§1.2 /
+   §6.3 `put` step 1: a malformed system/hash is `400 invalid_request`, a code the peer
+   does not run is `400 unsupported_content_hash_format`). A frame carrying one of each,
+   in two different entries, is answered by whichever hash is examined first, so the
+   cause-major order does not by itself give one input one code. This peer examines the
+   root's `content_hash`, then each `included` value's `content_hash`, then each key, in
+   ECF key order. Ask: order the two codes within the cause (or state that either is
+   conformant).
+2. **D-6, a connect EXECUTE carrying `audience` or `expires_at` and no `author`.** The
+   ruling names `author` and `capability` only (*"a connect EXECUTE carrying `author` or
+   `capability` → 400 invalid_request"*; the sender rule is *"sent with no `author` and no
+   `capability`"*). §3.2 makes `audience` *"required with author"* and §6.5's address gate,
+   which judges `audience`, is not on the connect branch. This peer serves a connect
+   EXECUTE with `audience` or `expires_at` alone, and sends none. Ask: confirm, or extend
+   the refusal to every member §4.2a's partition gives only to authored requests.
+
+Also decided here without a text to quote, and recorded so it is visible: D-2's
+`core/entity` test for `params` requires a non-empty text `type`, `data`, and a
+`content_hash` that is a well-formed 0x00 hash and binds; members beside the three are
+not refused (open, §2.10). F128's admission tests `resource.targets` only, as §6.5's
+diagram states (*"canonicalize each entry of execute.resource.targets"*); an `exclude`
+entry yielding NEVER_MATCH is not refused at dispatch.

@@ -374,6 +374,25 @@ here, filed later if we pursue it. Not an open question; do not re-raise it as o
 
 ---
 
+## A-HS-014: D-4's "hash format" cause carries two codes, so cause-major does not fully fix the order (amendment DRAFT 2, K-31-1)
+
+**Text:** amendment DRAFT 2 D-4 — *"size → framing → depth → non-canonical ECF → closed wrapper →
+entity test over every entity → hash format over every hash → root binding → `included` key
+bindings; the first failing cause's code is emitted."* The hash-format cause has TWO codes
+(`400 invalid_request` for a hash that does not decode or has the wrong length for a code the
+peer runs; `400 unsupported_content_hash_format` for a code it does not run, the carried-request
+DRAFT 7 width rule). An envelope with one hash of each kind fails ONE cause with two codes, and
+which is emitted still depends on the order the hashes are visited.
+
+**What this peer does:** visits the hashes in a fixed order (every entity's `content_hash`, root
+first, then every `included` key, in the wire's canonical key order), so the answer is a function
+of the bytes, never of iteration state — but two conformant peers visiting in another order
+answer the same bytes differently. Not measured by the candidate check set
+(`session_amend_d4_cause_major` crosses the entity-test and key-binding causes only).
+
+**Status:** recorded; candidate finding for the amendment's next text pass (either split the cause
+— width before code, or code before width — or name a visiting order).
+
 ## S5 finalization — every item tagged; nothing untagged
 
 S5 publish gate: the ambiguity log is finalized — each item carries an owner + a

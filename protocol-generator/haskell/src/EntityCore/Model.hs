@@ -218,8 +218,24 @@ envelopeToCbor env =
 -- Only an envelope that passes all four is named ('envelopeName').
 envelopeOfCbor :: Value -> Either CodecError Envelope
 envelopeOfCbor c = do
+  -- Amendment DRAFT 2, D-4: CAUSE-MAJOR. Each cause is judged over EVERY entity
+  -- and hash before the next cause is judged at all, so the first failing CAUSE's
+  -- code is emitted whatever the order of the @included@ keys: closed wrapper ->
+  -- entity test over every entity -> hash format over every hash -> root binding
+  -- -> the @included@ key bindings. Until DRAFT 2 this ran entity-major (each
+  -- @included@ entry through all its tests in turn), so a not-entity entry and a
+  -- mis-keyed one together answered @invalid_request@ or @hash_mismatch@ by how
+  -- their keys sorted.
   (rootC, incKvs) <- wrapper c
-  root <- wireEntity rootC
+  let entities = rootC : map snd incKvs
+  -- the entity test, every entity
+  mapM_ entityTest entities
+  -- hash format, every hash: each content_hash, then each included key
+  mapM_ (\e -> case mapGet e "content_hash" of Just (VBytes h) -> hashForm h; _ -> Right ()) entities
+  mapM_ (\(k, _) -> case k of VBytes h -> hashForm h; _ -> invalid "envelope: included key not a byte string") incKvs
+  -- root binding
+  root <- entityOfCbor rootC
+  -- the included key bindings (an entry's own content_hash binding and its key)
   included <- mapM parseIncluded incKvs
   Right (Envelope root included)
   where
@@ -246,8 +262,7 @@ envelopeOfCbor c = do
     entityShape (VMap _) = invalid "envelope: an entity map holds a key beside type, data, content_hash, or lacks one (F121, F119)"
     entityShape _ = invalid "envelope: an entity is not a map"
     parseIncluded (VBytes h, v) = do
-      hashForm h
-      e <- wireEntity v
+      e <- entityOfCbor v
       -- §3.1: included content_hash MUST match the map key. §5.2a pins the
       -- disposition for refusing it at the decode boundary to 400 hash_mismatch
       -- [MUST] (0.8.2.24 N4/N5) — see 'HashMismatch'. This answered
@@ -257,18 +272,17 @@ envelopeOfCbor c = do
         else Right (h, e)
     parseIncluded _ = invalid "envelope: included key not a byte string"
 
--- | One entity of the wire wrapper, after 'envelopeOfCbor''s shape check: the
--- @core/entity@ test, the width rule on its @content_hash@, then 'entityOfCbor'
--- (which recomputes and binds).
-wireEntity :: Value -> Either CodecError Entity
-wireEntity c = do
+-- | The @core/entity@ test on one entity of the wire wrapper (F119): a non-empty
+-- text @type@ and a @content_hash@ byte string ('envelopeOfCbor''s shape check has
+-- already required the three keys).
+entityTest :: Value -> Either CodecError ()
+entityTest c = do
   case mapGet c "type" of
     Just (VText t) | not (T.null t) -> Right ()
     _ -> Left (Unsupported "entity: type absent, not text, or empty")
   case mapGet c "content_hash" of
-    Just (VBytes h) -> hashForm h
+    Just (VBytes _) -> Right ()
     _ -> Left (Unsupported "entity: content_hash absent or not a byte string (F119)")
-  entityOfCbor c
 
 -- | The DRAFT 7 width rule (§6.3 @put@ step 1, §1.2) on one @system/hash@. A length
 -- is checked only against a code this peer runs.

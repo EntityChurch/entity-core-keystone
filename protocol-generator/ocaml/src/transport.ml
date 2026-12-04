@@ -163,7 +163,23 @@ let ended_outcome io : reply =
    never to the session. [`Closed]: the transport ended first (§6.12
    connection_broken); [`Not_admitted]: the other end's CLOSE arrived first (§4.0
    Close (3)); [`Timeout]: the deadline expired. *)
+(* Amendment DRAFT 2, the sender's halves, at the ONE point every outbound request is
+   registered and written: D-8 -- never the empty string (or no string) as a
+   `request_id`; D-6 -- a connect EXECUTE never carries `author` or `capability`. Either
+   is a programming error in this peer, raised before anything is registered or written. *)
+let check_outbound (req : Model.envelope) : unit =
+  let root = req.Model.root in
+  (match Model.text_field root "request_id" with
+   | Some rid -> Wire.require_request_id rid
+   | None -> raise Wire.Empty_request_id);
+  match Model.text_field root "uri" with
+  | Some u when Wire.names_connect_path u
+                && (Model.field root "author" <> None || Model.field root "capability" <> None) ->
+      invalid_arg "Transport.request: a connect EXECUTE is sent with no author and no capability"
+  | _ -> ()
+
 let request ?deadline_s (io : io) (req : Model.envelope) : reply =
+  check_outbound req;
   let request_id = Option.value ~default:"" (Model.text_field req.Model.root "request_id") in
   let slot = ref None and expired = ref false and cond = Condition.create () in
   (* §3a: registered under the NAME of the envelope it writes. *)

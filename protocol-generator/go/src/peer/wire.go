@@ -241,10 +241,20 @@ func withResource(r cbor.Value) execOpt {
 
 // MakeExecute builds a system/protocol/execute entity (§3.2). params is the
 // inner params entity carried verbatim in the data.
+//
+// D-6's sender half (amendment DRAFT 2, §4.2a "a connect EXECUTE is SENT with no `author`
+// and no `capability`" [MUST]): for a connect path, in any of §1.4's spellings and for
+// any peer, the author, its audience and the capability are NOT WRITTEN, whatever the
+// caller asked — every authored send of this peer (BuildExecute, outboundDispatch) builds
+// its EXECUTE here, so no general execute path can author a connect operation. `extra`
+// is the one deliberate escape hatch (a check's way to send what this peer never writes).
 func MakeExecute(requestID, uri, operation string, params Entity, opts ...execOpt) Entity {
 	var o execOpts
 	for _, fn := range opts {
 		fn(&o)
+	}
+	if isConnectPath(uri) {
+		o.author, o.capability, o.audience = nil, nil, ""
 	}
 	pairs := []cbor.Pair{
 		cbor.Entry("request_id", cbor.Text(requestID)),
@@ -272,6 +282,28 @@ func MakeExecute(requestID, uri, operation string, params Entity, opts ...execOp
 	}
 	pairs = append(pairs, o.extra...)
 	return mustEntity("system/protocol/execute", cbor.NewMap(pairs...))
+}
+
+// isConnectPath reports whether uri addresses a connect handler — this peer's or any
+// other's — in any of §1.4's spellings: peer-relative `system/protocol/connect`,
+// absolute `/{peer}/system/protocol/connect`, or `entity://{peer}/system/protocol/connect`.
+// It is the SENDER's test (D-6), so it names no local peer.
+func isConnectPath(uri string) bool {
+	u := normalizeURI(uri)
+	const tail = "system/protocol/connect"
+	if u == tail {
+		return true
+	}
+	if len(u) < len(tail)+3 || u[0] != '/' || u[len(u)-len(tail):] != tail || u[len(u)-len(tail)-1] != '/' {
+		return false
+	}
+	seg := u[1 : len(u)-len(tail)-1]
+	for i := 0; i < len(seg); i++ {
+		if seg[i] == '/' {
+			return false
+		}
+	}
+	return seg != ""
 }
 
 // ── EXECUTE_RESPONSE builder (§3.3) ─────────────────────────────────────────

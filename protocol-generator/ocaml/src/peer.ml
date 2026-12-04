@@ -462,6 +462,14 @@ let outbound_dispatch (t : t) (conn : conn) ~(uri : string) ~(operation : string
       let audience =
         if String.equal named t.local_peer then Option.value ~default:named conn.remote_peer_id else named
       in
+      if Wire.names_connect_path uri then
+        (* Amendment DRAFT 2 D-6, the sender's half (§4.2a MUST): a connect EXECUTE is SENT
+           with no `author` and no `capability` -- and so no signature, no audience and
+           nothing carried: {root}. Until DRAFT 2 this general path authored every
+           EXECUTE it built, a connect operation included.
+           PLANT P-D6S: author it as below -> m1_amend2 "D6 sender" rows red. *)
+        send { Model.root = Wire.make_connect_execute ~request_id ~operation ~params (); included = [] }
+      else
       let exec =
         Wire.make_execute ~request_id ~uri ~operation ~params ?resource
           ~author:t.identity.identity_hash ~audience
@@ -776,11 +784,31 @@ let is_connect_uri (t : t) (uri : string) : bool =
 (* §4.7's refusal order for connect operations: (2) an operation this peer does not
    implement is 501 in any state; (3) state; then the operation's own steps. Step 1
    (pre-admission) is the frame layer's. *)
+(* Amendment DRAFT 2, §4.7's order on a connect EXECUTE (member types, step 1a, ran in
+   [dispatch] before this):
+     2  operation  -- not implemented: 501 unsupported_operation (with `author` or
+                      `once: true` too: nothing about the request is judged first)
+     3  state      -- a second `authenticate`: 409, its parameters not evaluated
+     4  structure  -- D-6: an `author` or a `capability` (a connect EXECUTE is sent bare,
+                      §4.2a): 400 invalid_request. D-7: `once: true` (a connect operation
+                      has no author, so §4.2b item 1 refuses it): 400 invalid_request.
+                      Then the operation's own params (authenticate's §4.7 step 4).
+   PLANT P-D6: drop the author/capability arm -> m1_amend2 "D6 renew + author" red.
+   PLANT P-D7: judge `once` ahead of the operation -> "D7 once on an unimplemented" red. *)
+let connect_structure_refusal (exec : Model.entity) : outcome option =
+  if Model.field exec "author" <> None || Model.field exec "capability" <> None then
+    Some (err 400 "invalid_request" ~message:"connect: a connect EXECUTE carries no author and no capability")
+  else if Model.field exec "once" = Some (Cbor.Bool true) then
+    Some (err 400 "invalid_request" ~message:"connect: once on an EXECUTE with no author")
+  else None
+
 let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (string * Model.entity) list) : outcome =
   match Model.text_field exec "operation" with
   | None | Some "" -> err 400 "invalid_request" ~message:"connect: operation absent or not text"
-  | Some "authenticate" ->
-      if conn.established then err 409 "connection_already_established" else authenticate t conn exec ~included
+  | Some "authenticate" when conn.established -> err 409 "connection_already_established"
+  | Some ("authenticate" | "renew") when connect_structure_refusal exec <> None ->
+      Option.get (connect_structure_refusal exec)
+  | Some "authenticate" -> authenticate t conn exec ~included
   | Some "renew" -> (
       (* §4.4: on an established session only; returns what authenticate would deliver
          now; counts against §4.10(h). Before establishment the transport admits only
@@ -2178,6 +2206,19 @@ let internal_error_response (env : Model.envelope) : Model.envelope option =
     { Model.root = Wire.make_response ~request_id ~status:500 ~result:(Wire.error_result "internal_error");
       included = [] }
 
+(* Amendment DRAFT 2 F128: §6.5's "Admit resource targets (§5.4): canonicalize each entry
+   of execute.resource.targets; any yielding NEVER_MATCH -> 400 invalid_path". Member types
+   has already typed `targets` as an array of strings. *)
+let resource_inadmissible (t : t) (exec : Model.entity) : bool =
+  match Option.bind (Model.field exec "resource") (fun r -> Model.map_get r "targets") with
+  | Some (Cbor.Array l) ->
+      List.exists
+        (function
+          | Cbor.Text p -> String.equal (Capability.canonicalize ~local_peer:t.local_peer p) Capability.never_match
+          | _ -> true)
+        l
+  | _ -> false
+
 (* `once: true` asks for at-most-once (§4.2b). `once: false` asks for nothing. *)
 let once_set (exec : Model.entity) : bool = Model.field exec "once" = Some (Cbor.Bool true)
 
@@ -2199,16 +2240,50 @@ let once_set (exec : Model.entity) : bool = Model.field exec "once" = Some (Cbor
    Post-merge review (2026-10-16): until then this typed `deliver_token` (a SUBSCRIPTION
    field, not an EXECUTE's -- F126's note) and did not type `deliver_to`, `resource`,
    `bounds` or `params`. *)
+(* Amendment DRAFT 2 D-2: member types judges every member against its declared type
+   THROUGH EVERY TYPE THAT DECLARATION NAMES, and stops at `params.data`:
+     resource    system/protocol/resource-target: `targets` (required) and `exclude`
+                 (optional) arrays of system/tree/path -- strings. Typing a path checks
+                 string-ness only (§2.6), so the invalid_path arms stay reachable.
+     params      core/entity, and its content_hash BINDS it (§1.8): `{}` or a false
+                 content hash is 400 invalid_request here, never a later 500.
+     bounds      system/bounds: ttl, budget, cascade_depth, chain_depth uint; chain_id,
+                 parent_chain_id text; visited an array of paths -- each optional.
+     deliver_to  system/delivery-spec: `uri` (required) a path, `operation` text.
+   A member none of these types declares is open (§2.10) and never judged (D-9).
+   Until DRAFT 2 the structured members were typed by their CBOR major type only, so
+   `params = {}` reached the handler's params read and answered 500, and
+   `resource: {targets: 5}` reached check_permission and answered 403.
+   PLANT P-D2: type the structured members as maps only -> m1_amend2 "D2" rows red. *)
 let execute_mistyped (exec : Model.entity) : bool =
-  let present_not ok k = match Model.field exec k with None -> false | Some v -> not (ok v) in
   let is_text = function Cbor.Text _ -> true | _ -> false
   and is_bytes = function Cbor.Bytes _ -> true | _ -> false
   and is_uint = function Cbor.Uint _ -> true | _ -> false
-  and is_bool = function Cbor.Bool _ -> true | _ -> false
-  and is_map = function Cbor.Map _ -> true | _ -> false in
+  and is_bool = function Cbor.Bool _ -> true | _ -> false in
+  let texts = function Cbor.Array l -> List.for_all is_text l | _ -> false in
+  (* a record of [spec] = (key, required, test) *)
+  let record spec = function
+    | Cbor.Map _ as m ->
+        List.for_all
+          (fun (k, required, ok) -> match Model.map_get m k with None -> not required | Some v -> ok v)
+          spec
+    | _ -> false
+  in
+  let resource_target = record [ ("targets", true, texts); ("exclude", false, texts) ] in
+  let bounds =
+    record
+      [ ("ttl", false, is_uint); ("budget", false, is_uint); ("chain_id", false, is_text);
+        ("parent_chain_id", false, is_text); ("cascade_depth", false, is_uint); ("chain_depth", false, is_uint);
+        ("visited", false, texts) ]
+  in
+  let delivery_spec = record [ ("uri", true, is_text); ("operation", false, is_text) ] in
+  let present_not ok k = match Model.field exec k with None -> false | Some v -> not (ok v) in
   List.exists (present_not is_text) [ "request_id"; "uri"; "operation"; "audience" ]
   || List.exists (present_not is_bytes) [ "author"; "capability" ]
-  || List.exists (present_not is_map) [ "resource"; "params"; "bounds"; "deliver_to" ]
+  || present_not resource_target "resource"
+  || present_not Model.binds_as_entity "params"
+  || present_not bounds "bounds"
+  || present_not delivery_spec "deliver_to"
   || present_not is_uint "expires_at"
   || present_not is_bool "once"
 
@@ -2294,23 +2369,13 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
          PLANT P-AL6: move it back below the address gate -> AL6b red. *)
       if execute_mistyped exec then
         err 400 "invalid_request" ~message:"a member the EXECUTE type declares, present with another type"
-      else if is_connect_uri t uri then begin
-        (* K-29-1 alignment AL-2: the structure step's "`once` with no `expires_at` or no
-           `author`" binds a system/protocol/connect operation too (renew, ping): 400
-           invalid_request, before the connect handler runs. (`once: false` is absent.)
-           PLANT P-AL2: drop this arm -> AL2a red (renew answers 200). *)
-        if once_set exec && Model.field exec "author" = None then
-          err 400 "invalid_request" ~message:"once on an EXECUTE with no author"
-        else if once_set exec && Model.field exec "expires_at" = None then
-          err 400 "invalid_request" ~message:"once with no expires_at"
-        (* An authored `once` on the connect path (no real caller sends one): the `once`
-           step after operation-existence, as on every other path. *)
-        else if once_set exec then
-          (match Model.text_field exec "operation" with
-           | Some ("authenticate" | "renew") -> err 501 "once_unsupported" ~message:"this peer does not offer once"
-           | _ -> err 501 "unsupported_operation" ~message:"connect: operation not implemented")
-        else connect_handler t conn exec ~included:env.included
-      end
+      else if is_connect_uri t uri then
+        (* Amendment DRAFT 2 D-6 / D-7: a connect operation is judged in §4.7's order,
+           which is the connect handler's (operation -> state -> structure, where an
+           `author`, a `capability` and `once: true` are refused). Until DRAFT 2 the
+           `once` arms sat here, ahead of operation-existence, and an authored connect
+           EXECUTE was served. *)
+        connect_handler t conn exec ~included:env.included
       else begin
         (* §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate used
            to sit inside the Req_allow arm, so a pre-establishment EXECUTE naming a FOREIGN
@@ -2442,6 +2507,17 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                §4.7 0.8.2.6 orders it before authentication. Reaching this arm at all now
                means the path is local. *)
             let path = addr_path in
+              (* Amendment DRAFT 2 F128 (CORE-TREE-PATH-FLEX-1): RESOURCE ADMISSION, after
+                 the chain and before handler resolution (§5.2's order tail, §6.5's
+                 diagram): an entry of `resource.targets` that canonicalizes to NEVER_MATCH
+                 (`./`, `../`, `*/`) is 400 invalid_path whatever the caller holds and
+                 whether or not a handler exists -- it is a fault in the caller's own
+                 bytes. Until DRAFT 2 it reached check_permission (403 capability_denied)
+                 or handler resolution (404).
+                 PLANT P-F128: drop this arm -> m1_amend2 "F128" rows red. *)
+              if resource_inadmissible t exec then
+                err 400 "invalid_path" ~message:"a resource target is not admissible (section 5.4)"
+              else
               match resolve_handler t path with
               | None -> err 404 "handler_not_found" ~message:path
               | Some (pattern, _suffix) -> (
@@ -2557,6 +2633,14 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
       end
       with
       | Capability.Unresolvable_grantee -> err 401 "unresolvable_grantee"
+      (* Amendment DRAFT 2 D-2: a caller's bad bytes are never a 500. An entity the
+         CALLER sent that is not one, or whose hash lies, reaching a read below member
+         types (a `params.data` member a handler reads as an entity, say) is the
+         caller's fault and is answered as the boundary answers it. Nothing this peer
+         builds raises these: [Model.make] computes its hash. *)
+      | Model.Bad_entity _ -> err 400 "invalid_request"
+      | Model.Hash_mismatch _ -> err 400 "hash_mismatch"
+      | Model.Unsupported_hash_format _ -> err 400 "unsupported_content_hash_format"
       | _ -> err 500 "internal_error"
     in
     let response = Wire.make_response ~request_id ~status:outcome.status ~result:outcome.result in

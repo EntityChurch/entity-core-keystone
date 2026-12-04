@@ -184,6 +184,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   EVERY derived artifact between the parent's source and the byte the peer executes** — here
   source → `.wasm` → `.cwasm` — and rebuild the last one, not the first. A parent fix that "did not
   propagate" is a claim about a build graph, not about the child.
+  **Second shape, 2026-10-17 — a NEW tool borrowing another tool's binaries.** `tools/amend-probe/`'s
+  first `run.py` reused `output/channel-interop/bin/<peer>/host`, and every one of those five hosts
+  predated the `authenticate.grant` fix (`2e617d3d`), so the probe would have measured the code the
+  fix replaced and reported it as the cohort. Caught by the agent writing it, not by any check.
+  **Enforcement:** `amend-probe/run.py` builds from the tree by default (`REUSE_INTEROP=1` is the
+  explicit opt-in). The general rule: a tool that reads another tool's `output/` directory inherits
+  its staleness and none of its rebuild triggers — build your own, or check the binary is newer than
+  the last commit touching the peer's source.
 
 - **AN ENUMERATED IGNORE LIST FAILS OPEN, AND THE OMISSION IS ALWAYS THE NEWEST ARTIFACT.** Candidate
   (2026-09-17). `protocol-generator/c/.gitignore` names `conformance` `smoke-bin` `entity-peer-c`

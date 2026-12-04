@@ -503,11 +503,32 @@ public enum Capability {
     }
 
     /// §3.2 resource-target `{targets, exclude?}`.
+    ///
+    /// FAIL-CLOSED ON WHAT IT CANNOT READ (D-2, amendment DRAFT 2). `from` answers `nil` ONLY for
+    /// an ABSENT `resource` (no resource check at dispatch, §3.2). A PRESENT one it cannot read
+    /// — not a map, `targets` absent or not a list, any target or exclude that is not text — is
+    /// an `unreadable` target, which `checkResourceScope` REFUSES. BEFORE (keystone's own
+    /// defect): `from` answered `nil` for a non-list `targets` and `compactMap`-dropped non-text
+    /// elements, so `checkPermission` SKIPPED the resource dimension (`resource: {targets: 5}`
+    /// and `targets: [5]` were both "no resource") and only the tree handler's own
+    /// `pathPermitted` stood behind it. Member types now refuses such a request before
+    /// `check_permission` runs (`Wire.isResourceTarget`); this is the second wall, for a caller
+    /// that reaches the permission path without it.
     public struct ResourceTarget: Sendable {
         public let targets: [String]
         public let exclude: [String]
+        /// False for a present `resource` this peer could not read: it authorizes nothing.
+        public let readable: Bool
+        public init(targets: [String], exclude: [String], readable: Bool = true) {
+            self.targets = targets
+            self.exclude = exclude
+            self.readable = readable
+        }
         public static func from(_ v: CBORValue?) -> ResourceTarget? {
-            guard let v, let t = v.arrayAt("targets") else { return nil }
+            guard let v else { return nil }
+            guard Wire.isResourceTarget(v), let t = v.arrayAt("targets") else {
+                return ResourceTarget(targets: [], exclude: [], readable: false)
+            }
             return ResourceTarget(
                 targets: t.compactMap { $0.textValue },
                 exclude: (v.arrayAt("exclude") ?? []).compactMap { $0.textValue })
@@ -521,6 +542,9 @@ public enum Capability {
     public static func checkResourceScope(
         _ rt: ResourceTarget, _ grantResources: Scope, localPeerID: String, granterFrame: String
     ) -> Bool {
+        // A resource the caller sent and this peer could not read authorizes NOTHING (D-2):
+        // refused here, never skipped. FIRST, before any grant is consulted.
+        guard rt.readable else { return false }
         let callerExclude = rt.exclude
         // An unmatchable GRANT exclude excludes everything (0.8.2.21). FIRST, before
         // any target: the coverage tests below are correct in isolation and are simply
@@ -996,11 +1020,14 @@ public enum Capability {
                 return deny
             }
             // Signature (single-sig): find by target, verify signer == granter.
+            // D-5's principle on every link (amendment DRAFT 2): ANY signature over the link by
+            // its granter that verifies; other signatures over it are ignored, so the verdict
+            // does not depend on `included`'s hash-table order. BEFORE: the first signature
+            // over the link was taken and required to be the granter's.
             guard let granterHash = current.data.bytesAt("granter"),
-                  let sig = Wire.findSignature(target: current.contentHash ?? [], in: included),
                   let granter = resolve(granterHash) else { return deny }
-            guard let sigSigner = sig.data.bytesAt("signer"), sigSigner.elementsEqual(granterHash) else { return deny }
-            guard verifySignature(sig, by: granter) else { return deny }
+            guard Wire.hasVerifyingSignature(target: current.contentHash ?? [], signer: granterHash,
+                                             signerEntity: granter, in: included) else { return deny }
 
             // Grantee resolution (PR-3): per-link, MUST resolve to a present peer.
             guard let granteeHash = current.data.bytesAt("grantee"), resolve(granteeHash) != nil else {

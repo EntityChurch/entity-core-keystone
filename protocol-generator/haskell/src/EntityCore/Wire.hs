@@ -17,6 +17,8 @@ module EntityCore.Wire
   , salvageRequestId
   , salvageIsResponse
   , executeMistyped
+  , senderRefusal
+  , isConnectPath
     -- * §4.11 pre-admission refusals (0.8.2.25)
   , FramingRefusal (..)
   , preAdmissionRefusal
@@ -47,30 +49,83 @@ import EntityCore.Model
 -- address gate, because "the address gate cannot gate a @uri@ that is not text".
 -- Such an envelope has passed the receive boundary (every hash binds, the wrapper
 -- is closed), so its signed @400 invalid_request@ names it as @request@ (§3.3) and
--- carries its @request_id@. An ABSENT member is not judged here; the step that
--- needs it refuses its absence. A member §3.2 does not declare is not judged at all
--- (open types, §2.10: there is no @deliver_token@ on an EXECUTE — that is
--- SUBSCRIPTION's; this peer judged it as bytes until the fold).
+-- carries its @request_id@. An ABSENT top-level member is not judged here; the step
+-- that needs it refuses its absence.
 --
--- The struct-typed members (@params@ a @core/entity@, @resource@, @bounds@,
--- @deliver_to@) are judged as maps here; what is inside them is the step that reads
--- them (the resource-target scope, the handler's params).
+-- Amendment DRAFT 2 (PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-
+-- CONTRADICTS-ITSELF):
+--
+-- * __D-2__ — every member is judged against its declared type THROUGH EVERY TYPE
+--   THAT DECLARATION NAMES, and stops at @params.data@ (the handler's): @resource@
+--   is a @system/protocol/resource-target@ (@targets@ required, @exclude@ optional,
+--   each a list of @system/tree/path@ = strings — string-ness only, so the
+--   @invalid_path@ arms stay reachable); @bounds@ a @system/bounds@; @deliver_to@ a
+--   @system/delivery-spec@; @params@ a @core/entity@ whose @content_hash@ BINDS it
+--   (§1.8): @params = {}@ or a false hash is @400 invalid_request@ here, never a
+--   store's @500@. Until DRAFT 2 the struct members were judged as maps only, and
+--   @resource: {targets: 5}@ reached the scope matcher (403).
+-- * __D-9__ — only §3.2's members are judged. A member nothing in §3.2 declares
+--   (@deliver_token@, an extension's) is never refused here (§2.10).
 executeMistyped :: Entity -> Bool
 executeMistyped e =
   entType e == "system/protocol/execute"
     && ( any (not . present isText) ["request_id", "uri", "operation", "audience"]
            || any (not . present isBytes) ["author", "capability"]
-           || any (not . present isMap) ["params", "resource", "bounds", "deliver_to"]
+           || not (present isBindingEntity "params")
+           || not (present isResourceTarget "resource")
+           || not (present isBounds "bounds")
+           || not (present isDeliverySpec "deliver_to")
            || not (present isUInt "expires_at")
            || not (present isBool "once")
        )
   where
     present ok k = maybe True ok (field e k)
-    isText v = case v of VText _ -> True; _ -> False
-    isBytes v = case v of VBytes _ -> True; _ -> False
-    isUInt v = case v of VUInt _ -> True; _ -> False
-    isBool v = case v of VBool _ -> True; _ -> False
-    isMap v = case v of VMap _ -> True; _ -> False
+
+-- | The declared-type tests 'executeMistyped' applies (§3.2 and the types it
+-- names). @opt k ok m@: member @k@ of map @m@ absent, or of its type; @req@: present
+-- and of its type.
+isText, isBytes, isUInt, isBool, isPathList :: Value -> Bool
+isText v = case v of VText _ -> True; _ -> False
+isBytes v = case v of VBytes _ -> True; _ -> False
+isUInt v = case v of VUInt _ -> True; _ -> False
+isBool v = case v of VBool _ -> True; _ -> False
+-- | @array_of: system/tree/path@ — a list of strings. String-ness only: the path's
+-- form is the address gate's and admission's (@invalid_path@), never member types'.
+isPathList v = case v of VArray xs -> all isText xs; _ -> False
+
+opt, req :: Text -> (Value -> Bool) -> Value -> Bool
+opt k ok m = maybe True ok (mapGet m k)
+req k ok m = maybe False ok (mapGet m k)
+
+isMapV :: Value -> Bool
+isMapV v = case v of VMap _ -> True; _ -> False
+
+-- | §3.2 @resource@: @system/protocol/resource-target@.
+isResourceTarget :: Value -> Bool
+isResourceTarget m = isMapV m && req "targets" isPathList m && opt "exclude" isPathList m
+
+-- | §3.2 @bounds@: @system/bounds@ (§5.9).
+isBounds :: Value -> Bool
+isBounds m =
+  isMapV m
+    && all (\k -> opt k isUInt m) ["ttl", "budget", "cascade_depth", "chain_depth"]
+    && all (\k -> opt k isText m) ["chain_id", "parent_chain_id"]
+    && opt "visited" isPathList m
+
+-- | §3.2 @deliver_to@: @system/delivery-spec@.
+isDeliverySpec :: Value -> Bool
+isDeliverySpec m = isMapV m && req "uri" isText m && opt "operation" isText m
+
+-- | §3.2 @params@: a @core/entity@ — a non-empty text @type@, @data@, and a
+-- @content_hash@ byte string that binds @{type, data}@ (§1.8; D-2: "@params@ is an
+-- entity whose @content_hash@ binds it").
+isBindingEntity :: Value -> Bool
+isBindingEntity v =
+  isMapV v
+    && req "type" (\t -> case t of VText s -> not (T.null s); _ -> False) v
+    && req "data" (const True) v
+    && req "content_hash" isBytes v
+    && either (const False) (const True) (entityOfCbor v)
 
 -- | §1.6 SHOULD bound — 16 MiB.
 maxFrame :: Int
@@ -265,6 +320,36 @@ makeConnectExecute requestId operation params =
         , (VText "params", entityToCbor params)
         ]
     )
+
+-- | Amendment DRAFT 2 — the SENDER's half of two rulings, checked at the one point
+-- every outbound request passes ('EntityCore.Transport.outboundWithin'), so it holds
+-- by construction rather than by each builder's coincidence:
+--
+-- * __D-8__: a sender MUST NOT write the empty string as a @request_id@ (it is
+--   what a refusal that read no @request_id@ carries).
+-- * __D-6__: a connect EXECUTE is SENT with no @author@ and no @capability@
+--   (§4.2a's sender rule).
+--
+-- 'Just' the reason when @e@ must not be sent.
+senderRefusal :: Entity -> Maybe String
+senderRefusal e
+  | entType e /= "system/protocol/execute" = Nothing
+  | maybe True T.null (textField e "request_id") = Just "an EXECUTE's request_id is never empty or absent (D-8)"
+  | maybe False isConnectPath (textField e "uri")
+  , maybe False (const True) (field e "author") || maybe False (const True) (field e "capability") =
+      Just "a connect EXECUTE is sent with no author and no capability (D-6)"
+  | otherwise = Nothing
+
+-- | Does @uri@ address @system/protocol/connect@ — peer-relative, @/{peer}/…@ or
+-- @entity://{peer}/…@ (§1.4's three spellings)?
+isConnectPath :: Text -> Bool
+isConnectPath uri =
+  let rel = case T.stripPrefix "entity://" uri of
+        Just rest -> T.drop 1 (T.dropWhile (/= '/') rest)
+        Nothing -> case T.stripPrefix "/" uri of
+          Just rest -> T.drop 1 (T.dropWhile (/= '/') rest)
+          Nothing -> uri
+   in rel == "system/protocol/connect"
 
 -- | The peer an absolute URI names: @/{peer}/…@ or @entity://{peer}/…@.
 uriPeer :: Text -> Maybe Text

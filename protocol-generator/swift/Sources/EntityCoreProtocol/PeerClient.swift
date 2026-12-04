@@ -268,6 +268,9 @@ public final class PeerClient: @unchecked Sendable {
                         resourceTargets: [String]? = nil, includeAuthority: Bool = true) async throws -> Envelope {
         let reqID = nextRequestID()
         let author = identity.identityHash
+        // D-6's sender half: a connect EXECUTE carries no authority (`Wire.buildExecute` drops
+        // `author`/`capability` for it by construction; nothing of the chain is carried either).
+        let includeAuthority = includeAuthority && !Peer.isConnectURI(Capability.normalizeURI(uri))
         let exec = try Wire.buildExecute(
             requestID: reqID, uri: uri, operation: operation, params: params,
             author: includeAuthority ? author : nil,

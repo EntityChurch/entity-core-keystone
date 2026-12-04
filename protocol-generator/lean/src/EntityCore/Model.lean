@@ -205,19 +205,74 @@ def wireEntityE (v : Value) : Except EnvelopeRefusal Entity := do
   let e := make typ d
   if baEq h e.hash then .ok e else .error .hashMismatch
 
+/-- The entity test ALONE on one wire entity map (§6.3 `put` step 1's `core/entity`; F119):
+a NON-EMPTY text `type`, a `data`, a byte-string `content_hash`. No hash is read. -/
+def wireEntityTest (v : Value) : Bool :=
+  (match mapGet v "type" with | some (.text t) => !t.isEmpty | _ => false)
+    && (mapGet v "data").isSome
+    && (match mapGet v "content_hash" with | some (.bytes _) => true | _ => false)
+
+/-- The carried `content_hash` of a wire entity map (empty when it is not a byte string —
+unreachable past `wireEntityTest`), and the bytes of an `included` key (likewise past the
+closed-wrapper test). -/
+def wireCarriedHash (v : Value) : ByteArray :=
+  match mapGet v "content_hash" with | some (.bytes h) => h | _ => ByteArray.empty
+def wireKeyBytes (k : Value) : ByteArray :=
+  match k with | .bytes h => h | _ => ByteArray.empty
+
+/-- The entity a wire map materializes as (`make` over `{type, data}`), past the entity test. -/
+def wireEntityOf (v : Value) : Entity :=
+  match mapGet v "type", mapGet v "data" with
+  | some (.text t), some d => make t d
+  | _, _ => default
+
+def wireFormMalformed (h : ByteArray) : Bool :=
+  match wireHashForm h with | .error .malformed => true | _ => false
+def wireFormUnsupported (h : ByteArray) : Bool :=
+  match wireHashForm h with | .error .unsupportedHashFormat => true | _ => false
+
+/-- **Amendment DRAFT 2, D-4 (F134) — the receive boundary's causes, CAUSE-MAJOR.** After the
+closed wrapper (which `envelopeOfCborE` judges whole, first), the first failing CAUSE is
+answered, each cause judged over EVERY entity or hash before the next is asked:
+
+  entity test over every entity → hash format over every hash → root binding →
+  `included` bindings (an entry's own `content_hash`, then its key)
+
+so the answer never depends on the order the `included` entries are read in — a not-entity
+entry and a mis-keyed entry together are `malformed` (`400 invalid_request`) however their
+keys sort. Until DRAFT 2 the entries were judged ENTRY-major, in a `foldrM` over the map, so
+a frame carrying both answered `hash_mismatch` or `invalid_request` by key order (measured:
+`session_amend_d4_cause_major`). Within the hash-format cause, a hash that does not decode
+or has the wrong width (`malformed`) is ranked before a format this peer does not run
+(`unsupportedHashFormat`) — the ranking is fixed, never by position (logged as an
+ambiguity: the text names one cause, "hash format", and two codes).
+
+Every cause is an `all`/`any` over the entries, which is what makes the verdict a function
+of the entry SET: `boundaryCause_perm` (proofs/EntityCoreProofs/BoundaryProofs.lean) proves
+it is invariant under every permutation of `included`. -/
+def boundaryCause (rootV : Value) (inc : List (Value × Value)) : Option EnvelopeRefusal :=
+  let anyHash (p : ByteArray → Bool) : Bool :=
+    p (wireCarriedHash rootV) || inc.any (fun kv => p (wireKeyBytes kv.1) || p (wireCarriedHash kv.2))
+  if !(wireEntityTest rootV && inc.all (fun kv => wireEntityTest kv.2)) then some .malformed
+  else if anyHash wireFormMalformed then some .malformed
+  else if anyHash wireFormUnsupported then some .unsupportedHashFormat
+  else if !baEq (wireCarriedHash rootV) (wireEntityOf rootV).hash then some .hashMismatch
+  else if !(inc.all (fun kv => baEq (wireCarriedHash kv.2) (wireEntityOf kv.2).hash)) then some .hashMismatch
+  else if !(inc.all (fun kv => baEq (wireKeyBytes kv.1) (wireEntityOf kv.2).hash)) then some .hashMismatch
+  else none
+
 /-- The receive boundary's envelope parse (§3.1, §3.3, §6.3 `put` step 1, §1.8 item 1 — folded at 0.8.3.27 from carried-request DRAFT 7 §3.1, §3a, §6.3
 `put` step 1). Every refusal here is made before admission, and its response names NO
 `request`: each is something anyone on the path can make from an honest request. In
-order (tools/spike/k29/DESIGN.md steps 2–5):
+order:
 
 1. **The wire wrapper is closed (F121).** The envelope map's keys are exactly `{root}` or
    `{root, included}`; `included`, when present, is a map with at least one entry, every
    key a byte string; every entity map directly in the envelope holds exactly
    `{type, data, content_hash}`. → `malformed` (`400 invalid_request`).
-2. **The root is a `core/entity`** (F119) → `malformed`.
-3. **The width rule** on the root's `content_hash` and on each `included` key and value.
-4. **Binding**: the root's or an entry's `content_hash` is not its recomputed hash, or an
-   `included` key is not its entity's hash → `hashMismatch` (`400 hash_mismatch`).
+2. **`boundaryCause`** (amendment DRAFT 2, D-4): the entity test over every entity, the width
+   rule over every hash, then binding — the root's, then each entry's `content_hash` and key
+   → `hashMismatch` (`400 hash_mismatch`). Cause-major, never entry-major.
 
 Only an envelope that passes all of it is named (`envelopeName`). -/
 def envelopeOfCborE (v : Value) : Except EnvelopeRefusal Envelope := do
@@ -240,16 +295,9 @@ def envelopeOfCborE (v : Value) : Except EnvelopeRefusal Envelope := do
   if !(wireEntityShape rootV) then .error .malformed
   if !(incKvs.all (fun kv => (match kv.1 with | .bytes _ => true | _ => false) && wireEntityShape kv.2)) then
     .error .malformed
-  let root ← wireEntityE rootV
-  let included ← incKvs.foldrM (fun kv acc =>
-    match kv.1 with
-    | .bytes h => do
-        wireHashForm h
-        let e ← wireEntityE kv.2
-        -- §3.1: the included key MUST equal the entity's content_hash.
-        if baEq h e.hash then .ok ((h, e) :: acc) else .error .hashMismatch
-    | _ => .error .malformed) []
-  .ok { root, included }
+  if let some cause := boundaryCause rootV incKvs then .error cause
+  .ok { root := wireEntityOf rootV,
+        included := incKvs.map (fun kv => (wireKeyBytes kv.1, wireEntityOf kv.2)) }
 
 /-- ECF §1.3's order on byte-string map keys: by ENCODED key length first, then bytewise
 on the encoded bytes. -/

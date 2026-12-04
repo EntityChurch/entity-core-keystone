@@ -285,6 +285,15 @@ def conformanceHandlers : List (String × String × List (String × Option Strin
   [ ("system/validate/echo", "validate-echo", [("echo", none, none)]),
     ("system/validate/dispatch-outbound", "validate-dispatch-outbound", [("dispatch", none, none)]) ]
 
+/-- Amendment DRAFT 2, Part B (F142 item 2, F146): **the grant scope is empty when
+`requested_scope` and `internal_scope` are each absent or empty** — stated WITHOUT §6.2's
+`requested_scope or internal_scope or []`, which is truthiness-dependent (a language whose
+`[]` is truthy reads `requested_scope: []` as the scope and drops a non-empty
+`internal_scope`). Here `requested_scope` is the built-in's declared `max_scope`
+(`maxScopeFor`) and `internal_scope` its own grant scope (`ownGrantsFor`). -/
+def grantScopeEmpty (requested internal : Option (List Value)) : Bool :=
+  (requested.getD []).isEmpty && (internal.getD []).isEmpty
+
 /-- Close-out B B-2 (post-0.8.3.25 B, DRAFT 2): a handler THE PEER INSTALLS ITSELF that
 declares no scope — its own grant scope (`ownGrantsFor`, the built-in's `internal_scope`)
 empty AND no `max_scope` — "receives no grant": none is minted or written. The absence is
@@ -295,7 +304,7 @@ grant — a `register`ed handler's above all, whose grant is ALWAYS written beca
 `parent` is the revocation link — is still 403 permission_denied (§6.8). -/
 def ownDeclaresNoScope (pattern : String) : Bool :=
   (bootstrapHandlers ++ conformanceHandlers).any (·.1 == pattern)
-    && (ownGrantsFor pattern).isEmpty && (maxScopeFor pattern).isNone
+    && grantScopeEmpty (maxScopeFor pattern) (some (ownGrantsFor pattern))
 
 -- ── token minting (§6.9 / §6.2) ───────────────────────────────────────────────
 
@@ -655,20 +664,32 @@ inductive ReqVerdict | allow | authnFail | authzDeny | chainTooDeep | unresolvab
   | expired | notYetValid | revoked
   deriving BEq
 
+/-- `find_signature_by_signer(root, author)` (amendment DRAFT 2, D-5): the signatures in
+`included` whose `target` is `target` AND whose `signer` is `signer`. Every other signature
+over the target — by anyone, valid or forged — is not consulted. -/
+def findSignaturesBySigner (env : Envelope) (target signer : ByteArray) : List Entity :=
+  (findSignatures env target).filter (fun s =>
+    match bytesField s "signer" with | some sr => baEq sr signer | none => false)
+
 /-- §5.2 step 2, author authentication (signature over the exec) — the 401 class.
-`some author-hash` when the EXECUTE's signature is the author's and verifies. -/
+`some author-hash` when SOME signature over the root, by the author, verifies.
+
+**Amendment DRAFT 2, D-5 (F136) — a security ruling.** This took the FIRST signature over
+the root (`findSignature`) and refused when its signer was not the author, so a third party
+on a `plain` path denied an honest request by adding ANY signature over its root, by any
+signer, that sorted first in `included` (measured: `session_amend_d5_…`, `401`). Now any
+author signature that verifies suffices, the others are ignored, and the verdict is
+order-independent; a request with no verifying author signature is `401` as before. -/
 def authenticateExec (env : Envelope) : Option ByteArray :=
   let exec := env.root
-  match findSignature env exec.hash with
+  match bytesField exec "author" with
   | none => none
-  | some sgn =>
-    let authorH := bytesField exec "author"
-    let signerOk := match bytesField sgn "signer", authorH with
-      | some s, some a => baEq s a | _, _ => false
-    if !signerOk then none
-    else match authorH, authorH.bind (includedGet env) with
-    | some a, some author => if EntityCore.Identity.verifySignature sgn author then some a else none
-    | _, _ => none
+  | some a =>
+    match includedGet env a with
+    | none => none
+    | some author =>
+      if (findSignaturesBySigner env exec.hash a).any (EntityCore.Identity.verifySignature · author)
+      then some a else none
 
 /-- The §5.5 verdict with S-6's validity codes, on a collected chain rooted at THIS peer. -/
 def chainOutcomeOf (peer : Peer) (env : Envelope) (chain : List Entity) :
@@ -758,6 +779,16 @@ def outboundDispatch (peer : Peer) (conn : Conn) (uri operation : String) (param
   | none => pure none
   | some send =>
     let requestId ← conn.nextOutRequestId
+    -- Amendment DRAFT 2, D-6 (F137) — THE SENDER'S HALF, on the GENERAL execute path: "a
+    -- connect EXECUTE is SENT with no `author` and no `capability`" (§4.2a). A connection
+    -- path is the session's own operation: no author, no capability, no audience, no
+    -- signature, nothing carried. (`Transport.writeFramed` refuses one that slips anyway.)
+    if EntityCore.Wire.isConnectionUri uri then
+      let exec := make "system/protocol/execute"
+        (.map ([(.text "request_id", .text requestId), (.text "uri", .text uri),
+                (.text "operation", .text operation), (.text "params", toCbor params)]
+               ++ (match resource with | some r => [(.text "resource", r)] | none => [])))
+      return some (← send { root := exec, included := [] } deadlineMs)
     -- `audience` names the peer the request is for (§3.2, 0.8.3.26): this seam sends on
     -- the session, so that is the session's authenticated peer.
     let exec := EntityCore.Wire.makeExecute requestId uri operation params
@@ -1069,24 +1100,46 @@ def connectRenew (peer : Peer) (conn : Conn) : IO Outcome := do
 
 -- ── connect handler (§4.1, §4.6, §4.7) ──────────────────────────────────────────
 
+/-- §4.7 step 4's connect STRUCTURE, beyond the operation's own params (amendment DRAFT 2):
+- **D-6 (F137)**: a connect EXECUTE carrying `author` or `capability` → `400 invalid_request`.
+  Ignoring them would serve an authored, possibly carried `renew` as the carrier's own
+  session operation — the seam collapse §4.2a's partition exists to prevent.
+- **D-7 (F129)**: `once: true` → `400 invalid_request` — a connect operation has no `author`,
+  so §4.2b item 1 already refuses it; this places that refusal in §4.7's order.
+(`once: 5` is a member-types `400` at step 1a, not here.) -/
+def connectStructureFault (exec : Entity) : Option Outcome :=
+  if (field exec "author").isSome || (field exec "capability").isSome then
+    some (err 400 "invalid_request" (some "connect: a connect EXECUTE carries no author and no capability"))
+  else if field exec "once" matches some (.bool true) then
+    some (err 400 "invalid_request" (some "connect: once on a connect operation (no author, no key)"))
+  else none
+
 /-- The session's own operations. The transport hands this handler only `authenticate`
 before establishment (§4.2); on an established session every connect operation arrives
-here, and is ordered by §4.7: an unimplemented operation (501, any state), the state
-(409), then the operation's own steps. -/
+here, and is ordered by §4.7: member types (step 1a, already judged by `dispatch`), an
+unimplemented operation (501, any state — step 2), the state (409 — step 3, which does not
+evaluate the parameters), then STRUCTURE (step 4: `connectStructureFault`, then the
+operation's own params) and the operation's own steps. -/
 def connectHandler (peer : Peer) (conn : Conn) (exec : Entity)
     (included : List (ByteArray × Entity)) : IO Outcome := do
   match textField exec "operation" with
-  | some "authenticate" => connectAuthenticate peer conn exec included
+  | some "authenticate" =>
+    -- (3) STATE: a second authenticate is 409 whatever else it carries.
+    if ← conn.established.get then return err 409 "connection_already_established"
+    if let some f := connectStructureFault exec then return f
+    connectAuthenticate peer conn exec included
   | some "renew" =>
+    if let some f := connectStructureFault exec then return f
     if ← conn.established.get then connectRenew peer conn
     else pure (err 400 "invalid_request" (some "renew: the session is not established"))
-  -- §4.7 step 4: an operation name absent or not a text string is STRUCTURE. It
-  -- cannot be step 2 — there is no well-formed name to be unimplemented.
+  -- An operation name absent or not a text string is a member-types fault (§4.7 step 1a
+  -- since DRAFT 2, D-1); kept total. It cannot be step 2 — there is no well-formed name to
+  -- be unimplemented.
   | none | some "" => pure (err 400 "invalid_request" (some "connect: operation absent or not text"))
   -- §4.7 step 2 (§3.3's 501 row): a well-formed connect operation this peer does not
-  -- implement is 501 unsupported_operation IN ANY STATE, before state is consulted —
-  -- `hello` included (it is the responder's declaration, not an operation), and `ping`
-  -- (this peer implements no keepalive).
+  -- implement is 501 unsupported_operation IN ANY STATE, before state is consulted and
+  -- before step 4 (so `once: true` on one is still 501, D-7) — `hello` included (it is the
+  -- responder's declaration, not an operation), and `ping` (no keepalive here).
   | some other => pure (err 501 "unsupported_operation" (some s!"connect: {other}"))
 
 -- ── tree handler (§6.3) ───────────────────────────────────────────────────────
@@ -1113,6 +1166,18 @@ def pathFlexOk (target : String) : Bool :=
     else
       let body := match res.2.reverse with | "" :: rest => rest.reverse | _ => res.2
       body.all (fun s => s != "" && s != "." && s != "..")
+
+/-- §6.5 "Admit resource targets" (§5.4; amendment DRAFT 2, F128): every entry of
+`execute.resource.targets` is a path `pathFlexOk` admits (no NUL, no empty, `.` or `..`
+segment, an absolute path's first segment a peer-id in its one form) whose canonical form
+is not `NEVER_MATCH` (`./`, `../`, `*/` leading). Member types (D-2) has already typed
+`targets` as an array of text; an absent `resource` admits trivially. -/
+def resourceTargetsAdmissible (localPeer : String) (exec : Entity) : Bool :=
+  match (field exec "resource").bind (fun r => mapGet r "targets") with
+  | some (.array ts) => ts.all (fun t => match t with
+      | .text p => pathFlexOk p && EntityCore.Capability.canonSegs localPeer p != EntityCore.Capability.neverMatch
+      | _ => false)
+  | _ => true
 
 def isDeletionMarker (peer : Peer) (h : ByteArray) : IO Bool := do
   match ← EntityCore.Store.getByHash peer.store h with
@@ -2352,8 +2417,16 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
     -- connect`, `/{local}/…`, `entity://{local}/…`); a foreign peer's is not ours.
     let isConnect := EntityCore.Capability.dispatchPath peer.localPeer uri
       == some ("/" ++ peer.localPeer ++ "/system/protocol/connect")
+    -- Amendment DRAFT 2, D-1 (F147): before establishment a frame is an `authenticate` when
+    -- its `uri` and `operation` say so — read as TEXT (one that is not text is "anything
+    -- else" and ends the session) — and every other member is judged by MEMBER TYPES, §4.7's
+    -- new step 1a, before the connection handler. An `authenticate` refused there is refused
+    -- as §4.7 refuses an `authenticate`: `400 invalid_request`, and the session ends (the
+    -- transport's `.refused`). Until DRAFT 2 an `authenticate` with `audience: 1` ESTABLISHED.
     if !(← conn.established.get) then
       if isConnect && textField exec "operation" == some "authenticate" then
+        if !EntityCore.Wire.executeFieldsTyped exec then
+          return respond (err 400 "invalid_request" (some "authenticate: an EXECUTE member is not of its declared type"))
         return respond (← connectHandler peer conn exec env.included)
       else return none
     -- §4.0 Close (1): a peer that intends to close stops admitting — a later EXECUTE is
@@ -2372,10 +2445,11 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
       -- §6.5 (established): the connection path goes to the connection handler, no
       -- authentication required (§4.2).
       if isConnect then
-        -- §4.2b item 1 (O-7): `once` on an EXECUTE with no `author` has no key. The
-        -- session's own operations carry no author.
-        if onceSet then pure (err 400 "invalid_request" (some "once on an EXECUTE with no author"))
-        else connectHandler peer conn exec env.included
+        -- Amendment DRAFT 2, D-7 (F129): `once: true` on a connect operation is judged at §4.7
+        -- STEP 4, inside the connection handler (`connectHandler`) — after `501` (step 2) and
+        -- the state (step 3). It used to be refused HERE, ahead of both, so an unimplemented
+        -- connect operation with `once: true` was `400`, not `501`.
+        connectHandler peer conn exec env.included
       else do
         -- §4.7 / §6.5 — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION, in every state:
         -- canonicalize + validate_absolute_path (400 invalid_path), then a foreign
@@ -2491,9 +2565,24 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
           match addr with
           | none => pure (err 400 "invalid_path" (some uri))
           | some path =>
+          -- Amendment DRAFT 2, F128 (CORE-TREE-PATH-FLEX-1, F143/F144): RESOURCE ADMISSION
+          -- (§5.4, §6.5 "Admit resource targets") comes BEFORE handler resolution and scope —
+          -- "an inadmissible target is a fault in the caller's own bytes: its answer depends on
+          -- nothing the caller is or holds". A `../` target was `403 capability_denied` here
+          -- (check_permission's NEVER_MATCH) and `404` where no handler is bound; it is `400
+          -- invalid_path` whatever the caller holds and whether or not a handler exists.
+          if !(resourceTargetsAdmissible peer.localPeer exec) then
+            pure (err 400 "invalid_path" (some "a resource target is not an admissible path"))
+          else
           match ← resolveHandler peer path with
-          -- No handler, so no scope to evaluate: a decided validity answer stands.
-          | none => pure (deferred.getD (err 404 "handler_not_found" (some path)))
+          -- No handler → `404 handler_not_found`, WHATEVER the capability's validity.
+          -- Amendment DRAFT 2 Part C, F128: §5.2's order is "… → resource admission (400
+          -- invalid_path) → handler resolution (404 handler_not_found) → scope (403
+          -- capability_denied) → validity → revocation → …", so a decided validity answer
+          -- (`deferred`) is reached only past resolution and scope. This arm used to let it
+          -- stand (`deferred.getD …`): an expired cap at a no-handler path answered 403
+          -- capability_expired (A-LEAN-K31-2; amend-probe f128_expired_cap_no_handler).
+          | none => pure (err 404 "handler_not_found" (some path))
           | some (pattern, _suffix) =>
             let callerCap := (bytesField exec "capability").bind (includedGet env)
             match callerCap with

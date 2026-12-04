@@ -264,7 +264,10 @@ spec = describe "K-29-1 alignment and the 0.8.3.27 fold (AL-1 .. AL-6, FD-1 .. F
       reqWith h cap [capSig] [(VText "expires_at", VUInt past)] (seedIdentity 0x98) `shouldReturn` (401, Just "authentication_failed")
 
   describe "AL-2: once with no author is 400 invalid_request, connect operations included" $
-    it "(A2) an established session's renew (and ping) carrying once: true -> 400 invalid_request, signed and named; once: false is absent -> 200" $ within $ do
+    -- Re-pointed by amendment DRAFT 2 D-7: `once: true` on a connect operation is
+    -- judged at §4.7 step 4, so the UNIMPLEMENTED `ping` is 501 (step 2) first; it
+    -- was 400 here until DRAFT 2.
+    it "(A2) an established session's renew carrying once: true -> 400 invalid_request, signed and named (ping, unimplemented: 501 — D-7); once: false is absent -> 200" $ within $ do
       server <- peerOf 0xa4
       client <- peerOf 0xa5
       withListener server $ \port -> do
@@ -282,7 +285,7 @@ spec = describe "K-29-1 alignment and the 0.8.3.27 fold (AL-1 .. AL-6, FD-1 .. F
         fst <$> ask (renew "a2-false" [(VText "once", VBool False)]) `shouldReturn` 200
         ask (renew "a2-true" [(VText "once", VBool True)]) `shouldReturn` (400, Just "invalid_request")
         ask (renew "a2-true-exp" [(VText "once", VBool True), (VText "expires_at", VUInt future)]) `shouldReturn` (400, Just "invalid_request")
-        ask ping `shouldReturn` (400, Just "invalid_request")
+        ask ping `shouldReturn` (501, Just "unsupported_operation")
 
   describe "AL-3: a response that fails the receive boundary is discarded and counted, with no frame back" $ do
     it "(A3) a genuine signed, named response with an extra key in its envelope map -> no frame written back, timed out, the discard counter rises" $ within $ do

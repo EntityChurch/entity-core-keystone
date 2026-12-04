@@ -364,6 +364,7 @@ checkMode addr = do
                   OutBroken -> pure (Left "connection_broken")
                   OutNotAdmitted -> pure (Left "not admitted")
                   OutUnavailable -> pure (Left "unavailable")
+                  OutRefused why -> pure (Left ("not sent: " ++ why))
               exchange = exchangeOn h
               expect name want got = case got of
                 Right sc -> report (want sc) name ("got " ++ showSC sc)

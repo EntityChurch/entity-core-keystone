@@ -205,7 +205,16 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        + TestFoldAcceptedMalformedResponseIsProtocolError (deadline_test.go: §6.12).
 #  330 = the M1 reconciliation round: + TestTLS13HandshakeCountsAgainstBudget (tls13_test.go:
 #        §4.10 (g) on tls13; the peer already counted, and nothing asked — plant T5).
-FLOOR="${GO_TEST_FLOOR:-330}"
+#  343 = amendment DRAFT 2 (K-31-1, PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-
+#        CONTRADICTS-ITSELF): + thirteen in peer/draft2_test.go, one per ruling (F128, D-1,
+#        D-2, D-4, D-5, D-6 receiver and sender, D-7, D-8, D-9, F135, Part B, the zero
+#        grant.token), each planted red. Inverted in place, not added: AL-2's ping row
+#        (400 → 501, D-7) and TestRfAuthenticateEstablishes' grant token (zero → non-zero).
+#  344 = K-31-1 follow-up: + TestDraft2F128ValidityAfterHandlerResolution (draft2_test.go:
+#        F128's order puts handler resolution (404) before validity — an expired or
+#        not-yet-valid capability at a path with no handler is 404 handler_not_found;
+#        amend-probe row f128_expired_cap_no_handler), planted red.
+FLOOR="${GO_TEST_FLOOR:-344}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

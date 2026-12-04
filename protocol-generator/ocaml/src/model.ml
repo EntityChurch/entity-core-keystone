@@ -168,6 +168,14 @@ let wire_entity (c : Cbor.t) : entity =
    | _ -> raise (Bad_entity "entity: content_hash absent or not a byte string (F119)"));
   of_cbor c
 
+(* Amendment DRAFT 2 D-2: a `core/entity` VALUE (an EXECUTE's `params`) is of its declared
+   type only when it is one and its `content_hash` BINDS it (§1.8): the entity test, the
+   hash's form, and the recompute. Total -- answers, never raises. *)
+let binds_as_entity (c : Cbor.t) : bool =
+  match c with
+  | Cbor.Map _ -> (match wire_entity c with _ -> true | exception _ -> false)
+  | _ -> false
+
 (* §3.1 after DRAFT 7 (F121): THE WIRE WRAPPER IS CLOSED. The envelope map holds `root`
    and, when it has entries, `included`, and NOTHING ELSE; every entity map DIRECTLY in
    it (the root, each `included` value) holds exactly `type`, `data`, `content_hash`.
@@ -209,15 +217,47 @@ let wrapper_shape (c : Cbor.t) : Cbor.t * (Cbor.t * Cbor.t) list =
    (400 hash_mismatch). Every failure here is refused before admission and the refusal
    names NO `request`: each is something anyone on the path can make from an honest
    request. Only an envelope that passes is named ([envelope_name]). *)
+(* Amendment DRAFT 2 D-4 (PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-
+   ITSELF): the receive boundary's causes are CAUSE-MAJOR -- size -> framing -> depth ->
+   non-canonical ECF (the decoder) -> closed wrapper -> the entity test over EVERY entity ->
+   hash format over EVERY hash -> root binding -> `included` key bindings -- and the first
+   failing CAUSE's code is emitted, whatever order the entries sort in. Until DRAFT 2 this
+   ran entry-major (each entry's hash form, entity test and key binding before the next
+   entry's), so a not-entity entry and a mis-keyed entry together answered invalid_request
+   or hash_mismatch by which key sorted first.
+   PLANT P-D4: restore the per-entry walk -> test/m1_amend2.ml "D4 ... not-entity sorting
+   last" red. *)
+let entity_test (c : Cbor.t) : unit =
+  (match map_get c "type" with
+   | Some (Cbor.Text t) when String.length t > 0 -> ()
+   | _ -> raise (Bad_entity "entity: type absent, not text, or empty"));
+  (match map_get c "data" with Some _ -> () | None -> raise (Bad_entity "entity: missing data"));
+  match map_get c "content_hash" with
+  | Some (Cbor.Bytes _) -> ()
+  | _ -> raise (Bad_entity "entity: content_hash absent or not a byte string (F119)")
+
 let envelope_of_cbor (c : Cbor.t) : envelope =
   let root_c, inc_kvs = wrapper_shape c in
+  (* the entity test over every entity *)
+  entity_test root_c;
+  List.iter (fun (_, v) -> entity_test v) inc_kvs;
+  (* hash format over every hash: every content_hash, then every included key *)
+  let carried v = match map_get v "content_hash" with Some (Cbor.Bytes h) -> h | _ -> "" in
+  hash_form (carried root_c);
+  List.iter (fun (_, v) -> hash_form (carried v)) inc_kvs;
+  List.iter
+    (fun (k, _) ->
+      match k with
+      | Cbor.Bytes h -> hash_form h
+      | _ -> raise (Bad_entity "envelope: included key not a byte string"))
+    inc_kvs;
+  (* root binding, then the included key bindings *)
   let root = wire_entity root_c in
   let included =
         List.map
           (fun (k, v) ->
             match k with
             | Cbor.Bytes h ->
-                hash_form h;
                 let e = wire_entity v in
                 (* §3.1: included content_hash MUST match the map key. *)
                 if not (String.equal h e.hash) then

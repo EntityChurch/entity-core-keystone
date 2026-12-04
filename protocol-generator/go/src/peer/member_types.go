@@ -1,0 +1,132 @@
+package peer
+
+// member_types.go — §5.2's member-types step, as amendment DRAFT 2
+// (PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-ITSELF) rules it:
+// D-2 (how deep), D-9 (only §3.2's members), and D-1 (it runs on a connect operation
+// too, as §4.7 step 1a — before establishment on an `authenticate`, after it in
+// readLoop).
+
+import "github.com/entity-core/entity-core-protocol-go/internal/cbor"
+
+// executeFieldsTyped is §5.2's member-types step: every member §3.2 declares for
+// system/protocol/execute, where present, has its declared type — judged THROUGH EVERY
+// TYPE THE DECLARATION NAMES (D-2): `resource` is a system/protocol/resource-target whose
+// `targets` and `exclude` are lists of system/tree/path (strings); `bounds`
+// (system/bounds, §3.11) and `deliver_to` (system/delivery-spec) likewise; `audience` is
+// a system/peer-id (a string). It stops at `params.data`, which is the operation's
+// `input_type` and the handler's to judge (400 invalid_params). `params` is a core/entity
+// whose `content_hash` BINDS it (§1.8 "MUST at member types", D-2): `{}`, or an entity
+// whose carried hash is false, is not of its type.
+//
+// Typing a path checks string-ness only — validate_absolute_path is never called here,
+// so the `invalid_path` arms (§6.5's address gate, F128's resource admission) stay
+// reachable. A field §3.2 does not declare is open content (§2.10; D-9: a mistyped
+// `deliver_token` is not a core 400). Absence of a required top-level member is the
+// dispatch's to judge (a missing `uri` is §6.5's invalid_path), as before.
+//
+// BEFORE (2026-10-18, DRAFT 2): the top level only, by CBOR kind — `resource: {targets:
+// 5}` reached check_permission (403 capability_denied), `params` was not typed at all
+// (`params = {}` was served 200), and before establishment nothing typed an
+// `authenticate` (`audience: 1` established the session).
+func executeFieldsTyped(exec Entity) bool {
+	for k, typed := range executeMemberTypes {
+		if v, ok := exec.Field(k); ok && !typed(v) {
+			return false
+		}
+	}
+	return true
+}
+
+// executeMemberTypes is §3.2's declaration of system/protocol/execute, one predicate per
+// member. Order-independent by construction: each predicate is total and the step's
+// answer is the conjunction.
+var executeMemberTypes = map[string]func(cbor.Value) bool{
+	"request_id": isText,              // primitive/string
+	"uri":        isText,              // system/tree/path
+	"operation":  isText,              // primitive/string
+	"resource":   resourceTargetTyped, // system/protocol/resource-target
+	"params":     paramsEntityTyped,   // core/entity, its content_hash binding
+	"bounds":     boundsTyped,         // system/bounds
+	"deliver_to": deliverySpecTyped,   // system/delivery-spec
+	"author":     isBytes,             // system/hash
+	"capability": isBytes,             // system/hash
+	"audience":   isText,              // system/peer-id
+	"expires_at": isUint,              // primitive/uint
+	"once":       isBool,              // primitive/bool
+}
+
+func isText(v cbor.Value) bool  { return v.Kind == cbor.KindText }
+func isBytes(v cbor.Value) bool { return v.Kind == cbor.KindBytes }
+func isUint(v cbor.Value) bool  { return v.Kind == cbor.KindUint }
+func isBool(v cbor.Value) bool  { return v.Kind == cbor.KindBool }
+
+// isTextList: an array_of a string-typed ref (system/tree/path, primitive/string).
+func isTextList(v cbor.Value) bool {
+	if v.Kind != cbor.KindArray {
+		return false
+	}
+	for _, e := range v.Array {
+		if e.Kind != cbor.KindText {
+			return false
+		}
+	}
+	return true
+}
+
+// recordTyped judges a flat named-type record (NTS §2.8: a named type is a bare value
+// record, never an entity envelope): a map; each `required` member present; each declared
+// member, where present, of its type. Undeclared members are open (§2.10).
+func recordTyped(v cbor.Value, fields map[string]func(cbor.Value) bool, required ...string) bool {
+	if v.Kind != cbor.KindMap {
+		return false
+	}
+	for _, r := range required {
+		if _, ok := MapField(v, r); !ok {
+			return false
+		}
+	}
+	for k, typed := range fields {
+		if f, ok := MapField(v, k); ok && !typed(f) {
+			return false
+		}
+	}
+	return true
+}
+
+// resourceTargetTyped is §3.2's system/protocol/resource-target: `targets` (required) and
+// `exclude`, each an array_of system/tree/path.
+func resourceTargetTyped(v cbor.Value) bool {
+	return recordTyped(v, map[string]func(cbor.Value) bool{
+		"targets": isTextList, "exclude": isTextList,
+	}, "targets")
+}
+
+// boundsTyped is §3.11's system/bounds.
+func boundsTyped(v cbor.Value) bool {
+	return recordTyped(v, map[string]func(cbor.Value) bool{
+		"ttl": isUint, "budget": isUint, "chain_id": isText, "parent_chain_id": isText,
+		"cascade_depth": isUint, "chain_depth": isUint, "visited": isTextList,
+	})
+}
+
+// deliverySpecTyped is §3.11's system/delivery-spec: `uri` (required), `operation`.
+func deliverySpecTyped(v cbor.Value) bool {
+	return recordTyped(v, map[string]func(cbor.Value) bool{
+		"uri": isText, "operation": isText,
+	}, "uri")
+}
+
+// paramsEntityTyped is core/entity's test (NTS §8.1: `type`, `data` and `content_hash`,
+// all three required) plus §1.8's binding (D-2): the carried `content_hash` is
+// content_hash({type, data}) under a format this peer runs. A false hash is the caller's
+// fault and is 400 at member types, never a store's 500. Members beside the three are
+// content (a core/entity held inside `data` is open as content is, §3.1).
+func paramsEntityTyped(v cbor.Value) bool {
+	if !recordTyped(v, map[string]func(cbor.Value) bool{
+		"type": isText, "content_hash": isBytes,
+	}, "type", "data", "content_hash") {
+		return false
+	}
+	_, err := EntityOfCbor(v)
+	return err == nil
+}

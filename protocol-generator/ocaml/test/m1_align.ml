@@ -91,9 +91,12 @@ let al2_al6 ~check =
   row ~check "AL2b renew carrying once: true (no author)" (sc (d (renew once))) "400 invalid_request";
   row ~check "AL2b renew carrying once: true and expires_at (still no author)"
     (sc (d (renew (once @ exp_in 60_000L)))) "400 invalid_request";
-  row ~check "AL2b ping carrying once: true (no author)"
+  (* Re-pointed by amendment DRAFT 2 D-7 (count unchanged): `once: true` on a connect
+     operation is judged at §4.7 step 4, after operation-existence (step 2), so an
+     unimplemented one is 501 -- it was 400 here, judged ahead of the operation. *)
+  row ~check "AL2b ping carrying once: true (no author) -> operation-existence first (D-7)"
     (sc (d { Model.root = with_fields (Sess.connect_exec ~rid:"pg" "ping" Wire.empty_params) once; included = [] }))
-    "400 invalid_request";
+    "501 unsupported_operation";
   (* AL-6: a mistyped member against an address that fails the gate *)
   let bad_uri ?(op = Cbor.Uint 7L) uri = echo p ~extra:[ (Cbor.Text "uri", Cbor.Text uri); (Cbor.Text "operation", op) ] who in
   row ~check "AL6b ANTECEDENT: a well-typed request to /foo/app/x is the address gate's"

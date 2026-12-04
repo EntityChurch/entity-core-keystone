@@ -1158,8 +1158,11 @@ func multisigSigned(resolve resolveFn, root Entity, signer []byte, included Incl
 	if !ok {
 		return false
 	}
-	sgn, ok := findSignatureBy(root.Hash, signer, included)
-	return ok && VerifySignature(sgn, s)
+	if !bytesEqual(s.Hash, signer) {
+		return false
+	}
+	_, ok = verifiedSignatureBy(root.Hash, s, included) // D-5: order-independent
+	return ok
 }
 
 // multisigCount is M4's count: DISTINCT signers (distinct by M3) with a signature in
@@ -1222,6 +1225,34 @@ func findSignatureBy(target, signerHash []byte, included Included) (Entity, bool
 			continue
 		}
 		if sg, ok := e.Bytes("signer"); ok && bytesEqual(sg, signerHash) {
+			return e, true
+		}
+	}
+	return Entity{}, false
+}
+
+// verifiedSignatureBy is find_signature_by_signer with D-5's rule (amendment DRAFT 2): ANY
+// system/signature in `included` whose `target` is target and whose `signer` is signer's
+// content hash, and that verifies against signer's key, suffices; every other signature
+// over target — by anyone, valid or forged — is ignored. It is order-independent: it does
+// not stop at the first candidate, so no map order (Included is a Go map) and no extra
+// signature a third party adds on a path can turn an honest request into a refusal. No
+// verifying signature by signer → false, as before (fail-closed).
+// BEFORE (2026-10-18): verifyRequest took the FIRST signature over the root in map order
+// and refused when its signer was not the author or it did not verify, so an extra
+// author-named forged signature made one honest request 200 or 401 from run to run.
+func verifiedSignatureBy(target []byte, signer Entity, included Included) (Entity, bool) {
+	for _, e := range included {
+		if e.Type != "system/signature" {
+			continue
+		}
+		if tg, ok := e.Bytes("target"); !ok || !bytesEqual(tg, target) {
+			continue
+		}
+		if sg, ok := e.Bytes("signer"); !ok || !bytesEqual(sg, signer.Hash) {
+			continue
+		}
+		if VerifySignature(e, signer) {
 			return e, true
 		}
 	}
@@ -1304,13 +1335,14 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 		// verified above (root-only, so it is chain[n-1]); grantee + temporal
 		// checks below still apply.
 		if gh, ok := current.Bytes("granter"); ok {
-			sgn, sok := findSignature(current.Hash, included)
+			// D-5's form at every link: a verifying signature BY THE GRANTER suffices;
+			// another signature over the link (a third party's, forged or not) is
+			// ignored, never the first-found one in map order.
 			granter, gok := resolve(gh)
-			if !sok || !gok {
+			if !gok || !bytesEqual(granter.Hash, gh) {
 				return VerdictAuthzDeny
 			}
-			signer, sigok := sgn.Bytes("signer")
-			if !sigok || !bytesEqual(signer, gh) || !VerifySignature(sgn, granter) {
+			if _, sok := verifiedSignatureBy(current.Hash, granter, included); !sok {
 				return VerdictAuthzDeny
 			}
 		} else if !isMultisig(current) {
@@ -1431,23 +1463,17 @@ func revocationMarkerPath(localPeer string, h []byte) string {
 func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 	exec := env.Root
 	included := env.Included
-	sgn, ok := findSignature(exec.Hash, included)
-	if !ok {
-		return VerdictAuthnFail
-	}
+	// D-5 (DRAFT 2): find_signature_by_signer(root, author) — any verifying signature by
+	// the author over the root suffices; other signatures over the root are ignored.
 	authorH, ok := exec.Bytes("author")
 	if !ok {
-		return VerdictAuthnFail
-	}
-	signer, ok := sgn.Bytes("signer")
-	if !ok || !bytesEqual(signer, authorH) {
 		return VerdictAuthnFail
 	}
 	author, ok := included.Get(authorH)
 	if !ok {
 		return VerdictAuthnFail
 	}
-	if !VerifySignature(sgn, author) {
+	if _, ok := verifiedSignatureBy(exec.Hash, author, included); !ok {
 		return VerdictAuthnFail
 	}
 	capH, ok := exec.Bytes("capability")

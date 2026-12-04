@@ -342,7 +342,23 @@
 #         type_ref, not core/entity), +4: R-f′ (4) rows for an entity envelope, no token, a
 #         token that is not a system/hash; S2 the bare record admitted and held as sent. (The
 #         channel-interop run: a swift server refused every lean client's envelope.)
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1767}"
+#   1840  2026-10-18, K-31-1: amendment DRAFT 2 (post-0.8.3.28, "the fold is corrected where it
+#         contradicts itself"), `k31Cases` +73: D-1 8 (member types before establishment, §4.7
+#         step 1a; refused as an authenticate, the session ends) · D-2 12 (member types through
+#         every declared type; params a BOUND core/entity) · D-4 8 (cause-major, by key order
+#         both ways) · D-5 5 (any verifying author signature) · D-6 10 (connect EXECUTE with
+#         author/capability → 400 at step 4; the sender's half on the general execute path and
+#         at writeFramed) · D-7 7 · D-8 4 (refusal carries ""; the sender never writes "") · D-9 3
+#         · F135 1 · F128 8 (resource admission before handler resolution and scope) · Part B 6 ·
+#         §3.9 zero grant.token 1. Re-pinned, not counted: AL-2's ping+once row 400 → 501 (D-7).
+#         Every group planted red (14 plants, K-31-1 report). PROOF_FLOOR 48 -> 51
+#         (BoundaryProofs: boundaryCause_perm, authorSigned_perm, authorSigned_extra).
+#   1842  2026-10-18, K-31-1 follow-up: F128's order tail at the no-handler arm (`k31F128Exp`,
+#         +2) — a delegated cap expired 2 h ago at a path with no handler is 404
+#         handler_not_found (handler resolution before validity), and the same cap at the tree
+#         handler stays 403 capability_expired. Found by amend-probe f128_expired_cap_no_handler
+#         (A-LEAN-K31-2). Red first: 1841 · 1 fail of 1842. PROOF_FLOOR 51 unchanged.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1842}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

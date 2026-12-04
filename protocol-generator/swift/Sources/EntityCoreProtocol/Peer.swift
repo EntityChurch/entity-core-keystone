@@ -350,9 +350,20 @@ public actor Peer {
         guard ownNoScopePatterns.contains(pattern) else { return false }
         guard await store.getAt(path: Capability.grantPath(localPeerID: localPeerID, pattern: pattern)) == nil,
               let h = await store.getAt(path: "/" + localPeerID + "/" + pattern), h.type == "system/handler" else { return false }
-        for key in ["internal_scope", "requested_scope", "max_scope"] {
-            // Present and not an empty array (a non-array value included) declares a scope.
-            if let v = h.data.mapValue(key), v.arrayValue?.isEmpty != true { return false }
+        return Peer.grantScopeEmpty(h)
+    }
+
+    /// Part B (amendment DRAFT 2, F146): a handler's GRANT SCOPE is empty iff `requested_scope`
+    /// and `internal_scope` are EACH absent or an empty list — stated without §6.2's
+    /// `requested_scope or internal_scope or []`, whose answer depends on whether a language
+    /// reads `[]` as false. Each is judged on its own: `requested_scope: []` beside a non-empty
+    /// `internal_scope` is a grant scope. A present value that is not a list declares a scope
+    /// (fail closed: it is not "empty"). `max_scope` is reach, not grant scope, and is not read.
+    /// BEFORE: the same loop also read `max_scope` — narrower, and a no-op here because the one
+    /// built-in that declares `max_scope` (`system/tree`) is installed with its grant.
+    static func grantScopeEmpty(_ handler: Entity) -> Bool {
+        for key in ["requested_scope", "internal_scope"] {
+            if let v = handler.data.mapValue(key), v.arrayValue?.isEmpty != true { return false }
         }
         return true
     }
@@ -617,17 +628,23 @@ public actor Peer {
         // is the request's view and decides nothing about who its author is.)
         let sess = session(connID)
 
-        // The session's own operations (§4.2, §4.2a): system/protocol/connect carries no author
-        // and no capability. §4.7's refusal order runs in the connection handler — 501 for an
-        // unimplemented operation (step 2) before the state refusals (step 3).
+        // MEMBER TYPES — §5.2's first step, and §4.7's new step 1a (D-1, D-2; amendment DRAFT 2):
+        // every member of the EXECUTE's data judged against its §3.2 type in full, on EVERY path
+        // the connect path included, before `501` and before the address. The transport asks
+        // the same question before dispatch (`Connection.handleEstablished` /
+        // `handlePreEstablishment`) and the wire sees that one first; this is the same function
+        // at dispatch, so an in-process caller meets the same order. Before establishment an
+        // `authenticate` refused here is refused as §4.7 refuses an `authenticate` — 400, and
+        // the transport then ends the session (it is not established).
+        if Wire.executeMistyped(root) {
+            return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
+        }
+
+        // The session's own operations (§4.2, §4.2a): system/protocol/connect. §4.7's refusal
+        // order runs in the connection handler — 501 for an unimplemented operation (step 2),
+        // the state refusals (step 3), then structure (step 4), where `author`, `capability`
+        // (D-6) and `once: true` (D-7) are refused.
         if isConnectPath(uri) {
-            // §4.2b item 1, §5.2 *The structure step covers every EXECUTE* (0.8.3.27): `once:
-            // true` with no `author` has no key — 400 invalid_request — on the session's own
-            // `connect` operations too (`renew`, `ping`), before the connection handler (§6.5).
-            // `once: false` is the same request as no `once`.
-            if root.data.mapValue("once").flatMap(Capability.boolValue) == true {
-                return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
-            }
             return await handleConnect(root: root, env: env, operation: operation, requestID: reqID, session: sess)
         }
 
@@ -728,14 +745,23 @@ public actor Peer {
         // §4.7 0.8.2.6 orders it before authentication. Reaching this line at all means
         // canonURI/targetPeer are already computed and local.)
 
-        // Resolve handler (§6.6 longest-prefix tree walk).
+        // RESOURCE ADMISSION (F128 / CORE-TREE-PATH-FLEX-1, amendment DRAFT 2 Part C): after the
+        // chain, before handler resolution and before scope. A resource target that,
+        // canonicalized (§5.4), is not admissible — `neverMatch` (`./`, `../`, `*/…`), or a
+        // concrete path failing `validate_absolute_path` — is `400 invalid_path`: a fault in the
+        // caller's own bytes, the same answer for every caller, whatever it holds and whether or
+        // not a handler exists. BEFORE: the target reached `check_resource_scope`, which matched
+        // nothing — `403 capability_denied` at a handler, `404` at no handler.
+        let resourceTarget = Capability.ResourceTarget.from(root.data.mapValue("resource"))
+        if let rt = resourceTarget, !Peer.resourceAdmissible(rt, localPeerID: localPeerID) {
+            return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_path")) ?? fallbackError()
+        }
+
+        // HANDLER RESOLUTION (§6.6 longest-prefix tree walk) — before scope, validity and
+        // revocation (§5.2's order as amended by F128): `check_permission` takes the resolved
+        // handler as input. BEFORE: an expired or revoked capability was answered 403 ahead of
+        // the 404 at a path with no handler.
         guard let resolved = await resolveHandler(canonURI) else {
-            // verify_request precedes resolution: a request whose capability is expired or
-            // revoked is refused for that (403) before a 404, as it always was here; with no
-            // handler there is no scope step for it to wait on.
-            if let r = routed.deferred.refusal {
-                return (try? errorResponse(requestID: reqID, status: r.status, code: r.code)) ?? fallbackError()
-            }
             return (try? errorResponse(requestID: reqID, status: 404, code: "handler_not_found")) ?? fallbackError()
         }
 
@@ -753,7 +779,6 @@ public actor Peer {
             return (try? errorResponse(requestID: reqID, status: 403, code: "capability_denied")) ?? fallbackError()
         }
         let caller: Entity? = cap
-        let resourceTarget = Capability.ResourceTarget.from(root.data.mapValue("resource"))
         let handlerPatternRel = patternRelative(resolved.pattern)
         // Every request — `revoke` included — is check_permission's (landed §6.2
         // *Authorization on `revoke`*: "no carve-out, no granter-identity check"). The
@@ -983,13 +1008,16 @@ public actor Peer {
         }
         // 2. signature (authentication-class).
         guard let author = execute.data.bytesAt("author") else { return .authDeny }
-        guard let sig = Wire.findSignature(target: claimedHash, in: env.included) else { return .authDeny }
-        guard let sigSigner = sig.data.bytesAt("signer"), sigSigner.elementsEqual(author) else { return .authDeny }
         // §5.2 authentication: the author identity MUST travel in `included` (§3.3 —
         // the caller proves who it is on the wire, not by store reference). Absent
         // from included → authentication-class failure (401), not a store fallback.
         guard let authorEntity = env.included(author) else { return .authDeny }
-        guard Capability.verifySignature(sig, by: authorEntity) else { return .authDeny }
+        // D-5 (amendment DRAFT 2): ANY signature over the root by `author` that verifies
+        // suffices; every other signature over the root is ignored. BEFORE: the FIRST signature
+        // over the root in `included`'s (hash-table) order was taken and then required to be the
+        // author's and to verify — so one extra signature by anyone answered 401 on some runs.
+        guard Wire.hasVerifyingSignature(target: claimedHash, signer: author, signerEntity: authorEntity,
+                                         in: env.included) else { return .authDeny }
 
         // THE AUTHOR'S DEADLINE (carried-request §3, §5.2's new order): `expires_at` is the
         // author's only once the signature says the author wrote it, so it is judged HERE —
@@ -1203,6 +1231,20 @@ public actor Peer {
 
     static func isConnectURI(_ uri: String) -> Bool {
         uri == "system/protocol/connect" || uri.hasSuffix("/system/protocol/connect")
+    }
+
+    /// F128's resource admission (§5.4, §6.5): every target, canonicalized against the local
+    /// frame, is admissible — not `neverMatch`, and, when concrete, passing
+    /// `validate_absolute_path`. Patterns are permitted targets (§3.2). Excludes are not
+    /// admitted here: a caller exclude can only narrow, and an unmatchable one narrows nothing.
+    /// An unreadable target is not this step's (member types refused it; `checkResourceScope`
+    /// refuses it again).
+    static func resourceAdmissible(_ rt: Capability.ResourceTarget, localPeerID: String) -> Bool {
+        rt.targets.allSatisfy { t in
+            let ct = Capability.canonicalize(t, frame: localPeerID)
+            if ct == Capability.neverMatch { return false }
+            return Capability.isPattern(ct) || Capability.validateAbsolutePath(ct)
+        }
     }
 
     /// Strip the /{peer}/ prefix from a canonical handler pattern to the relative

@@ -98,7 +98,11 @@ echo "── proofs (EntityCoreProofs: build + axiom grading) ──"
 # `expiryNotLater_trans` and `isAttenuated_trans` hold unconditionally again (their
 # middle-link hypothesis is dropped) and `expiryNotLater_absent_child` (the withdrawn
 # acceptance) is replaced by `expiryNotLater_absent_child_finite_parent` (the refusal).
-PROOF_FLOOR="${PROOF_FLOOR:-}"; [ -n "$PROOF_FLOOR" ] || PROOF_FLOOR=48
+# 48 → 51 on 2026-10-18 (K-31-1, amendment DRAFT 2): BoundaryProofs — `boundaryCause_perm`
+# (D-4: the receive boundary's verdict is invariant under every permutation of `included`),
+# `authorSigned_perm` (D-5: so is the author-signature test) and `authorSigned_extra` (D-5's
+# security half: adding any entry never turns a verifying author signature into none).
+PROOF_FLOOR="${PROOF_FLOOR:-}"; [ -n "$PROOF_FLOOR" ] || PROOF_FLOOR=51
 proof_log=$(mktemp)
 lake build EntityCoreProofs >"$proof_log" 2>&1 || {
   echo "run-s2: ERROR EntityCoreProofs failed to build" >&2; cat "$proof_log" >&2; rm -f "$proof_log"; exit 1; }

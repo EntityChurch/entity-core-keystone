@@ -125,7 +125,7 @@ import EntityCore.Peer
 import EntityCore.Session hiding (Stream (..))
 import qualified EntityCore.Session as S
 import qualified EntityCore.Tls13 as Tls
-import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, executeMistyped, frameHeader, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, salvageIsResponse, salvageRequestId)
+import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, executeMistyped, senderRefusal, frameHeader, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, salvageIsResponse, salvageRequestId)
 
 -- ── the byte stream under the session ────────────────────────────────────────
 
@@ -305,6 +305,15 @@ resolveAll cio r = do
 outboundWithin :: ConnIO -> Maybe Word64 -> Envelope -> IO OutboundResult
 outboundWithin cio mdeadline request = do
   peerClosed <- readTVarIO (ioPeerClosed cio)
+  -- Amendment DRAFT 2, D-6 / D-8: the sender rules, at the one point every
+  -- outbound request passes — never an empty request_id, never a connect EXECUTE
+  -- with an author or a capability. Refused before it is registered or written.
+  case senderRefusal (envRoot request) of
+    Just why -> pure (OutRefused why)
+    Nothing -> outboundChecked cio mdeadline request peerClosed
+
+outboundChecked :: ConnIO -> Maybe Word64 -> Envelope -> Bool -> IO OutboundResult
+outboundChecked cio mdeadline request peerClosed =
   if peerClosed
     then pure OutNotAdmitted
     else do

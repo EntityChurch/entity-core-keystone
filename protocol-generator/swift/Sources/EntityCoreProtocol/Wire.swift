@@ -162,19 +162,38 @@ public enum Wire {
         }
         guard let rootV = rootVal else { throw .malformed("envelope missing root") }
         try closedEntityShape(rootV)
-        for pair in incPairs { try closedEntityShape(pair.value) }
-        // 3–5 for the root, then for each included entry.
-        let root = try wireEntity(rootV)
-        var included: [HashKey: Entity] = [:]
+        var incKeys: [[UInt8]] = []
         for pair in incPairs {
+            try closedEntityShape(pair.value)
             guard case let .bytes(key) = pair.key else { throw .malformed("included key not bytes") }
-            try hashForm(key)
-            let e = try wireEntity(pair.value)
+            incKeys.append(key)
+        }
+        // D-4 (amendment DRAFT 2): the receive boundary's causes are judged CAUSE-MAJOR — each
+        // cause over EVERY entity and EVERY hash before the next cause is asked of any of them —
+        // so the code emitted is the first failing CAUSE's, never the first failing ENTRY's.
+        // The order: … closed wrapper (above) → entity test over every entity → hash format over
+        // every hash → root binding → `included` key bindings. BEFORE: the passes ran
+        // entry-major (root, then each `included` entry through all of 3–5), so a not-entity
+        // entry and a mis-keyed one together answered `hash_mismatch` or `invalid_request` by
+        // which key sorted first.
+        // 3. the entity test, every entity.
+        let root = try entityShape(rootV)
+        var entries: [Entity] = []
+        for pair in incPairs { entries.append(try entityShape(pair.value)) }
+        // 4. the hash format, every hash: each `content_hash`, then each `included` key.
+        try hashForm(root.contentHash ?? [])
+        for e in entries { try hashForm(e.contentHash ?? []) }
+        for k in incKeys { try hashForm(k) }
+        // 5. the root's binding, then every `included` entry's (its carried hash, then its key).
+        _ = try admitReceived(root)
+        var included: [HashKey: Entity] = [:]
+        for (key, e) in zip(incKeys, entries) {
+            _ = try admitReceived(e)
             // §3.1 key != content_hash — §1.8's resolution-integrity obligation, mechanism (a)
             // "bind the key": the entry whose key is not content_hash({type, data}) of the entity
             // under it fails the envelope closed at ONE site, `hash_mismatch` (§5.2a). The key is
-            // compared with the RECOMPUTED hash (`wireEntity` bound the carried one to it), so an
-            // entry whose key and carried hash agree with each other but not with its
+            // compared with the RECOMPUTED hash (`admitReceived` bound the carried one to it), so
+            // an entry whose key and carried hash agree with each other but not with its
             // `{type, data}` is refused — `HashFormatTests` drives it.
             guard let bound = e.contentHash, bound.elementsEqual(key) else {
                 throw .hashMismatch("included map key != content_hash({type, data})")
@@ -182,6 +201,19 @@ public enum Wire {
             included[HashKey(key)] = e
         }
         return Envelope(root: root, included: included)
+    }
+
+    /// Put step 1's `core/entity` test on one wire entity, after `closedEntityShape`: a NON-EMPTY
+    /// text `type` and a byte-string `content_hash`. Nothing is hashed here (D-4: the format and
+    /// the binding are later causes, each asked of every entity in turn).
+    static func entityShape(_ v: CBORValue) throws(CodecError) -> Entity {
+        guard let t = v.mapValue("type")?.textValue, !t.isEmpty else {
+            throw .malformed("entity: type absent, not text, or empty")
+        }
+        guard let ch = v.mapValue("content_hash")?.bytesValue else {
+            throw .malformed("entity: content_hash absent or not a byte string (F119)")
+        }
+        return Entity(type: t, data: v.mapValue("data") ?? .null, contentHash: ch)
     }
 
     /// F121's entity half: a map holding exactly the three text keys `type`, `data`,
@@ -199,23 +231,6 @@ public enum Wire {
         guard seen.count == 3 else {
             throw .malformed("envelope: an entity map lacks type, data or content_hash (F119)")
         }
-    }
-
-    /// One entity of the wire wrapper, after `closedEntityShape`: put step 1's `core/entity`
-    /// test (a non-empty text `type`; a byte-string `content_hash`), the width rule on that
-    /// hash, then the binding (`admitReceived`). The entity's `contentHash` is the carried
-    /// one, proven equal to the recomputed one.
-    static func wireEntity(_ v: CBORValue) throws(CodecError) -> Entity {
-        guard let t = v.mapValue("type")?.textValue, !t.isEmpty else {
-            throw .malformed("entity: type absent, not text, or empty")
-        }
-        guard let ch = v.mapValue("content_hash")?.bytesValue else {
-            throw .malformed("entity: content_hash absent or not a byte string (F119)")
-        }
-        try hashForm(ch)
-        let e = Entity(type: t, data: v.mapValue("data") ?? .null, contentHash: ch)
-        _ = try admitReceived(e)
-        return e
     }
 
     /// The DRAFT 7 width rule (§6.3 `put` step 1, §1.2) on one `system/hash`. A length is
@@ -270,6 +285,19 @@ public enum Wire {
     /// not declare are open content (§2.10) and never judged — there is no `deliver_token` on
     /// an EXECUTE; that field is SUBSCRIPTION's. BEFORE (DRAFT 7): `deliver_token` was typed
     /// here as bytes and `deliver_to` not at all.
+    ///
+    /// **D-2 (amendment DRAFT 2): the EXECUTE's declared types IN FULL, and `params` binds.**
+    /// Every member is judged against its §3.2 type THROUGH EVERY TYPE THAT DECLARATION NAMES:
+    /// `resource` is a `system/protocol/resource-target` (`targets` a list of `system/tree/path`,
+    /// `exclude` an optional one), `bounds` a `system/bounds`, `deliver_to` a
+    /// `system/delivery-spec`, `audience` a `system/peer-id`. It stops at `params.data`, which is
+    /// the operation's `input_type` and the handler's to judge. `params` is a `core/entity` (NTS
+    /// §8.1: `type`, `data`, `content_hash`, all three required) whose `content_hash` BINDS it
+    /// (§1.8): a false hash is the caller's fault and `400` here, never a store's `500`. A path is
+    /// typed as a string ONLY (§2.6) — `validate_absolute_path` is never called here, so every
+    /// `invalid_path` arm stays reachable. BEFORE (0.8.3.28 reading): every struct-typed member
+    /// was typed as "a map" and no deeper, so `resource: {targets: 5}` reached
+    /// `check_permission`, which skipped the resource dimension for it (`ResourceTarget`).
     public static func executeMistyped(_ root: Entity) -> Bool {
         guard root.type == executeType else { return false }
         let d = root.data
@@ -282,10 +310,10 @@ public enum Wire {
         for k in ["author", "capability"] {
             if let v = d.mapValue(k), v.bytesValue == nil { return true }
         }
-        // Struct-typed members (core/entity, resource-target, bounds, delivery-spec): a map.
-        for k in ["params", "resource", "bounds", "deliver_to"] {
-            if let v = d.mapValue(k), !isMap(v) { return true }
-        }
+        if let v = d.mapValue("params"), !isBoundCoreEntity(v) { return true }
+        if let v = d.mapValue("resource"), !isResourceTarget(v) { return true }
+        if let v = d.mapValue("bounds"), !isBounds(v) { return true }
+        if let v = d.mapValue("deliver_to"), !isDeliverySpec(v) { return true }
         if let v = d.mapValue("expires_at"), v.uintValue == nil { return true }
         if let v = d.mapValue("once"), Capability.boolValue(v) == nil { return true }
         return false
@@ -294,6 +322,42 @@ public enum Wire {
     private static func isMap(_ v: CBORValue) -> Bool {
         if case .map = v { return true }
         return false
+    }
+
+    /// `array_of {type_ref: system/tree/path}` — a list whose every element is text.
+    static func isTextList(_ v: CBORValue) -> Bool {
+        guard let a = v.arrayValue else { return false }
+        return a.allSatisfy { $0.textValue != nil }
+    }
+
+    /// `core/entity` (NTS §8.1) whose `content_hash` is the hash recomputed over `{type, data}`.
+    static func isBoundCoreEntity(_ v: CBORValue) -> Bool {
+        guard isMap(v), let t = v.mapValue("type")?.textValue, let data = v.mapValue("data"),
+              let ch = v.mapValue("content_hash")?.bytesValue,
+              let computed = try? ContentHash.contentHash(formatCode: 0x00, type: t, data: data) else { return false }
+        return ch.elementsEqual(computed)
+    }
+
+    /// `system/protocol/resource-target` (§3.2): `targets` required, `exclude` optional.
+    static func isResourceTarget(_ v: CBORValue) -> Bool {
+        guard isMap(v), let t = v.mapValue("targets"), isTextList(t) else { return false }
+        if let e = v.mapValue("exclude"), !isTextList(e) { return false }
+        return true
+    }
+
+    /// `system/bounds` (§5.9): every member optional, each at its type.
+    static func isBounds(_ v: CBORValue) -> Bool {
+        guard isMap(v) else { return false }
+        for k in ["budget", "cascade_depth", "ttl"] { if let x = v.mapValue(k), x.uintValue == nil { return false } }
+        for k in ["chain_id", "parent_chain_id"] { if let x = v.mapValue(k), x.textValue == nil { return false } }
+        if let x = v.mapValue("visited"), !isTextList(x) { return false }
+        return true
+    }
+
+    /// `system/delivery-spec`: `uri` (a path) and `operation`, both required, both text.
+    static func isDeliverySpec(_ v: CBORValue) -> Bool {
+        guard isMap(v), v.mapValue("uri")?.textValue != nil, v.mapValue("operation")?.textValue != nil else { return false }
+        return true
     }
 
     /// §1.8 item 1, "validate on receipt", for an entity received AS AN ENTITY (the
@@ -424,6 +488,10 @@ public enum Wire {
         resourceTargets: [String]? = nil, audience: String? = nil,
         expiresAt: UInt64? = nil, once: Bool? = nil
     ) throws(CodecError) -> BuiltEntity {
+        // D-8's sender half (amendment DRAFT 2): `""` is what a refusal that read no
+        // `request_id` carries, so a sender MUST NOT write it — refused at the one builder
+        // every EXECUTE this peer originates goes through.
+        guard !requestID.isEmpty else { throw .malformed("EXECUTE: an empty request_id is never sent (D-8)") }
         var fields: [(String, CBORValue)] = [
             ("request_id", .text(requestID)),
             ("uri", .text(uri)),
@@ -433,9 +501,17 @@ public enum Wire {
         if let t = resourceTargets {
             fields.append(("resource", .textMap([("targets", .array(t.map { .text($0) }))])))
         }
-        if let a = author { fields.append(("author", .bytes(a))) }
-        if let c = capability { fields.append(("capability", .bytes(c))) }
-        if let a = audience { fields.append(("audience", .text(a))) }
+        // D-6's sender half (§4.2a as amended, MUST): a connect EXECUTE is SENT with no `author`
+        // and no `capability` — BY CONSTRUCTION, here, for every caller (the client's general
+        // `execute`, the outbound sub-dispatch, the interop driver), not only the
+        // `authenticate`/`renew` helpers. `audience` names the peer an AUTHORED request is for,
+        // so it goes with them. BEFORE: a general-path caller naming the connect path authored it.
+        let connect = Peer.isConnectURI(Capability.normalizeURI(uri))
+        if !connect {
+            if let a = author { fields.append(("author", .bytes(a))) }
+            if let c = capability { fields.append(("capability", .bytes(c))) }
+            if let a = audience { fields.append(("audience", .text(a))) }
+        }
         // Carried-request §3 / §6: the author's deadline, and at-most-once (never sent by this
         // peer, which offers no `once`; tests drive the refusals with it).
         if let e = expiresAt { fields.append(("expires_at", .uint(e))) }
@@ -468,6 +544,22 @@ public enum Wire {
             if let t = e.data.bytesAt("target"), t.elementsEqual(target) { return e }
         }
         return nil
+    }
+
+    /// D-5 (amendment DRAFT 2) — `find_signature_by_signer(target, signer)`, ORDER-INDEPENDENT:
+    /// true iff ANY `system/signature` in `included` whose `target` is `target` and whose `signer`
+    /// is `signer` verifies under `signerEntity`. Every other signature over the target — by
+    /// anyone, valid or forged — is ignored. `included` is a dictionary, so a first-match lookup
+    /// answered by hash-table order: one extra signature over an honest root, by any signer on
+    /// the path, denied the request on some runs and not others. Fail-closed is kept: no
+    /// verifying signature by `signer` is `false`.
+    public static func hasVerifyingSignature(target: [UInt8], signer: [UInt8], signerEntity: Entity,
+                                             in included: [HashKey: Entity]) -> Bool {
+        included.values.contains { e in
+            guard e.type == "system/signature", let t = e.data.bytesAt("target"), t.elementsEqual(target),
+                  let s = e.data.bytesAt("signer"), s.elementsEqual(signer) else { return false }
+            return Capability.verifySignature(e, by: signerEntity)
+        }
     }
 
     /// Multi-sig variant (§5.2 find_signature_by_signer): match BOTH target and signer.

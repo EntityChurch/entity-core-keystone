@@ -696,8 +696,8 @@ evolving as spec amendments run through the generator.
 ## Conformance state
 
 **46 peers in the tree · 46 measured · 46 at 0-FAIL, at two pins by the tier policy:** tier M1 (5)
-at the current 889-check set `c8214dbe…` (2026-10-17, encrypted-session mode, the session in the core
-profile), **0F on all five** — `435P/338W/0F/116S` on four, `436P/337W/0F/116S` on `lean`; the other 41 at
+at the current 900-check set `eb9585af…` (2026-10-18, encrypted-session mode, the session in the core
+profile), **0F on all five** — `446P/338W/0F/116S` on four, `447P/337W/0F/116S` on `lean`; the other 41 at
 the retired 778-check set `7aa6f3de…` (2026-09-08), whose modal row is `335P/336W/0F/107S`. The pin is
 a content digest, not a commit; `CONFORMANCE-MATRIX.md` §"The pin" carries the full anchor set and
 why. Nothing is carried forward from an earlier pin.
@@ -713,6 +713,24 @@ why. Nothing is carried forward from an earlier pin.
 The five rows were re-measured afterwards on 2026-10-05 at the same `798 · 347P/336W/0F/115S`, with no check changing
 verdict. No check in the pinned set drives these rules, so each peer's own unit tests are the evidence for them, and a
 deliberately planted bug turns each test red. The declared spec stayed `0.8.3.24` until the fold; it is now `0.8.3.26`.
+
+**Tier M1 went `889 · 0F` → `900 · 0F` on 2026-10-18, on a proposed amendment to the folded text.** The
+amendment corrects places where `0.8.3.28` contradicts itself and rules nine choices two careful
+implementations had answered differently; it is not yet folded, so M1's declared spec stays `0.8.3.28`. Against
+the 889 set: 11 checks added, all in `session_layer` and all PASS, one per ruling (each opens with a control and
+reports the row as not driven if the control fails); none removed, and no verdict of a check in both sets moved.
+Measured before the source change, every row failed 6 or 7 of the 11 and nothing else. What changed on the wire:
+every member of a request is typed in full before anything else; a malformed resource target is refused before
+handler resolution and authority, and a path with no handler is `404` even under an expired capability;
+receive-boundary refusals no longer depend on the order of `included`; any verifying signature by the author
+suffices, which closes a denial anyone on a `plain` path could force by adding a signature; a session's own
+operations carry no author or capability; and a refusal that read no request id carries the empty string. Three
+defects of our own were fixed with it (`ocaml`'s `500` on a malformed `params`, `go`'s session on an all-zero
+grant token, `swift`'s skipped resource check). `446P/338W/0F/116S` on four and `447P/337W/0F/116S` on `lean`,
+executed set `eb9585af…`, identical on all five; 75 of 75 pair-bindings still interoperate. **Two unruled inputs
+still split the five** (an empty `targets` list, and the order within one receive-boundary cause); both are
+reported upstream, and no check in the set drives either. Every new behaviour has a unit test per peer that was
+shown to fail with its fix reverted.
 
 **Tier M1 went `881 · 0F` → `889 · 0F` on 2026-10-17, on the folded text.** The revision M1 had implemented
 ahead of its fold is now part of the spec (`0.8.3.27`, restated without a rule change as `0.8.3.28`; unreleased),
@@ -884,7 +902,7 @@ worse than having none — it minted tokens that outlived their own authority by
 still returned `200`.
 
 **Publication rule is unchanged: "no green report → no publish."** Tier M1's five have a green report
-at the 889-check pin (2026-10-17), and the other 41 at the then-current 778-check pin (2026-09-08). Per [ADR-0012] they are **cohort-consistent, not independent
+at the 900-check pin (2026-10-18), and the other 41 at the then-current 778-check pin (2026-09-08). Per [ADR-0012] they are **cohort-consistent, not independent
 convergence** — they share a generation lineage and, for the FFI-hybrid peers, one codec `.so`.
 
 ## The verification axes

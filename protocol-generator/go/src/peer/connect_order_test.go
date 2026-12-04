@@ -354,7 +354,11 @@ func TestRfIdentityBinding(t *testing.T) {
 // offered `grant` recorded.
 func TestRfAuthenticateEstablishes(t *testing.T) {
 	f := newRF(t)
-	grant := mustEntity("system/capability/grant", cbor.NewMap(cbor.Entry("token", cbor.Bytes(make([]byte, 33)))))
+	// The offered grant names a well-formed, NON-ZERO hash. BEFORE (2026-10-18): it named
+	// 33 zero bytes, which §3.9 says is "never a valid content hash" — this test pinned
+	// the defect DRAFT 2's zero-token row measures (now TestDraft2ZeroGrantToken).
+	tok := mustEntity("primitive/any", cbor.NewMap(cbor.Entry("k31", cbor.Uint(1))))
+	grant := mustEntity("system/capability/grant", cbor.NewMap(cbor.Entry("token", cbor.Bytes(tok.Hash))))
 	a, inc := f.authWith(true, map[string]cbor.Value{"grant": grant.Data})
 	out := connectHandler{f.p}.handleOp("authenticate", &dispatchCtx{exec: MakeExecute("rf", "system/protocol/connect", "authenticate", a), conn: f.c, included: inc})
 	if out.status != 200 || out.result.Type != "system/capability/grant" || len(out.included) != 3 {

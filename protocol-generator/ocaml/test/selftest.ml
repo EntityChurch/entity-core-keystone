@@ -758,6 +758,10 @@ let () =
      binding (tls13 at the socket), and a closed tls13 session never reads its
      descriptor's next owner. test/m1_recon.ml. *)
   M1_recon.recon ~check;
+  (* K-31-1 (2026-10-18): amendment DRAFT 2 of the fold's correction, one group per
+     ruling (F128, D-1..D-9 but D-3, F135, Part B, the zero grant token).
+     test/m1_amend2.ml. *)
+  M1_amend2.amend2 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -935,8 +939,12 @@ let () =
        (no grant: max_scope does not count) -- S0's two old rows re-pointed into one (-1),
        SA B2, B1 and S10r re-pointed, count unchanged. Each planted red (P-MT, P-PE, P-CN,
        P-B2).
+     2062 = 1976 (run-s2.sh's floor; this one was left at 1958) + 86 (2026-10-18, K-31-1,
+       amendment DRAFT 2; test/m1_amend2.ml): F128 10, D1 7, D2 21, D4 5, D5 6, D6 13,
+       D7 7, D8 6, D9 4, F135 1, PB 5, ZT 1. Re-pointed, count unchanged: m1_align AL2b
+       (ping + once -> 501, D-7) and m1_fold D1 (an authored renew + once -> 400, D-6).
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1958 in
+  let floor = 2062 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

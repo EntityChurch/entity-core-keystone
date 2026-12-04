@@ -6,3 +6,4 @@ Each module ends with `#print axioms` honesty gates. -/
 import EntityCoreProofs.FloatProofs
 import EntityCoreProofs.SortProofs
 import EntityCoreProofs.CapabilityProofs
+import EntityCoreProofs.BoundaryProofs

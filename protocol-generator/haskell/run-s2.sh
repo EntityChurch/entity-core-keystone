@@ -287,7 +287,11 @@ run() {
 #   914 = + ConnectOrderSpec (4g): authenticate.grant is the bare record {token} (NTS §2.8),
 #         admitted and held; (4)'s table gains the envelope / no-token / not-a-hash rows.
 #         (The channel-interop run: a swift server refused every haskell client's envelope.)
-FLOOR="${HS_TEST_FLOOR:-914}"
+#   948 = K-31-1, amendment DRAFT 2 (PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-
+#         CONTRADICTS-ITSELF), +34 Amend2Spec: F128 3, D-1 4, D-2 5, D-4 3, D-5 3, D-6 4,
+#         D-7 2, D-8 3, D-9 2, F135 1, Part B 3, the zero grant.token 1. Re-pointed, not
+#         added: Align291Spec (A2)'s ping row 400 -> 501 unsupported_operation (D-7).
+FLOOR="${HS_TEST_FLOOR:-948}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

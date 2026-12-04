@@ -419,6 +419,13 @@ public actor Connection {
     /// before the call can suspend, so a deadline always finds the entry or finds it resolved).
     private func awaitReply(_ envBytes: [UInt8], requestID: String, name: [UInt8]?,
                             deadlineMs: UInt64?) async throws -> Envelope {
+        // D-8's sender half: `""` is the refusal-that-read-no-id value, never a request's — a
+        // call registered under it would be answered by any such refusal's routing. Refused at
+        // the one registration point, before anything is written.
+        guard !requestID.isEmpty,
+              (try? Wire.decodeEnvelope(envBytes))?.root.data.textAt("request_id")?.isEmpty != true else {
+            throw OutboundError.emptyRequestID
+        }
         nextToken += 1
         let token = nextToken
         var timer: Task<Void, Never>?
@@ -676,4 +683,6 @@ public enum OutboundError: Error, Equatable {
     case notAdmitted
     /// This session stopped admitting before the call was sent (§4.0 *Close* (1)).
     case sessionClosing
+    /// An EXECUTE whose `request_id` is `""` — never sent (D-8: that value is a refusal's).
+    case emptyRequestID
 }

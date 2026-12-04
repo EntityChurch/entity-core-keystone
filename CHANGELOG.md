@@ -33,10 +33,41 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
   `lean`, `ocaml` and `swift` gained `tls13` and `plain` on OpenSSL. `haskell`'s `tls13` now interoperates
   across TLS stacks: its build image patches the TLS library it uses, whose stock release computes the
   RFC 9266 channel-binding exporter incorrectly.
-- Measured at the 889-check set `c8214dbe…`: **0F on all five** (`435P/338W/0F/116S`, `lean`
-  `436P/337W/0F/116S`). See `CONFORMANCE-MATRIX.md`.
+- **These five also implement the proposed amendment to `0.8.3.28` that corrects the fold where its text
+  contradicts itself** (not yet folded into the spec text). Each change below refuses an input these peers
+  used to accept, or answers it with a different code:
+  - **Every member of a request is typed in full before anything else is judged.** `params` must be an
+    entity whose content hash binds it, so a bare map or a false hash is `400 invalid_request`. A `resource`'s
+    `targets` (required) and `exclude` must be lists of paths. `bounds`, `deliver_to` and `audience` are typed
+    the same way, and a member the core does not define is still ignored.
+  - **A malformed resource target such as `../x` is `400 invalid_path` before handler resolution and before
+    any authority is judged**, so every caller gets the same answer. A request at a path with no handler is
+    `404 handler_not_found`, even when its capability has expired.
+  - **A refusal at the receive boundary no longer depends on the order of an envelope's `included` map**: the
+    causes are judged one at a time across every entity.
+  - **A session's own operations (`renew`, the second `authenticate`, and the rest) are refused `400
+    invalid_request` if they carry `author` or `capability`**, and these peers never send one that way.
+    `once: true` on one is `501`, `409` or `400`, by the same order every other refusal there follows.
+  - A refusal that could not read a request id carries the empty string, and these peers never send an
+    empty request id.
+- Measured at the 900-check set `eb9585af…`: **0F on all five** (`446P/338W/0F/116S`, `lean`
+  `447P/337W/0F/116S`). See `CONFORMANCE-MATRIX.md`.
 
 ### Fixed
+
+- **An honest request could be denied by anyone on its path.** A request's author signature was found by
+  taking the first signature over the root, so an extra signature added by a third party — valid or forged,
+  by any signer — made the request fail: on three of the five whenever the extra signature happened to
+  sort first, and on the other two at random. Any
+  verifying signature by the author now suffices, and other signatures over the root are ignored.
+- **`ocaml` answered a malformed `params` with `500 internal_error`**; it is `400 invalid_request`, and the
+  store path can no longer turn a caller's bad bytes into a `500`.
+- **`go` established a session on an `authenticate` whose grant token is the all-zero hash**, which is never a
+  valid content hash; it is refused `400 invalid_request`, as the other four already did.
+- **`swift` skipped the resource check in authorization when a request's `targets` was not a list.** No data
+  was served, because the tree handler's own checks caught it, but a handler without them would have been
+  exposed. Such a request is now refused before authorization, and the authorization path refuses a resource
+  it cannot read instead of skipping it.
 
 - **Two container recipes no longer build, and both are fixed.** `datalog-toolchain` failed because an
   exact pin on a Rust library said nothing about its macro sibling — the two crates were resolved

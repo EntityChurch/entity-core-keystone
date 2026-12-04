@@ -15,6 +15,31 @@ import (
 
 func op501(op string) outcome { return errOutcome(501, "unsupported_operation", op) }
 
+// connectStructure is the part of §4.7 step 4 that judges the EXECUTE's own members on a
+// connect operation (amendment DRAFT 2):
+//
+//	D-6  a connect EXECUTE carrying `author` or `capability` → 400 invalid_request. A
+//	     connect operation is the session's own; an authored (possibly carried) `renew`
+//	     served as the carrier's own operation is the seam collapse §4.2a's partition
+//	     exists to prevent, and verifying it would break pre-establishment `authenticate`.
+//	D-7  `once: true` → 400 invalid_request: a connect operation has no `author`, so
+//	     §4.2b item 1 refuses every `once: true` on one, placed in §4.7's order — after
+//	     step 2 (501) and step 3 (409).
+//
+// It runs AFTER handleOp's 501 and authenticate's 409, never ahead of them.
+func connectStructure(exec Entity) (outcome, bool) {
+	if _, ok := exec.Field("author"); ok {
+		return errOutcome(400, "invalid_request", "a connect operation carries no author"), false
+	}
+	if _, ok := exec.Field("capability"); ok {
+		return errOutcome(400, "invalid_request", "a connect operation carries no capability"), false
+	}
+	if onceRequested(exec) {
+		return errOutcome(400, "invalid_request", "once on a connect operation (no author: no key)"), false
+	}
+	return outcome{}, true
+}
+
 // ── connect handler (§4.1, §4.6) ────────────────────────────────────────────
 
 type connectHandler struct{ p *Peer }
@@ -30,7 +55,8 @@ func (h connectHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 	case "renew":
 		return h.renew(ctx)
 	case "":
-		// §4.7 step 4: an operation name absent or not a text string is STRUCTURE.
+		// An operation name absent (DRAFT 2 F147: §4.7 step 1a, with "not a text string",
+		// which member types refused before this handler was reached).
 		return errOutcome(400, "invalid_request", "operation")
 	default:
 		// §4.7 step 2 (§3.3's 501 row): a well-formed connect operation this peer does
@@ -107,6 +133,9 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	if c.established {
 		return errOutcome(409, "connection_already_established", "")
 	}
+	if oc, ok := connectStructure(exec); !ok { // §4.7 step 4: D-6, D-7
+		return oc
+	}
 	auth, ok := paramsEntity(exec)
 	if !ok || auth.Type != "system/protocol/connect/authenticate" {
 		return errOutcome(400, "invalid_request", "params")
@@ -146,7 +175,10 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 			return errOutcome(400, "invalid_request", "grant")
 		}
 		tok, ok := MapField(gv, "token")
-		if !ok || tok.Kind != cbor.KindBytes || !wellFormedHash(tok.Bytes) {
+		// §3.9: the zero value is "never a valid content hash", so a grant naming it is
+		// not of its declared type (system/hash) — 400 invalid_request, nothing included.
+		// BEFORE (2026-10-18): 33 zero bytes passed wellFormedHash and established.
+		if !ok || tok.Kind != cbor.KindBytes || !wellFormedHash(tok.Bytes) || isZeroHash(tok.Bytes) {
 			return errOutcome(400, "invalid_request", "grant")
 		}
 		g, err := MakeEntity("system/capability/grant", gv)
@@ -189,8 +221,7 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	// §4.6 step 2: proof of possession — signer is the identity built from
 	// {public_key, key_type}; absent and invalid are one answer.
 	remotePeer := PeerEntityOfPublicKey(pub)
-	sig, ok := findSignatureBy(proof.Hash, remotePeer.Hash, ctx.included)
-	if !ok || !VerifySignature(sig, remotePeer) {
+	if _, ok := verifiedSignatureBy(proof.Hash, remotePeer, ctx.included); !ok { // D-5's form
 		return errOutcome(401, "authentication_failed", "")
 	}
 	// §4.6 step 3: identity binding, derived and compared in the one form.
@@ -256,6 +287,9 @@ func (h connectHandler) renew(ctx *dispatchCtx) outcome {
 		// Unreachable on the wire: before establishment the transport admits only
 		// `authenticate`. An in-process caller with no session gets the §4.2a answer.
 		return errOutcome(401, "authentication_failed", "")
+	}
+	if oc, ok := connectStructure(ctx.exec); !ok { // §4.7 step 4: D-6, D-7
+		return oc
 	}
 	if !p.takeHandshake() {
 		return errOutcome(429, "rate_limited", "")

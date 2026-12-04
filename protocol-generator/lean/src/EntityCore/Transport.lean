@@ -60,9 +60,14 @@ def ConnIO.new (sio : SessionIO) (signer : Option EntityCore.Identity.Self := no
          discarded := ← IO.mkRef 0, tap := ← IO.mkRef none }
 
 /-- One frame, sealed and written as one step (§6.11 (a′)). `false` when the session
-can carry nothing more from us. -/
+can carry nothing more from us — or when the envelope is not `Wire.sendable` (amendment
+DRAFT 2: an EXECUTE with an empty or non-text `request_id`, D-8; a connect EXECUTE carrying
+`author` or `capability`, D-6). Every frame this peer writes goes through here, so those two
+are impossible by construction rather than by every builder's care: the call fails as a
+send that could not be made, and no byte is written. -/
 def writeFramed (cio : ConnIO) (env : Envelope) : IO Bool :=
-  EntityCore.Session.sendFrame cio.sio env
+  if !EntityCore.Wire.sendable env then pure false
+  else EntityCore.Session.sendFrame cio.sio env
 
 /-- §3.3 at the responder (every binding, 0.8.3.27): the response names the envelope it answers (`request`, the
 envelope's name; `none` for every refusal at or before the receive boundary, which names

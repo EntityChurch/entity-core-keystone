@@ -218,8 +218,10 @@ from an earlier oracle. NOT a conformance blocker.
 
 ## A-GO-009: the fold (core 0.8.3.27, read at 0.8.3.28) — where the folded text does not decide
 
-**Date:** 2026-10-16 · **Spec:** `spec-data/v0.8.3.28` · **Status:** decided locally; each is an
-amendment candidate for the folded proposal (arch -16-d §2.3), not a reopening
+**Date:** 2026-10-16 · **Spec:** `spec-data/v0.8.3.28` · **Status:** items 1, 3, 4 and 5 are
+RULED by amendment DRAFT 2 (2026-10-18) and built (K-31-1) — see A-GO-010; items 2 and 6 stand
+(2 is DRAFT 2's F135 and was already its answer). The text below is what was decided at the fold
+and is kept as the record; where it says "unchanged", DRAFT 2 now says otherwise for 1, 3, 4, 5.
 
 1. **The member-types step and `params`.** §5.2 refuses "a member of the EXECUTE's `data` that
    does not have its declared type"; §3.2 declares `params` `core/entity`, and
@@ -253,3 +255,40 @@ amendment candidate for the folded proposal (arch -16-d §2.3), not a reopening
    peer's `ExecOptions.Once` is not gated on the remote's `once_max_ms`; its only callers are
    checks that probe item 2's refusal on purpose. Not a text gap: recorded so the library surface
    is not read as enforcing item 7.
+
+## A-GO-010: amendment DRAFT 2 (post-0.8.3.28) — built, and where its text still left a choice
+
+**Date:** 2026-10-18 · **Spec:** `spec-data/v0.8.3.28` + `PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-ITSELF`
+DRAFT 2 (entity-core-protocol `dev` @ `2afb584`, sha256 `3d213525…`) · **Status:** built (K-31-1);
+the choices below are local and are offered as Part C candidates
+
+A-GO-009's items are now ruled: 1 by D-2 (`params` is a hash-bound `core/entity`, typed at member
+types), 3 by F128 (resource admission → handler resolution → scope), 4 by D-5 (any verifying author
+signature; order-independent), 5 by D-6 (a connect EXECUTE carrying `author` or `capability` is
+`400 invalid_request` at §4.7 step 4). Choices the DRAFT 2 text did not make:
+
+1. **A required member of a NAMED type is absent.** D-2 types "through every type that declaration
+   names". `system/protocol/resource-target.targets` and `system/delivery-spec.uri` are declared
+   without `optional: true`. **Choice:** absence of either is a member-types `400 invalid_request`
+   (`resource: {exclude: [..]}`, `deliver_to: {operation: ..}`). The top-level absences (`uri`,
+   `params`) are left where they were — the dispatch's — because D-2 speaks of members' types, not
+   of the EXECUTE's own required set.
+2. **`system/bounds` has two declarations.** Core §3.11 declares seven fields (`ttl`, `budget`,
+   `chain_id`, `parent_chain_id`, `cascade_depth`, `chain_depth`, `visited`); ENTITY-NATIVE-TYPE-
+   SYSTEM §10.6 declares four (`ttl`, `budget`, `chain_id`, `visited`). **Choice:** core §3.11's
+   seven are typed (§3.2 is the declaration member types reads). A text discrepancy, not a design
+   question.
+3. **A `params` whose `content_hash` names a format this peer does not run.** D-2: a false hash is
+   `400 invalid_request`. **Choice:** an unsupported format inside `params` is also `400
+   invalid_request` (the binding cannot be shown), not `unsupported_content_hash_format`, which
+   §1.2 names for an address at the receive boundary.
+4. **D-5's reach.** The ruling names the EXECUTE root. **Choice:** the same order-independent
+   `find_signature_by_signer` + verify is used at every site this peer looked up a signature by
+   first match: each capability-chain link (by its granter), §3.6 multisig members, the session
+   proof at both ends, and the caller's response check. The same third-party-denial argument
+   applies at each.
+5. **D-6's sender half, "by construction".** **Choice:** `MakeExecute` does not write `author`,
+   `capability` or `audience` for a connect path in any §1.4 spelling, for any peer (the sender's
+   test names no local peer); `BuildExecute` and `outboundDispatch` build a connect operation bare,
+   `{root}`. D-8's sender half is enforced where every outbound EXECUTE is registered
+   (`transportIO.outboundWithin`): a `request_id` that is absent, not text, or `""` is never sent.

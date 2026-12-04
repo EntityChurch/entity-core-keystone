@@ -25,7 +25,7 @@ extension Peer {
         case "authenticate":
             return await connectAuthenticate(root: root, env: env, requestID: requestID, session: session)
         case "renew":
-            return await connectRenew(requestID: requestID, session: session)
+            return await connectRenew(root: root, requestID: requestID, session: session)
         case "":
             // §4.7 step 4: an operation name absent or not a text string is STRUCTURE.
             return connectRefusal(requestID, 400, "invalid_request")
@@ -37,6 +37,31 @@ extension Peer {
 
     private func connectRefusal(_ requestID: String, _ status: UInt64, _ code: String) -> BuiltEntity {
         (try? errorResponse(requestID: requestID, status: status, code: code)) ?? fallbackError()
+    }
+
+    /// §4.7 step 4, the EXECUTE's own half (amendment DRAFT 2), asked of every IMPLEMENTED
+    /// connect operation after its state refusal (step 3) and before its parameters:
+    ///
+    /// * **D-6** — a connect EXECUTE carrying `author` or `capability` → `400 invalid_request`.
+    ///   Ignoring it would serve an authored, possibly carried `renew` as the carrier's own
+    ///   session operation (the seam §4.2a's partition exists to prevent).
+    /// * **D-7** — `once: true` on a connect operation → `400 invalid_request`: a connect
+    ///   operation has no `author`, so §4.2b item 1 refuses it, and §4.7 step 4 is where. An
+    ///   unimplemented operation is `501` (step 2) and a second `authenticate` `409` (step 3)
+    ///   first. `once: false` is the same request as no `once`.
+    ///
+    /// BEFORE: `author`/`capability` were ignored on the connect path (`renew` + author → 200),
+    /// and `once: true` was refused `400` ahead of the connection handler, so an unimplemented
+    /// operation answered 400 instead of 501 and a second `authenticate` 400 instead of 409.
+    private func connectStructureRefusal(_ root: Entity, _ requestID: String) -> BuiltEntity? {
+        let d = root.data
+        if d.mapValue("author") != nil || d.mapValue("capability") != nil {
+            return connectRefusal(requestID, 400, "invalid_request")
+        }
+        if d.mapValue("once").flatMap(Capability.boolValue) == true {
+            return connectRefusal(requestID, 400, "invalid_request")
+        }
+        return nil
     }
 
     /// `params[key]` present AND an array of text. Returns (present, typed).
@@ -70,6 +95,8 @@ extension Peer {
         if session.established {
             return connectRefusal(requestID, 409, "connection_already_established")
         }
+        // (4) STRUCTURE, the EXECUTE's own members: no `author`, no `capability`, no `once: true`.
+        if let r = connectStructureRefusal(root, requestID) { return r }
         // (4) STRUCTURE — every member §3.8 declares without `optional: true` present and of its
         // declared type, every optional member present only at its type, and a `peer_id` that
         // decodes. `timestamp` is required and informational: its value is never refused.
@@ -169,10 +196,12 @@ extension Peer {
     /// session's own operation; it returns what `authenticate` would deliver now and counts
     /// against §4.10(h) — `429 rate_limited` past it. (Before establishment nothing but
     /// `authenticate` reaches this handler: the transport ends the session.)
-    private func connectRenew(requestID: String, session: Session) async -> BuiltEntity {
+    private func connectRenew(root: Entity, requestID: String, session: Session) async -> BuiltEntity {
         guard session.established, let rh = session.remoteIdentityHash, let rp = session.remotePeerID else {
             return connectRefusal(requestID, 401, "authentication_failed")
         }
+        // §4.7 step 4 (D-6, D-7): `renew` carries no `author`, no `capability`, no `once: true`.
+        if let r = connectStructureRefusal(root, requestID) { return r }
         guard admitHandshake() else { return connectRefusal(requestID, 429, "rate_limited") }
         return await mintAuthenticateGrant(requestID: requestID, remoteIdentityHash: rh, remotePeerID: rp)
     }

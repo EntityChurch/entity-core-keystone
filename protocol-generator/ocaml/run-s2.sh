@@ -243,7 +243,13 @@ kat() {
 #         {token} (NTS §2.8 -- a named type_ref, not core/entity): an entity envelope, no
 #         token, a token not a system/hash -> 400 invalid_request; the bare record -> 200.
 #         (The channel-interop run: a swift server refused every ocaml client's envelope.)
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1976}"
+#  2062 = 1976 + 86 (2026-10-18, K-31-1, amendment DRAFT 2 of
+#         PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-ITSELF;
+#         test/m1_amend2.ml): F128 10, D1 7, D2 21, D4 5, D5 6, D6 13, D7 7, D8 6, D9 4,
+#         F135 1, PB 5, ZT 1. AL2b and fold D1 re-pointed (D-7, D-6), count unchanged.
+#         Plants P-F128, P-D1, P-D2, P-D2S, P-D4, P-D5, P-D6, P-D6S, P-D7, P-D8S, P-D9,
+#         P-ZH, P-PB2 each turned named rows red (the K-31-1 report).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2062}"
 
 core() {
   local out

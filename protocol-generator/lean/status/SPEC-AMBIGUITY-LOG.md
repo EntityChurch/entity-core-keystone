@@ -152,3 +152,37 @@ artifact, recorded for honesty (a real proof-track payoff: the axiom audit even
 exposes which standard-library primitives the spec's path model rides on).
 
 *(S3 peer-build guesses, if any arise, append below per S3 discipline.)*
+
+---
+
+## K-31-1 — amendment DRAFT 2 (post-0.8.3.28), built 2026-10-18
+
+### A-LEAN-K31-1 — D-4's "hash format over every hash" names one cause and two codes → **OPEN**
+D-4 rules *"size → framing → depth → non-canonical ECF → closed wrapper → entity test over
+every entity → hash format over every hash → root binding → `included` key bindings; the first
+failing cause's code is emitted."* The hash-format step has two codes of its own: a hash that does
+not decode or has the wrong width for its code (`400 invalid_request`, §6.3 `put` step 1's width
+rule) and a well-formed code this peer does not run (`400 unsupported_content_hash_format`, §1.2).
+An envelope carrying one of each is answered by whichever the reader meets first unless the step
+ranks them, and the text does not. **Chosen here:** `malformed` before `unsupported` over the whole
+envelope (`Model.boundaryCause`) — a hash that is not a hash before a hash this peer cannot
+compute — so the answer is still a function of the entry set (`boundaryCause_perm`). Wants one
+sentence ranking the two, or naming them as two causes in the order.
+
+### A-LEAN-K31-2 — F128 puts handler resolution before validity; this peer answered validity first when no handler exists → **NOT AN AMBIGUITY: ruled by DRAFT 2's F128 order, FIXED (2026-10-18)**
+*Superseded in place.* This entry used to read **OPEN (not changed in K-31-1)**: it noted that
+`Peer.dispatch`'s no-handler arm answered a DECIDED validity refusal (`capability_expired` /
+`capability_not_yet_valid` / `capability_revoked`) ahead of `404` (*"No handler, so no scope to
+evaluate: a decided validity answer stands"*, from the rev 5/6 round), and left it "for the census
+to decide with the cohort" because no measured row covered it. That was wrong on both counts: the
+text is not open, and a row now covers it. Amendment DRAFT 2 Part C, F128 row, fixes §5.2's tail
+as *"→ resource admission (`400 invalid_path`) → handler resolution (`404 handler_not_found`) →
+scope (`403 capability_denied`) → validity → revocation → the handler's grant (`403
+permission_denied`) → operation-existence (`501`) → the `once` step → the handler"* — one order,
+no degree of freedom. `tools/amend-probe` row `f128_expired_cap_no_handler` measured the defect
+(a `system/tree:get`-shaped request at a no-handler path under a delegated child expired 2 h ago
+answered `403 capability_expired`; required `404 handler_not_found`). **Fixed:** the no-handler
+arm answers `404 handler_not_found` unconditionally; the decided validity answer is reached only
+past resolution and scope (it was already deferred there on the handler arm). Selftest
+`k31F128Exp`: the no-handler row → `404`, and the control (same cap at the tree handler) stays
+`403 capability_expired`. Planted (the old `deferred.getD` arm) → red, 1841 · 1 fail of 1842.

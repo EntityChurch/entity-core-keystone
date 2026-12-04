@@ -798,12 +798,23 @@ let temporal_at ?(s = skew_ms) ~(f : int64) ~(r : int64) (link : Model.entity) :
 
 let temporal_now (link : Model.entity) : temporal = temporal_at ~f:(now_ms ()) ~r:r_initial_ms link
 
-let find_signature ~(target : string) (included : (string * Model.entity) list) : Model.entity option =
-  List.find_map
+(* Amendment DRAFT 2 D-5: find_signature_by_signer(root, author). ANY signature in
+   [included] whose `target` is [target] and whose `signer` is [signer] and which
+   verifies under [signer_peer] suffices; every other signature over [target] -- by
+   anyone, valid or forged, wherever it sorts -- is ignored. Order-independent and
+   fail-closed: no verifying signature by [signer] is [false]. Until DRAFT 2 this took
+   the FIRST signature over the target and then required its signer to be the author,
+   so a third party on a `plain` path denied an honest request by adding any signature
+   over its root (401). Used for the request's root and for every chain link's granter.
+   PLANT P-D5: take the first signature over the target -> m1_amend2 "D5" rows red. *)
+let signed_by ~(target : string) ~(signer : string) ~(signer_peer : Model.entity)
+    (included : (string * Model.entity) list) : bool =
+  List.exists
     (fun (_, e) ->
-      if String.equal e.Model.typ "system/signature"
-         && (match Model.bytes_field e "target" with Some t -> hash_equals t target | None -> false)
-      then Some e else None)
+      String.equal e.Model.typ "system/signature"
+      && (match Model.bytes_field e "target" with Some t -> hash_equals t target | None -> false)
+      && (match Model.bytes_field e "signer" with Some s -> hash_equals s signer | None -> false)
+      && Identity.verify_signature e signer_peer)
     included
 
 let resolve included store h =
@@ -1249,12 +1260,11 @@ let chain_verdict ?root_peer ~local_peer ~store (capability : Model.entity)
              end else begin
               (match Model.bytes_field current "granter" with
                | Some gh ->
-                   (match find_signature ~target:current.Model.hash included, resolve_fn gh with
-                    | Some sgn, Some granter ->
-                        let signer_ok = match Model.bytes_field sgn "signer" with
-                          | Some s -> hash_equals s gh | None -> false in
-                        if not (signer_ok && Identity.verify_signature sgn granter) then ok := false
-                    | _ -> ok := false)
+                   (match resolve_fn gh with
+                    | Some granter ->
+                        if not (signed_by ~target:current.Model.hash ~signer:gh ~signer_peer:granter included) then
+                          ok := false
+                    | None -> ok := false)
                | None -> ok := false);
               (* B5 (rev 8, kept): an absent, zero or malformed grantee is 401
                  unresolvable_grantee; a WELL-FORMED one that does not resolve through the
@@ -1370,18 +1380,11 @@ let request_expired ~(now : int64) (expires_at : int64) : bool =
 let verify_request ?(deadline_passed = false) ~local_peer ~store (env : Model.envelope) : req_verdict =
   let exec = env.root in
   let included = env.included in
-  match find_signature ~target:exec.hash included with
-  | None -> Req_authn_fail
-  | Some sgn ->
-      let author_h = Model.bytes_field exec "author" in
-      let signer_ok = match Model.bytes_field sgn "signer", author_h with
-        | Some s, Some a -> hash_equals s a | _ -> false in
-      if not signer_ok then Req_authn_fail
-      else
-        match Option.bind author_h (fun a -> Model.included_get env a) with
-        | None -> Req_authn_fail
-        | Some author ->
-            if not (Identity.verify_signature sgn author) then Req_authn_fail
+  let author_h = Model.bytes_field exec "author" in
+  match author_h, Option.bind author_h (fun a -> Model.included_get env a) with
+  | None, _ | _, None -> Req_authn_fail
+  | Some author_hash, Some author ->
+            if not (signed_by ~target:exec.hash ~signer:author_hash ~signer_peer:author included) then Req_authn_fail
             else if deadline_passed then Req_request_expired
             else
               match Option.bind (Model.bytes_field exec "capability")

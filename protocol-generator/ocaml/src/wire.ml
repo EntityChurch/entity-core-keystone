@@ -110,9 +110,42 @@ let make_response ~(request_id : string) ~(status : int) ~(result : Model.entity
    rather than as its absence. *)
 (* [audience] names the peer the request is for, required with [author] (§3.2,
    0.8.3.26): inside the signed entity, so the request is valid at no other peer. *)
+(* Amendment DRAFT 2 D-8, the sender's half: "a sender MUST NOT write the empty string as
+   a `request_id`" -- the empty string is what a refusal that read no `request_id` carries.
+   Every EXECUTE this peer builds passes through one of the two builders below, and
+   [Transport.request] (the one register-and-send point) refuses one again, so the empty
+   id is impossible by construction rather than by every caller drawing a random one. *)
+exception Empty_request_id
+
+let require_request_id (request_id : string) : unit = if String.equal request_id "" then raise Empty_request_id
+
+(* Does [uri] name a peer's connection path, `system/protocol/connect`, in any §1.4
+   spelling -- peer-relative, `/{peer}/...` or `entity://{peer}/...` -- for ANY peer? The
+   sender's test (D-6): it is not asking whether the path is local. *)
+let names_connect_path (uri : string) : bool =
+  let u = if String.length uri >= 9 && String.sub uri 0 9 = "entity://" then "/" ^ String.sub uri 9 (String.length uri - 9) else uri in
+  String.equal u "system/protocol/connect"
+  || (String.length u > 0 && u.[0] = '/'
+      && match String.index_from_opt u 1 '/' with
+         | Some i -> String.equal (String.sub u (i + 1) (String.length u - i - 1)) "system/protocol/connect"
+         | None -> false)
+
+(* A connect EXECUTE (D-6): no `author`, no `capability`, no `audience` -- by construction,
+   since this builder has no argument for them. *)
+let make_connect_execute ~(request_id : string) ~(operation : string) ~(params : Model.entity) () : Model.entity =
+  require_request_id request_id;
+  Model.make ~typ:"system/protocol/execute"
+    (Cbor.Map
+       [ (Cbor.Text "request_id", Cbor.Text request_id);
+         (Cbor.Text "uri", Cbor.Text "system/protocol/connect");
+         (Cbor.Text "operation", Cbor.Text operation);
+         (Cbor.Text "params", Model.to_cbor params) ])
+
 let make_execute ~(request_id : string) ~(uri : string) ~(operation : string)
     ~(params : Model.entity) ?(resource : Cbor.t option) ~(author : string) ?(audience : string option)
     ?(capability : string option) () : Model.entity =
+  require_request_id request_id;
+  if names_connect_path uri then invalid_arg "Wire.make_execute: a connect EXECUTE is built by make_connect_execute (no author)";
   Model.make ~typ:"system/protocol/execute"
     (Cbor.Map
        ([ (Cbor.Text "request_id", Cbor.Text request_id);

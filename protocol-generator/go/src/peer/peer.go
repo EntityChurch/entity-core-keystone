@@ -364,6 +364,19 @@ func (p *Peer) outboundDispatch(c *conn, uri, operation string, params Entity, c
 		return Envelope{}, false, false
 	}
 	requestID := c.nextOutRequestID()
+	// D-6's sender half (DRAFT 2): a connect EXECUTE is sent with no author and no
+	// capability — bare, `{root}`.
+	if isConnectPath(uri) {
+		req := NewEnvelope(MakeExecute(requestID, uri, operation, params))
+		if deadline > 0 {
+			if c.outboundWithin == nil {
+				return Envelope{}, false, false
+			}
+			return c.outboundWithin(req, deadline)
+		}
+		env, ok = c.outbound(req)
+		return env, ok, false
+	}
 	// The AMBIENT arm carries no credential (GUIDE-CONFORMANCE §7a.1: omitting the
 	// triple selects it), so the EXECUTE carries no `capability` field and the
 	// bundle carries no cap, granter or cap-signature. It still authenticates as
@@ -694,18 +707,13 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// self-revocation, nothing is retained, and no session is ended by one.)
 
 	if p.isConnectURI(uri) {
-		// §6.5 (core 0.8.3.27) "URI = system/protocol/connect? · `once: true` (no
-		// author: no key) → 400 invalid_request (§4.2b)"; §5.2 "The structure step
-		// covers every EXECUTE, the session's own `connect` operations included".
-		// `once: false` is the same request as no `once` (§3.2) and is never refused.
-		// On any other path the same refusal is the structure step, AFTER the address
-		// gate (below).
-		// BEFORE (2026-10-16, AL-2): this ran ahead of the address gate on every path,
-		// so an invalid path carrying `once: true` and no author answered 400
-		// invalid_request where §5.2's order answers 400 invalid_path.
-		if onceWithoutAuthor(exec) {
-			return errOutcome(400, "invalid_request", "once with no author has no key")
-		}
+		// D-7 (DRAFT 2): `once: true` on a connect operation is judged at §4.7 step 4,
+		// in the connect handler (connectStructure) — so an unimplemented connect
+		// operation carrying it is 501 (step 2) and a second `authenticate` 409 (step 3).
+		// §6.5's `once` arm under the connect branch is deleted; the branch cites §4.7.
+		// BEFORE (2026-10-18; AL-2, 2026-10-16): `once: true` with no author was refused
+		// 400 here, ahead of every §4.7 step. (On any other path the same refusal is the
+		// structure step, AFTER the address gate, below.)
 		h := p.handlers["system/protocol/connect"]
 		return h.handleOp(operation, &dispatchCtx{exec: exec, conn: c, included: env.Included})
 	}
@@ -847,15 +855,30 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// (X-2, post-0.8.3.24 rev 1: the invalid-path arm that sat here now runs above,
 	// in every connection state, before verify_request.)
 	path := addrPath
+	// F128 / CORE-TREE-PATH-FLEX-1 (DRAFT 2): §5.2's order tail is "→ resource admission
+	// (400 invalid_path, §5.4) → handler resolution (404) → scope (403 capability_denied)
+	// → validity → revocation → the handler's grant → operation-existence → the `once`
+	// step → the handler". §6.5's "Admit resource targets": canonicalize each entry of
+	// execute.resource.targets; any yielding NEVER_MATCH → 400 invalid_path — whatever
+	// the caller holds and whether or not a handler exists, because an inadmissible
+	// target is a fault in the caller's own bytes. (Member types has already typed every
+	// target as a string.)
+	// BEFORE (2026-10-18): no admission step — a `../system/tree` target reached
+	// check_permission (403 capability_denied), or handler resolution (404).
+	if !resourceTargetsAdmissible(p.localPeer, exec) {
+		return errOutcome(400, "invalid_path", "resource target")
+	}
 	// (The §1.4 / §6.5 step 3 address gate that used to sit here has moved ABOVE the
 	// verdict switch — §4.7 0.8.2.6 orders it before authentication, not merely before
 	// handler resolution and check_permission. Reaching it here at all now means the path
 	// is local.)
+	// F128 (DRAFT 2 Part C): handler resolution (404) precedes scope, and scope precedes
+	// validity and revocation, so the deferred verdict (capability_expired /
+	// capability_not_yet_valid / capability_revoked) never answers in place of a 404.
+	// BEFORE (2026-10-18): `if hasDeferred { return deferred }` here — an expired
+	// capability at a path with no handler answered 403 capability_expired.
 	pattern, ok := p.resolveHandler(path)
 	if !ok {
-		if hasDeferred {
-			return deferred // verify_request answers before handler resolution
-		}
 		return errOutcome(404, "handler_not_found", path)
 	}
 	capH, _ := exec.Bytes("capability")
@@ -967,15 +990,30 @@ func joinSlash(segs []string) string {
 	return out
 }
 
-// onceWithoutAuthor: the EXECUTE carries `once: true` and no `author` (AL-2). A
-// mistyped `once` is the typing step's (AL-6), not this one's.
-func onceWithoutAuthor(exec Entity) bool {
-	v, ok := exec.Field("once")
-	if !ok || v.Kind != cbor.KindBool || !v.Bool {
-		return false
+// resourceTargetsAdmissible is §6.5's resource admission (F128): no entry of
+// execute.resource.targets canonicalizes to NEVER_MATCH (§5.4). No `resource` admits.
+func resourceTargetsAdmissible(localPeer string, exec Entity) bool {
+	r, ok := exec.Field("resource")
+	if !ok {
+		return true
 	}
-	_, hasAuthor := exec.Field("author")
-	return !hasAuthor
+	tv, _ := MapField(r, "targets")
+	for _, t := range tv.Array {
+		if t.Kind == cbor.KindText && canon(localPeer, t.Text) == neverMatch {
+			return false
+		}
+	}
+	return true
+}
+
+// onceRequested: the EXECUTE carries `once: true` (`once: false` is the same request as
+// no `once`, §3.2). A mistyped `once` is member types' (§4.7 step 1a), not this one's.
+// BEFORE (2026-10-18): onceWithoutAuthor (AL-2), which the connect branch of runChain and
+// preEstablishment consulted ahead of §4.7's steps; D-7 moves the refusal to step 4,
+// where an `author` is itself refused (D-6).
+func onceRequested(exec Entity) bool {
+	v, ok := exec.Field("once")
+	return ok && v.Kind == cbor.KindBool && v.Bool
 }
 
 // requestDeadlineFields reads the EXECUTE's `expires_at` (primitive/uint) and `once`

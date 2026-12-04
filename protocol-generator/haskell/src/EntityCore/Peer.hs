@@ -67,6 +67,7 @@ module EntityCore.Peer
   , handshakeMint
   , ownGrantVerdict
   , builtinScope
+  , grantScopeEmpty
   , admitsNothing
   , ownNoScopeHandler
   ) where
@@ -116,7 +117,7 @@ import EntityCore.SeedPolicy (SeedPolicy (..))
 import EntityCore.Store (Store)
 import qualified EntityCore.Store as Store
 import qualified EntityCore.TypeDefs as TypeDefs
-import EntityCore.Wire (emptyParams, errorResult, makeConnectExecute, makeExecuteTo, makeResponse)
+import EntityCore.Wire (emptyParams, errorResult, isConnectPath, makeConnectExecute, makeExecuteTo, makeResponse)
 
 -- ── peer + connection state ──────────────────────────────────────────────────
 
@@ -342,6 +343,9 @@ data OutboundResult
   | -- | Not admitted (§4.0 Close): refused @503 session_closing@, outstanding at the
     -- other end's CLOSE, or sent after it.
     OutNotAdmitted
+  | -- | Never sent: the request breaks a sender rule ('EntityCore.Wire.senderRefusal',
+    -- amendment DRAFT 2 D-6 / D-8). Nothing was written and nothing is pending.
+    OutRefused String
 
 newConn :: IO Conn
 newConn = Conn <$> newIORef False <*> newIORef BS.empty <*> newIORef ChanEcs <*> newIORef Nothing <*> newIORef Nothing <*> newIORef Nothing <*> newIORef 0
@@ -641,7 +645,14 @@ outboundDispatch p conn uri operation params resource mcapability granterPeers c
               ++ [ (idIdentityHash (peerIdentity p), idPeerEntity (peerIdentity p))
                  , (entHash execSig, execSig)
                  ]
-      send mdeadline (Envelope exec included)
+      -- Amendment DRAFT 2, D-6 (sender half, MUST): a connect EXECUTE is sent
+      -- with no author and no capability — on this GENERAL path too, not only on
+      -- the session's own renew. Until DRAFT 2 a dispatch-outbound naming
+      -- system/protocol/connect was authored, signed and credentialed like any
+      -- other request. ('outboundWithin' refuses such a request as a belt.)
+      if isConnectPath uri
+        then send mdeadline (Envelope (makeConnectExecute requestId operation params) [])
+        else send mdeadline (Envelope exec included)
 
 -- ── connect handler (§4.1, §4.2, §4.4, §4.6, §4.7 — core 0.8.3.26) ────────────
 
@@ -689,7 +700,10 @@ connectHandler p conn exec included = do
 
     -- §4.4 connect:renew: what the authenticate exchange would deliver now, on the
     -- session's peer; counts against §4.10(h), 429 rate_limited past it.
-    renewOp = do
+    renewOp
+      | Just o <- connectStructureRefusal exec = pure o
+      | otherwise = renewBody
+    renewBody = do
       admitted <- admitHandshake p
       mremote <- readIORef (connRemote conn)
       case mremote of
@@ -717,6 +731,8 @@ connectHandler p conn exec included = do
     -- answering. 'Right' carries the identity to establish.
     authRefusal chan binding = do
       let invalid what = Left (errMsg 400 "invalid_request" ("authenticate: " <> what))
+      -- (4) STRUCTURE, the EXECUTE's own connect members (D-6, D-7).
+      maybe (Right ()) Left (connectStructureRefusal exec)
       auth <- maybe (invalid "params absent") Right (entityField exec "params")
       let arr key = case field auth key of
             Nothing -> ArrAbsent
@@ -810,6 +826,26 @@ connectHandler p conn exec included = do
       -- §4.6 step 3, identity binding, in the one form.
       if bindsPeerId publicKey claimed then Right () else Left (errOc 401 "identity_mismatch")
       Right (claimed, publicKey, mgrant)
+
+-- | Amendment DRAFT 2 — §4.7 step 4 (structure) for the EXECUTE's own members on
+-- a connect operation, judged only for an operation that passed steps 2 and 3:
+--
+-- * __D-6__: a connect EXECUTE carrying @author@ or @capability@ is @400
+--   invalid_request@. Ignoring them would serve an authored, possibly carried
+--   @renew@ as the carrier's own session operation (the seam collapse §4.2a's
+--   partition exists to prevent); verifying them breaks pre-establishment
+--   @authenticate@.
+-- * __D-7__ (F129): @once: true@ — a connect operation has no @author@, so §4.2b
+--   item 1 refuses it — is refused HERE, in §4.7's order: an unimplemented connect
+--   operation is 501 first (step 2), a second @authenticate@ 409 (step 3), and
+--   @renew@ 400 (this step). (@once: 5@ is member types, step 1a.)
+connectStructureRefusal :: Entity -> Maybe Outcome
+connectStructureRefusal exec
+  | isJust (field exec "author") || isJust (field exec "capability") =
+      Just (errMsg 400 "invalid_request" "connect: a connect EXECUTE carries no author and no capability (section 4.2a)")
+  | field exec "once" == Just (VBool True) =
+      Just (errMsg 400 "invalid_request" "connect: once on an EXECUTE with no author (section 4.2b item 1)")
+  | otherwise = Nothing
 
 -- | The grant this peer delivers to an identity (§4.4: floor ∪ its policy entry for
 -- that identity), minted now. Shared by @authenticate@, @renew@ and the
@@ -1063,6 +1099,13 @@ resourceTarget exec = case field exec "resource" of
     Just (VArray (VText t : _)) -> Just t
     _ -> Nothing
   Nothing -> Nothing
+
+-- | Every @resource.targets@ entry that is text (member types has already refused
+-- a non-text one), for resource admission (F128).
+resourceTargets :: Entity -> [Text]
+resourceTargets exec = case field exec "resource" >>= (`mapGet` "targets") of
+  Just (VArray xs) -> [t | VText t <- xs]
+  _ -> []
 
 -- | §1.4 / §5.4 path-flex validation before canonicalize.
 pathFlexOk :: Text -> Bool
@@ -2261,6 +2304,8 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
                           -- §4.0 Close: refused session_closing, or outstanding at the
                           -- other end's CLOSE — not admitted; the caller MAY resend.
                           OutNotAdmitted -> pure (errMsg 503 "session_closing" "the session is closing; the request was not admitted")
+                          -- D-6 / D-8 sender rules: this peer would not send it.
+                          OutRefused why -> pure (errMsg 500 "internal_error" (T.pack ("outbound request refused by this sender: " ++ why)))
                           -- §6.12 (0.8.3.27): a response "received, accepted by §3.3's
                           -- tests, and malformed" — a required §3.3 field missing, or an
                           -- error status with no `code` — is 502 protocol_error. One that
@@ -2471,14 +2516,13 @@ dispatch p conn env = do
           uri = fromMaybe "" (textField exec "uri")
       outcome <-
         if isConnectUri p uri
-          -- K-29-1 AL-2 (carried-request §4 step 1, the structure step: "`once`
-          -- with no `expires_at` or no `author`"): ANY EXECUTE carrying `once:
-          -- true` and no `author` is 400 invalid_request, a connect operation
-          -- (`renew`, `ping`) included. `once: false` is read as absent.
-          then
-            if field exec "once" == Just (VBool True) && isNothing (bytesField exec "author")
-              then pure (errMsg 400 "invalid_request" "once on an EXECUTE with no author")
-              else connectHandler p conn exec (envIncluded env)
+          -- Amendment DRAFT 2, D-6 / D-7: a connect EXECUTE's `author`,
+          -- `capability` and `once: true` are judged at §4.7 STEP 4 (structure),
+          -- inside 'connectHandler' — after step 2 (501 for an unimplemented
+          -- operation) and step 3 (409 for a second authenticate). K-29-1 AL-2 had
+          -- refused `once: true` here, ahead of both, so `once: true` on `ping` was
+          -- 400 where §4.7's order makes it 501.
+          then connectHandler p conn exec (envIncluded env)
           else do
             -- D8 / S-10: nothing carried is ingested — carrying persists nothing.
             (resolve, revoked) <- buildResolver p env
@@ -2584,6 +2628,15 @@ dispatch p conn env = do
                       -- path went straight to handler resolution and answered 404.
                       if not (Cap.validateAbsolutePath path)
                         then pure (errMsg 400 "invalid_path" uri)
+                        -- Amendment DRAFT 2, F128 (CORE-TREE-PATH-FLEX-1): RESOURCE
+                        -- ADMISSION (§5.4, §6.5) precedes handler resolution and
+                        -- scope. A target that canonicalizes to NEVER_MATCH (`./`,
+                        -- `../`, `*/`) is 400 invalid_path whatever the caller holds
+                        -- and whether or not a handler exists: the fault is in the
+                        -- caller's own bytes. Until DRAFT 2 it reached the matcher
+                        -- (403 capability_denied) or handler resolution (404).
+                        else if any (\tg -> Cap.canonicalize (peerLocal p) tg == Cap.neverMatch) (resourceTargets exec)
+                        then pure (errMsg 400 "invalid_path" "resource target does not canonicalize (section 5.4)")
                         else do
                           mres <- resolveHandler p path
                           case mres of
@@ -2836,7 +2889,15 @@ installBootstrapHandler p (pattern, name, ops) = do
 -- empty) max_scope. Such a handler receives no grant.
 declaresNoScope :: Text -> Bool
 declaresNoScope pattern = case builtinScope pattern of
-  (internal, ms) -> null internal && maybe True null ms
+  (internal, ms) -> grantScopeEmpty internal ms
+
+-- | Amendment DRAFT 2, Part B (F146): a handler's grant scope is EMPTY when its
+-- @requested_scope@ and its @internal_scope@ are EACH absent or empty — stated
+-- without §6.2's truthiness expression (@requested_scope or internal_scope or []@),
+-- which a language whose @[]@ is truthy reads as "requested wins" and so calls
+-- @requested_scope: []@ beside a non-empty @internal_scope@ empty.
+grantScopeEmpty :: [Value] -> Maybe [Value] -> Bool
+grantScopeEmpty internal requested = null internal && maybe True null requested
 
 -- | The §7a conformance handlers, installed only under @--validate@.
 conformanceHandlers :: [(Text, Text, [(Text, (Maybe Text, Maybe Text))])]

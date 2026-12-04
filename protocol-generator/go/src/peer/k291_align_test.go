@@ -135,7 +135,9 @@ func TestAL2OnceWithNoAuthor(t *testing.T) {
 		code   string
 	}{
 		{"renew, once: true", connectWith(f.cc, "renew", cbor.Entry("once", cbor.Bool(true))), 400, "invalid_request"},
-		{"ping, once: true", connectWith(f.cc, "ping", cbor.Entry("once", cbor.Bool(true))), 400, "invalid_request"},
+		// D-7 (DRAFT 2): `once` on a connect operation is §4.7 step 4, after step 2's 501.
+		// BEFORE (2026-10-18): 400 invalid_request, ahead of every §4.7 step.
+		{"ping, once: true", connectWith(f.cc, "ping", cbor.Entry("once", cbor.Bool(true))), 501, "unsupported_operation"},
 		{"renew, once: false (read as absent)", connectWith(f.cc, "renew", cbor.Entry("once", cbor.Bool(false))), 200, ""},
 		{"control: renew", connectWith(f.cc, "renew"), 200, ""},
 	} {

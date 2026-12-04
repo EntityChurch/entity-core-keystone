@@ -87,9 +87,12 @@ let d_rows ~check =
       ("system/handler", "register", "bogus") ];
   row ~check "D1 once on system/type (it implements no operation) -> operation-existence"
     (sc (d (req p ~uri:"system/type" ~op:"get" ~extra:(live @ once) who))) "501 unsupported_operation";
-  row ~check "D1 once on the connect path: an implemented operation -> the once step"
+  (* Re-pointed by amendment DRAFT 2 D-6 / D-7 (count unchanged): a connect EXECUTE
+     carrying `author` is refused 400 invalid_request at §4.7 step 4; there is no `once`
+     step on the connect path. *)
+  row ~check "D1 once on the connect path: an implemented operation, authored -> structure (D-6)"
     (sc (d (connect_req ~extra:([ (Cbor.Text "author", Cbor.Bytes who.Identity.identity_hash) ] @ live @ once) "renew")))
-    "501 once_unsupported";
+    "400 invalid_request";
   row ~check "D1 once on the connect path: an unimplemented operation -> operation-existence"
     (sc (d (connect_req ~extra:([ (Cbor.Text "author", Cbor.Bytes who.Identity.identity_hash) ] @ live @ once) "ping")))
     "501 unsupported_operation";

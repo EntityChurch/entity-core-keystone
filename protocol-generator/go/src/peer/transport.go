@@ -162,8 +162,8 @@ func (io *transportIO) signedBySessionPeer(env Envelope) bool {
 	if io.c == nil || io.c.remotePeer.Hash == nil {
 		return false
 	}
-	sig, ok := findSignatureBy(env.Root.Hash, io.c.remotePeer.Hash, env.Included)
-	return ok && VerifySignature(sig, io.c.remotePeer)
+	_, ok := verifiedSignatureBy(env.Root.Hash, io.c.remotePeer, env.Included) // D-5's form
+	return ok
 }
 
 // DiscardedResponses counts responses a caller discarded under §3a (tests, -check).
@@ -247,8 +247,17 @@ func (io *transportIO) outbound(req Envelope) (Envelope, bool) {
 
 // outboundWithin is outbound with a PER-REQUEST deadline (§6.11 (c)): a timer that
 // belongs to this call only, never a deadline on the shared socket. d <= 0: none.
+//
+// D-8's sender half (DRAFT 2): "a sender MUST NOT write the empty string as a
+// `request_id`" — the empty string is what a refusal that read no `request_id` carries.
+// This is the one point every outbound EXECUTE of this peer is registered and written,
+// so an EXECUTE whose `request_id` is absent, not text, or "" is never sent: the call
+// fails as a send that could not be made (ok=false), and nothing reaches the wire.
 func (io *transportIO) outboundWithin(req Envelope, d time.Duration) (Envelope, bool, bool) {
-	requestID, _ := req.Root.Text("request_id")
+	requestID, ridOK := req.Root.Text("request_id")
+	if !ridOK || requestID == "" {
+		return Envelope{}, false, false
+	}
 	if io.peerClosed.Load() || io.sc.SentClose() {
 		return notAdmitted(requestID), true, false
 	}
@@ -368,46 +377,6 @@ func rootReadsAsResponse(payload []byte) bool {
 	typ, ok := MapField(root, "type")
 	typ = untag(typ)
 	return ok && typ.Kind == cbor.KindText && typ.Text == "system/protocol/execute/response"
-}
-
-// executeFieldsTyped is §5.2's member-types step (core 0.8.3.27): every member §3.2
-// declares for system/protocol/execute, where present, has its declared type — "`uri`,
-// `operation`, `audience` and `deliver_to` included". A field §3.2 does not declare is
-// open content (§2.10) and is not judged here. Absence is the dispatch's to judge (a
-// missing `uri` is §6.5's invalid_path, not a type failure).
-// BEFORE (2026-10-16, AL-6): `deliver_token` was typed, a field §3.2 does not declare
-// (it is EXTENSION-SUBSCRIPTION's), and `deliver_to`, `resource` and `bounds` were not.
-func executeFieldsTyped(exec Entity) bool {
-	kinds := map[string][]cbor.Kind{
-		"request_id": {cbor.KindText},  // primitive/string
-		"uri":        {cbor.KindText},  // system/tree/path
-		"operation":  {cbor.KindText},  // primitive/string
-		"resource":   {cbor.KindMap},   // system/protocol/resource-target
-		// `params` is NOT typed here: core §3.2 declares it `core/entity` and
-		// ENTITY-NATIVE-TYPE-SYSTEM 4.8 §9.5 `primitive/any`, so the text does not say
-		// which kind a member-types refusal would judge (the post-merge review lists it).
-		"bounds":     {cbor.KindMap},   // system/bounds
-		"deliver_to": {cbor.KindMap},   // system/delivery-spec
-		"author":     {cbor.KindBytes}, // system/hash
-		"capability": {cbor.KindBytes}, // system/hash
-		"audience":   {cbor.KindText},  // system/peer-id
-		"expires_at": {cbor.KindUint},  // primitive/uint
-		"once":       {cbor.KindBool},  // primitive/bool
-	}
-	for k, want := range kinds {
-		v, ok := exec.Field(k)
-		if !ok {
-			continue
-		}
-		hit := false
-		for _, w := range want {
-			hit = hit || v.Kind == w
-		}
-		if !hit {
-			return false
-		}
-	}
-	return true
 }
 
 // refusePreAdmission puts §4.11's coded EXECUTE_RESPONSE on the wire for a frame refused
@@ -905,6 +874,15 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 		p.drainAndClose(tio)
 		return false
 	}
+	// D-1 (DRAFT 2): before establishment a frame is an `authenticate` when its `uri` and
+	// `operation` say so — read as text; a frame whose `uri` or `operation` is not text is
+	// "anything else" and ends the session, no frame (§4.2). Every other member is judged
+	// by member types (§4.7 step 1a), and an `authenticate` refused there is refused as
+	// §4.7 refuses an `authenticate`: 400 invalid_request, then the drain and CLOSE.
+	// `once: true` and an `author`/`capability` are §4.7 step 4's (D-6, D-7), in the
+	// connect handler.
+	// BEFORE (2026-10-18): nothing typed an `authenticate` (`audience: 1` established the
+	// session), and AL-2's `once` refusal ran here ahead of the handler.
 	exec := env.Root
 	uri, _ := exec.Text("uri")
 	op, _ := exec.Text("operation")
@@ -912,8 +890,8 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 		return false // §4.2 / §6.5: anything else ends the session, no frame
 	}
 	var oc outcome
-	if onceWithoutAuthor(exec) { // AL-2: on every EXECUTE, authenticate included
-		oc = errOutcome(400, "invalid_request", "once with no author has no key")
+	if !executeFieldsTyped(exec) {
+		oc = errOutcome(400, "invalid_request", "member types")
 	} else {
 		oc = connectHandler{p}.authenticate(&dispatchCtx{exec: exec, conn: c, included: env.Included})
 	}
@@ -1376,8 +1354,7 @@ func authenticateResponder(env Envelope, dialed, channel string, h []byte) (Enti
 	if !proofNamesThis(proof, channel, hello.Hash) {
 		return Entity{}, "proof channel or declarations (K-1/K-2)"
 	}
-	sig, ok := findSignatureBy(proof.Hash, peer.Hash, env.Included)
-	if !ok || !VerifySignature(sig, peer) {
+	if _, ok := verifiedSignatureBy(proof.Hash, peer, env.Included); !ok { // D-5's form
 		return Entity{}, "proof signature"
 	}
 	if hp, ok := hello.Text("peer_id"); !ok || hp != proofPeer || !isCanonicalPeerID(hp) {
@@ -1491,7 +1468,18 @@ type ExecOptions struct {
 const NoExpiry = ^uint64(0)
 
 // BuildExecute builds and signs an authored EXECUTE as local, for this session's peer.
+//
+// D-6's sender half (DRAFT 2): a connect path is the session's own operation, sent with
+// no `author` and no `capability` — so it is built bare, `{root}`, with neither a
+// signature nor a credential in `included` (MakeExecute enforces the same).
 func (cc *ClientConnection) BuildExecute(local Identity, uri, operation string, params Entity, o ExecOptions) Envelope {
+	if isConnectPath(uri) {
+		rid := o.RequestID
+		if rid == "" {
+			rid = cc.nextRequestID()
+		}
+		return NewEnvelope(MakeExecute(rid, uri, operation, params))
+	}
 	capability := cc.capability
 	chain := []Entity{cc.granterPeer, cc.capSignature}
 	if o.Capability != nil {
@@ -1545,8 +1533,8 @@ func (cc *ClientConnection) ResponseVerifies(resp Envelope, reqHash []byte) bool
 	if !ok || !bytesEqual(got, reqHash) || cc.c == nil {
 		return false
 	}
-	sig, ok := findSignatureBy(resp.Root.Hash, cc.c.remotePeer.Hash, resp.Included)
-	return ok && VerifySignature(sig, cc.c.remotePeer)
+	_, ok = verifiedSignatureBy(resp.Root.Hash, cc.c.remotePeer, resp.Included) // D-5's form
+	return ok
 }
 
 // ConnectEnvelope is a session operation (no author, no capability) on this session.

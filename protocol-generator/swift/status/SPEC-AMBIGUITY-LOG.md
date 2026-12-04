@@ -285,3 +285,33 @@ surfaces don't read as contradicting. Low interop risk (§5.2a is the gate), rea
 spec-text tension. Likely already latent in prior peers' logs under the F14/A-OC-008
 auth/authz-boundary finding; Swift surfaces the §4.2/§5.1-vs-§5.2a *text* tension
 specifically.
+
+---
+
+## A-SW-011: amendment DRAFT 2 (post-0.8.3.28) — three residual degrees of freedom met building it (K-31-1, 2026-10-18)
+
+**Text:** `PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-ITSELF` DRAFT 2
+(sha256 `3d213525…`), over the vendored `v0.8.3.28`. None blocks; each is built one way and
+measured green on the candidate oracle's eleven `session_amend_*` rows, none of which probes it.
+
+1. **D-4, inside one cause.** *"hash format over every hash"* is one cause with two codes
+   (`400 invalid_request` for a hash that does not decode or has the wrong width;
+   `400 unsupported_content_hash_format` for a code this peer does not run). With one hash of
+   each kind in one envelope, the code depends on which hash is asked first. **Built:** root
+   `content_hash`, then each `included` entity's, then each `included` key, in wire (canonical)
+   order — deterministic, but a different fixed order at another peer answers the other code.
+   Recommend D-4 name the sub-order, or split the cause (malformed before unsupported).
+2. **F128, `exclude`.** *"admit the resource targets"* names `targets`. **Built:** `targets`
+   only; a `../` caller exclude canonicalizes to the unmatchable value and narrows nothing.
+   Whether an inadmissible `exclude` entry is also `400 invalid_path` is not stated.
+3. **F128 vs the chain.** *"A `../` target is `400 invalid_path` whatever the caller holds"*,
+   while the order puts resource admission AFTER the chain. **Built:** the order — a request
+   whose chain fails is refused at the chain (401/403/400) before its target is admitted. If
+   "whatever the caller holds" is meant to reach a failing chain, admission moves before the
+   signature and the order line must say so.
+
+Also recorded (not ambiguous, a choice inside the MUST): D-6's sender half drops `author`,
+`capability` AND `audience` from a connect EXECUTE at the one builder (`Wire.buildExecute`);
+the receiver refuses only `author`/`capability`, as ruled, and does not refuse a bare
+`audience` on a connect operation.
+**Escalation:** arch, via the K-31 overseer's packet — items 1–3 are candidate Part C rows.

@@ -190,18 +190,35 @@ def makeResponse (requestId : String) (status : Nat) (result : Entity)
            ++ (match request with | some r => [(.text "request", .bytes r)] | none => [])))
 
 /-- §5.2's first step, **member types** (0.8.3.27; §3.2's declaration, §4.7's table): every
-member §3.2 declares on an EXECUTE, WHERE PRESENT, has its declared type — `request_id`,
-`uri`, `operation`, `audience` text; `author`, `capability` byte strings (`system/hash`);
-`expires_at` an unsigned integer; `once` a boolean; `params` an entity, and `resource`,
-`bounds`, `deliver_to` maps, `deliver_to` a `system/delivery-spec` (a text `uri`, and an
-`operation` that is text where present). Absence is not judged here (dispatch refuses
-what an absence breaks). A root that fails it passed the receive boundary, so its
-`400 invalid_request` is named.
+member §3.2 declares on an EXECUTE, WHERE PRESENT, has its declared type. Absence is not
+judged here (dispatch refuses what an absence breaks). A root that fails it passed the
+receive boundary, so its `400 invalid_request` is named.
 
-F126 (ruled at the fold): the check covers `uri`, `operation`, `audience` and `deliver_to`.
-`deliver_token` is NOT a member of EXECUTE (it is EXTENSION-SUBSCRIPTION's), so it is an
-open-type field this check does not judge (§2.10). It was typed here from the K-29-1 carry
-until the fold said otherwise. -/
+**Amendment DRAFT 2, D-2 — THROUGH EVERY TYPE THE DECLARATION NAMES.** It used to type the
+top level only (`resource`, `bounds`, `params` "a map"), so `resource: {targets: 5}` reached
+`check_permission`, which had to decide what a non-list `targets` meant (it answered `403`),
+and `params = {}` reached the handler (`200`). Now:
+- `request_id`, `operation` (`primitive/string`), `uri` (`system/tree/path`), `audience`
+  (`system/peer-id`) are text strings — a path is typed by STRING-NESS only (§2.6): typing
+  never calls `validate_absolute_path`, so every `invalid_path` arm stays reachable;
+- `author`, `capability` (`system/hash`) are byte strings;
+- `expires_at` is a `primitive/uint`; `once` a `primitive/bool`;
+- `params` is a `core/entity` **whose `content_hash` binds it** (§1.8; D-2 makes it "MUST at
+  member types"): the receive boundary's own entity test `wireEntityE` (a non-empty text
+  `type`, a `data`, a byte-string `content_hash` of a form this peer runs, equal to the hash
+  recomputed over `{type, data}`). `params = {}` and a lying hash are both `400
+  invalid_request` here, never a store's `500`. It stops at `params.data`, which is the
+  operation's `input_type` and the handler's to judge (`400 invalid_params`);
+- `resource` is a `system/protocol/resource-target`: `targets` (required) and `exclude`
+  (optional) are arrays of `system/tree/path`, i.e. of text strings;
+- `bounds` is a `system/bounds`: `ttl`, `budget`, `cascade_depth`, `chain_depth` uints,
+  `chain_id`, `parent_chain_id` text, `visited` an array of text — each where present;
+- `deliver_to` is a `system/delivery-spec`: a text `uri`, and an `operation` that is text
+  where present.
+
+**D-9 (F149) and F126: ONLY §3.2's members.** `deliver_token` is EXTENSION-SUBSCRIPTION's,
+and a member nothing in §3.2 declares is an open-type field this check does not judge
+(§2.10): a peer MUST NOT refuse an extension's member at core member types. -/
 def executeFieldsTyped (exec : Entity) : Bool :=
   let is (k : String) (ok : Value → Bool) : Bool :=
     match field exec k with | none => true | some v => ok v
@@ -209,17 +226,68 @@ def executeFieldsTyped (exec : Entity) : Bool :=
   let isBytes (v : Value) : Bool := match v with | .bytes _ => true | _ => false
   let isUInt (v : Value) : Bool := match v with | .uint _ => true | _ => false
   let isBool (v : Value) : Bool := match v with | .bool _ => true | _ => false
-  let isMap (v : Value) : Bool := match v with | .map _ => true | _ => false
+  let isTextArray (v : Value) : Bool := match v with | .array xs => xs.all isText | _ => false
+  let member (m : Value) (k : String) (ok : Value → Bool) : Bool :=
+    match mapGet m k with | none => true | some v => ok v
+  let isBoundEntity (v : Value) : Bool :=
+    match v with
+    | .map _ => (match wireEntityE v with | .ok _ => true | .error _ => false)
+    | _ => false
+  let isResourceTarget (v : Value) : Bool :=
+    match v with
+    | .map _ => (match mapGet v "targets" with | some t => isTextArray t | none => false)
+                && member v "exclude" isTextArray
+    | _ => false
+  let isBounds (v : Value) : Bool :=
+    match v with
+    | .map _ => ["ttl", "budget", "cascade_depth", "chain_depth"].all (member v · isUInt)
+                && ["chain_id", "parent_chain_id"].all (member v · isText)
+                && member v "visited" isTextArray
+    | _ => false
   let isDelivery (v : Value) : Bool :=
     match v with
     | .map _ => (match mapGet v "uri" with | some (.text _) => true | _ => false)
-                && (match mapGet v "operation" with | none | some (.text _) => true | _ => false)
+                && member v "operation" isText
     | _ => false
   ["request_id", "uri", "operation", "audience"].all (is · isText)
     && ["author", "capability"].all (is · isBytes)
     && is "expires_at" isUInt && is "once" isBool
-    && ["params", "resource", "bounds"].all (is · isMap)
+    && is "params" isBoundEntity
+    && is "resource" isResourceTarget
+    && is "bounds" isBounds
     && is "deliver_to" isDelivery
+
+/-- §4.2a / §1.4: is `uri` a CONNECTION PATH, in any spelling — `system/protocol/connect`,
+`/{peer}/system/protocol/connect`, `entity://{peer}/system/protocol/connect`? This is the
+SENDER's test, so it names no local peer: the path it sends to is the remote's. -/
+def isConnectionUri (uri : String) : Bool :=
+  let u := if uri.startsWith "entity://" then "/" ++ (uri.drop "entity://".length).toString else uri
+  let tail := "system/protocol/connect"
+  u == tail || (match u.splitOn "/" with
+    | "" :: _peer :: rest => "/".intercalate rest == tail
+    | _ => false)
+
+/-- **The sender's halves of amendment DRAFT 2, as ONE test at the one send point.**
+- **D-8 (F150)**: *"a sender MUST NOT write the empty string as a `request_id`"* — an EXECUTE
+  whose `request_id` is not a NON-EMPTY text string is never written. (A RESPONSE to a frame
+  that read no `request_id` carries `""`: that is the refusal's half, and not judged here.)
+- **D-6 (F137)**: *"a connect EXECUTE is **sent** with no `author` and no `capability`"*
+  (§4.2a) — an EXECUTE on a connection path carrying either is never written.
+`Transport.writeFramed` asks it of every envelope, and every frame this peer writes goes
+through `writeFramed`. So neither can happen by a slip in a builder — the general execute
+path included: the builder that slips is refused at the wire. -/
+def sendable (env : Envelope) : Bool :=
+  if env.root.typ != "system/protocol/execute" then true
+  else
+    let ridOk := match field env.root "request_id" with
+      | some (.text r) => !r.isEmpty
+      | _ => false
+    let connectBare := match field env.root "uri" with
+      | some (.text u) => !isConnectionUri u
+          || ((field env.root "author").isNone && (field env.root "capability").isNone)
+      | _ => true
+    ridOk && connectBare
+
 
 /-- EXECUTE builder (§3.2) — the §6.13(b) handler outbound seam.
 
