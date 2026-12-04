@@ -708,3 +708,17 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   When the M1 freshness clock is built, its seam test drives every row of that list (packet
   `ROUTING-2026-10-06-c-entity-system-architecture-rev-3-is-the-right-shape-the-suite-has-no-vectors-and-the-clock-breaks-on-suspend-and-restart`
   L-3…L-7 asks for the same rows in K-21).**
+
+- A PROPOSAL REVIEWED BY ITS DIFFS DRIFTS FROM THE LANDED TEXT IT AMENDS, AND A WITHDRAWAL CAN INVERT THE
+  PRINCIPLE IT CITES — **candidate, 2026-10-12.** Revision 13 was checked here in full against landed
+  `ENTITY-CORE-PROTOCOL.md`, not against revision 12, and that found two defects eight revisions of diff
+  review (ours included) carried: S-8's *"a link with no `expires_at` … is accepted"* (since revision 5)
+  silently reverses landed §5.6's nil-vs-finite `[MUST]`, and S-15 was withdrawn on *"a token grants what it
+  grants"* when landed §6.2 `register` mints a grant its caller never held, the whole local store by
+  default — the withdrawal's own principle argues for the rule (F95, F97). Mechanism: each revision is read
+  as a delta, so a sentence that survives unchanged is never re-read against what it amends, and a rule is
+  judged by its stated reason rather than by tracing what the landed path does without it. Second-order: a
+  sentence in the proposal's *rationale* (§0.4) is not an edit, and a fold editor does not carry it.
+  **Enforcement (none yet — candidate):** a whole-proposal pass against landed text before any build round
+  — every `[MUST]` the proposal touches, by `grep` of its section in landed text, listed as kept, edited or
+  deleted; and every withdrawal traced as a value through the landed path it leaves (A1), not argued.
