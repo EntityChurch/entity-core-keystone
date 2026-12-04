@@ -34,6 +34,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 - AN Ed25519 LIBRARY'S `verify` IS NOT RFC 8032 §5.1.7 UNTIL YOU HAVE READ IT — crypton refuses only `S ≥ 2^253` and reduces the rest, so `S + L` verifies on half of all signatures at a peer that was `0F`
 - A STORE-SIDE GUARD HIDES THE READER CHECKS IT MADE UNNECESSARY — delete the guard and every reader of that store is re-audited in the same change, or the deletion opens holes nobody wrote
+- AN INFALLIBLE STORE CANNOT TELL THE TRUTH ABOUT A WRITE — the generator's store template returns `bool` for a bad hash and nothing else, so no peer of ours can answer `500 storage_error`, `507` or `207`, and the one peer on a real medium turned that into lost writes and errors-as-absence
+- A RESTART THAT KEEPS THE KEY RE-ADMITS EVERY TOKEN IT REVOKED, BECAUSE SINCE 0.8.3.26 A MISSING RECORD OF ISSUANCE IS "EVIDENCE OF NOTHING" — the fix is to make absence refuse, not to make anything survive
 ---
 
 - **No platform CBOR lib suffices for canonical ECF** (incl. Rust `ciborium`, .NET
@@ -738,3 +740,30 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   read-recipe PT rows on all five M1 peers (`RR*`, each with a control, plus the seed-reader rows planted at
   go★/haskell/ocaml/lean). The general rule has no gate. It is applied by asking *"who reads this?"* before deleting.
 
+- **AN INFALLIBLE STORE CANNOT TELL THE TRUTH ABOUT A WRITE — the generator's store template returns `bool` for a bad hash and nothing else, so no peer of ours can answer `500 storage_error`, `507` or `207`, and the one peer on a real medium turned that into lost writes and errors-as-absence.** Found 2026-11-17 reviewing the store round (F266; ours `ROUTING-2026-11-17-a-entity-system-architecture-persistence-is-just-another-consumer-holds-at-the-core-but-a-restart-that-loses-a-revocation-revives-the-capability` §2).
+  **What happens:** 45 of 46 peers keep the tree in memory, where nothing fails except allocation, so the
+  infallible contract never bit. `sql` is the exception (a SQLite file, unlinked every start): `store_bind` is
+  `void` and ignores `sqlite3_step`, so a `SQLITE_BUSY`/`FULL` is a `200` for a write that is gone, and
+  `store_get` answers a miss on a prepare failure, so an error reads as `404`. `forth` answers a full arena with
+  `500 internal_error`, not `507 storage_full`. **The same shapes, independently, are core-go's
+  `SqliteContentStore.Get` and core-rust's `LocationIndex::set -> ()`.** It is a contract defect, not a backend
+  one: once the signature cannot fail, every backend behind it must lie or panic.
+  **The consumer seam has the same flaw one layer up:** our 14 peers with a registration surface type consumers
+  `Fn(&Event)` / `=> void`, so none can halt, none can produce `207`, and typescript's throwing consumer answers
+  `500` after the binding committed (visible-then-refused).
+  **Mechanism:** a signature that cannot express a failure the spec names forces the failure into a different
+  answer. This is the store form of *a return type that collapses N events* (above).
+  **Enforcement point:** none yet. Owed: fallible `put`/`bind`/`get` in the generator's store template; the `sql`
+  and `forth` fixes; two keystone peer-contract checks (a post-commit consumer failure is not a refusal; a read
+  fault is `500`, not `404`) once F266 is ruled. Until those ship, this entry is prose.
+
+- **A RESTART THAT KEEPS THE KEY RE-ADMITS EVERY TOKEN IT REVOKED, BECAUSE SINCE 0.8.3.26 A MISSING RECORD OF ISSUANCE IS "EVIDENCE OF NOTHING" — the fix is to make absence refuse, not to make anything survive.** Driven 2026-11-17 (F271; `tools/restart-probe/run.sh`): at the generated rust peer, revoke `T` → `403`;
+  restart under the same `--name` → `T` is `200`; restart with a fresh key → `403`. **Mechanism:** §5.5 root trust is
+  `peer_id == local_peer_id` from the chain's bytes; handshake tokens are bearer; and §5.1 (`0.8.3.26`) says a missing
+  path is *"evidence of nothing"*, so the only thing between a holder and a revoked token is a marker the restart lost.
+  **History (ours `-17-c` §1):** ORIGINAL V2 §7.8 refused a root with no stored grant (store loss failed CLOSED); v7.62
+  dropped the issuance record for convenience; 0.8.3.26 forbade absence as evidence. We signed that fold off.
+  **Supersedes this entry's first version,** which concluded *"a stored negative must survive or have a rule"* — the
+  operator rejected it, rightly: that writes a persistence obligation into the core. **The rule that holds:** non-persistence
+  must be safe by construction; when a loss widens authority, the fix is that ABSENCE REFUSES, never that something must
+  survive. **Enforcement point:** the probe (a measurement) until arch rules K-P-13; then a census check expecting `403`.

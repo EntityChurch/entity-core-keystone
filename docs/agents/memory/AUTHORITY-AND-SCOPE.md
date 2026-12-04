@@ -549,3 +549,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `parent.grantee == caller`) or the operator wrote. A parameter, an optional field or a fallback row
   the bounded code can select is its word. **Enforcement point:** none yet; this is a review question
   (`METHODOLOGY.md` §6). Candidate check C-K1/C-K2 in our `-11-12-c` §5 once a peer implements `mint`.
+
+- **"THE LEAF NAMES THIS PEER" ADMITS EVERY TOKEN THE PEER HOLDS, THE OWNER CAPABILITY FIRST.**
+  2026-11-13, reviewing core `-H` DRAFT 4 H9 (F258). §6.9a.0's `self` entry names the peer's own
+  identity as grantee, and every handler grant is `granter = grantee = peer`. So a rule that admits a
+  capability *because its leaf names this peer* admits the peer's most powerful tokens, and when the
+  peer itself is the actor the creator check passes trivially. H9's second branch did this: a row-2
+  handler could arm the owner capability as a standing principal. **Rule:** when a check binds to *this
+  peer*, ask which component of the peer is acting (which handler), and bind to that component's own
+  grant or to a granter it is. The peer as a whole is never the subject of a narrowing check. Second
+  shape of the bucket entry above (*"the peer's own acts"* as a self-selected bucket). **Enforcement
+  point:** none yet; a review question. A drive at go is asked (K-H4-8).

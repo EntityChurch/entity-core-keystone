@@ -38,7 +38,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A WHO-MOVES LIST BUILT FROM BUILDERS' AMBIGUITY LOGS IS A SOURCE READ — A LOG RECORDS WHAT ITS BUILDER NOTICED, NOT WHAT ITS PEER DOES
 ---
 
-- **RATIFIED (SECOND OCCURRENCE, 2026-11-12) — A REVIEW THAT ANSWERS THE DESIGN AS FRAMED IS A RUBBER STAMP: ATTACK WHY THE MECHANISM EXISTS BEFORE FILING ANYTHING ABOUT HOW IT WORKS, AND NEVER BUILD WHAT YOU HAVE NOT TRIED TO KILL.** *This entry used to be a candidate titled "a review that answers the threat as framed
+- **RATIFIED (SECOND OCCURRENCE 2026-11-12; THIRD 2026-11-13) — A REVIEW THAT ANSWERS THE DESIGN AS FRAMED IS A RUBBER STAMP: ATTACK WHY THE MECHANISM EXISTS BEFORE FILING ANYTHING ABOUT HOW IT WORKS, AND NEVER BUILD WHAT YOU HAVE NOT TRIED TO KILL.** *This entry used to be a candidate titled "a review that answers the threat as framed
   proposes a rule about who may act"; the second occurrence, in a different shape, ratifies it.*
   **Second occurrence (2026-11-12, ours):** `ROUTING-2026-11-12-a` opened *"the draft holds … the right
   repair of rule 3"* on core post-0.8.3.33-A, then filed F218–F223 about retention, order, depth and
@@ -64,7 +64,25 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   gate and was still prose.* It fired on the committed `-A` pin the moment it landed, which is the evidence it asks
   something. **The unwind, for next time:** `git revert` the build commits as one change, prove each peer's source
   byte-identical to its pre-draft tree (`git diff <first-build>^ -- protocol-generator/<p> ':!…/status'`), then S2 and
-  the census anyway — byte-identical source is not a measurement. A draft field the oracle still carries shows up as an
+  the census anyway — byte-identical source is not a measurement.
+  **Third occurrence (2026-11-13, ours) — the gate was met and the premise attack was still lost.** `-11-12-c`
+  and `-11-12-d` both carried complete Premise attacks, and both made the winning case at full strength (-12-d:
+  *"live `mint` is an ergonomic shortcut for a lend"*). Each then kept the design under a *"Why we still…"*
+  paragraph whose reasons were cases nobody traced: *"`target_extract`'s grantee is not known when the principal
+  is present"* (CONTINUATION §4.2(iii) fixes the grantee as the host, at install) and *"the keyless principal
+  exists"* (refuted by our own next packet). Arch's `-F`/`-G` reached the answer by asking *"what breaks if this
+  is removed?"*, not *"find holes"*. **Mechanism:** a steelman followed by a free-text rebuttal lets the rebuttal
+  win by assertion, and every seat runs the same model on the same frame, so nobody else checks the rebuttal.
+  **Enforcement:** `verdict-gate` check 3 (from 2026-11-13, 5 more plants; it fires on `-11-12-b/c/d`). Every Premise
+  attack answers `What breaks if removed:`, and a design kept against it is kept only for `Case:` lines, each citing
+  `§` text and saying how it was `Checked:`. **The gate's title arm was dead from 2026-11-12 to 2026-11-13:** it read
+  line 1 as the title, and every packet opens with the `**To:**` block, so only §0 was ever read. It also matched
+  `survives` but not `survive`. Ours `-13-c` (titled *"-H's model holds"*) passed clean until this was found. Fixed:
+  the title is the first `# ` heading, with plants for an addressee block and the plural verb. **Mechanism:** every
+  plant was a synthetic string without the real file's header, so the self-test passed on input no packet has. *A
+  plant set should include at least one case cut from a real file.* **And the review test gained a step (-13-c):**
+  check every EXCEPTION a proposal makes against the proposal's own invariant. `-H`'s H2 exempted a delegated
+  `register`, and that exception was a DC-6 violation inside the proposal restoring DC-6 (F253). A draft field the oracle still carries shows up as an
   open-type WARN on the type floor (`held`, 2026-11-12), not a FAIL; name it, and it clears at the next oracle re-pin.
   **First occurrence (2026-10-11, ours).** Arch asked us to "find a
   durable write a free identity can still make". `ROUTING-2026-10-08-a` found four, all real, and

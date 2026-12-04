@@ -26,6 +26,17 @@ packet that earned it:
   kill" — the half of the 2026-11-12 entry that was prose until this check. A DRAFT the gate cannot
   identify fails closed.
 
+  CHECK 3 (GATING), packets dated 2026-11-13 or later: every Premise attack section MUST carry
+  "What breaks if removed:" — the necessity question, answered before any detail. And if the
+  section KEEPS the design (a paragraph opening "**Why ... still"), every reason it keeps it for is
+  a line "Case:" that cites the text it rests on (a "§<n>") and says how it was traced
+  ("Checked:"). WHY: `-11-12-c` and `-11-12-d` both passed checks 1-2. -12-d's strongest case
+  ("live `mint` is an ergonomic shortcut for a lend") was right; it was overruled by
+  "`target_extract`'s grantee is not known when the principal is present", which CONTINUATION
+  §4.2(iii) contradicts (the grantee is the host, fixed at install) and nobody traced. -12-c was
+  overruled by "the keyless principal exists", which -12-d itself refuted a packet later. The
+  premise attack was asked and won; an untraced rebuttal lost it. Third occurrence.
+
 A phrase satisfies the letter of this gate and not its point: the section is read by the
 reviewer of the packet, and an empty or ritual one is a finding against the packet. The gate
 only makes "we never asked" impossible to ship silently.
@@ -43,20 +54,26 @@ ARCHIVE = ROOT / "docs" / "archive" / "outbox"
 PIN = ROOT / "tools" / "oracle-pin.env"
 DRAFT_ID = re.compile(r"post-(\d+(?:\.\d+)+)(?:[- ]([A-Z]))?\b[^;()]*?\bDRAFT\s+\d+", re.I)
 SINCE = "2026-11-12"
+SINCE3 = "2026-11-13"
+KEEPS = re.compile(r"^\*\*Why [^\n]*\bstill\b", re.M | re.I)
 HISTORY = {
     # the occurrence that earned the gate; kept as it was sent
     "ROUTING-2026-11-12-a-entity-system-architecture-entity-core-go-the-core-draft-holds-the-retained-record-decides-a-revoked-mint-s-code-and-k-5-k-6-do-not-discriminate.md",
 }
 
 VERDICT = re.compile(
-    r"\bholds\b|\bis right\b|\bis sound\b|\bsurvives\b|\bthe right repair\b|\bno objection\b", re.I
+    r"\bholds\b|\bis right\b|\bis sound\b|\bsurvives?\b|\bthe right repair\b|\bno objection\b", re.I
 )
 DATED = re.compile(r"ROUTING-(\d{4}-\d{2}-\d{2})-")
 
 
 def verdict_region(text):
-    lines = text.splitlines()
-    title = lines[0] if lines else ""
+    # The TITLE is the first `# ` heading. It is NOT line 1: every packet opens with the
+    # **To:**/**From:** block the standard requires, so reading lines[0] read the To: line and the
+    # title arm never fired on a real packet from 2026-11-12 to 2026-11-13 (found when ours
+    # -13-c titled "-H's model holds" passed clean). The self-test now carries an addressee block.
+    m0 = re.search(r"^# [^\n]*", text, re.M)
+    title = m0.group(0) if m0 else ""
     m = re.search(r"^## §0\b.*?(?=^## )", text, re.M | re.S)
     return title + "\n" + (m.group(0) if m else "")
 
@@ -77,6 +94,26 @@ def check_text(name, text):
         errs.append(f"{name}: Premise attack names no 'Alternative:'")
     if not re.search(r"Strongest case against:", sec):
         errs.append(f"{name}: Premise attack makes no 'Strongest case against:'")
+    return errs
+
+
+def check_traced(name, text):
+    """CHECK 3: necessity answered; a kept design is kept only for traced, cited cases."""
+    sec = premise_section(text)
+    if sec is None:
+        return []
+    errs = []
+    if "What breaks if removed:" not in sec:
+        errs.append(f"{name}: Premise attack does not answer 'What breaks if removed:'")
+    m = KEEPS.search(sec)
+    if m:
+        rebuttal = sec[m.start():]
+        cases = [l for l in rebuttal.splitlines() if re.match(r"\s*(?:[-*]\s*)?(?:\*\*)?Case:", l)]
+        if not cases:
+            errs.append(f"{name}: keeps the design with no 'Case:' line")
+        for c in cases:
+            if not re.search(r"§\s?\d", c) or "Checked:" not in c:
+                errs.append(f"{name}: a 'Case:' line lacks a § citation or a 'Checked:' clause: {c.strip()[:60]}")
     return errs
 
 
@@ -118,7 +155,10 @@ def run():
         m = DATED.match(p.name)
         if not m or m.group(1) < SINCE or p.name in HISTORY:
             continue
-        errs += check_text(p.name, p.read_text(encoding="utf-8"))
+        text = p.read_text(encoding="utf-8")
+        errs += check_text(p.name, text)
+        if m.group(1) >= SINCE3:
+            errs += check_traced(p.name, text)
     return errs
 
 
@@ -129,12 +169,16 @@ def self_test():
     full = held + ("## §2 Premise attack\nAlternative: one mint.\n"
                    "Strongest case against: the mechanism exists only for one extension.\n")
     in_s0 = "# ROUTING — findings\n\n## §0\nThe design survives.\n\n## §1\n"
+    addressed = "**To:** `x`\n**From:** `y`\n\n# ROUTING — the model holds\n\n## §0\nfindings\n\n## §1\n"
+    plural = "# ROUTING — findings\n\n## §0\nThe invariant and the model survive.\n\n## §1\n"
     cases = [
         (ok, 0, "no verdict, no obligation"),
         (held, 1, "verdict with no premise section"),
         (hollow, 2, "premise section naming neither"),
         (full, 0, "premise section complete"),
         (in_s0, 1, "verdict in §0 only"),
+        (addressed, 1, "verdict in a title below the addressee block"),
+        (plural, 1, "plural verb: 'survive'"),
     ]
     snap = "spec_snapshot = v0.8.3.32  (M1 is built to it plus core post-0.8.3.33-A DRAFT 1 items 1-2)"
     attacked = ("p", "Re: PROPOSAL-POST-0.8.3.33-A-X\n" + full)
@@ -147,7 +191,22 @@ def self_test():
         (snap, [attacked], 0, "draft built after its premise attack"),
         ("spec_snapshot = v1 (plus companion DRAFT 7)", [attacked], 1, "unidentifiable draft fails closed"),
     ]
+    nec = "Strongest case against: x.\nWhat breaks if removed: nothing.\n"
+    traced = [
+        (held + "## §2 Premise attack\nAlternative: a.\nStrongest case against: x.\n", 1, "no necessity answer"),
+        (held + "## §2 Premise attack\nAlternative: a.\n" + nec, 0, "necessity answered, design not kept"),
+        (held + "## §2 Premise attack\n" + nec + "**Why we still keep it:** reasons.\n", 1, "kept with no case"),
+        (held + "## §2 Premise attack\n" + nec + "**Why we still keep it:**\n- Case: grantee unknown.\n", 1,
+         "case untraced"),
+        (held + "## §2 Premise attack\n" + nec + "**Why we still keep it:**\n- Case: grantee unknown (§4.2). "
+         "Checked: read §4.2(iii).\n", 0, "case cited and traced"),
+    ]
     bad = 0
+    for text, want, label in traced:
+        got = len(check_traced("t", text))
+        if got != want:
+            print(f"self-test FAIL: {label}: {got} errors, want {want}")
+            bad += 1
     for s_, pk, want, label in built:
         got = len(check_built_drafts(s_, pk))
         if got != want:
@@ -161,7 +220,7 @@ def self_test():
     if HISTORY and not all((OUTBOX / h).exists() for h in HISTORY):
         print("self-test FAIL: a HISTORY packet is absent; the exemption would cover nothing")
         bad += 1
-    print("self-test:", "FAIL" if bad else f"ok ({len(cases) + len(built)} plants)")
+    print("self-test:", "FAIL" if bad else f"ok ({len(cases) + len(built) + len(traced)} plants)")
     return 1 if bad else 0
 
 
