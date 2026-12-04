@@ -33,6 +33,15 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - **Codec C-ABI §3.7 states the exact strict set**, and the differential drives all 11 vectors against both
   implementations as hard checks. The Rust implementation accepted small-order and non-canonical points and now
   refuses them (`ec_impl_info` `rust 0.1.1`). The C implementation already met the set.
+- **Codec C-ABI §3.8 states Ed448's exact strict set** (pure Ed448, empty context): refuse `S ≥ L`, a
+  non-canonical or undecodable `A` or `R`, a small-order `A` or `R`, and a failing cofactorless equation, and
+  nothing else. Ed448 stays optional, but an implementation that provides `ec_ed448_verify` MUST be exact. The
+  differential now drives all 25 `ed448-strict` vectors against both implementations as hard checks. Before this
+  change, the C implementation accepted six vectors the set refuses: small-order `A` and `R` of order 4, and the two
+  that verify only under the cofactored equation. The Rust implementation refused the two genuine mixed-order keys
+  the set accepts. Neither library's own verifier can evaluate the cofactorless equation on a point with a torsion
+  component, so both implementations now do that arithmetic themselves (`ec_impl_info` `c 0.1.1`, `rust 0.1.2`).
+  Signing and key derivation are unchanged.
 
 - **Tier M1's five peers are built to the next proposed signature amendment** (what a signature means is decided by
   verifying it, never by where it is stored):
@@ -184,6 +193,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Added
 
+- **A new corpus, `protocol-generator/shared/test-vectors/ed448-strict/`:** 25 known-answer vectors for exact Ed448
+  verification (pure Ed448, empty context), the twin of `ed25519-strict/`, with their generator. The generator
+  reproduces RFC 8032's first Ed448 test vector on every run, and `make lint` regenerates the corpus and fails if it
+  differs. Its README records what three common libraries answer: none of them is exact on its own.
 - **`protocol-generator/shared/spec-data/v0.8.3.26/`** — the specification text with the encrypted session folded
   in (`ENTITY-CORE-PROTOCOL` 0.8.3.26, `ENTITY-CBOR-ENCODING` 1.13, `ENTITY-NATIVE-TYPE-SYSTEM` 4.7), vendored
   byte-for-byte and digest-verified. Every connection now begins with a key exchange and there is no plaintext

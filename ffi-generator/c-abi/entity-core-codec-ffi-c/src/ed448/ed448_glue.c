@@ -17,12 +17,6 @@ extern int ossl_ed448_sign(OSSL_LIB_CTX *ctx, uint8_t *out_sig,
                            const uint8_t private_key[57],
                            const uint8_t *context, size_t context_len,
                            const uint8_t phflag, const char *propq);
-extern int ossl_ed448_verify(OSSL_LIB_CTX *ctx,
-                             const uint8_t *message, size_t message_len,
-                             const uint8_t signature[114],
-                             const uint8_t public_key[57],
-                             const uint8_t *context, size_t context_len,
-                             const uint8_t phflag, const char *propq);
 
 int ed448_derive_pubkey(const uint8_t seed[57], uint8_t pub[57])
 {
@@ -44,12 +38,9 @@ int ed448_sign(const uint8_t seed[57], const uint8_t *msg, size_t msg_len,
     return ok ? 0 : -1;
 }
 
-int ed448_verify(const uint8_t pub[57], const uint8_t *msg, size_t msg_len,
-                 const uint8_t sig[114])
-{
-    return ossl_ed448_verify(NULL, msg, msg_len, sig, pub, NULL, 0, 0, NULL)
-               ? 0 : -1;
-}
+/* ed448_verify is NOT here: ossl_ed448_verify verifies on the isogenous twisted
+ * curve and cannot evaluate the exact strict set (C-ABI §3.8). It lives in
+ * ed448_strict.c, keystone-authored, over the vendored field arithmetic. */
 
 /* Constant-time wipe used throughout the vendored curve448 sources. */
 void OPENSSL_cleanse(void *ptr, size_t len)

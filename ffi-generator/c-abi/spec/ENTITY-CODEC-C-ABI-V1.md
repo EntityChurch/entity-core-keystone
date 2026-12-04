@@ -148,7 +148,25 @@ The rule does not order its checks. Every input it refuses is refused whichever 
 
 **Conformance input.** The known-answer corpus `protocol-generator/shared/test-vectors/ed25519-strict/ed25519-strict-vectors.json` carries one vector per refusal plus accept controls, each with its `expect`. An implementation conforms to this section when `ec_ed25519_verify` returns `EC_OK` on every `accept` vector and `EC_SIGNATURE_INVALID` on every `refuse` vector. The cross-impl differential (§10) drives every vector against both implementations and fails on any verdict that differs from `expect`. The C implementation meets the set with libsodium's `crypto_sign_verify_detached` unchanged; the Rust implementation adds explicit encoding and small-order checks in front of ed25519-dalek's `verify`, which accepts small-order and non-canonical points on its own.
 
-Ed448 is not covered by this section yet.
+Ed448 is covered by §3.8, not here.
+
+### 3.8 Strict Ed448 verification
+
+`ec_ed448_verify` implements an **exact** set of refusals, the one core §7.3 rules for Ed448 (post-`0.8.3.30`, C DRAFT 9 item 7; not yet folded). The variant is **pure Ed448 with an empty context** (RFC 8032 §5.2), not Ed448ph and not Ed448 with a non-empty context. With public key `A`, signature `R ‖ S` (57 octets each), and `k = SHAKE256(dom4(0, "") ‖ R ‖ A ‖ M, 114)` reduced modulo `L`, verification follows RFC 8032 §5.2.7 and MUST return `EC_SIGNATURE_INVALID` when, and only when, one of these holds:
+
+1. `S ≥ L`, the group order.
+2. The encoding of `A` or of `R` is not canonical: its last octet has any of its low seven bits set, its `y` is not less than `p = 2^448 − 2^224 − 1`, or it encodes `x = 0` with the sign bit set. A 57-octet string that decodes to no curve point is refused here too.
+3. `A` or `R` is of small order: `[4]P` is the identity. On edwards448 these are exactly the four points `(0, 1)`, `(0, −1)`, `(1, 0)` and `(−1, 0)`.
+4. The cofactorless equation `[S]B = R + [k]A` does not hold.
+
+In every other case it MUST return `EC_OK`. **A verifier that refuses more or fewer is non-conformant**, for the reason §3.7 gives. As there:
+
+- **No check may be left to the library's defaults.** The common Ed448 libraries compute on a 4-isogenous curve or a Decaf-style encoding that discards a point's torsion component. Such a library cannot evaluate the cofactorless equation on the points as encoded, and will typically accept small-order `A` or `R` and signatures that hold only under the cofactored equation `[4][S]B = [4]R + [4][k]A`.
+- **No check may be added.** Prime-order subgroup membership is **not** tested: a public key that is a genuine key plus a point of order 2 or 4 is canonical and not of small order, and when its cofactorless equation holds it MUST be accepted. A library whose key decoder refuses any point with a torsion component refuses more than the set. `S = 0` is not a refusal of its own.
+
+The rule does not order its checks, so an implementation MAY run them in any order. Verification takes only public inputs, so a variable-time implementation of it is acceptable.
+
+**Conformance input.** The known-answer corpus `protocol-generator/shared/test-vectors/ed448-strict/ed448-strict-vectors.json` carries one or more vectors per refusal, the mixed-order accepts that tell the exact set apart from a subgroup-checking one, and the context and Ed448ph rows, each with its `expect`. An implementation that provides Ed448 conforms to this section when `ec_ed448_verify` returns `EC_OK` on every `accept` vector and `EC_SIGNATURE_INVALID` on every `refuse` vector. The cross-impl differential (§10) drives every vector against both implementations and fails on any verdict that differs from `expect`. Neither implementation meets the set through its Ed448 library's verifier: the C implementation evaluates the checks and the equation itself on the untwisted curve over the vendored curve448 field arithmetic, and the Rust implementation does the same over ed448-goldilocks' untwisted point addition, unchecked decompression and reduction modulo `L`. Signing and key derivation are unchanged.
 
 ---
 
@@ -245,9 +263,9 @@ A standalone `ec_entity_original_bytes(bytes_ptr,len, out_ptr,out_len_ptr)` MAY 
 | `ec_ed448_keygen` | Writes 57-byte priv (seed) + 57-byte pub (RFC 8032 Ed448, key_type `0x02`). |
 | `ec_ed448_seed_to_pubkey` | Derive the 57-byte public key from a 57-byte seed. |
 | `ec_ed448_sign` | Ed448 pure (no context) sign; writes the 114-byte signature. |
-| `ec_ed448_verify` | `EC_OK` if valid; `EC_SIGNATURE_INVALID` otherwise. |
+| `ec_ed448_verify` | `EC_OK` if valid; `EC_SIGNATURE_INVALID` otherwise — exactly the refusals of §3.8. |
 
-**Conformance status (v1.1).** Ed25519 + SHA-256 + SHA-384 are the implemented floor across conforming impls. **Ed448 is validated-not-required:** an implementation MAY return `EC_INTERNAL_ERROR` for the `ec_ed448_*` symbols if it has not yet bound an Ed448 provider (libsodium has none), declaring so via `ec_impl_info`. The reference Rust impl (`ed448-goldilocks`) carries Ed448 today; the C impl defers it pending a crypto-library decision (S6/S11) and the regeneration of the v7.67 agility corpus (finding F16). Phase-3a/3b families (BLAKE3, ML-DSA) are out of scope here (v7.67 §13.7).
+**Conformance status (v1.1).** Ed25519 + SHA-256 + SHA-384 are the implemented floor across conforming impls. **Ed448 is validated-not-required:** an implementation MAY return `EC_INTERNAL_ERROR` for the `ec_ed448_*` symbols if it has not bound an Ed448 provider (libsodium has none), declaring so via `ec_impl_info`. **An implementation that does provide `ec_ed448_verify` MUST implement §3.8's exact set** — optional to carry, not optional to get right. Both conforming implementations carry Ed448 today: the Rust impl over `ed448-goldilocks`, the C impl over a vendored OpenSSL curve448. Phase-3a/3b families (BLAKE3, ML-DSA) are out of scope here (v7.67 §13.7).
 
 ### 4.4 Envelope verification
 
@@ -460,7 +478,7 @@ An implementation is conformant iff **all** hold:
 1. **Surface.** Exports every §4 symbol with §5/§6 semantics; `entitycore_codec.h` matches.
 2. **Byte-identical output.** For every vector in `protocol-generator/shared/test-vectors/ecf-conformance/`, `ec_encode_ecf` / `ec_content_hash` produce **byte-identical output** to the Go, Rust, and Python reference encoders, and reject every non-canonical vector (§3.2/§3.3).
 3. **Functional equivalence.** Decode (incl. N4 original bytes), peer-id round-trip, Ed25519, SHA-256, and envelope verification behave identically to the references on the vector corpus.
-4. **Invariants.** N1 (synthetic ≥`0x80` varint), N2 (`tag_reject`), N3 (`0xA0`), N4 (original-byte fidelity), §3.5 (float specials), §3.6 (`map_keys`) all pass.
+4. **Invariants.** N1 (synthetic ≥`0x80` varint), N2 (`tag_reject`), N3 (`0xA0`), N4 (original-byte fidelity), §3.5 (float specials), §3.6 (`map_keys`), §3.7 (`ed25519-strict`) and, for an implementation that provides Ed448, §3.8 (`ed448-strict`) all pass.
 5. **Output requirements.** §7 artifacts build under §8 discipline.
 
 ### 10.1 The differential matrix

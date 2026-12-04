@@ -26,4 +26,4 @@ rule itself does not order its checks, and every `refuse` vector is refused whic
 first. `lenient_cofactorless_accepts` and `cofactored_accepts` are diagnostics showing what a
 lenient verifier would answer. They are not verdicts.
 
-Ed448 is not covered yet.
+Ed448 has its own corpus, `../ed448-strict/`.

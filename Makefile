@@ -393,6 +393,9 @@ lint:
 	@# and the generator self-checks each one against a reference verifier of that set. A hand edit to
 	@# the JSON, or a generator change not re-run, fails here.
 	@python3 tools/vectors/ed25519_strict_gen.py --check protocol-generator/shared/test-vectors/ed25519-strict/ed25519-strict-vectors.json
+	@echo "lint: the ed448-strict corpus is what its generator produces (read-only)…"
+	@# Its twin for Ed448, under C DRAFT 9 item 7. The generator also asserts its signer reproduces RFC 8032 §7.4.
+	@python3 tools/vectors/ed448_strict_gen.py --check protocol-generator/shared/test-vectors/ed448-strict/ed448-strict-vectors.json
 	@echo "lint: gating the keystone peer contract draft and its committed reports (read-only)…"
 	@# The fourteenth gate. protocol-generator/shared/peer-contract/ is the provisional v2 contract
 	@# (run · embed · extend · certify): requirements.toml is the machine truth and CONTRACT-DRAFT.md

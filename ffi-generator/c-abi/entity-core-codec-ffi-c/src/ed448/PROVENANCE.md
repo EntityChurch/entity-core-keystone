@@ -23,7 +23,8 @@ All Ed448 source is extracted from **one** pinned upstream, plus a thin wrapper:
 | `vendor/compat/internal/constant_time.h` | OpenSSL `include/internal/constant_time.h` | `constant_time_*` helpers used by the field code (self-contained, needs only `ossl_inline`). |
 | `vendor/compat/{openssl,crypto,internal}/*` (shims) | **keystone-authored** | Minimal stand-ins for the OpenSSL-internal headers the vendored `.c` files `#include` (`<openssl/e_os2.h>`, `<openssl/crypto.h>`, `<openssl/macros.h>`, `crypto/ecx.h`, `internal/e_os.h`). We link **no** OpenSSL library, so the heavy `opensslconf.h`/`core.h`/provider chain is deliberately omitted; the shims provide only the handful of macros/types actually used (`ossl_inline`, `__owur`, `OSSL_LIB_CTX`, `OPENSSL_cleanse` decl, `NON_EMPTY_TRANSLATION_UNIT`, the public X448 size constants). |
 | `ec_shake256.{h,c}` | **keystone-authored** | SHAKE256 (FIPS 202) buffering over the keccak1600 sponge: standard SHA-3 absorb / 0x1F-pad / squeeze, rate 136. Renamed `shake256_*` (not `ec_*`) so the export.map version script localizes it. |
-| `ed448_glue.{h,c}` | **keystone-authored** | Adapter from the codec's `ec_ed448_*` ABI to `ossl_ed448_*`; pure Ed448 (empty context, phflag 0). Also defines `OPENSSL_cleanse`. |
+| `ed448_glue.{h,c}` | **keystone-authored** | Adapter from the codec's `ec_ed448_*` ABI to `ossl_ed448_*` for key derivation and signing; pure Ed448 (empty context, phflag 0). Also defines `OPENSSL_cleanse`. |
+| `ed448_strict.c` | **keystone-authored** | `ed448_verify`: C-ABI §3.8's exact strict set (S < L; canonical A and R; small-order A or R refused; the cofactorless equation). Projective untwisted-Edwards arithmetic (RFC 8032 §5.2.4 addition, torsion-preserving) written over the vendored `gf_*` field ops, with reduction mod L by the vendored `ossl_curve448_scalar_*` and k by `ec_shake256`. Variable time on purpose — every verification input is public. `ossl_ed448_verify` is no longer called: it verifies on the isogenous twisted curve, discards torsion, and accepted six `ed448-strict` vectors the set refuses. Uses the vendored files unmodified. |
 
 ## Upstream pin (S11)
 
@@ -57,6 +58,8 @@ upstream.
   canonical Ed448 pubkey + 114-byte signature byte-for-byte from the spec's
   secret key over the empty message; verify accepts the good sig and rejects a
   tampered one. Independent ground truth — not a cross-impl comparison.
+- **Strict-verify known answers** (`protocol-generator/shared/test-vectors/ed448-strict/`): the
+  differential holds `ec_ed448_verify` on both impls to every vector's `expect` — 25/25.
 - **C↔Rust ABI differential** (`conformance/abi_differential.c`, dlmopen):
   seed→pubkey, sign, verify-good, verify-tampered agree byte-for-byte across the
   real boundary over the corpus seeds 0x42/0x46 — **101/101**. Rust

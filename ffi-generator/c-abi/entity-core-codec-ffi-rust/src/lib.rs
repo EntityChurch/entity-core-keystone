@@ -258,22 +258,113 @@ pub mod api {
         Some(sig.to_bytes())
     }
 
-    /// Verify a 114-byte Ed448 signature against a 57-byte public key.
+    /// Verify a 114-byte Ed448 signature against a 57-byte public key — the
+    /// exact strict set of C-ABI §3.8. Pure Ed448, empty context (RFC 8032
+    /// §5.2), refusing exactly: `S >= L`; an encoding of `A` or `R` that is not
+    /// canonical or decodes to no point; `A` or `R` of small order (`[4]P` is the
+    /// identity); the cofactorless equation `[S]B = R + [k]A` failing. A
+    /// mixed-order `A` is NOT refused for its order, and `S = 0` is not a
+    /// refusal of its own.
+    ///
+    /// ed448-goldilocks' `VerifyingKey::from_bytes` refuses any `A` with a
+    /// torsion component (subgroup check in `decompress`), and its `EdwardsPoint`
+    /// scalar multiplication runs through the 4-isogeny, which discards torsion
+    /// — so neither its verifier nor `P * k` can evaluate the cofactorless
+    /// equation on a mixed-order point (measured against `ed448-strict`: two
+    /// genuine accepts refused). The arithmetic here uses only the crate's
+    /// untwisted `EdwardsPoint::add`/`double` (the unified extended-coordinate
+    /// law, complete for edwards448, torsion-preserving), its unchecked
+    /// decompression, and its reduction mod L.
+    ///
+    /// Variable time, on purpose: every input to verification is public.
     pub fn ed448_verify(
         pubkey: &[u8; ED448_PUB_LEN],
         msg: &[u8],
         sig: &[u8; ED448_SIG_LEN],
     ) -> bool {
-        use ed448_goldilocks::signature::Verifier;
-        let pk = match ed448_goldilocks::VerifyingKey::from_bytes(&(*pubkey).into()) {
-            Ok(k) => k,
-            Err(_) => return false,
+        use ed448_goldilocks::shake::{
+            digest::{ExtendableOutput, Update, XofReader},
+            Shake256,
         };
-        let s = match ed448_goldilocks::Signature::try_from(&sig[..]) {
-            Ok(s) => s,
-            Err(_) => return false,
+        use ed448_goldilocks::{EdwardsPoint, EdwardsScalar, WideEdwardsScalarBytes};
+
+        let mut r_enc = [0u8; 57];
+        r_enc.copy_from_slice(&sig[..57]);
+        let s_enc = &sig[57..];
+
+        // S >= L.
+        if !scalar_below_l(s_enc) {
+            return false;
+        }
+        // Encodings of A and R.
+        let (a, r) = match (strict_decode448(pubkey), strict_decode448(&r_enc)) {
+            (Some(a), Some(r)) => (a, r),
+            _ => return false,
         };
-        pk.verify(msg, &s).is_ok()
+        // Small-order A or R. Mixed order is not tested.
+        let small = |p: &EdwardsPoint| p.double().double() == EdwardsPoint::IDENTITY;
+        if small(&a) || small(&r) {
+            return false;
+        }
+        // k = SHAKE256(dom4(0, "") || R || A || M, 114) mod L.
+        let mut h = WideEdwardsScalarBytes::default();
+        let mut reader = Shake256::default()
+            .chain(b"SigEd448")
+            .chain([0u8, 0u8])
+            .chain(r_enc)
+            .chain(pubkey)
+            .chain(msg)
+            .finalize_xof();
+        reader.read(&mut h);
+        let k = EdwardsScalar::from_bytes_mod_order_wide(&h).to_bytes();
+        // The cofactorless equation, on the untwisted points.
+        let lhs = mul_vartime448(&EdwardsPoint::GENERATOR, &s_enc[..56]);
+        let rhs = r.add(&mul_vartime448(&a, &k));
+        lhs == rhs
+    }
+
+    /// `[s]P` by double-and-add over the little-endian `s`, using only the
+    /// untwisted addition law, so `P`'s torsion component is kept.
+    fn mul_vartime448(p: &ed448_goldilocks::EdwardsPoint, s: &[u8]) -> ed448_goldilocks::EdwardsPoint {
+        let mut q = ed448_goldilocks::EdwardsPoint::IDENTITY;
+        for i in (0..s.len() * 8).rev() {
+            q = q.double();
+            if (s[i >> 3] >> (i & 7)) & 1 == 1 {
+                q = q.add(p);
+            }
+        }
+        q
+    }
+
+    /// `S < L` for a 57-octet little-endian `S` (L < 2^446, so the top octet is 0).
+    fn scalar_below_l(s: &[u8]) -> bool {
+        const L: [u8; 57] = [
+            0xf3, 0x44, 0x58, 0xab, 0x92, 0xc2, 0x78, 0x23, 0x55, 0x8f, 0xc5, 0x8d, 0x72, 0xc2,
+            0x6c, 0x21, 0x90, 0x36, 0xd6, 0xae, 0x49, 0xdb, 0x4e, 0xc4, 0xe9, 0x23, 0xca, 0x7c,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f,
+            0x00,
+        ];
+        for i in (0..57).rev() {
+            if s[i] != L[i] {
+                return s[i] < L[i];
+            }
+        }
+        false // S == L
+    }
+
+    /// RFC 8032 §5.2.3 decoding, strict: `None` unless the encoding is canonical
+    /// (no low bit of the last octet set, `y < p`, not `x = 0` with the sign bit)
+    /// and decodes to a point. Canonical is tested by re-encoding: the encoder
+    /// emits only the canonical form, so any non-canonical input differs.
+    fn strict_decode448(enc: &[u8; 57]) -> Option<ed448_goldilocks::EdwardsPoint> {
+        let p = Option::<ed448_goldilocks::AffinePoint>::from(
+            ed448_goldilocks::CompressedEdwardsY(*enc).decompress_unchecked(),
+        )?;
+        if p.compress().0 != *enc || !bool::from(p.is_on_curve()) {
+            return None;
+        }
+        Some(p.to_edwards())
     }
 
     /// Ed448 keypair generation from the OS CSPRNG (R2). Returns (57-byte seed,
@@ -702,7 +793,7 @@ pub extern "C" fn ec_abi_version() -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn ec_impl_info() -> *const c_char {
-    "rust 0.1.1 / ecf-c-abi 1.1 / spec-data v7.71\0".as_ptr() as *const c_char
+    "rust 0.1.2 / ecf-c-abi 1.1 / spec-data v7.71\0".as_ptr() as *const c_char
 }
 
 // ───────────────────────── Crypto agility (§4.3a, v1.1) ─────────────────────

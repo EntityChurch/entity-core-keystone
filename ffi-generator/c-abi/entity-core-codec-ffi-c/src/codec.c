@@ -551,6 +551,6 @@ int32_t ec_encode_bare_value(const uint8_t *in_ptr, size_t in_len,
 
 const char *ec_abi_version(void) { return "1.1"; }
 const char *ec_impl_info(void) {
-    return "c 0.1.0 / ecf-c-abi 1.1 / spec-data v7.71 / libsodium 1.0.22 "
+    return "c 0.1.1 / ecf-c-abi 1.1 / spec-data v7.71 / libsodium 1.0.22 "
            "(+ hand-rolled sha384; ed448 via vendored openssl-3.3.2 curve448 + shake256)";
 }

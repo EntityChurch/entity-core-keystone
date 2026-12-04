@@ -70,7 +70,10 @@ FLOOR_CORPUS="${FLOOR_CORPUS:-71}"
 # 118 since 2026-10-25: +11, one per vector of the ed25519-strict corpus, each a hard check of
 # BOTH impls against the vector's `expect` (C-ABI §3.7's exact set; the small-order line that
 # used to be reported, never failed, is now one of them).
-FLOOR_DIFFERENTIAL="${FLOOR_DIFFERENTIAL:-118}"
+# 143 since 2026-11-01: +25, one per vector of the ed448-strict corpus, each a hard check of
+# BOTH impls against the vector's `expect` (C-ABI §3.8's exact set; before it, C accepted six
+# of them and Rust refused two genuine accepts, and no probe here asked).
+FLOOR_DIFFERENTIAL="${FLOOR_DIFFERENTIAL:-143}"
 # 60, not 62, since the revision-14 schema (2026-10-12): the set lost key_limit (3) and
 # every row's pad (8) and gained retry_k1 (7) and six negatives — a different set, not a
 # smaller check. A floor moves only with the schema it counts.

@@ -1,0 +1,291 @@
+{
+  "corpus": "ed448-strict",
+  "rule": "core \u00a77.3 strict verification for Ed448, as ruled by post-0.8.3.30 C DRAFT 9 item 7 (not yet folded)",
+  "variant": "pure Ed448, empty context (RFC 8032 \u00a75.2); public key 57 octets, signature 114 octets",
+  "refusals": [
+    "S_ge_L",
+    "noncanonical_A",
+    "noncanonical_R",
+    "small_order_A",
+    "small_order_R",
+    "equation"
+  ],
+  "note": "refusal names the FIRST failing check in the order S, encodings (A then R), small order (A then R), equation. The rule itself is unordered; every refused vector is refused whichever check runs first. noncanonical_* covers an encoding that decodes to no point. lenient_cofactorless_accepts and cofactored_accepts are diagnostics, not verdicts.",
+  "vectors": [
+    {
+      "name": "valid",
+      "public_key": "18d0a70e42a742dfb561279893385061d7b4dad8f6feed4791eaab66b2f4a4f02fc09462a8bfb1842d0bac60e8a1b3e55ba2407f33226f3800",
+      "message": "656e746974792d636f72652065643434382d737472696374",
+      "signature": "7757c072d3512996eb1f9c019af0944adfaeda4bc06c4800f3d7ef4906cf1f66dd48e39141f882c58c7c06322a8511cbd6359937e88ff6d20073da53fb07e58d24a2ce05c9a84d0cfacd30439bef8b946c40e5e98c07c580ce9e33a4885bfff1651d001937dc008c055e38c1f0007a653500",
+      "expect": "accept",
+      "refusal": null,
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "Control: a deterministic RFC 8032 pure-Ed448 signature, empty context."
+    },
+    {
+      "name": "s_plus_l",
+      "public_key": "18d0a70e42a742dfb561279893385061d7b4dad8f6feed4791eaab66b2f4a4f02fc09462a8bfb1842d0bac60e8a1b3e55ba2407f33226f3800",
+      "message": "656e746974792d636f72652065643434382d737472696374",
+      "signature": "7757c072d3512996eb1f9c019af0944adfaeda4bc06c4800f3d7ef4906cf1f66dd48e39141f882c58c7c06322a8511cbd6359937e88ff6d200661faca69aa70648f75dcb561b10791b5e67194a3967e3302a09b40907c580ce9e33a4885bfff1651d001937dc008c055e38c1f0007a657500",
+      "expect": "refuse",
+      "refusal": "S_ge_L",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "S replaced by S + L: computable by anyone from public bytes."
+    },
+    {
+      "name": "noncanonical_R_last_octet_low_bit",
+      "public_key": "18d0a70e42a742dfb561279893385061d7b4dad8f6feed4791eaab66b2f4a4f02fc09462a8bfb1842d0bac60e8a1b3e55ba2407f33226f3800",
+      "message": "656e746974792d636f72652065643434382d737472696374",
+      "signature": "010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001225338b337817b495de0f3a4ac19c18b30ba3de9120d36756efc8a18aaf25f1f78164729a5312cfa6e96348e42374b9612eabcd3b478a31d00",
+      "expect": "refuse",
+      "refusal": "noncanonical_R",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "Genuine key; R is the identity with a low bit of the last octet set and S = k*a. A lenient decoder reads R as the identity and the cofactorless equation holds."
+    },
+    {
+      "name": "noncanonical_R_y_ge_p",
+      "public_key": "18d0a70e42a742dfb561279893385061d7b4dad8f6feed4791eaab66b2f4a4f02fc09462a8bfb1842d0bac60e8a1b3e55ba2407f33226f3800",
+      "message": "656e746974792d636f72652065643434382d737472696374",
+      "signature": "00000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff00958eb3fb24f1200fd98bea29bf9f32b545bf8e07a6459c47a1ff125897bc6f741184e013fae3e82ff1ac4874a31c325f74ce6291471a063f00",
+      "expect": "refuse",
+      "refusal": "noncanonical_R",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "Genuine key; R is the identity encoded with y = p + 1 and S = k*a. A lenient decoder reads R as the identity and the cofactorless equation holds."
+    },
+    {
+      "name": "noncanonical_R_sign_bit",
+      "public_key": "18d0a70e42a742dfb561279893385061d7b4dad8f6feed4791eaab66b2f4a4f02fc09462a8bfb1842d0bac60e8a1b3e55ba2407f33226f3800",
+      "message": "656e746974792d636f72652065643434382d737472696374",
+      "signature": "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008093e33acbf444a5361d5aeec36fafcc1e1e67426a3ba9daa333cd8e8702ebaddda9ef86816299847c41900678df70ac257f8c814db419f21800",
+      "expect": "refuse",
+      "refusal": "noncanonical_R",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "Genuine key; R is the identity encoded with x = 0 and the sign bit set and S = k*a. A lenient decoder reads R as the identity and the cofactorless equation holds."
+    },
+    {
+      "name": "noncanonical_A_last_octet_low_bit",
+      "public_key": "010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001",
+      "message": "656e746974792d636f72652065643434382d737472696374",
+      "signature": "010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "expect": "refuse",
+      "refusal": "noncanonical_A",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "A is the identity with a low bit of the last octet set; R is the identity and S = 0. A lenient decoder accepts."
+    },
+    {
+      "name": "noncanonical_A_y_ge_p",
+      "public_key": "00000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff00",
+      "message": "656e746974792d636f72652065643434382d737472696374",
+      "signature": "010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "expect": "refuse",
+      "refusal": "noncanonical_A",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "A is the identity encoded with y = p + 1; R is the identity and S = 0. A lenient decoder accepts."
+    },
+    {
+      "name": "noncanonical_A_sign_bit",
+      "public_key": "010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080",
+      "message": "656e746974792d636f72652065643434382d737472696374",
+      "signature": "010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "expect": "refuse",
+      "refusal": "noncanonical_A",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "A is the identity encoded with x = 0 and the sign bit set; R is the identity and S = 0. A lenient decoder accepts."
+    },
+    {
+      "name": "no_point_R",
+      "public_key": "18d0a70e42a742dfb561279893385061d7b4dad8f6feed4791eaab66b2f4a4f02fc09462a8bfb1842d0bac60e8a1b3e55ba2407f33226f3800",
+      "message": "656e746974792d636f72652065643434382d737472696374",
+      "signature": "020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000195158bd1a1a284e7d4462ec2bc7443f6406c8209a3095f9d9ab37e2c04f06364ca766e1568db78974c5acc12b2e71aa6d0d57602e48160800",
+      "expect": "refuse",
+      "refusal": "noncanonical_R",
+      "lenient_cofactorless_accepts": false,
+      "cofactored_accepts": false,
+      "why": "Genuine key; R has y = 2, below p, which decodes to no point on the curve."
+    },
+    {
+      "name": "no_point_A",
+      "public_key": "020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "message": "656e746974792d636f72652065643434382d737472696374",
+      "signature": "010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "expect": "refuse",
+      "refusal": "noncanonical_A",
+      "lenient_cofactorless_accepts": false,
+      "cofactored_accepts": false,
+      "why": "A has y = 2, below p, which decodes to no point on the curve; R is the identity, S = 0."
+    },
+    {
+      "name": "small_order_A_identity",
+      "public_key": "010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "message": "656e746974792d636f72652065643434382d7374726963742f736d616c6c2d6f726465722d412d6964656e746974792f30",
+      "signature": "ac6ac47b526b03a880798d6c113bb3c0ae545cddf03507ae09c0e4df493156ed945764b947d6b5711618a56dc908f824cb37b1b192d5e9fd00d122bc63519c99ad1b1ddf02028779c7a165441a82e8c212c13bf0f0e825bae2b46db2ad44fca130f524e96608261f56438cce74561ed23200",
+      "expect": "refuse",
+      "refusal": "small_order_A",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "A is (0, 1), R = [r]B and S = r, with a message whose k makes [k]A the identity, so the cofactorless equation holds."
+    },
+    {
+      "name": "small_order_A_order4_x1",
+      "public_key": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080",
+      "message": "656e746974792d636f72652065643434382d7374726963742f736d616c6c2d6f726465722d412d6f72646572345f78312f31",
+      "signature": "ac6ac47b526b03a880798d6c113bb3c0ae545cddf03507ae09c0e4df493156ed945764b947d6b5711618a56dc908f824cb37b1b192d5e9fd00d122bc63519c99ad1b1ddf02028779c7a165441a82e8c212c13bf0f0e825bae2b46db2ad44fca130f524e96608261f56438cce74561ed23200",
+      "expect": "refuse",
+      "refusal": "small_order_A",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "A is (1, 0), R = [r]B and S = r, with a message whose k makes [k]A the identity, so the cofactorless equation holds."
+    },
+    {
+      "name": "small_order_A_order2",
+      "public_key": "fefffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffffff00",
+      "message": "656e746974792d636f72652065643434382d7374726963742f736d616c6c2d6f726465722d412d6f72646572322f33",
+      "signature": "ac6ac47b526b03a880798d6c113bb3c0ae545cddf03507ae09c0e4df493156ed945764b947d6b5711618a56dc908f824cb37b1b192d5e9fd00d122bc63519c99ad1b1ddf02028779c7a165441a82e8c212c13bf0f0e825bae2b46db2ad44fca130f524e96608261f56438cce74561ed23200",
+      "expect": "refuse",
+      "refusal": "small_order_A",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "A is (0, -1), R = [r]B and S = r, with a message whose k makes [k]A the identity, so the cofactorless equation holds."
+    },
+    {
+      "name": "small_order_A_order4_xm1",
+      "public_key": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "message": "656e746974792d636f72652065643434382d7374726963742f736d616c6c2d6f726465722d412d6f72646572345f786d312f3131",
+      "signature": "ac6ac47b526b03a880798d6c113bb3c0ae545cddf03507ae09c0e4df493156ed945764b947d6b5711618a56dc908f824cb37b1b192d5e9fd00d122bc63519c99ad1b1ddf02028779c7a165441a82e8c212c13bf0f0e825bae2b46db2ad44fca130f524e96608261f56438cce74561ed23200",
+      "expect": "refuse",
+      "refusal": "small_order_A",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "A is (-1, 0), R = [r]B and S = r, with a message whose k makes [k]A the identity, so the cofactorless equation holds."
+    },
+    {
+      "name": "identity_A_and_R_S0",
+      "public_key": "010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "message": "656e746974792d636f72652065643434382d737472696374",
+      "signature": "010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "expect": "refuse",
+      "refusal": "small_order_A",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "The identity point as A and as R, S = 0 (the Ed448 twin of F181). S = 0 is not a refusal of its own; this is refused because A and R are small-order."
+    },
+    {
+      "name": "small_order_R_identity",
+      "public_key": "18d0a70e42a742dfb561279893385061d7b4dad8f6feed4791eaab66b2f4a4f02fc09462a8bfb1842d0bac60e8a1b3e55ba2407f33226f3800",
+      "message": "656e746974792d636f72652065643434382d737472696374",
+      "signature": "0100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008a8e2c538159ea996ccce28e31e7bcbe83604c2a78a8bc9dffb090071956f568a9a12e4ec5ebb2f0f86f10e6be77e5e4c3f9089f79f54a3800",
+      "expect": "refuse",
+      "refusal": "small_order_R",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "Genuine key; R is (0, 1) and S = k*a, so the cofactorless equation holds."
+    },
+    {
+      "name": "small_order_R_order4_x1",
+      "public_key": "e5b006bf6915a8d0a4a769a6f1e4811f22e42a7893cda3cc70c4980ec4950a3080fe3b31d57cba642034349824c4ca380553d01ea32aaea300",
+      "message": "656e746974792d636f72652065643434382d7374726963742f736d616c6c2d6f726465722d522d6f72646572345f78312f31",
+      "signature": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080edd9378ea99e8312d7476847284091bc29c925028a7d4807599eb2fdfd51b69d4716b8a97a31fcd9f862ea1e2c21379930b24231275f512f00",
+      "expect": "refuse",
+      "refusal": "small_order_R",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "R is (1, 0). A = [a]B + (1, 0), mixed-order, which the set does not refuse; S = k*a and the message makes R + [k](1, 0) the identity, so the cofactorless equation holds."
+    },
+    {
+      "name": "small_order_R_order2",
+      "public_key": "e5b006bf6915a8d0a4a769a6f1e4811f22e42a7893cda3cc70c4980ec4950a3080fe3b31d57cba642034349824c4ca380553d01ea32aaea300",
+      "message": "656e746974792d636f72652065643434382d7374726963742f736d616c6c2d6f726465722d522d6f72646572322f34",
+      "signature": "fefffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffffff004a66b9a870aecc3d5e76e1dca2f6d738f35b490523322571f5dd916aa85e2d8ea0164b223969087689be12baae731002995b631c00a4b71d00",
+      "expect": "refuse",
+      "refusal": "small_order_R",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "R is (0, -1). A = [a]B + (1, 0), mixed-order, which the set does not refuse; S = k*a and the message makes R + [k](1, 0) the identity, so the cofactorless equation holds."
+    },
+    {
+      "name": "small_order_R_order4_xm1",
+      "public_key": "e5b006bf6915a8d0a4a769a6f1e4811f22e42a7893cda3cc70c4980ec4950a3080fe3b31d57cba642034349824c4ca380553d01ea32aaea300",
+      "message": "656e746974792d636f72652065643434382d7374726963742f736d616c6c2d6f726465722d522d6f72646572345f786d312f30",
+      "signature": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000038496f0501af2eb9ca99ffe374d9cb4cb1c8ddad3220c7204af24b77ec1dc582371b19613cedfff45fa63dede78f9ec8f44ff45d8dfcf53300",
+      "expect": "refuse",
+      "refusal": "small_order_R",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "R is (-1, 0). A = [a]B + (1, 0), mixed-order, which the set does not refuse; S = k*a and the message makes R + [k](1, 0) the identity, so the cofactorless equation holds."
+    },
+    {
+      "name": "mixed_order_A_order4_k_multiple_of_4",
+      "public_key": "e5b006bf6915a8d0a4a769a6f1e4811f22e42a7893cda3cc70c4980ec4950a3080fe3b31d57cba642034349824c4ca380553d01ea32aaea300",
+      "message": "656e746974792d636f72652065643434382d7374726963742f6d697865642d6f726465722d412d6f72646572342d6163636570742f33",
+      "signature": "364a51c94e8df2600779b9acd052b868010095e7fb6a28f1b401d56137305e965ab803a8f279911cc790cbc3f05fd847488eed4c7cd0f53980d5d53a50576c2e22a1cf33be6db7d6e9a877a3df94f91462700bf022e96bdc13efa4d8ed54658ccc6105094d734b9a38703413ebdc0da33200",
+      "expect": "accept",
+      "refusal": null,
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "THE ROW THAT TELLS THE TWO READINGS APART. A = genuine key + (1, 0), an order-4 point; k = 0 mod 4, so the cofactorless equation holds. A is canonical and not small-order, so the exact set ACCEPTS it. A verifier that also tests prime-order subgroup membership refuses it, and refusing more than the set is non-conformant."
+    },
+    {
+      "name": "mixed_order_A_order2_k_even",
+      "public_key": "e72f58f1bd58bd204a9ed8676cc7af9e284b2527090112b86e1554994c0b5b0fd03f6b9d57404e7bd2f4539f175e4c1aa45dbf80ccdd90c780",
+      "message": "656e746974792d636f72652065643434382d7374726963742f6d697865642d6f726465722d412d6f72646572322d6163636570742f32",
+      "signature": "364a51c94e8df2600779b9acd052b868010095e7fb6a28f1b401d56137305e965ab803a8f279911cc790cbc3f05fd847488eed4c7cd0f539800c024614134d8e9853aee55302f81ecd54b707d6f5a416e3f5a4d08a349235ae109e949b8f815fc78e55aaec1668692dad3049781231fe3f00",
+      "expect": "accept",
+      "refusal": null,
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "A = genuine key + (0, -1), an order-2 point; k is even, so the cofactorless equation holds. Accepted for the same reason."
+    },
+    {
+      "name": "mixed_order_A_cofactored_only",
+      "public_key": "e5b006bf6915a8d0a4a769a6f1e4811f22e42a7893cda3cc70c4980ec4950a3080fe3b31d57cba642034349824c4ca380553d01ea32aaea300",
+      "message": "656e746974792d636f72652065643434382d7374726963742f6d697865642d6f726465722d412d6f72646572342d7265667573652f30",
+      "signature": "364a51c94e8df2600779b9acd052b868010095e7fb6a28f1b401d56137305e965ab803a8f279911cc790cbc3f05fd847488eed4c7cd0f53980ab601f368ed451690d13f2feeff471215aca694831b30fde8d0e9dfd2a91753a59beb94c6da5db4fed72dfea0461542e79517becbd3a381d00",
+      "expect": "refuse",
+      "refusal": "equation",
+      "lenient_cofactorless_accepts": false,
+      "cofactored_accepts": true,
+      "why": "A = genuine key + (1, 0); k is not 0 mod 4, so it verifies under the cofactored equation only."
+    },
+    {
+      "name": "mixed_order_R",
+      "public_key": "18d0a70e42a742dfb561279893385061d7b4dad8f6feed4791eaab66b2f4a4f02fc09462a8bfb1842d0bac60e8a1b3e55ba2407f33226f3800",
+      "message": "656e746974792d636f72652065643434382d737472696374",
+      "signature": "8e802b4a0ae3e6622407447732f682c0644c40fc6be7de189f6570cdbca94e165924b55dba9262bf52ea5c2ae36597641af57b5ef637f18900aeadab62f3b54ae91d41fdc0b9db2182f403bfdce382c26a95433d1822309fde4f09f60763ac077cbae543b195e3d14a9ca117f57ace2f3800",
+      "expect": "refuse",
+      "refusal": "equation",
+      "lenient_cofactorless_accepts": false,
+      "cofactored_accepts": true,
+      "why": "R = [r]B + (1, 0); verifies under the cofactored equation only."
+    },
+    {
+      "name": "context_nonempty",
+      "public_key": "18d0a70e42a742dfb561279893385061d7b4dad8f6feed4791eaab66b2f4a4f02fc09462a8bfb1842d0bac60e8a1b3e55ba2407f33226f3800",
+      "message": "656e746974792d636f72652065643434382d737472696374",
+      "signature": "2d0654fe5cbf038ab33d123aed36c9ba082e37280d6c96d8958b54f4318e520f921b8438c0a95e91bc5c229ee0ba401980d37f55ac595583809668c71c90a50f4baaac90e57f442c8757b826063f0deb89eb531cfc1114a0551e0824d94db2c453192254564958977e34fc976fb155e20900",
+      "expect": "refuse",
+      "refusal": "equation",
+      "lenient_cofactorless_accepts": false,
+      "cofactored_accepts": false,
+      "why": "A genuine Ed448 signature over the same message with context \"entity-core\". The rule is pure Ed448 with an empty context, so this does not verify."
+    },
+    {
+      "name": "ed448ph",
+      "public_key": "18d0a70e42a742dfb561279893385061d7b4dad8f6feed4791eaab66b2f4a4f02fc09462a8bfb1842d0bac60e8a1b3e55ba2407f33226f3800",
+      "message": "656e746974792d636f72652065643434382d737472696374",
+      "signature": "84f8b02a94cb2148f091d9fd5ed429f773b7c65a3c3bc49e8f5ca331193f83a4682231218a0d43a189b095dc469dfb2f0541bad3ec6a7aad00cd59711ea370acd2c331448cb7729a32c2ed63e128a317d6d04f8c15a14eb76ef3d1c9fbe12ef635eb6efb643f7be8444737d7400b98b72500",
+      "expect": "refuse",
+      "refusal": "equation",
+      "lenient_cofactorless_accepts": false,
+      "cofactored_accepts": false,
+      "why": "A genuine Ed448ph signature (SHAKE256-64 prehash, empty context) of the same message. Ed448ph is not the variant the rule admits."
+    }
+  ]
+}

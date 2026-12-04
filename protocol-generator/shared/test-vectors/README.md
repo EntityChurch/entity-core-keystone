@@ -1,6 +1,6 @@
 # Conformance vector corpora
 
-Five corpora live here, one directory each. **A corpus is identified by its NAME, never by a
+Six corpora live here, one directory each. **A corpus is identified by its NAME, never by a
 version stamp** — `GUIDE-CONFORMANCE.md` §5.1 (MUST, revised 2026-08-22): the directory is named
 for what the corpus tests, artifacts are `<subject>-vectors.{diag,cbor}` with no `-v1`, and each
 corpus's `CHANGELOG.md` stands in for a version integer. A conformance citation names
@@ -13,14 +13,15 @@ corpus's `CHANGELOG.md` stands in for a version integer. A conformance citation 
 | `type-registry/` | **derived** drift target | keystone, harvested from the reference peer |
 | `session/` | **agreed** known-answer values | keystone, agreed by three independent implementations |
 | `ed25519-strict/` | **rule-derived** known answers | keystone, generated from the strict-verification rule (`tools/vectors/ed25519_strict_gen.py`) |
+| `ed448-strict/` | **rule-derived** known answers | keystone, generated from the strict-verification rule for Ed448 (`tools/vectors/ed448_strict_gen.py`) |
 
-**The last three are a different kind of thing.** Keystone does not author canonical bytes (S5). The first
+**The last four are a different kind of thing.** Keystone does not author canonical bytes (S5). The first
 two are byte-for-byte copies of `entity-core-protocol` `specs/test-vectors/`, changelogs included —
 **do not edit anything under them**, including the `CHANGELOG.md`, or the copy stops being a copy.
 `type-registry/` is ours: harvested from `entity-core-go`'s registry as a render/diff target, not a
 normative pin, and it carries its own changelog explaining the difference. `session/` is ours too: architecture
 publishes no session vectors, so the values three independent implementations agree on are pinned here, with the
-provenance in its changelog. `ed25519-strict/` is ours as well: its verdicts follow from the text of the strict-verification rule, not from any library, and its generator is committed so anyone can regenerate the corpus and diff it.
+provenance in its changelog. `ed25519-strict/` is ours as well: its verdicts follow from the text of the strict-verification rule, not from any library, and its generator is committed so anyone can regenerate the corpus and diff it. `ed448-strict/` is its Ed448 twin, made the same way.
 
 This file is keystone's own note *about* the vendors — the place for provenance that is true of our
 copies rather than of the upstream corpora.

@@ -49,6 +49,7 @@ target_include_directories(core_obj
 add_library(ed448_obj OBJECT
   src/ed448/ec_shake256.c
   src/ed448/ed448_glue.c
+  src/ed448/ed448_strict.c
   src/ed448/vendor/keccak/keccak1600.c
   src/ed448/vendor/curve448/curve448.c
   src/ed448/vendor/curve448/curve448_tables.c

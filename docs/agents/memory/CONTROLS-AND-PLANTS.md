@@ -37,6 +37,15 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ---
 
+- **`make lint` RUN BEFORE `git add` CANNOT SEE A NEW FILE — four gates scan `git ls-files`, so a red tip
+  reads green** (2026-11-01, self-inflicted). The `ed448-strict` commit added `tools/vectors/ed448-libdiff/run.sh`
+  with three `:Z` podman runs. Lint ran before staging, exited 0, and the pushed tip was `zlabel-gate` 103 over
+  its ceiling of 100. A worktree agent found it by counting. **Mechanism:** `zlabel-gate.py` (and three other
+  `tools/*.py`) enumerate with `git ls-files`; an untracked file is not in the set, and the gate reports
+  exactly as it would for a clean tree. **Rule:** stage first, then lint, then commit. **Enforcement point:
+  none yet — a candidate:** a lint preamble that fails when `git status --porcelain` shows an untracked file
+  matching a gate's own globs.
+
 - **A WIRE PROBE FAILS IN THE DIRECTION OF THE ANSWER IT IS LOOKING FOR — so a probe without a
   CONTROL is not a measurement, it is a rumour with a number attached.** RATIFIED 2026-08-30
   (three independent instances in one afternoon, building `tools/p47-probe` to measure the §4.7
