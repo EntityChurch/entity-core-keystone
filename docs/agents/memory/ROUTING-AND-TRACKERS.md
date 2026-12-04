@@ -41,7 +41,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
 - **A ROUTED LIST THAT DISAGREES WITH YOUR OWN RECOMPUTATION BY THREE FILES IS A FINDING, NOT A
   ROUNDING ERROR.** 2026-08-24: DevOps sent a 119-file strip list; recomputing it here gave
   **122** — the delta was three `.sh` files under `research/diagnostics/`. Chasing that gap is
-  what surfaced that `canon-filter` had been **corrected to prose-only** on 2026-08-23 and that
+  what surfaced that the release's keep-list filter had been **corrected to prose-only** on 2026-08-23 and that
   our documented scope statement had been false ever since (see the keep-list entry above).
   **Neither list was wrong about its own tool; ours was wrong about a tool that had changed.**
   Enforcement, and it is cheap: **recompute any supplied inventory and diff it** — the diff is
@@ -54,8 +54,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   routing packet listed **seven** at-risk files and added *"(`RESOURCE-CAPS.md` was named in the
   original fleet-wide finding. Checked: it is **not** on your public `master`, so it does not
   apply to you.)"* It **is** on our public `master` — confirmed identical across `origin`,
-  `github` and `codeberg` at `d8c2b0a` — and the release pipeline's own source comment says so
-  outright (*"and keystone `RESOURCE-CAPS.md`"*, `dev-pipeline/promote/promote.sh`). Acting on
+  `github` and `codeberg` at `d8c2b0a` — and the release pipeline's own source says so
+  outright (*"and keystone `RESOURCE-CAPS.md`"*). Acting on
   the packet as written would have shipped a release that **deleted a published file**, and the
   exemption is precisely the part a reader skims. The general form pairs with A1 (trace a value
   before you theorize): **an inbound claim that reduces your work is still an inbound claim.**
@@ -66,7 +66,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   token leaks on the publishable surface (`protocol-generator/shared/lifecycle/ORCHESTRATION.md`
   naming the coordination repo as *"the canonical source"*, and one line in the P-1 finding).
   Running the check ourselves — a case-insensitive `git grep -E` for every literal in
-  `leak-audit`'s `internal-tokens.local` denylist (the coordination-repo name, the build-host
+  the release leak scan's internal-token denylist (the coordination-repo name, the build-host
   name, the ops host and the ops address; read them from that file, and **do not transcribe them
   into a committed document** — the leak-detector's own denylist must not become a leak, which
   this paragraph got wrong on its first draft and its own scan caught) over the whole tree minus
@@ -195,9 +195,9 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   job is to measure us is exactly the counterpart who should have been.)*
   **The failure it fixes is arch's, and it is the mirror of ours above.** Delivery here is *"commit
   a document to your own tree and the other party reads it"* — no queue, no notification — so a
-  counterpart answering *"what does this seat need from us"* has to read a whole tree. Arch did,
-  counted **one seat's private architecture notes as an inbox, and reported 44 open items where
-  that seat's own tracker said eleven.**
+  counterpart answering *"what does this repository need from us"* has to read a whole tree. Arch did,
+  counted **one repository's private architecture notes as an inbox, and reported 44 open items where
+  that repository's own tracker said eleven.**
   **Four rules, and the last two are the ones that will bite here.** Stable ids, never renumbered —
   ours are the register's `F<NN>` for arch, because minting a parallel `A-n` space for asks already
   cited in both trees is the citation-collision problem in a new place, and that deviation is
@@ -226,8 +226,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   `entity-system-generator`'s `HANDOFF-2026-09-09-c-the-outbox-nobody-could-route-and-the-standard-that-moved-in-one-tree.md`
   §1 had it first and with better evidence — line counts and sha256 (canonical and theirs 231 /
   `c3b32f98…`, arch's **305** / `674cfad7…`) — plus the mechanism, which we did not have: **arch
-  edited its own copy under a clause arch added to its own copy the same day**, and the operator
-  ruled that seat may take §*Routing packets* alone with a provenance blockquote. **We did NOT take
+  edited its own copy under a clause arch added to its own copy the same day**, and it was
+  ruled that arch may take §*Routing packets* alone with a provenance blockquote. **We did NOT take
   it**: line 4 of our copy still says *"Do not edit it in your repo"* and no ruling reaches this
   seat, so the convention lives HERE, in the file that is ours to write.
   **Two things generalize.** (a) **Before recording that a convention was ignored, check that it
@@ -314,7 +314,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   oracle re-pin, we hand-roll it*. Re-pins then landed at `e4ca216` (11-12), at the `.39` pin and at
   `14ac2151`, and each session's re-pin checklist (`oracle-bootstrap.sh`, `kprobe-gate`, the tracker
   catch-up) read nothing in this tracker's prose. It surfaced only because arch's status note listed
-  K-10 as outstanding and the operator asked. **Mechanism:** a deadline keyed to an EVENT (a re-pin)
+  K-10 as outstanding and somebody asked. **Mechanism:** a deadline keyed to an EVENT (a re-pin)
   rather than a date has no clock to compare against, and the event's own procedure does not know
   the deadline exists. Same family as *"a register that records non-receipt without re-checking"*.
   **Enforcement point, until it is a tool:** every conditional commitment of ours goes in the

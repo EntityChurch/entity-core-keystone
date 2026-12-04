@@ -279,6 +279,44 @@ def check_vendored(agents_text=None, root=None):
     return errors, reports, len(snaps)
 
 
+
+# Check 4c. ONE RELEASED TEXT IS VENDORED. 2026-12-03: `spec-data/` held 25 snapshot
+# directories, every superseded text kept "as a point-in-time pin", and nothing read 22 of them.
+# A second copy of a normative text is a second authority (ORACLE-AND-PINS, the vendored-corpus
+# entry), and a copy kept "in case" is a copy nobody re-checks. So the newest snapshot is the one
+# vendored text, and every OTHER directory must be named here with what reads it. Moving the pin
+# leaves the previous newest unlisted, which is an ERROR until it is deleted in the same commit
+# or given a reader here. A RETAINED entry naming a directory that is gone is an error too: a
+# reason for something that does not exist is a claim nothing can check.
+RETAINED = {
+    "0.8.0": "the codec C-ABI contract (ffi-generator/c-abi/spec/) points its section "
+             "references into this text; retargeting them is a C-ABI revision",
+    "0.8.2.11": "tools/kind-c/connect-errors is derived from this text and names it as the "
+                "source its derivation is checked against",
+}
+
+
+def check_retained(root=None, retained=None):
+    """Check 4c. Returns a list of errors."""
+    retained = RETAINED if retained is None else retained
+    snaps = vendored(root)
+    if not snaps:
+        return []  # check 4 already refuses an empty listing; do not report it twice
+    errs = []
+    for s in snaps[1:]:
+        if s not in retained:
+            errs.append(f"protocol-generator/shared/spec-data/v{s}/: superseded by v{snaps[0]} "
+                        f"and nothing is declared to read it. Delete it in the commit that moved "
+                        f"the pin, or name its reader in RETAINED (tools/spec-pin-gate.py).")
+    for s in sorted(retained):
+        if s not in snaps:
+            errs.append(f"tools/spec-pin-gate.py RETAINED names v{s}, which is not vendored. "
+                        f"Remove the entry.")
+        elif s == snaps[0]:
+            errs.append(f"tools/spec-pin-gate.py RETAINED names v{s}, the newest snapshot. "
+                        f"The newest needs no reason; remove the entry.")
+    return errs
+
 # Check 4b. The SAME paragraph also states what the cohort IMPLEMENTS, as two counts, and
 # those rotted the way the snapshot name did: "26 rows at .31, 20 at .25" stood while the
 # roster moved to 34/12 (eight backlog peers pinned 2026-09-28) — found 2026-10-01 by a
@@ -443,7 +481,7 @@ def run(quiet=False):
     specs = matrix_specs()
     errors, reports, n = check(roster, specs)
     v_errors, _, n_snaps = check_vendored()
-    errors = errors + v_errors + check_implemented(roster)
+    errors = errors + v_errors + check_implemented(roster) + check_retained()
 
     if errors:
         print("spec-pin-gate: FAIL")
@@ -581,6 +619,24 @@ def self_test():
     with tempfile.TemporaryDirectory() as td:
         errs, _, _ = check_vendored(agents_src, Path(td))
         expect("plant: no snapshot directories found (examined-zero-things)", errs, True)
+
+    # --- check 4c: one released text, every other directory named with its reader ------
+    expect("clean tree: every superseded snapshot names its reader", check_retained(), False)
+    with tempfile.TemporaryDirectory() as td:
+        for name in ("v0.8.4", "v0.8.3.42", "v0.8.0"):
+            (Path(td) / name).mkdir()
+        # Plant 12 - the pin moved and the old copy stayed: v0.8.3.42 has no reader.
+        expect("plant: a superseded snapshot nothing reads is kept",
+               check_retained(Path(td), {"0.8.0": "x"}), True)
+        # Control: the same tree with every non-newest directory named is clean.
+        expect("control: superseded snapshots all named",
+               check_retained(Path(td), {"0.8.0": "x", "0.8.3.42": "y"}), False)
+        # Plant 13 - a reason for a directory that is gone.
+        expect("plant: RETAINED names a snapshot that is not vendored",
+               check_retained(Path(td), {"0.8.0": "x", "0.8.3.42": "y", "0.8.2": "z"}), True)
+        # Plant 14 - the newest is listed, so the next pin move would silently keep it.
+        expect("plant: RETAINED names the newest snapshot",
+               check_retained(Path(td), {"0.8.0": "x", "0.8.3.42": "y", "0.8.4": "z"}), True)
 
     # --- check 4b: the IMPLEMENTS counts vs the roster ---------------------------------
     expect("clean tree: AGENTS.md's IMPLEMENTS counts match the roster",

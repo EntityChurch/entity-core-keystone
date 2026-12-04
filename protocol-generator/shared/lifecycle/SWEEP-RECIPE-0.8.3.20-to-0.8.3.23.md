@@ -1,7 +1,7 @@
 # Sweep recipe — `0.8.3.20` → `0.8.3.23` (tier M1)
 
 **Scope:** tier M1 (`go haskell lean ocaml swift`), after `SWEEP-RECIPE-0.8.3.13-to-0.8.3.19.md` (R-f′…R-T) is
-landed on all five, which it is. The other 41 peers are parked by operator direction.
+landed on all five, which it is. The other 41 peers are parked by decision.
 
 **Text:** `spec-data/v0.8.3.23/` (core `5dc3280b…`, ECF 1.10 `e51d2dc6…`, type system 4.6 `ec4f036c…`). The `.20 → .23`
 diff of the core text was read in full for this file, every hunk, not summarized from arch's packets. **Target is

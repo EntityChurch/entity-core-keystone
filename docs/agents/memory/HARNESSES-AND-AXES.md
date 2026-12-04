@@ -640,7 +640,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   says why in the file: it has its own runner plus three gates on the comparability of what it emits.
 
 - **EVERY VERIFICATION AXIS MUST NAME ITS AUTHORITY, AND THE ONE THAT CANNOT IS THE ONE THAT GOES
-  STALE.** RATIFIED 2026-09-03, prompted by the operator asking the question nobody in this repo had
+  STALE.** RATIFIED 2026-09-03, prompted by a question nobody in this repo had
   asked in writing: *where did these gates come from, and did architecture specify them?* The answer
   was mostly reassuring and the exception was the whole finding.
   **`GUIDE-CONFORMANCE.md` §7.0 settles the taxonomy** (arch-owned, `guides/` in

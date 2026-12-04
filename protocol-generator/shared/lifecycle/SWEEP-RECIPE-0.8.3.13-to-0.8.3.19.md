@@ -1,7 +1,7 @@
 # Sweep recipe — `0.8.3.13` → `0.8.3.19` (tier M1)
 
 **Scope:** tier M1 (`go haskell lean ocaml swift`), after `SWEEP-RECIPE-0.8.2.31-to-0.8.3.13.md` (R-a…R-l, R-W)
-is landed on all five. The other 41 peers are parked by operator direction; this file does not reach them.
+is landed on all five. The other 41 peers are parked by decision; this file does not reach them.
 
 **Text:** `spec-data/v0.8.3.20/` (core `e6be9a2f…`); `.20` changes only what R-T implements, so every other row reads identically against `v0.8.3.19/` (core `f6831281…`). The `.13 → .19` diff of the core text is 27 `diff` hunks, header included (measured). All of it
 was read for this file, not summarized from the fold packets. **Oracle:** candidate `output/s4-oracles-cand2/`,

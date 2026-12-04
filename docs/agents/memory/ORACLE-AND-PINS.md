@@ -10,15 +10,19 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
-- **A RELEASE RE-FOLDED UNDER ITS OWN NUMBER: THE DIRECTORY NAME FOLLOWS THE RELEASE, AND THE DISPLACED TEXT TAKES THE
-  REVISION IT ACTUALLY IS — never an invented label.** 2026-12-03: `0.8.4` was cut from the `0.8.3.42` text, vendored
-  as `v0.8.4/`, then `-42-A` was folded into `0.8.4` itself with the header unchanged. The old bytes moved to
-  `v0.8.3.42/` (their own MANIFEST already said that is what they were), byte-for-byte, with a re-label note above the
-  manifest. The new text took `v0.8.4/`. A name like `-prefold` is a revision that does not exist, and the operator
-  rejected it outright. **The immutability rule protects the BYTES under a digest, not a name that upstream reused:**
-  the digests in both MANIFESTs still verify (`make lint`). **Enforcement:** `make lint` re-hashes every MANIFEST;
-  `spec-pin-gate` check 4 reads the listing. **What no gate sees:** that the header-equal text upstream is no longer
-  the bytes we hold. Compare digests against protocol `dev` whenever arch says *folded* (the header will not move).
+- **ONE RELEASED TEXT IS VENDORED, PINNED BY DIGEST — MOVING THE PIN DELETES THE OLD COPY IN THE SAME COMMIT.**
+  2026-12-03. *This entry used to say the opposite:* when `0.8.4` was re-folded under its own number (`-42-A` folded
+  with the header unchanged), the displaced bytes were kept under the revision they actually were, `v0.8.3.42/`, and
+  every earlier snapshot stayed "as a point-in-time pin". That left 25 snapshot directories, 22 of which nothing read —
+  no build, no generator, no oracle pin, no test — and each a second authority beside the current text, which is the
+  vendored-corpus failure below in another directory. They were deleted. **What still holds from the old entry:** a
+  directory name follows the release, a re-fold under the same number is caught only by digest (the header does not
+  move — compare against protocol `dev` whenever arch says *folded*), and an invented label such as `-prefold` names
+  a revision that does not exist. **What changed:** the displaced text is not kept at all; git holds it.
+  **Enforcement:** `spec-pin-gate` check 4c — every snapshot other than the newest must be named in its `RETAINED`
+  table with what reads it (today `v0.8.0`, cited by the codec C-ABI contract, and `v0.8.2.11`, from which
+  `tools/kind-c/connect-errors` derives), so a pin move that leaves the old copy behind fails `make lint`. `make
+  lint` still re-hashes every remaining `MANIFEST.md`.
 
 - **A PROPOSAL RULE THAT CONTRADICTS A PINNED CHECK IS HELD, NOT BUILT RED AND NOT BUILT HALF — and the hold clears
   by a re-pin, never by a waiver.** 2026-10-07, three at once building core rev 4 on M1: a group root's required

@@ -218,7 +218,7 @@ subdirectory, never an in-place edit.
 
 | Input | Path |
 |---|---|
-| **The spec** — 3 normative files | `protocol-generator/shared/spec-data/v0.8.2/` (current pin; `v0.8.0` retained as a point-in-time pin) |
+| **The spec** — 3 normative files, plus the channel bindings | `protocol-generator/shared/spec-data/v0.8.4/` (the one current text; `v0.8.0` is kept only because the codec C-ABI contract cites into it, and `v0.8.2.11` because one conformance tool is derived from it) |
 | **Conformance / diagnostic vectors** — ECF codec, crypto-agility, type-registry corpora | `protocol-generator/shared/test-vectors/{ecf-conformance,crypto-agility,type-registry}/` |
 
 The spec snapshot is a verbatim, byte-for-byte, SHA-256-pinned copy with provenance in its own

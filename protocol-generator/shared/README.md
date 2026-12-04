@@ -6,13 +6,14 @@ If you came looking for "the spec" or "the test vectors," they are here. Exact p
 
 ## The spec — `spec-data/<version>/`
 
-**Current version: `v0.8.0` (V8).** A **verbatim, byte-for-byte, SHA-256-pinned** snapshot of the three authoritative normative specs, copied from the sibling `entity-core-architecture` repo. Architecture authors it; operators never edit it (S2). Each `<version>/` is immutable once stamped — amendments get a new sub-directory.
+**Current version: `v0.8.4`.** One released text is vendored at a time; when it moves, the previous copy is removed (the specification's own repository keeps every revision). Two older snapshots stay because something here reads them: `v0.8.0`, which the codec C-ABI contract (`ffi-generator/c-abi/spec/`) cites into, and `v0.8.2.11`, from which `tools/kind-c/connect-errors` is derived. A **verbatim, byte-for-byte, SHA-256-pinned** snapshot of the three authoritative normative specs, copied from the sibling `entity-core-architecture` repo. Architecture authors it; operators never edit it (S2). Each `<version>/` is immutable once stamped — amendments get a new sub-directory.
 
 ```
-spec-data/v0.8.0/
+spec-data/v0.8.4/
 ├── ENTITY-CORE-PROTOCOL.md       ← the core protocol (was ENTITY-CORE-PROTOCOL-V7.md before V8)
 ├── ENTITY-CBOR-ENCODING.md       ← canonical CBOR / ECF wire format (Appendix E = codec contract)
 ├── ENTITY-NATIVE-TYPE-SYSTEM.md  ← native type system
+├── channels/                     ← the channel-binding documents (ECS, TLS13, PLAIN)
 ├── MANIFEST.md                   ← SHA-256 of each file + source arch commit (provenance/integrity)
 └── README.md                     ← what changed vs the prior snapshot, version notes, caveats
 ```

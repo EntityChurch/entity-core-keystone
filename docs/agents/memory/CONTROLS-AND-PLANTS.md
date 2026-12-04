@@ -408,7 +408,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   generalized: for any probe that measures whether a guard holds, the same request WITHOUT the bypass
   must be REFUSED in the same run, asserted per peer.** If it is not refused, the run is `VOID` rather
   than green — a deny-only probe on an authorization surface measures nothing, which is the objection
-  this seat filed against another repo's check the day before and would have repeated here. The fix is
+  this repository raised against another repository's check the day before and would have repeated here. The fix is
   to drive the peer's OWN harness with exactly the one flag removed (`tools/f68-probe/run.sh`), never a
   hand-rolled launch — the standing "compare against the harness the number actually came from" rule.
   **AND TWO PEERS REFUSING DOES NOT MEAN THE DEFECT IS ABSENT — ASK WHICH RUNG REFUSED.** Measured: all

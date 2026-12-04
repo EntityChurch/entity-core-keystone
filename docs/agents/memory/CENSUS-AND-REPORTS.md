@@ -615,13 +615,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   - the `crypto_agility` rows are validator self-checks.
   
   The matrix's `Ed448 / SHA-384 agility` column describes **libraries**, but it sits in a per-peer table, so it reads as
-  wire capability. That is how the operator came to believe we had built SHA-384. **Keep three columns apart: the
+  wire capability. That is how a reader came to believe we had built SHA-384. **Keep three columns apart: the
   library can compute it · the peer advertises it · a census negotiated it.** Only the third is evidence.
   **Enforcement point:** none yet. Candidate gate: compare each census's `advertised hash_formats`/`key_types` with what
   `profile.toml` declares wired (HANDOFF-2026-11-23-a §6).
 
 - **A figure measures the profile it claims, and "a skip counts as a failure" applies inside that profile only.**
-  Operator ruling 2026-11-26 (A-19e-10(4)). A check outside the claimed profile is not in the measurement at all: it is
+  Ruled 2026-11-26 (A-19e-10(4)). A check outside the claimed profile is not in the measurement at all: it is
   not a skip, not a pass and not a failure. An in-profile check that did not run is a failure. A core rule that only a
   non-core category tests is a **check-set defect**, fixed in the check set, never by how a figure is read. **What it
   used to cost:** on 11-26 we read go's pass 1b "125/126 S (profile-keyed)" as 125 possible failures, and a packet

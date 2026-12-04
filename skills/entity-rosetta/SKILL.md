@@ -1,6 +1,6 @@
 ---
 name: entity-rosetta
-description: Generate a full core protocol peer (entity-core-protocol-<lang>) for a target language. Drives the 5-phase pipeline (S1 profile → S2 codec → S3 peer → S4 conformance → S5 publish) using the pinned v0.8.0 (V8) spec-data + per-language profile + conformance oracles. Output is idiomatic native source for the target language plus a conformance report and spec-ambiguity log. Container-bound execution per the project's Podman standard.
+description: Generate a full core protocol peer (entity-core-protocol-<lang>) for a target language. Drives the 5-phase pipeline (S1 profile → S2 codec → S3 peer → S4 conformance → S5 publish) using the pinned spec-data snapshot + per-language profile + conformance oracles. Output is idiomatic native source for the target language plus a conformance report and spec-ambiguity log. Container-bound execution per the project's Podman standard.
 ---
 
 # /entity-rosetta — Core Protocol Peer Generator
@@ -52,9 +52,9 @@ Layers 1 and 2 live in `protocol-generator/shared/lifecycle/`. Layer 3 is per-la
 ## Inputs at invocation
 
 ```
-spec-version:        v0.8.0 (current pinned snapshot; or as passed)
+spec-version:        v0.8.4 (the vendored snapshot; or as passed)
 spec-data:           protocol-generator/shared/spec-data/<version>/
-test-vectors:        protocol-generator/shared/test-vectors/<version>/
+test-vectors:        protocol-generator/shared/test-vectors/<corpus-name>/
 reference-encoder:   built libentitycore_codec.{so,dll,dylib} from either
                      ffi-generator/c-abi/entity-core-codec-ffi-{rust,c}/  (any conforming
                      C-ABI impl; build dir is gitignored; spec at ffi-generator/c-abi/spec/)

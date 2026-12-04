@@ -13,7 +13,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A REPRODUCE RECIPE THAT NAMES A BINARY THE REPO HAS NEVER CONTAINED IS A PUBLISHED NUMBER WITH NO EVIDENCE UNDER IT
 - RATIFIED (fourth occurrence of the stale-input class, and the one that had ALREADY FIRED IN PUBLIC): an identifier is only a pin if it resolves for the audience the claim is published to. A commit hash never does. Publish the content digest
 - `CANONICAL-DOCS.toml` IS A KEEP-LIST, NOT A SCRUB-LIST — undeclared means DELETED FROM THE PUBLIC TREE, and for months this repo's own header said the opposite
-- THE ECOSYSTEM ADRs DO NOT PUBLISH — standing operator ruling, 2026-08-24. `docs/adr/ecosystem/` stays undeclared, all 33 strip, and that is the correct answer rather than a finding
+- THE ECOSYSTEM ADRs DO NOT PUBLISH — a standing ruling, 2026-08-24. `docs/adr/ecosystem/` stays undeclared, all 33 strip, and that is the correct answer rather than a finding
 - RATIFIED, FOURTH OCCURRENCE OF THE PUBLISHED-PROSE CLASS — A CITATION THAT NEVER RESOLVED IS INVISIBLE TO EVERY GATE, AND THE ONE WE HAD WAS NAMED IN AN ECOSYSTEM ADR TWO MONTHS AGO
 - A MARKDOWN TABLE WHOSE HEADER DECLARES FEWER COLUMNS THAN ITS ROWS CARRY DROPS THE EXTRA COLUMNS AT RENDER — SILENTLY, IN THE CANONICAL REGISTER, FOR SIX FINDINGS AT ONCE
 - NO GATE ASKS WHETHER THE PUBLISHED TREE IS INTERNALLY COHERENT — and every defect this release cycle was found by walking it by hand
@@ -40,7 +40,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 - **RATIFIED (fourth occurrence of the stale-input class, and the one that had ALREADY FIRED IN
   PUBLIC): an identifier is only a pin if it resolves for the audience the claim is published to.
-  A commit hash never does. Publish the content digest.** Raised by the operator, measured by arch
+  A commit hash never does. Publish the content digest.** Raised in review, measured by arch
   (`ROUTING-2026-08-23` / `COHORT-OPEN-ITEMS` §1k **P-1**), landed here 2026-08-23, and now the
   ecosystem rule: **[ADR-0012] Amendment 1** — *"the digest is the normative anchor; `N·0F @
   <digest>` is the citable form."*
@@ -119,16 +119,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - **`CANONICAL-DOCS.toml` IS A KEEP-LIST, NOT A SCRUB-LIST — undeclared means DELETED FROM THE
   PUBLIC TREE, and for months this repo's own header said the opposite.** Found 2026-08-23
   (fleet-wide by the arch-tools first full pass, routed to us as a release blocker).
-  `canon-filter` (`entity-core-devops` release-builder, `internal/canon`) removes every file it
+  The release's keep-list filter removes every prose file it
   does **not** find declared, within its scope. Our header described a *scrub-list of name
   patterns* (`**/HANDOFF*`, `PROPOSAL-*`, `CLAUDE.md`, …), which is the wrong model **in the
   dangerous direction**: it reads as "undeclared files are dropped only if they match a
   pattern," and under it **eight files that were already on public `master` sat undeclared and
   one release away from silent deletion** — `AGENTS.md` `AGENTS-STANDARD.md` `CHANGELOG.md`
   `CLAUDE.md` `CODE_OF_CONDUCT.md` `CONTRIBUTING.md` `RESOURCE-CAPS.md` `SECURITY.md`. **No
-  other gate sees this**: leak-audit asks whether it is safe to publish, conform-audit whether
-  it conforms, the build whether it works — none asks *does this still contain what we already
-  gave people*. Only `[6/6] public-regress` does, and it is new.
+  other release check sees this**: the leak scan asks whether it is safe to publish, the conformance
+  audit whether it conforms, the build whether it works — none asks *does this still contain what we
+  already gave people*. Only the check for vanished public files does, and it is new.
   **Know the scope exactly, because it decides what a mistake can destroy** (verified by reading
   `internal/canon/canon.go`, not by inference): **only PROSE is ever dropped** — `.md .markdown
   .rst .txt .adoc` plus `.patch`/`.diff` — **and only** when it is loose at the top level (no `/`
@@ -139,12 +139,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   START of the path** — `strings.HasPrefix`, so `protocol-generator/<lang>/status/*.md` is out
   of scope and never has been at risk.
   **CORRECTED 2026-08-24, and the correction is the lesson: this entry said "droppable REGARDLESS
-  OF EXTENSION," which was true of the tool when written and is now false.** `canon-filter` was
+  OF EXTENSION," which was true of the tool when written and is now false.** The release's keep-list filter was
   fixed to prose-only on 2026-08-23 after the old rule shipped an `entity-core-go` mirror that
   **failed its own test suite on a clean clone** — it had stripped four conformance `.cbor`
   vectors and a `.json` baseline that published code reads, because they were filed under
-  `docs/validation/`. *Location is not function.* The operator's ruling on the fix shape is worth
-  carrying: **"we fix our thing that doesn't strip out essential things from repos"** — not a
+  `docs/validation/`. *Location is not function.* The ruling on the fix shape is worth carrying: **the
+  filter is fixed so that it never strips files a repository needs** — not a
   keep-list entry per artifact, which would be a permanent public-surface commitment made to work
   around a filter defect. **The general rule: a documented fact about someone else's tool has a
   shelf life, and re-reading the source is cheap.** We caught this only because a routed strip
@@ -170,7 +170,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   at risk. **The instinct was right and the reason was wrong**, which is worth more than being
   right for the right reason would have been: it is why the scope statement got re-derived from
   source instead of carried forward.
-  **THE FIX IS TO MOVE THE FILE, NOT TO DECLARE IT — operator ruling, 2026-08-23, and it
+  **THE FIX IS TO MOVE THE FILE, NOT TO DECLARE IT — ruled 2026-08-23, and it
   reverses what this entry said when it was first written a few hours earlier.** The reflex on
   finding an undeclared file that ought to publish is to add a `[[doc]]` block, and it is wrong:
   **`CANONICAL-DOCS.toml` declares CANONICAL DOCS. It is not a catch-all for whatever needs to
@@ -205,12 +205,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   **Severity is split on purpose, same principle as `check-set-gate`'s disclosed debt:** non-prose
   citations FAIL (shipped engineering provenance, small and actionable — currently 0), prose-to-
   prose citations are REPORTED and do not fail (26 dated snapshots cited from published docs,
-  measured and parked by operator ruling). Hard-failing those would hold the gate permanently red,
+  measured and parked by ruling). Hard-failing those would hold the gate permanently red,
   which teaches people to skip it — a failure mode written down twice in this file already.
   Regression-tested against all four cases: plain non-prose citation → exit 1, wrapped non-prose
   citation → exit 1, prose citation → exit 0 with a report, clean tree → exit 0.
 
-- **THE ECOSYSTEM ADRs DO NOT PUBLISH — standing operator ruling, 2026-08-24. `docs/adr/ecosystem/`
+- **THE ECOSYSTEM ADRs DO NOT PUBLISH — a standing ruling, 2026-08-24. `docs/adr/ecosystem/`
   stays undeclared, all 33 strip, and that is the correct answer rather than a finding.** Cite
   `[ADR-NNNN]` by NUMBER in published prose freely — the number references a decision, not a
   promise of a file — but **never send a published reader to the PATH**, because that directory is
@@ -280,9 +280,9 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - **NO GATE ASKS WHETHER THE PUBLISHED TREE IS INTERNALLY COHERENT — and every defect this
   release cycle was found by walking it by hand.** Ratified 2026-08-23 (arrived as the one habit
   the release earned, and it is now ours because we are the repo it kept finding things in).
-  The six release gates ask six different questions — is it safe (`leak-audit`), does it conform
-  (`conform-audit`), does it build, is the identity right, did anything vanish
-  (`public-regress`), is the promotion text clean — and **none of them asks whether a published
+  The six release gates ask six different questions — is it safe (the leak scan), does it conform
+  (the conformance audit), does it build, is the identity right, did anything vanish
+  (the vanished-files check), is the promotion text clean — and **none of them asks whether a published
   document points at something a reader can open.** Neither do ours: `check-set-gate.py` checks
   that numbers are comparable, `pin-gate.py` that anchors resolve, `tier-status.py` that M1 is
   current. All three would pass a tree in which every internal link is broken.
@@ -338,11 +338,11 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   canonical, and the release keep-list is fail-closed on a declared path that is absent
   ([ADR-0021]), so moving it aborts every unit whose historical manifest names the old path.
   **Two mechanical reasons the destination is what it is, both of which read as arbitrary until
-  you hit them:** (a) `canon-filter`'s doc-root prefixes match at the START of a path, so anything
+  you hit them:** (a) the keep-list filter's doc-root prefixes match at the START of a path, so anything
   under `research/` needs a keep-list entry per file forever, while `protocol-generator/**` is
-  protected and publishes with **no declaration at all**; (b) `conform-audit` **R10** files any
+  protected and publishes with **no declaration at all**; (b) the conformance audit's rule **R10** files any
   *dated-named* doc as an ephemeral snapshot — measured 2026-08-23, it flagged **41** of ours as
-  ERROR and had never fired only because the gate audits the canon-filtered tree, where they were
+  ERROR and had never fired only because the audit reads the filtered tree, where they were
   absent. Declaring them in place would have started the fire; renaming is what puts it out.
   **The failure this fixes is the shape to remember: the index shipped and the evidence did not.**
   `SPEC-FINDINGS-LOG.md` was public, calls one finding a *front door*, and every document it names

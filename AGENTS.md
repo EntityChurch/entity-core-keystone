@@ -229,22 +229,17 @@ Per-language layout under `protocol-generator/<lang>/`: `src/` (generated source
 `run-s4.sh`.
 
 Shared, language-agnostic — `protocol-generator/shared/`: `spec-data/<version>/` (pinned
-spec snapshot — **`v0.8.4` is the newest vendored** (the release, `-42-A` DRAFT 9 folded under the same number; `dev`, untagged; the earlier text under that name is `v0.8.3.42`). Each snapshot's `MANIFEST.md` says what it folds and what it obliges. M1 is built to `0.8.4` (DRAFT 7–9 moved nothing it built) and pinned at go `4d8a5999` (2026-12-02): 1028 · 0F ×5. The other 41 catch up. `v0.8.3` is the released `0.8.2.32` text
-(the component is stripped at a cut), so a `0.8.2.NN` pin is NOT behind it by arithmetic; `.31 →
-0.8.3` is 26 authority pointers adding no obligation. What the cohort IMPLEMENTS is
+spec snapshot — **`v0.8.4` is the newest vendored** (the release, `-42-A` DRAFT 9 folded under the same number; `dev`, untagged). Each snapshot's `MANIFEST.md` says what it folds and what it obliges. M1 is built to `0.8.4` (DRAFT 7–9 moved nothing it built) and pinned at go `4d8a5999` (2026-12-02): 1028 · 0F ×5. The other 41 catch up. **One released text is vendored, pinned by digest; moving the pin deletes the old copy in the same commit** (2026-12-03: 22 superseded snapshots removed). The only others are `v0.8.0` (the codec C-ABI contract cites into it) and `v0.8.2.11` (`tools/kind-c/connect-errors` derives from it) — `spec-pin-gate` check 4c refuses any directory not named with its reader. What the cohort IMPLEMENTS is
 **`0.8.4` on the 5 M1 rows and `0.8.2.31` on the 41 others** (`spec_pin` per peer, counts
-gated by `tools/spec-pin-gate.py`, which reports the 41 behind with a count rather than failing). ⚠ **A
+gated by `tools/spec-pin-gate.py`, which reports the 41 behind with a count rather than failing); `0.8.2.32` is the released `0.8.3` (the component is stripped at a cut) and `.31 → 0.8.3` adds no obligation. ⚠ **A
 `.31` pin means SWEPT to `.31`, NOT that every `.31` rule is implemented — six behaviour items are
 outstanding on the 41 non-M1 rows (M1 has all six) and NONE is gated by the retired 778-check set
 they carry (2026-09-08)**, so such a `0F` row is silent on all six; footnote ¹⁴ enumerates them
 (`resolve_peer_scope`, §7a.1b's `deadline_ms` `[MUST]` at **5 of 46**, §4.6 step 3's
-binding-not-form test, §4.11's bounded close, tag depth, and `501`-only-after-`check_permission`).
-**`v0.8.2.28` stays vendored-and-never-implemented on purpose** — `.29` withdraws text `.28`
-carries, so a `.28` sweep implements a shape already retracted. `v0.8.2.31` (what the 41 rows
-implement), `v0.8.2.11`, `v0.8.2.3`, `v0.8.2` and `v0.8.0` are retained as point-in-time pins; `v7.*` retired at the V8 cutover. **The two are separate facts and
+binding-not-form test, §4.11's bounded close, tag depth, and `501`-only-after-`check_permission`). **The two are separate facts and
 the gap between them is deliberate**: a snapshot is what peers are *written against*, and vendoring
-runs AHEAD of implementation on purpose after `v0.8.2.25` was vendored *behind* it (its `MANIFEST.md`
-records that as a provenance defect — *"the correct order is vendor, then implement"*). Neither is
+runs AHEAD of implementation on purpose after `v0.8.2.25` was vendored *behind* it (recorded at the
+time as a provenance defect — *"the correct order is vendor, then implement"*). Neither is
 the **oracle** pin, which is what peers are *measured* against and moves independently.
 ⚠ **DIFF A SNAPSHOT BY DIGEST, NEVER BY ITS `Version:` HEADER.** `ENTITY-NATIVE-TYPE-SYSTEM.md` is
 `4.2.1` at both `v0.8.2.25` and `v0.8.2.28` and its CONTENT MOVED (`043fc80d…` → `cb0a63e2…`, §10.2's

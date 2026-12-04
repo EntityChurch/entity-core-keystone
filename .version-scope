@@ -64,3 +64,7 @@ protocol-generator/typescript/contract/host/package.json
 # of ffi-generator, whose contract version is the C-ABI spec's, not this repo's.
 containers/datalog-toolchain/gogate/Cargo.toml
 ffi-generator/c-abi/entity-core-codec-ffi-rust/Cargo.toml
+
+# ── Vector-generation tools — run to derive or cross-check a corpus, never released ──
+# ed448diff runs each candidate library against the ed448-strict vectors (tools/vectors/ed448-libdiff/run.sh).
+tools/vectors/ed448-libdiff/rs/Cargo.toml

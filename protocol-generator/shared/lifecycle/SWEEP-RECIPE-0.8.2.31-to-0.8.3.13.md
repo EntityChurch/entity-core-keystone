@@ -52,7 +52,7 @@ Details under R-d.
 | Non-vendored | `GUIDE-CONFORMANCE.md` §7a.1b (R-h's only home) — `entity-system-architecture` `guides/`, sha256 `1304d79d…`, **equal to `guide_conformance` in `tools/oracle-pin.env`** (re-hashed 2026-10-01) |
 | Fold commits | `entity-core-protocol` `55a9c4c..61e37a3 -- specs` (13 commits, `0.8.3.1`…`.13`) |
 | Proposals (conformance cases) | `PROPOSAL-ROW-ONE-IS-TWO-AUTHORITIES-AND-THE-ALGORITHM-TAKES-ONE` §3 · `…-THE-CEILING-IS-THE-HANDLERS-DECLARED-REACH-AND-ITS-OWN-GRANT-IS-THE-DEFAULT` §7 · `…-THE-HANDLERS-OWN-GRANT-HAS-A-CODE-AND-A-HANDLER-WITH-NO-BODY-IS-NOT-IMPLEMENTED` §5 + §7.6 · `…-A-RESERVED-CODE-IS-HELD-NOT-ALLOCATED` §5 + §7.1 · `…-THE-PEER-ID-IS-DERIVED-AND-THREE-SITES-STILL-READ-IT` §3 (all under `entity-core-protocol/docs/proposals/`) |
-| Our review of the text | `docs/outbox/` packet `ROUTING-2026-10-01-a-entity-system-architecture-the-review-you-asked-for-two-rulings-pushed-back-the-connect-order-is-not-total-yet-and-gos-worklist-is-half-done` — §2.1 (connect order not total), §2.4 (`.13`'s Level-2 gap), §3 (ground-up census) |
+| Our review of the text | packet `ROUTING-2026-10-01-a-entity-system-architecture-the-review-you-asked-for-two-rulings-pushed-back-the-connect-order-is-not-total-yet-and-gos-worklist-is-half-done` — §2.1 (connect order not total), §2.4 (`.13`'s Level-2 gap), §3 (ground-up census) |
 | Oracles | then-pinned `78db4a9` (executed set `7aa6f3de…`, 778 checks; retired 2026-10-01); candidate `entity-core-go` `dev` `6da96a7` (23 commits past the pin) |
 | Peer source | `protocol-generator/{go,haskell,lean,ocaml,swift}/` at keystone `dev` `c2faef04`, every peer read for 16 named sites; ~15 load-bearing cells re-read by hand (marked ✓ where it matters) |
 
@@ -61,8 +61,8 @@ Details under R-d.
 **Exactly the five M1 peers: `go` `haskell` `lean` `ocaml` `swift`.** All five carry
 `spec_pin = 0.8.2.31` in `tools/peer-tiers.tsv` and are `778 · 0F` on the pinned oracle.
 
-**The `.25 → .31` backlog is PARKED, not abandoned** (operator decision 2026-10-01; ledger and
-resume point in `docs/status/HANDOFF-2026-09-28-sweep-backlog-coordinator-state.md`). Do not apply
+**The `.25 → .31` backlog is PARKED, not abandoned** (decided 2026-10-01; its ledger and resume
+point are kept in this repository's working notes). Do not apply
 this recipe to a peer still at `0.8.2.25` — it presumes the `.31` PD-2 gate and §6.8 scaffold grant.
 
 **Baseline (2026-10-01): no M1 peer implements any `0.8.3.x` rule, and no generated peer of the 46

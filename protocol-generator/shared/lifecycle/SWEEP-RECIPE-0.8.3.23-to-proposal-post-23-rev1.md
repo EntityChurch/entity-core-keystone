@@ -11,7 +11,7 @@ revision 1 (2026-10-03), read at `entity-core-protocol` `dev` @ `5120f02`, deliv
 Arch: *"build from this text … fold once, after the cohort has built it and reported."* Every item may still be
 amended, so **an item a peer cannot build as written is reported `amended-because`, not bent to fit.**
 
-**Operator rulings (2026-10-03):** P-5 is accepted as written (pre-establishment invalid path → `400 invalid_path`,
+**Rulings (2026-10-03):** P-5 is accepted as written (pre-establishment invalid path → `400 invalid_path`,
 not our former `401`). Nothing else needed a decision.
 
 **Oracle:** the then-current 797-check set (`b210e9b3…`, go `765b37a`; retired 2026-10-05). It predates this proposal, so the unit gates are
@@ -82,7 +82,7 @@ exceeding the caller → `403 scope_exceeds_authority` (control: the bound still
 **PLANTS:** M1 readability after the subset bound (ill-typed rows go `403`); M2 readability skipped for one dimension
 (its rows go `403`/`200`); M3 null treated as ill-typed (the null row goes `400`).
 
-### Q-5 — an invalid path before establishment is `400 invalid_path` (P-5; operator accepted)
+### Q-5 — an invalid path before establishment is `400 invalid_path` (P-5; accepted)
 
 **RULE.** A pre-establishment non-connect EXECUTE whose canonicalized path fails `validate_absolute_path` →
 `400 invalid_path`, evaluated before authentication and before the foreign-namespace row. On an ESTABLISHED

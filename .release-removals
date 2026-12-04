@@ -1,38 +1,19 @@
-# .release-removals — deliberate deletions against the PUBLISHED tree.
+# .release-removals — files deliberately removed from this repository's published tree.
 #
-# One path or path-prefix per line; `#` comments allowed. The `[6/6] public-regress`
-# gate blocks any release that removes a file already on public `master` unless it is
-# declared here. A deletion is not forbidden — it must be intended, and this file is
-# the reviewed record that it was. Read by dev-pipeline/promote/promote.sh.
-#
-# A comment-only or blank file is NOT an allow-all; it declares nothing.
+# One path or path-prefix per line; `#` comments allowed. Each block says what was removed,
+# why, and where to look instead, for anyone following an old link.
 
-# ── [ADR-0031], 2026-08-23 — the DATED status snapshots are not a publication surface ──
+# ── 2026-08 — dated status snapshots are no longer published ─────────────────────
 #
-# READ THIS BEFORE READING THE PATH BELOW: `docs/status/STATUS.md` is not being
-# withdrawn from the public surface. It MOVED to `docs/STATUS.md` and is declared in
-# CANONICAL-DOCS.toml at its new path, in the same commit as this line. Against the
-# published tree a move is a deletion plus an addition, and `public-regress` only sees
-# the deletion half — so it has to be declared here, and the declaration would otherwise
-# read as "we took the status doc down," which is the opposite of what happened.
-#
-# What IS withdrawn: everything else under `docs/status/` — the dated
-# STATUS-*/HANDOFF-*/CHECKPOINT-*/SESSION-* snapshots. Those are working memory: dated
-# measurements, seat names, blockers, half-verified numbers. The ecosystem pin
-# measurement found 466 of 670 unreachable commit citations fleet-wide living in exactly
-# these files, and sweeping them is the wrong fix because they regenerate the problem by
-# being used as intended. (None of the 466 are ours — this repo and entity-core-protocol
-# both measure zero, which is why [ADR-0031]'s first draft, which banned the directory
-# and took the rolling log with it, was corrected the same day.)
-#
-# Why a PREFIX and not the one file: the separation now runs by path rather than by
-# filename, so `docs/status/` can be dropped wholesale and the canonical log is never in
-# the blast radius. That is the durable half of the fix.
+# `docs/status/STATUS.md` was not withdrawn: it MOVED to `docs/STATUS.md`, which is where
+# the rolling status log now lives. What is withdrawn is everything else that sat under
+# `docs/status/` — dated status, handoff and checkpoint snapshots. They were working notes
+# for the people doing the work: point-in-time measurements, half-verified numbers and
+# references to commits that do not exist in the published history.
 #
 # What a reader loses: nothing they came for. README.md answers "what is this",
 # CHANGELOG.md "what changed", CONFORMANCE-MATRIX.md "is it conformant and against
-# what", docs/STATUS.md "where does it stand" — all four declared canonical and written
-# for that reader.
+# what", docs/STATUS.md "where does it stand".
 docs/status
 
 # ── 2026-09 — the origination axis is retired: 31 `run-origination-core.sh` ──────
@@ -166,3 +147,30 @@ containers/dart-toolchain/prefetch
 # CHANGELOG.md's breaking section.
 protocol-generator/haskell/test/SignatureSlotSpec.hs
 protocol-generator/swift/Tests/EntityCoreProtocolTests/SignatureSlotTests.swift
+
+# ── 0.8.4 — one specification text is vendored; superseded snapshots are removed ──
+#
+# `protocol-generator/shared/spec-data/` used to keep every specification revision it had
+# ever vendored. It now keeps ONE released text, pinned by digest — `spec-data/v0.8.4/` —
+# and removes the previous copy whenever that moves. A superseded copy kept beside the
+# current one is a second text that can be read by mistake, and nothing in this repository
+# read these.
+#
+# Removed: `v0.8.2`, `v0.8.2.3`, `v0.8.2.25`, `v0.8.2.28` and `v0.8.2.31`. Each was a
+# point-in-time copy of the core specification (`ENTITY-CORE-PROTOCOL.md`,
+# `ENTITY-CBOR-ENCODING.md`, `ENTITY-NATIVE-TYPE-SYSTEM.md`) with its manifest of digests.
+#
+# WHERE TO LOOK INSTEAD: the current text is `protocol-generator/shared/spec-data/v0.8.4/`.
+# Every earlier revision remains in the specification's own repository, which is the
+# source these were copied from; each removed manifest named the source revision it
+# was taken from. The peers whose conformance row says `0.8.2.31` were written against
+# that revision; `0.8.3` is its released successor and adds no obligation to it.
+#
+# Kept, because something here reads them: `v0.8.0` (the codec C-ABI contract under
+# `ffi-generator/c-abi/spec/` cites its sections) and `v0.8.2.11` (one conformance tool
+# under `tools/kind-c/` is derived from it).
+protocol-generator/shared/spec-data/v0.8.2/
+protocol-generator/shared/spec-data/v0.8.2.3/
+protocol-generator/shared/spec-data/v0.8.2.25/
+protocol-generator/shared/spec-data/v0.8.2.28/
+protocol-generator/shared/spec-data/v0.8.2.31/

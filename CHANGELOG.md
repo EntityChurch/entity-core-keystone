@@ -7,8 +7,21 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+## [0.8.4] — 2026-12-03
+
+This repository's release number follows the core protocol version its conformance oracle measures against, so
+this release is `0.8.4`. The generated peers carry their own version numbers, on their own line, and those do
+not move with this one.
+
 ### Changed in ways that can break an existing caller
 
+- **Superseded specification snapshots are removed from `protocol-generator/shared/spec-data/`.** One released
+  text is now vendored, pinned by digest: `v0.8.4/`. The earlier copies `v0.8.2/`, `v0.8.2.3/`, `v0.8.2.25/`,
+  `v0.8.2.28/` and `v0.8.2.31/` are gone. Anything that pinned a file under one of those paths must read
+  `v0.8.4/` instead, or take the earlier revision from the specification's own repository, which each removed
+  manifest named as its source. `v0.8.0/` stays, because the codec C-ABI contract cites its sections, and so does
+  `v0.8.2.11/`, from which one conformance tool is derived. The peers whose conformance row says `0.8.2.31` were
+  written against that revision; its released successor `0.8.3` adds no obligation to it.
 - **Four peers no longer give every connecting peer full authority by default.** forth and smalltalk minted a
   wildcard capability (`default → *`) on every successful authenticate, whatever their flags said: forth's
   `--debug-open-grants` was parsed and ignored, and smalltalk's `EC_PEER_OPEN_GRANTS` set a value nothing read.
@@ -158,8 +171,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
   and together took the connection past the 64 KiB allowed before authentication, the peer ended the connection
   before reading the `authenticate` at all. The peers now count that allowance only up to the end of the
   `authenticate`, decide it, and then treat what follows as a request on the established session, or discard it if
-  the `authenticate` was refused. This follows a proposed amendment to the specification
-  (`-42-A`, draft 3) that has not yet been folded. Each peer has tests on all three channel bindings that
+  the `authenticate` was refused. This is the behaviour `0.8.4` specifies
+  (the `-42-A` amendment, now folded). Each peer has tests on all three channel bindings that
   failed before the fix.
 - **The `typescript` peer exited when a client hung up on it.** A caller that sent a truncated frame and
   reset the connection before reading the refusal made the refusal's write fail, and with no socket error
@@ -215,25 +228,23 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
   verification (pure Ed448, empty context), the twin of `ed25519-strict/`, with their generator. The generator
   reproduces RFC 8032's first Ed448 test vector on every run, and `make lint` regenerates the corpus and fails if it
   differs. Its README records what three common libraries answer: none of them is exact on its own.
-- **`protocol-generator/shared/spec-data/v0.8.3.26/`** — the specification text with the encrypted session folded
-  in (`ENTITY-CORE-PROTOCOL` 0.8.3.26, `ENTITY-CBOR-ENCODING` 1.13, `ENTITY-NATIVE-TYPE-SYSTEM` 4.7), vendored
-  byte-for-byte and digest-verified. Every connection now begins with a key exchange and there is no plaintext
-  mode, so a peer built to this text implements the session layer.
+- **`protocol-generator/shared/spec-data/v0.8.4/`** — the released `0.8.4` specification text, vendored
+  byte-for-byte and digest-verified, with the three channel-binding documents under `channels/`. It specifies the
+  session layer every connection begins with. The five tier-M1 peers are built to it; the other 41 are written against `0.8.2.31` and catch up.
 - **`protocol-generator/shared/test-vectors/session/`** — a new corpus of seeded known-answer values for that
   session layer: the hybrid X25519 + ML-KEM-768 handshake, its retry prologue, and the transport messages. The
   values are the ones three independently written implementations (C, Rust and Go) agree on, field for field;
   provenance is in the corpus's own changelog.
-- **`protocol-generator/shared/spec-data/v0.8.3/`** — the released specification text, vendored
-  byte-for-byte and digest-verified. It is the first snapshot taken from a *published* artifact since
-  `0.8.2`, and the `0.8.2` development series is closed: the fourth component is stripped at a release
-  cut, so `0.8.2.32` and `0.8.3` name the same text. **The delta from the previously vendored
-  `v0.8.2.31` adds no obligation** — 26 of its 32 added lines are a conformance-floor row re-emitted
-  with an authority pointer — so no peer's behaviour changes and no sweep follows. Peers remain
-  written against `0.8.2.31` (26 rows) and `0.8.2.25` (20 rows).
 - **`tools/spec-pin-gate.py` gains the version-vocabulary checks** a closed series needs: the last
   four-component mark orders as level with the release that renamed it, a mark beyond it is an error
   rather than a value that quietly becomes the cohort's newest, and the sentence naming the newest
-  vendored snapshot is checked against the directory that holds it.
+  vendored snapshot is checked against the directory that holds it. It also refuses a superseded snapshot that
+  nothing is declared to read, so moving the pin removes the old copy in the same change.
+
+### Known gaps
+
+- **Keystone's shared checks have no row yet for the refused-session deadline; each peer covers it in its own
+  tests.**
 
 ## [0.8.3] — 2026-09-22
 

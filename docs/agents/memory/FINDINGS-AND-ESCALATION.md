@@ -88,8 +88,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   durable write a free identity can still make". `ROUTING-2026-10-08-a` found four, all real, and
   proposed fixes in the threat's own frame: R-2 *"binds only when the root grantee holds a policy
   entry"*, which became revision 7's "party the operator chose", and R-3 *"a capability on
-  `system/validate/*` that the floor never covers"*, which became the seam rule. The operator had
-  revision 11 withdraw both: **a token grants what it grants, and nothing is decided by who a party
+  `system/validate/*` that the floor never covers"*, which became the seam rule. Revision 11
+  withdrew both: **a token grants what it grants, and nothing is decided by who a party
   is or by what a token may contain.** Landed §6.2 already said it (*"no carve-out, no
   granter-identity check"*; *"there is no mechanism to forbid raw `tree:put`, and there should not
   be"*). **Mechanism:** every write in revisions 4–10's "free identity" family was one the proposal
@@ -286,13 +286,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   receiving seat's pin before grading a divergence is a rule worth taking from them.**
   **Fourth shape, 2026-10-17 — the open question escalated all the way to the OPERATOR as a
   multiple choice.** F135 (a zero leaf grantee: `401` or `403`?) was filed by us as *"unresolved"*,
-  carried by arch as Part C wording for `403`, carried by go as a choice for the operator, and put
-  to the operator by us as a pick-a-number question. **§3.9 decides it**: the zero value is
+  carried by arch as Part C wording for `403`, carried by go as a choice for the project, and put
+  to the project by us as a pick-a-number question. **§3.9 decides it**: the zero value is
   *"never a valid content hash"*, so it is not the *well-formed* grantee §5.2's `403` clause names,
   and §5.2's own *"401 remains for one … malformed"* applies — which §5.5, §5.2a and §3.6 then say
-  outright. The operator's answer was *"what does the design entail … just reference what we
-  already have."* Four seats relayed the question and nobody traced the one adjective (*"well-formed"*)
-  the two clauses turn on. **Enforcement point:** a question routed to the operator or filed as
+  outright. The answer was to ask what the design entails and cite the text already
+  there. Four seats relayed the question and nobody traced the one adjective (*"well-formed"*)
+  the two clauses turn on. **Enforcement point:** a question routed for a decision or filed as
   *"unresolved"* QUOTES the deciding text, or states the search that found none (the F51 rule) — a
   choice offered with no quote is not routed. *Candidate check, not yet a gate.*
 
@@ -864,7 +864,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 - **AN INDEPENDENT READING IS INDEPENDENT ONLY IF IT IS COMMITTED BEFORE THE ANSWER IS OPENED, AND ONLY AS FAR AS WHAT
   WAS SEEN FIRST — A RELAYED SUMMARY OF A SEAT'S STATE IS ALREADY ITS ANSWER.** CANDIDATE (2026-11-30, arch `-30-e`,
-  K1–K7). Arch asked for a reading of seven points from `0.8.3.41` *before* its drafts. The operator's one-paragraph relay
+  K1–K7). Arch asked for a reading of seven points from `0.8.3.41` *before* its drafts. A one-paragraph relay
   of arch's state, which was in the session before any file was opened, already gave arch's conclusion on K1 and K6, the
   direction of K4 and K2's reading count. **Procedure:** (1) write the answers from the pinned text, each with its
   sentence; (2) list per item what was seen first, the relay included; (3) **commit and push that file before opening the

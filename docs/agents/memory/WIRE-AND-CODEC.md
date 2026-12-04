@@ -626,7 +626,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `tools/spike/tls13-interop.sh` (cross-library pairs, both directions); before any peer's `tls13` is called
   done, run it against the go peer. **`tls13` left the spike branch on 2026-10-16 (K-29-1) and the instrument
   caught it again:** `dev`'s haskell then built STOCK `tls` 2.4.3 and main-line interop was 10 of 12 (both
-  cross-library `tls13` pairs failed closed on the proof's binding). **Closed the same day by the operator's
+  cross-library `tls13` pairs failed closed on the proof's binding). **Closed the same day by the
   decision to CARRY the fix, not file it upstream:** `containers/ghc-toolchain/` fetches the Hackage tarball,
   verifies its sha256 (`a2dd0f85…c551`), applies `patches/tls-2.4.3-f104-exporter-hash-empty.patch` and keeps the
   pristine tarball beside the patched tree; the peer's `cabal.project` lists `/opt/vendor/tls-2.4.3-f104` as a
@@ -706,7 +706,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `system/signature` is the one entity no signature covers, so every member, and the encoding itself, is free
   unless the predicate pins it as *"the canonical encoding of exactly the four fields, in the home format"*.
   **Enforcement point:** not a check yet. go's row `security.signature_slot_takes_only_the_signers_own_entity`
-  drives the third-party half on the wire. The keyholder half has no row by ruling (`[operator]`: the pointer
+  drives the third-party half on the wire. The keyholder half has no row by ruling (the pointer
   holds whichever admissible entity the peer put there). Evidence and runnable source: stewardship spike
   2026-10-22 *the signature pointer under the math*. *(This entry used to end "M1 owes the predicate when it builds
   the fold". Superseded 2026-10-25: C DRAFT 2 withdrew the predicate, go retired that row, and M1 never built it.)*
@@ -763,7 +763,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   path is *"evidence of nothing"*, so the only thing between a holder and a revoked token is a marker the restart lost.
   **History (ours `-17-c` §1):** ORIGINAL V2 §7.8 refused a root with no stored grant (store loss failed CLOSED); v7.62
   dropped the issuance record for convenience; 0.8.3.26 forbade absence as evidence. We signed that fold off.
-  **Supersedes this entry's first version,** which concluded *"a stored negative must survive or have a rule"* — the
-  operator rejected it, rightly: that writes a persistence obligation into the core. **The rule that holds:** non-persistence
+  **Supersedes this entry's first version,** which concluded *"a stored negative must survive or have a rule"* — it was
+  rejected, rightly: that writes a persistence obligation into the core. **The rule that holds:** non-persistence
   must be safe by construction; when a loss widens authority, the fix is that ABSENCE REFUSES, never that something must
   survive. **Enforcement point:** the probe (a measurement) until arch rules K-P-13; then a census check expecting `403`.
