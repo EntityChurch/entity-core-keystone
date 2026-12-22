@@ -112,7 +112,16 @@ let overrides =
        pilot's pin, the oracle's render of the spec's block at go 92d8350d (the shared corpus
        still carries dd2302c2...9935 and cae7ff32...e2e7). *)
     ("system/handler", "ff85b74c69279650e303b920b324fc3828e54ac0594ec58341e60a6884641719");
-    ("system/handler/manifest", "c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9") ]
+    ("system/handler/manifest", "c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9");
+    (* core 0.8.4.11 §3.11 (2026-12-08, K-08r-1 R4; oracle f87c55c8's
+       type_system_bounds_match: "field chain_depth: in the block (primitive/uint?), not
+       published"): system/bounds is the spec's block, + `chain_depth` (primitive/uint,
+       optional). Hand method, Python cbor2 canonical, outside this codec: the corpus data
+       bytes for system/bounds decoded and re-encoded byte-equal, reproducing the corpus
+       digest cd0b0a87...422d first; `chain_depth` added, hashed as {data, type:
+       "system/type"}. The oracle's own render of the block is NOT yet read here: the
+       overseer's census at f87c55c8 is the check. *)
+    ("system/bounds", "af53b40263acc7eb6ec66237cc7bfc3a82da24ba18e11443e1a43fba836af05e") ]
 
 let () =
   let diag = Sys.argv.(1) in

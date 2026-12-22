@@ -12576,6 +12576,10 @@ def f39Cases : IO (List (String × Bool × Bool)) := do
     -- core §3.3's {code, message?}; with `rejected_marker`, 005b20c13af577efe9205164e980858fee27f15a5884f15d1b6bb68b02f3179e5e.
     (s!"F39-Y type hash pin: system/protocol/error, code + message? only ({typeHashOf "system/protocol/error"})",
       typeHashOf "system/protocol/error" == "009d4fd215bfd959da470a072326125e9ce90211a39ecaf4c0adfdf63349c1d5a7", true),
+    -- core 0.8.4.11 §3.11: + `chain_depth` (K-08r-1); equal to the oracle's render of the block at
+    -- go f87c55c8 (type_system_bounds_match `local:`).
+    (s!"F39-Y type hash pin: system/bounds, + chain_depth ({typeHashOf "system/bounds"})",
+      typeHashOf "system/bounds" == "00af53b40263acc7eb6ec66237cc7bfc3a82da24ba18e11443e1a43fba836af05e", true),
     ("F39-Y system/peer declares no peer_id", hasField "system/peer" "peer_id", false),
     ("F39-Y system/protocol/error declares no rejected_marker", hasField "system/protocol/error" "rejected_marker", false) ]
   pure rows

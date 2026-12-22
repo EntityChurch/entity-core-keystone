@@ -519,9 +519,13 @@ func (h treeHandler) buildListing(ctx *dispatchCtx, path string) outcome {
 		if idx < offset || (hasLimit && idx-offset >= limit) {
 			continue
 		}
+		// §3.9 `entries: {map_of: {type_ref: "system/tree/listing-entry"}}` — each value
+		// IS the bare listing-entry map `{hash?, has_children}`; type system §2.8: a
+		// type_ref value is never wrapped as an entity (K-08r-1, core 0.8.4.11).
+		// BEFORE (until 2026-12-08): each entry was wrapped `{type, data, content_hash}`.
 		entries = append(entries, cbor.Pair{
 			Key: cbor.Text(row.Segment),
-			Val: mustEntity("system/tree/listing-entry", data).ToCbor(),
+			Val: data,
 		})
 	}
 	return okOutcome(mustEntity("system/tree/listing", cbor.NewMap(

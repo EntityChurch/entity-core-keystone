@@ -640,7 +640,11 @@
 #         expired leaf under a not-yet-valid root, by not_before or by created_at -> expired; a
 #         valid leaf under a not-yet-valid root -> not_yet_valid). PCk0's published count 56 -> 59.
 #         Red first: 2837 · 9 fail of 2846. PROOF_FLOOR unchanged.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2846}"
+#   2847 = 2026-12-08, K-08r-1 (core 0.8.4.11 §3.11): + 1 F39-Y pin, `system/bounds` with
+#         `chain_depth`, at the oracle's render of the block (go f87c55c8). The other two rows
+#         (§5.5's NEVER_MATCH pass, bare listing entries) are measured by the oracle, not here.
+#         PROOF_FLOOR unchanged.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2847}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

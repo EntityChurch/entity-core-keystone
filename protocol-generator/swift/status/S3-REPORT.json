@@ -4,9 +4,9 @@
   "result": "GREEN",
   "rc": 0,
   "seconds": 3,
-  "oracle_commit": "35ce80ffc30041c539770a5080185557cd78298c",
-  "tree_digest": "7b0fc4d3ea7f12471f6a1d676b5827e0570a15ba239d01ddde64cd8479f4935e",
-  "taken_at": "2026-12-08T20:34:16Z",
+  "oracle_commit": "227ca862a37a865df1c3bf910a2a4a0d6e01522f",
+  "tree_digest": "c5b472f9a362a2195b25339f27093f6d18bfd86fd1c1a1a91ffe00669be6463f",
+  "taken_at": "2026-12-08T23:01:57Z",
   "log_tail": [
     "  PASS  \u00a74.4 connect:renew \u2192 200",
     "  PASS  clean teardown",

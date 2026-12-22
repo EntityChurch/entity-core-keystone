@@ -468,8 +468,11 @@ func (io *transportIO) Shutdown() {
 // (§4.8) — unless this end is closing (503 session_closing, or discarded once CLOSE
 // is sent); any other root is §4.11's 400 invalid_request. A frame refused before
 // admission is answered and the session continues (§4.11: the length prefix
-// completed, so the stream is synchronized). A malformed message, a truncated frame
-// or the transport ending ends the session with no byte (§4.0).
+// completed, so the stream is synchronized). A frame the transport ended mid-frame is
+// §4.11's truncated frame: a best-effort 400 invalid_request, and the session ends (the
+// close is forced: no next frame boundary). A malformed message — a frame cut by a CLOSE
+// included — or the transport ending on a frame boundary ends the session with no byte
+// (§4.0).
 func (io *transportIO) readLoop(onExecute func(Envelope)) {
 	for {
 		io.sc.BeginFrame()
@@ -490,6 +493,15 @@ func (io *transportIO) readLoop(onExecute func(Envelope)) {
 				} else {
 					_ = io.sc.SendClose()
 				}
+			case err == ErrTruncatedFrame:
+				// K-08r-1 (core 0.8.4.11 §4.11's framing row, FAILS-a2): the transport
+				// ended mid-frame. The refusal is owed as a best-effort coded frame with no
+				// `request` (the frame never passed the receive boundary) and the empty
+				// request_id; the stream is desynchronized, so the session then ends. A
+				// frame cut by a CLOSE never reaches here (readFrameDeclared hands back
+				// session.ErrFailed): §4.0's malformed message, no byte.
+				// BEFORE (until 2026-12-08): every mid-frame end returned here with no byte.
+				io.refusePreAdmission("", nil, 400, "invalid_request")
 			case errors.Is(err, session.ErrPeerClosed):
 				io.finishAfterPeerClose()
 			}

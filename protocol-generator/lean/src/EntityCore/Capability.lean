@@ -1248,6 +1248,47 @@ carrying a token's fields, signed by a holder, was that holder's delegation. -/
 def chainLinksAreTokens (chain : List Entity) : Bool :=
   chain.all (·.typ == "system/capability/token")
 
+/-- Core 0.8.4.11 §5.5 `verify_capability_chain`, the M3 loop's NEVER_MATCH pass (§5.4: *"a
+capability carrying an unmatchable PATH-SCOPE pattern is INVALID [MUST]"*): `true` when some
+grant of `e` carries a `handlers` or `resources` pattern, include or exclude, that canonicalizes
+to `NEVER_MATCH`. Read exactly as the pseudocode walks it: `grants` absent or not an array → no
+grants; a grant that is not a map, a scope that is not a map, and a pattern that is not a text
+string are skipped (other steps judge their shape); an `include`/`exclude` that is not an array
+contributes no pattern. `operations` and `peers` are id-scope and are NOT scanned (§5.4: *"It
+does NOT reach `operations` or `peers` [MUST]"*). Whether a pattern canonicalizes to the
+sentinel does not depend on the frame (§5.4), so `localPeer` is the frame the text names. -/
+def grantsCarryUnmatchablePattern (localPeer : String) (e : Entity) : Bool :=
+  let unmatchable : Value → Bool
+    | .text p => canonSegs localPeer p == neverMatch
+    | _ => false
+  let listUnmatchable : Option Value → Bool
+    | some (.array ps) => ps.any unmatchable
+    | _ => false
+  match field e "grants" with
+  | some (.array gs) => gs.any (fun g =>
+      match g with
+      | .map _ => ["handlers", "resources"].any (fun dim =>
+          match mapGet g dim with
+          | some scope@(.map _) =>
+              listUnmatchable (mapGet scope "include") || listUnmatchable (mapGet scope "exclude")
+          | _ => false)
+      | _ => false)
+  | _ => false
+
+/-- §5.5 `verify_capability_chain`'s structural pass over EVERY collected entity — the M3 loop
+that runs with M3's structural checks and before any signature, `403 capability_denied` on any
+failure: the link is exactly a `system/capability/token` (-H H1, `chainLinksAreTokens`), and no
+grant of it carries a `handlers`/`resources` pattern that canonicalizes to `NEVER_MATCH` (core
+0.8.4.11, `grantsCarryUnmatchablePattern`). The ONE function every chain-verification caller
+runs — a request's chain (`verifyRequest` and `chainOutcomeOf`), stored authority
+(`storedAuthorityVerdict`, §6.5), §1.4's presented-authority arm (`targetMintedPeersRelaxation`)
+and `chainVerdictOf` — so none can skip one half.
+BEFORE (until 2026-12-08, K-08r-1): only the type test ran here; a link whose `resources`
+exclude was `*/secret` verified, and the exclude carved out nothing — the grant was wider than
+its author wrote. -/
+def chainStructurallyValid (localPeer : String) (chain : List Entity) : Bool :=
+  chainLinksAreTokens chain && !chain.any (grantsCarryUnmatchablePattern localPeer)
+
 /-- §5.2 `check_grant_covers` (0.8.3.42 names it at `revoke` and `configure`, §6.2 *`revoke`
 and `configure` are authorized on the path they write*; §6.14 SHOULD expose it). The target
 tuple is supplied directly rather than extracted from an EXECUTE: `handlerPath` is the URI the

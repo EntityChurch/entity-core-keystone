@@ -418,6 +418,9 @@ public enum TypeRegistry {
         TypeDef(name: "system/bounds", fields: [
             ("budget", opt(ref("primitive/uint"))),
             ("cascade_depth", opt(ref("primitive/uint"))),
+            // 0.8.4.11 §3.x `system/bounds` (K-08r-1): published as the block writes it.
+            // BEFORE (until 2026-12-08): `chain_depth` was absent from the definition.
+            ("chain_depth", opt(ref("primitive/uint"))),
             ("chain_id", opt(ref("primitive/string"))),
             ("parent_chain_id", opt(ref("primitive/string"))),
             ("ttl", opt(ref("primitive/uint"))),

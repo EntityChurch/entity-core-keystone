@@ -477,6 +477,9 @@ allTypes =
   , def "system/bounds" `withFields`
       [ ("budget", opt (fref "primitive/uint"))
       , ("cascade_depth", opt (fref "primitive/uint"))
+        -- core 0.8.4.11 §3.11's block (K-08r-1): the causal continuation-advancement
+        -- depth. BEFORE (until 2026-12-08): not published.
+      , ("chain_depth", opt (fref "primitive/uint"))
       , ("chain_id", opt (fref "primitive/string"))
       , ("parent_chain_id", opt (fref "primitive/string"))
       , ("ttl", opt (fref "primitive/uint"))

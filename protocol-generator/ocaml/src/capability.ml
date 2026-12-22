@@ -1365,6 +1365,42 @@ let is_capability_link (e : Model.entity) : bool = String.equal e.Model.typ "sys
 let carries_minted_under (e : Model.entity) : bool =
   match Model.field e "minted_under" with None | Some Cbor.Null -> false | Some _ -> true
 
+(* §5.4's rule at the chain step (core 0.8.4.11 §5.5, "with M3's structural checks and
+   before any signature"): a link ANY of whose `handlers` or `resources` patterns, include
+   OR exclude, canonicalizes to NEVER_MATCH is an invalid capability, 403
+   capability_denied. Read off the raw grant CBOR exactly as §5.5's loop does: `grants`
+   absent or not an array is no grants; a grant that is not a map, a scope that is not a
+   map, and a pattern that is not a text string are passed over (each is some other
+   check's to refuse, never this one's). `operations` / `peers` are id-scope and NOT
+   scanned (§5.4: "It does NOT reach `operations` or `peers`"). The frame is the local
+   peer's; whether a pattern canonicalizes to NEVER_MATCH does not depend on it.
+   BEFORE (until 2026-12-08): no link's patterns were read here, so a chain whose grant
+   excluded ["*/secret"] -- an exclude no matcher reads -- verified, and a request for a
+   scope the grant's OTHER entry covered was answered 200 (oracle f87c55c8,
+   security/chain_resources_never_match_exclude_no_resource_denied). *)
+let link_has_never_match_pattern ~local_peer (e : Model.entity) : bool =
+  let patterns_of scope =
+    match scope with
+    | Some (Cbor.Map _ as s) ->
+        let arr k = match Model.map_get s k with Some (Cbor.Array l) -> l | _ -> [] in
+        arr "include" @ arr "exclude"
+    | _ -> []
+  in
+  match Model.field e "grants" with
+  | Some (Cbor.Array grants) ->
+      List.exists
+        (fun g ->
+          match g with
+          | Cbor.Map _ ->
+              List.exists
+                (function
+                  | Cbor.Text p -> String.equal (canonicalize ~local_peer p) never_match
+                  | _ -> false)
+                (patterns_of (Model.map_get g "handlers") @ patterns_of (Model.map_get g "resources"))
+          | _ -> false)
+        grants
+  | _ -> false
+
 (* collect_authority_chain (§5.5) — walk to root via parent hashes. *)
 let collect_chain (cap : Model.entity) ~resolve_fn : (Model.entity list, string) result =
   let rec go current depth acc =
@@ -1609,6 +1645,11 @@ let chain_verdict ?root_peer ?(carried = false) ~local_peer ~store (capability :
      PLANTS: P-H1a (drop the arm) -> m1_k07f "H-1", "H-2" rows red; P-H1b (test the
      presented capability only) -> m1_k07f "H-2" rows red. *)
   | Ok chain when not (List.for_all is_capability_link chain) -> Chain_denied
+  (* §5.4's rule at the chain step (core 0.8.4.11 §5.5): with M3's structural checks and
+     before any signature, over EVERY collected link, so every caller of this walk inherits
+     it ([link_has_never_match_pattern]). PLANT P-R1 (drop this arm) -> the oracle's
+     security/chain_resources_never_match_exclude_no_resource_denied answers 200 again. *)
+  | Ok chain when List.exists (link_has_never_match_pattern ~local_peer) chain -> Chain_denied
   (* B C-10 (§5.2 step 3, one row in §5.2a): a presented capability that carries
      `minted_under` is refused 403 capability_denied -- at ANY link of the presented
      chain, not the leaf alone (a stored grant reached as an ancestor is presented too).
@@ -1907,6 +1948,10 @@ let verify_request ?(deadline_passed = false) ~local_peer ~store (env : Model.en
                    format loop: a non-token link answers 403 capability_denied even when it also
                    carries an address under an unrun format. BEFORE: the named 400 won. *)
                 | `Ok chain when not (List.for_all is_capability_link chain) -> Req_authz_deny
+                (* §5.4's NEVER_MATCH rule is in the same M3 loop (core 0.8.4.11 §5.5), so it too
+                   answers 403 ahead of the format loop's named 400 -- the ORDER only; the rule
+                   is [chain_verdict]'s, where every other caller gets it. *)
+                | `Ok chain when List.exists (link_has_never_match_pattern ~local_peer) chain -> Req_authz_deny
                 | `Ok chain when chain_has_unrun_address chain -> Req_unsupported_format
                 | `Ok _ -> (
                     match chain_verdict ~carried:true ~local_peer ~store capability included with

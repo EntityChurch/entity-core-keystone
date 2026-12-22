@@ -867,10 +867,11 @@ def storedAuthorityVerdict (peer : Peer) (ph : ByteArray) (now : UInt64) : IO St
     match ← collectChain peer durableEnv p with
     | .error _ => pure .refused
     | .ok chain =>
-      -- -H H1: every link of the persisted chain (the `minted_under` hop included) is a
-      -- `system/capability/token`, or the stored authority is refused (§6.5's dispatch-time
-      -- grant validation answers a missing grant, 403 permission_denied).
-      if !EntityCore.Capability.chainLinksAreTokens chain then return .refused
+      -- -H H1 + §5.5's NEVER_MATCH pass (`chainStructurallyValid`): every link of the persisted
+      -- chain (the `minted_under` hop included) is a `system/capability/token` carrying no
+      -- unmatchable `handlers`/`resources` pattern, or the stored authority is refused (§6.5's
+      -- dispatch-time grant validation answers a missing grant, 403 permission_denied).
+      if !EntityCore.Capability.chainStructurallyValid peer.localPeer chain then return .refused
       let linkOk (l : Entity) : Bool :=
         EntityCore.Capability.temporalFieldsRepresentable l
         && (match EntityCore.Capability.linkValidity l now with | .valid => true | _ => false)
@@ -1309,7 +1310,7 @@ def deriveSeedGrants (peer : Peer) (remotePeer : Entity) (remotePeerId : String)
 ask the pure `Capability.verifyChain`. -/
 def chainVerdictOf (peer : Peer) (env : Envelope) (chain : List Entity) :
     IO EntityCore.Capability.ChainVerdict := do
-  if !EntityCore.Capability.chainLinksAreTokens chain then return .deny   -- -H H1
+  if !EntityCore.Capability.chainStructurallyValid peer.localPeer chain then return .deny   -- -H H1 + NEVER_MATCH
   let links ← chain.mapM (resolveLink peer env)
   let auth ← match chain.getLast? with
     | some root => rootAuthorityOf peer env root
@@ -1365,7 +1366,7 @@ def authenticateExec (env : Envelope) : Option ByteArray :=
 /-- The §5.5 verdict with S-6's validity codes, on a collected chain rooted at THIS peer. -/
 def chainOutcomeOf (peer : Peer) (env : Envelope) (chain : List Entity) (carried : Bool := false) :
     IO EntityCore.Capability.ChainOutcome := do
-  if !EntityCore.Capability.chainLinksAreTokens chain then return .deny   -- -H H1
+  if !EntityCore.Capability.chainStructurallyValid peer.localPeer chain then return .deny   -- -H H1 + NEVER_MATCH
   let links ← chain.mapM (resolveLink peer env · carried)
   let auth ← match chain.getLast? with
     | some root => rootAuthorityOf peer env root (carried := carried)
@@ -1444,7 +1445,8 @@ G4/G7 and -41-C G10/G11 settle it (the drafts at protocol 51ce6d6):
    chain_depth_exceeded`; a `parent` under an unrun format the named `400`; one that does not
    decode or is not carried `403`.
 5. the `minted_under` test over that collection (B C-10); `null` is absent.
-5a. every collected link a `system/capability/token` (-H H1, `chainLinksAreTokens`) → `403`.
+5a. every collected link a `system/capability/token` (-H H1) carrying no `handlers`/`resources`
+   pattern that canonicalizes to `NEVER_MATCH` (§5.5, 0.8.4.11) — `chainStructurallyValid` → `403`.
 6. every address that collection reached, format-tested (G4, `chainHasUnrunAddress`).
 7. every other link test (`chainOutcomeOf`), then validity, revocation (`isRevokedE` walks the
    same carried links; its marker reads stay store reads) and the issuance record — the last
@@ -1495,10 +1497,11 @@ def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
         if chain.any (fun l => match field l "minted_under" with
             | none | some .null => false
             | some _ => true) then return .authzDeny
-        -- 5a. -H H1: every collected link is a `system/capability/token` — the M3 loop's first
-        -- test in `verify_capability_chain`, before the address-format test and before any
-        -- signature; 403 capability_denied.
-        if !EntityCore.Capability.chainLinksAreTokens chain then return .authzDeny
+        -- 5a. -H H1: every collected link is a `system/capability/token`, and §5.5's NEVER_MATCH
+        -- pass: none carries a `handlers`/`resources` pattern that canonicalizes to the sentinel
+        -- — the M3 loop in `verify_capability_chain`, before the address-format test and before
+        -- any signature; 403 capability_denied.
+        if !EntityCore.Capability.chainStructurallyValid peer.localPeer chain then return .authzDeny
         -- 6. G4: every address inside the collection.
         if chainHasUnrunAddress chain then return .unsupportedFormat
         -- 7. The issuance record is NOT read here (0.8.3.34 §5.2 step 4b): it is its own step
@@ -2221,11 +2224,14 @@ def buildListing (peer : Peer) (ctx : DispatchCtx) (path : String) : IO Outcome 
       return err 400 "invalid_params" (some s!"get: {k} is not an unsigned integer")
   let paged := visible.drop offset
   let entries := match limit with | some l => paged.take l | none => paged
+  -- §3.9: `entries: {map_of: {type_ref: "system/tree/listing-entry"}}` — each value IS the bare
+  -- `{hash?, has_children}` map, never wrapped as an entity (type system §2.8). BEFORE (until
+  -- 2026-12-08, K-08r-1): each was `toCbor (make "system/tree/listing-entry" …)`, a
+  -- `{type, data, content_hash}` wrapper around the map.
   let entryMap := entries.map (fun (seg, hash, hasChildren) =>
     (Value.text seg,
-     toCbor (make "system/tree/listing-entry"
-       (.map ((.text "has_children", .bool hasChildren) ::
-              (match hash with | some h => [(.text "hash", .bytes h)] | none => []))))))
+     Value.map ((.text "has_children", .bool hasChildren) ::
+                (match hash with | some h => [(.text "hash", .bytes h)] | none => []))))
   pure (ok (make "system/tree/listing"
     (.map [(.text "path", .text path),
            (.text "entries", .map entryMap),
@@ -3406,8 +3412,9 @@ def targetMintedPeersRelaxation (peer : Peer) (env : Envelope) (targetPeer : Str
   else match ← collectChain peer env cred with
   | .error _ => pure none
   | .ok chain => do
-      -- -H H1: a link that is not a `system/capability/token` is not presented authority.
-      if !EntityCore.Capability.chainLinksAreTokens chain then return none
+      -- -H H1 + §5.5's NEVER_MATCH pass: a link that is not a `system/capability/token`, or
+      -- that carries an unmatchable `handlers`/`resources` pattern, is not presented authority.
+      if !EntityCore.Capability.chainStructurallyValid peer.localPeer chain then return none
       let links ← chain.mapM (resolveLink peer env)
       let auth ← match chain.getLast? with
         | some root => rootAuthorityOf peer env root targetPeer

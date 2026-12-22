@@ -1731,18 +1731,17 @@ buildPage p ctx path entries0 mLimit offset = do
   let visible = sortOn (\(seg, _, _) -> seg) (filter (\(seg, _, _) -> entryVisible p ctx path seg) entries0)
       paged = genericDrop offset visible
       entries = maybe paged (`genericTake` paged) mLimit
+      -- §3.9 / type system §2.8: each entry is the BARE @system/tree/listing-entry@
+      -- map @{hash?, has_children}@ — a field typed by a @type_ref@ carries its value,
+      -- never an entity wrapping it (no @type@, @data@ or @content_hash@).
+      -- BEFORE (until 2026-12-08, K-08r-1): each entry was wrapped as an entity.
       entryMap =
         map
           ( \(seg, mh, hasChildren) ->
               ( VText seg
-              , entityToCbor
-                  ( makeEntity
-                      "system/tree/listing-entry"
-                      ( VMap
-                          ( (VText "has_children", VBool hasChildren)
-                              : maybe [] (\h -> [(VText "hash", VBytes h)]) mh
-                          )
-                      )
+              , VMap
+                  ( (VText "has_children", VBool hasChildren)
+                      : maybe [] (\h -> [(VText "hash", VBytes h)]) mh
                   )
               )
           )

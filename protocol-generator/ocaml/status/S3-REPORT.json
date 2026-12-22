@@ -4,9 +4,9 @@
   "result": "GREEN",
   "rc": 0,
   "seconds": 45,
-  "oracle_commit": "35ce80ffc30041c539770a5080185557cd78298c",
-  "tree_digest": "43e894c3122882bae8648b5b76eaaf785d6d899ba2caaf3e31faa5b534149250",
-  "taken_at": "2026-12-08T20:34:13Z",
+  "oracle_commit": "227ca862a37a865df1c3bf910a2a4a0d6e01522f",
+  "tree_digest": "2ab7b1da7c75f5c3ec2aafd97b17dd1dfd1f3c77cfc8d0cae47d82c0bdc5ad53",
+  "taken_at": "2026-12-08T23:01:54Z",
   "log_tail": [
     "selftest: all 3325 uncovered-range checks PASS"
   ]

@@ -148,6 +148,12 @@ aheadOfCorpus =
   , ( "system/handler/manifest"
     , (Just "cae7ff32dada03996aaf05682ef7413746606e7c31ba47e025e9c26d63f1e2e7", "c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9")
     )
+  , -- K-08r-1 (2026-12-08, core 0.8.4.11 §3.11's block): + `chain_depth`
+    -- (primitive/uint, optional). Ours equals the oracle's "local" render of the spec's
+    -- block (its type_system_bounds_match message); without it, cd0b0a87…422d (corpus).
+    ( "system/bounds"
+    , (Just "cd0b0a87f5ce9ad61852eec0c842de30e55ffdf4fd472936827a4f3bb90e422d", "af53b40263acc7eb6ec66237cc7bfc3a82da24ba18e11443e1a43fba836af05e")
+    )
   ]
 
 -- | Parse one @{name, content_hash, ...}@ vector row → (name, digest-hex).

@@ -1167,6 +1167,29 @@ public enum Capability {
         public let validity: Validity
     }
 
+    /// §5.5's M3-loop pass over one link's grants (0.8.4.11, K-08r-1): true iff some grant entry
+    /// that is a map carries, in its `handlers` or `resources` scope (a map), an `include` or
+    /// `exclude` text pattern that §5.4 `canonicalize` answers `neverMatch` for. `operations` and
+    /// `peers` are id-scope and are NOT scanned (§5.4: the sentinel has no meaning there). A
+    /// `grants` that is absent or not an array is no grants; a non-map entry or scope, a
+    /// non-array `include`/`exclude`, and a non-text element are skipped (the text's
+    /// `continue` / `or []` / `is a text string`) — each is refused elsewhere as unreadable.
+    static func carriesUnmatchablePathPattern(_ link: Entity, localPeerID: String) -> Bool {
+        guard let gs = link.data.arrayAt("grants") else { return false }
+        for g in gs {
+            guard case .map = g else { continue }
+            for dim in ["handlers", "resources"] {
+                guard let scope = g.mapValue(dim), case .map = scope else { continue }
+                for key in ["include", "exclude"] {
+                    for p in scope.mapValue(key)?.arrayValue ?? [] {
+                        if let t = p.textValue, canonicalize(t, frame: localPeerID) == neverMatch { return true }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     /// §5.5 verify_capability_chain, with the post-0.8.3.25 rev 5/6 split of the answer
     /// (see `ChainOutcome`).
     /// `granterFrameFor` maps a cap to its granter's peer_id (§5.5a per-link frame).
@@ -1220,6 +1243,19 @@ public enum Capability {
         // BEFORE (until 2026-12-07): no link's type was read here — a `primitive/any` carrying a
         // token's fields, signed by its "granter", verified as a delegation from that granter.
         if chain.contains(where: { !isCapabilityToken($0) }) { return deny }
+        // K-08r-1 (0.8.4.11 §5.5's M3 loop, §5.4's rule): a link any of whose `handlers` or
+        // `resources` patterns, include OR exclude, canonicalizes to `neverMatch` is an INVALID
+        // capability, 403 `capability_denied` — with M3's structural checks, before any address
+        // is tested for its format and before any signature, so every caller of this walk gets
+        // it. Read in the LOCAL frame: whether a pattern canonicalizes to the sentinel does not
+        // depend on the frame (`canonicalize` reaches it only on `./`, `../`, `*/`).
+        // BEFORE (until 2026-12-08): the sentinel was read only by the matchers — an include
+        // matched nothing and an exclude denied the dimension (`excludeIsUnmatchable`) — so a
+        // grant entry whose dimensions no matcher read (the request asked for ANOTHER entry)
+        // passed with an unmatchable `*/secret` exclude on it.
+        if chain.contains(where: { carriesUnmatchablePathPattern($0, localPeerID: localPeerID) }) {
+            return deny
+        }
         // -41-B G4 (DRAFT 5–7): EVERY ADDRESS INSIDE THE CHAIN — each single-sig `granter`, each
         // `grantee`, and every listed signer of a multi-granter — under a format this peer does
         // not run is refused NAMED at the chain step, before anything in the chain is looked up,

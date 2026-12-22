@@ -1502,12 +1502,15 @@ let build_listing (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~
   let entry_map =
     List.map
       (fun (seg, hash, has_children) ->
+        (* §3.9 `entries: {map_of: {type_ref: "system/tree/listing-entry"}}`: each value is
+           the BARE listing-entry map {hash?, has_children} -- type system §2.8: a type_ref
+           value is never wrapped as an entity. BEFORE (until 2026-12-08): each value was
+           wrapped as {type: "system/tree/listing-entry", data: {...}, content_hash} (oracle
+           f87c55c8, tree_operations/listing_get_roundtrip_fetch). *)
         ( Cbor.Text seg,
-          Model.to_cbor
-            (Model.make ~typ:"system/tree/listing-entry"
-               (Cbor.Map
-                  ((Cbor.Text "has_children", Cbor.Bool has_children)
-                   :: (match hash with Some h -> [ (Cbor.Text "hash", Cbor.Bytes h) ] | None -> []))))))
+          Cbor.Map
+            ((Cbor.Text "has_children", Cbor.Bool has_children)
+             :: (match hash with Some h -> [ (Cbor.Text "hash", Cbor.Bytes h) ] | None -> [])) ))
       page
   in
   ok (Model.make ~typ:"system/tree/listing"

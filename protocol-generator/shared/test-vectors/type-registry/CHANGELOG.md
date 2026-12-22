@@ -35,6 +35,20 @@ never a drop-list.
 
 ---
 
+## 2026-12-08 — a fifth core type moved, `system/bounds`; not regenerated
+
+**No artifact changed.** The conformance oracle now fails any difference between a published core type and the
+specification's block, where it used to warn on a missing optional field. `system/bounds` in this corpus lacks the
+block's optional `chain_depth: {type_ref: "primitive/uint", optional: true}`, so a peer rendering it as harvested fails.
+At all five tier-M1 peers the type moves to the specification's block, by the 2026-11-27 rule below:
+
+| type | change | corpus | the spec's block |
+|---|---|---|---|
+| `system/bounds` | an optional `chain_depth` | `cd0b0a87…422d` | `af53b402…f05e` |
+
+The last column equals the conformance oracle's own render of the block, and is pinned in each peer's type-registry
+test. The corpus is not regenerated, for the reason the 2026-11-27 entry gives.
+
 ## 2026-11-27 — four more core types moved, and the corpus's source is no longer the reference; not regenerated
 
 **No artifact changed.** Since `0.8.3.39` the conformance measurement of a type is against the **specification's own

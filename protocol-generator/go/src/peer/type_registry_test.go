@@ -105,8 +105,13 @@ var floorTypeHashes = map[string]string{
 	"system/type":                     "67868ab380a2c75bce6e9bbc3cd8578c209413033f4d0f6f85aee6607a3d791c",
 	"system/type/field-spec":          "e1bcd07acba25fd304df0638b5ddb4576304d2a50a14e7d8930693f5c1f2a8e6",
 	"system/type/name":                "4b09ba68d27307dbc28bdbf832d7b4a1320fc5f7eabd607b515f72a72e7a0862",
-	"system/bounds":                   "cd0b0a87f5ce9ad61852eec0c842de30e55ffdf4fd472936827a4f3bb90e422d",
-	"system/resource-limits":          "a506c55bda1df601290c11700a2b6321f3032ec6f0dcbded64b82cfeda608bd1",
+	// Core 0.8.4.11 §3.11's block (K-08r-1): + `chain_depth` (primitive/uint, optional).
+	// THIS PEER'S RENDER of the spec's block, not the corpus vector (the corpus is a harvest
+	// of one implementation's registry; its CHANGELOG 2026-11-27 moved the measure to the
+	// block). Re-derived by an independent ECF encoding of the block; without `chain_depth`
+	// it was cd0b0a87…422d (corpus).
+	"system/bounds":          "af53b40263acc7eb6ec66237cc7bfc3a82da24ba18e11443e1a43fba836af05e",
+	"system/resource-limits": "a506c55bda1df601290c11700a2b6321f3032ec6f0dcbded64b82cfeda608bd1",
 	// arch -27-a §3.2's three ruled core rows (2026-11-27), each equal to the oracle's render of
 	// the spec's block (go 14ac2151's type_system_*_match "local" hash):
 	// `operation` optional (core §3.11, NATIVE §10.7); required, dd3caa62…a70c.

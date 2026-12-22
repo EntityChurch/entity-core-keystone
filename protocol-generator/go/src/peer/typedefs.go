@@ -457,9 +457,13 @@ func coreTypeDefs() []typeDef {
 		def("system/type/name").withExtends("primitive/string"),
 
 		// operational (4)
+		// Core 0.8.4.11 §3.11's block: + `chain_depth` (primitive/uint, optional), the
+		// causal continuation-advancement depth (K-08r-1). BEFORE (until 2026-12-08): not
+		// published, so the render was the corpus vector cd0b0a87…422d.
 		def("system/bounds").withFields(
 			f("budget", opt(fref("primitive/uint"))),
 			f("cascade_depth", opt(fref("primitive/uint"))),
+			f("chain_depth", opt(fref("primitive/uint"))),
 			f("chain_id", opt(fref("primitive/string"))),
 			f("parent_chain_id", opt(fref("primitive/string"))),
 			f("ttl", opt(fref("primitive/uint"))),

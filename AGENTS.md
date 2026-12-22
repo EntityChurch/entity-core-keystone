@@ -162,7 +162,7 @@ Two conformance **oracles** are ground truth (built from `entity-core-go`, see B
 - **The core-gate FINGERPRINT does not certify the gate — the CHECK-SET DIGEST does.**
   `core_gate_fingerprint` hashes *which categories run* and is blind to *what they assert*; new
   hard checks land inside EXISTING core categories, so it stayed byte-identical through seven
-  re-pins in a row (it first moved at the session re-pin, on a type-floor add). `oracle-bootstrap.sh` requires the fingerprint **and** `check_set_digest` to match
+  re-pins. `oracle-bootstrap.sh` requires the fingerprint **and** `check_set_digest` to match
   before it says "nothing to do", and exits 3 rather than building a different oracle.
   **Attribute new checks BY CATEGORY against `coreProfileCategories`, never by commit message.**
 - **Never raise `-timeout` to make a red run green, and read the human output, not just the
@@ -212,7 +212,7 @@ Two conformance **oracles** are ground truth (built from `entity-core-go`, see B
   `~/.entity/peers/NAME/keypair` (entity-core PEM = base64 of a 32-byte seed) — persistent identity
   + peer-manager interop. `--validate` enables the `system/validate/*` conformance
   handlers, **off by default** (`dispatch-outbound` is a standing dialer, never live in
-  production). `--debug-open-grants` = seed policy `default→*`, deprecated. Opt-in at all 46 (forth, smalltalk, turbowarp ignored it until 11-06).
+  production). `--debug-open-grants` = seed policy `default→*`, deprecated. Opt-in at all 46.
 - **Origination-core probes run inside `run-s4.sh` and need the reference peer up**, or they
   honest-SKIP, and a skip counts as a failure. `run-origination-core.sh` is RETIRED, with no shim
   → [`memory/COHORT-SWEEPS.md`](docs/agents/memory/COHORT-SWEEPS.md).
@@ -230,7 +230,7 @@ Per-language layout under `protocol-generator/<lang>/`: `src/` (generated source
 `run-s4.sh`.
 
 Shared, language-agnostic — `protocol-generator/shared/`: `spec-data/<version>/` (pinned
-spec snapshot — **`v0.8.4.11` is the newest vendored** (the `0.8.4` text cleaned, with core `-F`, `-G`, `-H`, `-E`, `-A` and `-38-D` folded; `dev`, untagged). Each snapshot's `MANIFEST.md` says what it folds and what it obliges. M1 is built to `0.8.4.11` (nothing ahead of a fold), pinned at go `35ce80ff`: 1042 · 0F ×5. The other 41 catch up. **One spec text is vendored, pinned by digest; moving the pin deletes the old copy in the same commit** (2026-12-03: 22 superseded snapshots removed). The only others are `v0.8.0` (the codec C-ABI contract cites into it) and `v0.8.2.11` (`tools/kind-c/connect-errors` derives from it) — `spec-pin-gate` check 4c refuses any directory not named with its reader. What the cohort IMPLEMENTS is
+spec snapshot — **`v0.8.4.11` is the newest vendored** (the `0.8.4` text cleaned, with core `-F`, `-G`, `-H`, `-E`, `-A` and `-38-D` folded; `dev`, untagged). Each snapshot's `MANIFEST.md` says what it folds and what it obliges. M1 is built to `0.8.4.11` (nothing ahead of a fold), pinned at go `227ca862`: 1044 · 0F ×5. The other 41 catch up. **One spec text is vendored, pinned by digest; moving the pin deletes the old copy in the same commit** (2026-12-03: 22 superseded snapshots removed). The only others are `v0.8.0` (the codec C-ABI contract cites into it) and `v0.8.2.11` (`tools/kind-c/connect-errors` derives from it) — `spec-pin-gate` check 4c refuses any directory not named with its reader. What the cohort IMPLEMENTS is
 **`0.8.4.11` on the 5 M1 rows and `0.8.2.31` on the 41 others** (`spec_pin` per peer, counts
 gated by `tools/spec-pin-gate.py`, which reports the 41 behind with a count rather than failing); `0.8.2.32` is the released `0.8.3` (the component is stripped at a cut) and `.31 → 0.8.3` adds no obligation. ⚠ **A
 `.31` pin means SWEPT to `.31`, NOT that every `.31` rule is implemented — six behaviour items are
@@ -282,7 +282,8 @@ contract — check it (not the dated STATUS narrative) first.
   not from the oracle's Go source — reading the oracle to match its code inverts the
   keystone's purpose; spec-vs-oracle divergence is a *finding*. (Authoring against the
   oracle's *type-registry shapes* is the one legitimate byte-exact exception — those shapes
-  are the spec's type definitions.)
+  are the spec's type definitions.) **A core finding no oracle check can fail waits for the
+  check — route it to go; never stand a keystone test in for it** (operator, 2026-12-08).
 - **`protocol-generator/<lang>/reference/` golden files** — a drift signal (diff across runs),
   not a determinism guarantee; never edited to mask a regression.
 - **A choice the text leaves to the implementer is ours: decide it, build it, state it so arch can disagree. Never route it as a question.**

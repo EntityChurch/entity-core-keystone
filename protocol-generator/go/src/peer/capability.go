@@ -1622,7 +1622,7 @@ func verifyCollectedChain(localPeer, rootPeer string, chain []Entity, resolve re
 	// system/capability/token, before the multi-granter test and before any signature.
 	// Every caller of this function inherits it: verifyRequest (which also asks it ahead
 	// of its format test, as §5.5 orders them), and §1.4's presented-authority arm.
-	if !chainIsTokens(chain) {
+	if !chainStructurallyValid(localPeer, chain) {
 		return VerdictAuthzDeny
 	}
 	root := chain[len(chain)-1]
@@ -1775,6 +1775,64 @@ func chainIsTokens(chain []Entity) bool {
 	return true
 }
 
+// chainStructurallyValid is §5.5 verify_capability_chain's per-entity structural loop
+// (M3's), the part that reads no signature and resolves no address: every link is a
+// system/capability/token (-H H1, chainIsTokens), and no link carries a `handlers` or
+// `resources` pattern, include or exclude, that canonicalizes to NEVER_MATCH (§5.4 *a
+// capability carrying an unmatchable PATH-SCOPE pattern is INVALID*, core 0.8.4.11). Both
+// are 403 capability_denied. The multi-granter shape (root-only, N >= 2, threshold, no
+// duplicates) is multisigShape's, asked of the root by multisigRootOK.
+// The one predicate for both callers that order it: verifyCollectedChain (every caller of
+// §5.5's walk) and verifyRequest, which asks it before the address-format test (§5.5
+// runs the structural loop first).
+func chainStructurallyValid(localPeer string, chain []Entity) bool {
+	if !chainIsTokens(chain) {
+		return false
+	}
+	for _, link := range chain {
+		if linkHasUnmatchablePathScope(localPeer, link) {
+			return false
+		}
+	}
+	return true
+}
+
+// linkHasUnmatchablePathScope is §5.5's NEVER_MATCH scan over one link (K-08r-1): for
+// every grant that is a map, for each of its `handlers` and `resources` dimensions that is
+// a map, every text pattern in `include` and in `exclude` is canonicalized; one that comes
+// back NEVER_MATCH makes the link an invalid capability. Absent or non-array `grants` is
+// no grants; a non-map grant or dimension and a non-text pattern are skipped (the text's
+// own `continue` arms). `operations` and `peers` are id-scope and are NEVER scanned: an
+// id-scope pattern is a literal and never goes through §5.4's transforms (an `operations`
+// exclude of `*/apply` is an ordinary name). Whether a pattern canonicalizes to NEVER_MATCH
+// does not depend on the frame, so the local frame is used.
+// BEFORE (until 2026-12-08): no chain walk read the patterns, so a presented chain whose
+// grant excluded `*/secret` — an exclude that carves out nothing — was honoured, and a
+// request under its OTHER grant (no matcher ever reads the pattern) answered 200.
+func linkHasUnmatchablePathScope(localPeer string, link Entity) bool {
+	grants, _ := link.Field("grants")
+	for _, g := range asList(grants) {
+		if g.Kind != cbor.KindMap {
+			continue
+		}
+		for _, dim := range []string{"handlers", "resources"} {
+			scope, ok := MapField(g, dim)
+			if !ok || scope.Kind != cbor.KindMap {
+				continue
+			}
+			for _, side := range []string{"include", "exclude"} {
+				pv, _ := MapField(scope, side)
+				for _, p := range textElems(pv) {
+					if canon(localPeer, p) == neverMatch {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 // carriesMintedUnder is §5.2 step 3's test of a PRESENTED link: it carries `minted_under`
 // when the field is present and not null. A null is absent (§1.3), so a link with
 // `minted_under: null` does not carry it; any other present value — bytes, a text, an
@@ -1921,7 +1979,10 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 	// -H H1: the type test is the first of verify_capability_chain's structural tests,
 	// so it precedes the format test below (a non-token link is 403, never the 400 an
 	// address inside it would otherwise draw). verifyCollectedChain asks it again.
-	if !chainIsTokens(chain) {
+	// K-08r-1: so does §5.4's unmatchable path-scope test, which §5.5 places in the
+	// same structural loop — both ride chainStructurallyValid, one predicate here and
+	// there.
+	if !chainStructurallyValid(localPeer, chain) {
 		return VerdictAuthzDeny
 	}
 	if chainHasUnrunAddress(chain) {

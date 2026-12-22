@@ -25,6 +25,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
+	"github.com/entity-core/entity-core-protocol-go/internal/session"
 )
 
 // MaxFrame is the §4.10(a) finite inbound-payload bound (16 MiB, the informative
@@ -47,7 +48,21 @@ var ErrFrameTooLarge = errors.New("peer: inbound frame exceeds max payload (413 
 // io.ErrUnexpectedEOF for "some", so a prefix declaring 100 bytes followed by
 // immediate close is indistinguishable from an idle hangup unless the distinction
 // is made HERE, where the frame boundary is known.
+//
+// IT IS ALSO ONLY THE TRANSPORT ENDING (K-08r-1, core 0.8.4.11 §4.11's framing row): "A
+// truncated frame is one the transport ended mid-frame; a frame cut by a `CLOSE` is
+// §4.0's malformed message and ends the session with no byte". A frame stream that stops
+// mid-frame for any other reason — a CLOSE not on a frame boundary, a malformed binding
+// message (both session.ErrFailed), a read error — is NOT this value: readFrameDeclared
+// hands that error back as it is, and the session ends with no byte.
 var ErrTruncatedFrame = errors.New("peer: truncated inbound frame (400 invalid_request)")
+
+// transportEnded reports whether a read error that cut a frame is the TRANSPORT ending:
+// io.EOF / io.ErrUnexpectedEOF from a plain reader, session.ErrTruncated from a session
+// channel (the transport ended without a received CLOSE, §4.0 (4)).
+func transportEnded(err error) bool {
+	return err == io.EOF || err == io.ErrUnexpectedEOF || errors.Is(err, session.ErrTruncated)
+}
 
 // ReadFrame reads one length-prefixed frame and returns its CBOR payload. The
 // length prefix is validated against MaxFrame before any body bytes are read
@@ -64,10 +79,12 @@ func ReadFrame(r io.Reader) ([]byte, error) {
 func readFrameDeclared(r io.Reader) ([]byte, uint32, error) {
 	var hdr [4]byte
 	if n, err := io.ReadFull(r, hdr[:]); err != nil {
-		if n > 0 {
-			return nil, 0, ErrTruncatedFrame // partial length prefix
+		if n > 0 && transportEnded(err) {
+			return nil, 0, ErrTruncatedFrame // partial length prefix, then the transport ended
 		}
-		return nil, 0, err // nothing read: an ordinary close, not a refusal
+		// Nothing read: an ordinary close, not a refusal. Or a cut that is not the
+		// transport ending (a CLOSE mid-frame): §4.0's malformed message, no byte.
+		return nil, 0, err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
 	if n > MaxFrame {
@@ -75,7 +92,10 @@ func readFrameDeclared(r io.Reader) ([]byte, uint32, error) {
 	}
 	body := make([]byte, n)
 	if _, err := io.ReadFull(r, body); err != nil {
-		return nil, n, ErrTruncatedFrame // declared n, delivered fewer
+		if transportEnded(err) {
+			return nil, n, ErrTruncatedFrame // declared n, delivered fewer, transport ended
+		}
+		return nil, n, err // cut by a CLOSE (or a malformed message): §4.0, no byte
 	}
 	return body, n, nil
 }

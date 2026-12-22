@@ -1455,6 +1455,44 @@ checkDelegationCaveats asSender f parent child depth =
 isCapabilityToken :: Entity -> Bool
 isCapabilityToken e = entType e == "system/capability/token"
 
+-- | §5.5's structural pass, with M3's checks and before any signature (core
+-- 0.8.4.11 §5.4 *a capability carrying an unmatchable PATH-SCOPE pattern is
+-- INVALID*, §5.5 @verify_capability_chain@): a link any of whose @handlers@ or
+-- @resources@ patterns, include or exclude, canonicalizes to 'neverMatch' is an
+-- invalid capability, 403 capability_denied. @operations@ and @peers@ (id-scope)
+-- are NOT scanned. A @grants@ that is absent or not an array is no grants, a
+-- grant or a scope that is not a map is skipped, and a pattern that is not a text
+-- string is skipped ('textList'). Read in @localPeer@'s frame: whether a pattern
+-- canonicalizes to 'neverMatch' does not depend on the frame.
+--
+-- One predicate, read wherever this peer runs §5.5's per-link structural test
+-- ('chainStructurallyInvalid'): 'verifyChain' (every caller of the walk — stored
+-- authority, §1.4's presented-authority arm) and 'verifyRequest''s chain step,
+-- which runs the structural test before its address format tests as §5.5 orders
+-- them (a 403 here precedes a 400 unsupported_content_hash_format).
+-- BEFORE (until 2026-12-08, K-08r-1): no chain walker read it; a link whose grant
+-- excluded @*/secret@ (an exclusion that excludes nothing) was honoured, wider than
+-- its author wrote.
+linkHasUnmatchablePathPattern :: Text -> Entity -> Bool
+linkHasUnmatchablePathPattern localPeer e = case field e "grants" of
+  Just (VArray gs) -> any grantBad gs
+  _ -> False
+  where
+    grantBad g@(VMap _) = any (scopeBad . mapGet g) ["handlers", "resources"]
+    grantBad _ = False
+    scopeBad (Just s@(VMap _)) =
+      any (\p -> canonicalize localPeer p == neverMatch)
+        (maybe [] textList (mapGet s "include") ++ maybe [] textList (mapGet s "exclude"))
+    scopeBad _ = False
+
+-- | The per-link structural refusals §5.5 runs over every collected entity before
+-- root trust, the 401 carve-out, any address format test and any signature: -H H1's
+-- type test and the unmatchable path-scope pattern ('linkHasUnmatchablePathPattern').
+-- Each is 403 capability_denied.
+chainStructurallyInvalid :: Text -> [Entity] -> Bool
+chainStructurallyInvalid localPeer chain =
+  not (all isCapabilityToken chain) || any (linkHasUnmatchablePathPattern localPeer) chain
+
 -- | Does a link CARRY @minted_under@ (C-10, §5.2 step 3)? §1.3: a present null is
 -- equivalent to absent, so @minted_under: null@ carries nothing. Any other present
 -- value — bytes, or a text / integer that would not decode — carries it, and the
@@ -1544,8 +1582,9 @@ verifyChain ctx rootPeer resolve included capability =
     Left _ -> ChainDenied
     -- -H H1: the M3 loop's FIRST test, on every collected entity (the presented
     -- capability and every parent fetched by hash), before root trust, the 401
-    -- carve-out, the multi-granter structure and any signature.
-    Right chain | not (all isCapabilityToken chain) -> ChainDenied
+    -- carve-out, the multi-granter structure and any signature. K-08r-1: with it,
+    -- §5.5's unmatchable path-scope pattern test on every link.
+    Right chain | chainStructurallyInvalid (vcLocal ctx) chain -> ChainDenied
     Right chain ->
       let localPeer = vcLocal ctx
           root = last chain
@@ -1852,7 +1891,10 @@ verifyRequest ctx env =
                             -- the structural refusals and before every address test
                             -- and signature (403 capability_denied). K5: a null
                             -- minted_under is absent (§1.3), so it is not carried.
-                            | not (all isCapabilityToken chain) -> ReqAuthzDeny
+                            -- K-08r-1: the same structural predicate carries §5.5's
+                            -- unmatchable path-scope pattern test, so it too precedes
+                            -- the address format tests (403 before 400).
+                            | chainStructurallyInvalid (vcLocal ctx) chain -> ReqAuthzDeny
                             | any carriesMintedUnder chain -> ReqAuthzDeny
                             | chainHasUnrunAddress chain -> ReqUnsupportedFormat
                             | otherwise -> case verifyChain ctx (vcLocal ctx) carried included capability of

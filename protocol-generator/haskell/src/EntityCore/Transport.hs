@@ -233,8 +233,12 @@ data FrameRead
     FrOversize Int
   | -- | The other end's CLOSE, on a frame boundary.
     FrClosed
-  | -- | The transport ended without a CLOSE (truncated).
+  | -- | The transport ended without a CLOSE, on a frame boundary: no frame was cut.
     FrEnded
+  | -- | The transport ended mid-frame — a length prefix that never completed, or a
+    -- body cut short (§4.11's framing row: a truncated frame, @400 invalid_request@).
+    -- A frame cut by a CLOSE is 'FrBroken', never this.
+    FrTruncated
   | -- | A malformed message, or a CLOSE inside a frame: end with no byte (§4.0).
     FrBroken
 
@@ -250,10 +254,14 @@ readFrameS ch = do
               b <- readPlain ch False len
               pure $ case b of
                 PlainOk body -> FrOk body
-                PlainEnded -> FrEnded
+                PlainEnded -> FrTruncated
                 _ -> FrBroken
     PlainClosed -> pure FrClosed
-    PlainEnded -> pure FrEnded
+    -- K-08r-1 (§4.11's framing row): ended with part of a length prefix received is
+    -- a truncated frame; ended with nothing of the next frame received is the end.
+    PlainEnded -> do
+      held <- plainPeek ch 1
+      pure (if BS.null held then FrEnded else FrTruncated)
     PlainBroken -> pure FrBroken
 
 -- | The session's first frame, judged against §4.10(g) as P4 of
@@ -482,6 +490,19 @@ readLoop cio onExecute = loop
       case fr of
         FrBroken -> dbg "malformed message: the session ends with no byte"
         FrEnded -> dbg "transport ended without CLOSE (truncated)"
+        -- §4.11's framing row (core 0.8.4.11): "a truncated frame is one the
+        -- transport ended mid-frame" — 400 invalid_request, §4.11's coded
+        -- pre-admission refusal (best-effort, correlated by nothing: the frame was
+        -- never read), then the session ends; the stream is desynchronized, so the
+        -- close is forced. A frame cut by a CLOSE stays 'FrBroken': no byte.
+        -- BEFORE (until 2026-12-08, K-08r-1): read as 'FrEnded', the session ended
+        -- with no byte.
+        FrTruncated -> do
+          dbg "transport ended mid-frame: 400 invalid_request, then the session ends"
+          sent <- closeSent ch
+          unless sent $ do
+            let (status, code) = preAdmissionRefusal (Left FrameTruncated)
+            refusePreAdmission cio Nothing "" status code
         FrClosed -> do
           -- The other end's CLOSE (§4.0 Close step 3): every request of ours still
           -- outstanding there was not admitted. Answer what this side admitted,
