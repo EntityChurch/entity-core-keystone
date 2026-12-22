@@ -95,17 +95,26 @@ public final class HandlerContext: @unchecked Sendable {
     /// `constraints` applies THIS entry's; it never re-selects one by matching grant fields.
     /// `nil` on an internal context that never passed dispatch.
     public let matchedGrant: Capability.GrantEntry?
+    /// -F F17 (Amendment 5 §14.4; §6.8's table, *the executing handler's own grant* for an access
+    /// a handler makes on its own behalf): the OWN GRANT of the handler that sub-dispatched this
+    /// request on its own behalf — the authority the access runs under when there is no caller.
+    /// Set ONLY by the in-process seat `Peer.registerOnOwnBehalf`, which validated it; `nil` on
+    /// every context dispatch builds (a wire request always serves its caller). Distinct from
+    /// `handlerGrant`, which is the TARGET handler's own grant.
+    public let ownBehalfGrant: Entity?
     init(execute: Entity, included: [HashKey: Entity], pattern: String, suffix: String,
          resourceTarget: Capability.ResourceTarget?, callerIdentityHash: [UInt8]?,
          callerCapability: Entity?, handlerGrant: Entity? = nil,
          serveBound: [Capability.GrantEntry]?, callerFrame: String? = nil, outbound: OutboundDispatch?,
-         sessionPeerID: String? = nil, matchedGrant: Capability.GrantEntry? = nil) {
+         sessionPeerID: String? = nil, matchedGrant: Capability.GrantEntry? = nil,
+         ownBehalfGrant: Entity? = nil) {
         self.execute = execute; self.included = included; self.pattern = pattern
         self.suffix = suffix; self.resourceTarget = resourceTarget
         self.callerIdentityHash = callerIdentityHash; self.callerCapability = callerCapability
         self.handlerGrant = handlerGrant; self.serveBound = serveBound
         self.callerFrame = callerFrame; self.outbound = outbound
         self.sessionPeerID = sessionPeerID; self.matchedGrant = matchedGrant
+        self.ownBehalfGrant = ownBehalfGrant
     }
 }
 
@@ -1079,7 +1088,8 @@ public actor Peer {
     /// `-F` §11.3 — *"An entry that does not decode, or whose chain does not resolve, still
     /// fails the naming closed"* — with F6's one predicate: a `minted_under` that is PRESENT
     /// and not a byte string (text, integer, map, `null`, …) is an entry that does not decode
-    /// — the handler-grant and policy readers REFUSE it and the withdrawal naming ERRORS. Only
+    /// — the handler-grant and policy readers REFUSE it and the withdrawal naming reports it
+    /// UNJUDGED (-F F14; it ERRORED until 2026-12-07). Only
     /// the key's absence is absent. BEFORE: every reader asked `bytesAt("minted_under")`,
     /// which answers `nil` for a non-bytes value, so such an entry read as the peer's OWN
     /// (no link to check): a stored grant was admitted and a policy entry lived on its own
@@ -1165,36 +1175,68 @@ public actor Peer {
 
     // MARK: - -F F3: every root issued to an identity
 
-    /// A stored entry or record the naming could not judge (fail closed: never a short list).
-    struct IssuedRootsError: Error, CustomStringConvertible { let description: String }
+    /// -F F14 (Amendment 5 §14.1): one entry of stored authority — or one issuance record — the
+    /// naming could not judge: its path, and why.
+    struct UnjudgedEntry: Equatable, CustomStringConvertible {
+        let path: String
+        let reason: String
+        var description: String { path + ": " + reason }
+    }
+
+    /// -F F14 (Amendment 5 §14.1): WHAT THE NAMING JUDGED. `roots` is every root it could judge
+    /// that is the identity's and unrevoked; `unjudged` is every stored entry or record it could
+    /// not judge. It is COMPLETE iff `unjudged` is empty, and a withdrawal is not complete while it
+    /// is not: *"the naming names every root it can judge and reports that it is incomplete"*.
+    /// No caller reads `roots` as the whole answer without reading `complete`.
+    /// BEFORE (until 2026-12-07): the naming answered `[Entity]` and THREW `IssuedRootsError` on
+    /// the first entry it could not judge (F9's *"fails the naming closed"*, §11.3), naming nothing
+    /// — so one undecodable entity at an authority home blocked every withdrawal at the peer.
+    struct IssuedRoots {
+        let roots: [Entity]
+        let unjudged: [UnjudgedEntry]
+        var complete: Bool { unjudged.isEmpty }
+    }
 
     /// -F F3 (§6.2 *Withdrawal reaches live connections*, `[MUST]` to be able to, SHOULD expose),
-    /// widened by Amendment 1 (§10.2) and Amendment 3 (§12.1 F10, §12.2 F11): every UNREVOKED root,
-    /// expired or not, whose grantee is `identityHash` and which this peer holds —
+    /// widened by Amendment 1 (§10.2), Amendment 3 (§12.1 F10, §12.2 F11) and Amendment 5 (§14.1
+    /// F14, §14.2 F15): every UNREVOKED root, expired or not, whose grantee is `identityHash` and
+    /// which this peer holds —
     ///
     ///  (a) through its ISSUANCE RECORD: the tokens `authenticate` and `renew` delivered and those
     ///      `request` minted alike, since every root is recorded at mint (§5.1) and a mint revokes
     ///      nothing (§4.2, F1); and
-    ///  (b) as the root of a chain a STORED ENTRY carrying `minted_under` persisted (§6.2 *Mints at
-    ///      a caller's request* rule 3; §6.5): every handler grant under
-    ///      `system/capability/grants/` and every policy entry under `system/capability/policy/`,
-    ///      walked from `minted_under` (or a stored grant's legacy `parent`), then each link's own
-    ///      `parent`, to the link with neither. Under F6 such an entry outlives its root's record,
-    ///      so without (b) a withdrawal could not name the root it rests on.
-    ///      F11 (§12.2: *any entry this peer stores that carries `minted_under`, whichever
-    ///      operation or extension stored it*): those two are EVERY home on this peer — the only
-    ///      writers of `minted_under` are `register` (`registerHandler`) and `configure`
-    ///      (`capabilityConfigure`); this peer hosts no extension that stores one.
+    ///  (b) as the root of a chain a piece of STORED AUTHORITY persisted (§6.2 *Mints at a caller's
+    ///      request* rule 3; §6.5): every handler grant under `system/capability/grants/` and every
+    ///      policy entry under `system/capability/policy/`, walked from `minted_under`, then each
+    ///      link's own `parent`, to the link with neither. Under F6 such an entry outlives its
+    ///      root's record, so without (b) a withdrawal could not name the root it rests on.
+    ///      F14 (§14.1, F11's parenthesis as replaced: *"the authority this peer stores: an entry a
+    ///      reader at this peer honors by its `minted_under` … An entity elsewhere that carries a
+    ///      field of that name is not authority, and the naming does not read it"*): those two
+    ///      homes, IN THIS PEER'S OWN NAMESPACE, are every home on this peer — the readers that
+    ///      honor `minted_under` are `validateOwnGrant` (dispatch, §6.8 item 5) and `entryIsLive`
+    ///      (the mints), and this peer hosts no extension that stores authority for later. No
+    ///      `app/` path, no other namespace and no other `system/` subtree is read.
     ///
     /// Deduplicated by root hash. A complete withdrawal is the policy write, then `revoke` of
-    /// every root this names.
+    /// every root this names, and it is complete only when `complete` is true.
     ///
-    /// It FAILS CLOSED: a record or entry that is listed and cannot be read, a record that does
-    /// not bind the root its path names, a root with no grantee, a persisted chain that does not
-    /// resolve or runs past the depth bound is an ERROR, never a skip. No issuer check (§5.5 *Root
-    /// trust* admitted every stored root when it was persisted). No clock is read (F10,
-    /// `rootNamed`). A `minted_under: null` is absent (K5); any other non-bytes value does not
-    /// decode and fails the naming closed (§11.3).
+    /// -F F14 (§14.1, F9's last sentence as replaced): AN ENTRY IT CANNOT JUDGE DOES NOT STOP IT. Every
+    /// root it can judge is named, and each of these is listed in `unjudged` (the naming is then
+    /// incomplete), never skipped silently and never a reason to name nothing:
+    ///  * an issuance record whose bound entity is not held, or that binds another root than the
+    ///    one its path names;
+    ///  * a stored entry whose bound entity this peer does not hold (F15, §14.2);
+    ///  * a stored entry that does not decode at its home — a handler grant that is not exactly a
+    ///    `system/capability/token`, a policy entry `policyEntryDecodes` refuses (F12) — or whose
+    ///    `minted_under` is present, not `null` and not bytes (A2; `null` is absent, K5);
+    ///  * a persisted chain that does not resolve, or runs past the depth bound (a cycle does);
+    ///  * a root, through a record or a chain, that names no grantee.
+    /// An entry that does not decode at its home but whose `minted_under` is bytes is still walked,
+    /// and the root it reaches is judged (keystone's reading — see the report): naming that root
+    /// ends only authority the withdrawal is meant to end.
+    /// No issuer check (§5.5 *Root trust* admitted every stored root when it was persisted). No
+    /// clock is read (F10, `rootNamed`).
     ///
     /// -F F9 (Amendment 2 §11.3): THE NAMING READS NO READER'S VERDICT. A stored entry counts
     /// "whatever the state of that chain's other links": it is walked to its root whether or not
@@ -1202,81 +1244,100 @@ public actor Peer {
     /// and the only filter is on the ROOT (grantee, unrevoked — `rootNamed`; F10). A
     /// refusal is a reading against one clock; a second filter on the links between would let
     /// two peers return two lists for one store. BEFORE (2026-12-07, Amendment 1 build): an
-    /// entry `storedAuthorityHolds` refused was SKIPPED — so a root whose record was dropped and
-    /// whose only stored entry ran through a revoked interior link was named by nobody, and an
-    /// entry whose chain did not resolve was skipped where it now fails the naming closed.
-    func issuedRootsFor(_ identityHash: [UInt8], now: UInt64) async throws(IssuedRootsError) -> [Entity] {
+    /// entry `storedAuthorityHolds` refused was SKIPPED.
+    /// BEFORE (until 2026-12-07, F14): every entry it could not judge THREW and the naming named
+    /// nothing; a policy path bound to a hash this peer does not hold threw as "unreadable".
+    func issuedRootsFor(_ identityHash: [UInt8], now: UInt64) async -> IssuedRoots {
         var roots: [Entity] = []
         var seen = Set<HashKey>()
+        var unjudged: [UnjudgedEntry] = []
         // (a) the issuance records.
         let issued = "/" + identity.peerID + "/system/capability/issued/"
         for e in await store.listing(prefix: issued) {
             guard let bound = e.hash else { continue }
             let path = issued + e.segment
             guard let rec = await store.getAt(path: path) else {
-                throw IssuedRootsError(description: "issued roots: record unreadable at \(path)")
+                unjudged.append(UnjudgedEntry(path: path, reason: "the record's bound entity is not held"))
+                continue
             }
             guard Hex.encode(bound) == e.segment, rec.contentHash.map({ $0.elementsEqual(bound) }) ?? true else {
-                throw IssuedRootsError(description: "issued roots: the record at \(path) binds another root")
+                unjudged.append(UnjudgedEntry(path: path, reason: "the record binds another root"))
+                continue
             }
-            if try await rootNamed(rec, bound, for: identityHash, now: now, at: path),
-               seen.insert(HashKey(bound)).inserted { roots.append(rec) }
+            switch await rootNamed(rec, bound, for: identityHash, now: now) {
+            case .named: if seen.insert(HashKey(bound)).inserted { roots.append(rec) }
+            case .notNamed: break
+            case .unjudged(let why): unjudged.append(UnjudgedEntry(path: path, reason: why))
+            }
         }
-        // (b) the stored entries carrying `minted_under` and the chains they persisted.
+        // (b) the stored authority carrying `minted_under`, and the chains it persisted.
         let base = "/" + identity.peerID + "/system/capability/"
         // The hop the readers follow, and only it: `validateOwnGrant` and `entryIsLive` read
         // `minted_under` alone, so a root reached through a legacy `parent` is one a `revoke`
         // would not end there, and naming it would claim a withdrawal that is not.
-        for path in [base + "grants/", base + "policy/"] {
-            for at in await boundPaths(under: path) {
+        for (home, isPolicy) in [(base + "grants/", false), (base + "policy/", true)] {
+            for at in await boundPaths(under: home) {
                 guard let e = await store.getAt(path: at) else {
-                    throw IssuedRootsError(description: "issued roots: stored entry unreadable at \(at)")
+                    // F15 (§14.2): bound, and this peer does not hold the entity its hash names.
+                    unjudged.append(UnjudgedEntry(path: at, reason: "the bound entity is not held"))
+                    continue
                 }
+                let decodes = isPolicy ? Peer.policyEntryDecodes(e) : Capability.isCapabilityToken(e)
                 let head: [UInt8]
                 switch Peer.mintedUnder(e) {
                 case .absent:
-                    continue   // not minted at a caller's request: rests on no remote's root
+                    // Not minted at a caller's request: rests on no remote's root. One that does not
+                    // decode cannot be known to be that.
+                    if !decodes { unjudged.append(UnjudgedEntry(path: at, reason: "the entry does not decode")) }
+                    continue
                 case .undecodable:
-                    // A2: an entry that does not decode fails the naming closed (-F §11.3).
-                    throw IssuedRootsError(description: "issued roots: the minted_under of \(at) does not decode")
+                    unjudged.append(UnjudgedEntry(path: at, reason: "the entry's minted_under does not decode"))
+                    continue
                 case .link(let h):
+                    if !decodes { unjudged.append(UnjudgedEntry(path: at, reason: "the entry does not decode")) }
                     head = h
                 }
                 // -F F9: no `storedAuthorityHolds` gate here — see the doc comment.
                 var h = head
                 var reached: Entity? = nil
+                var why = "the chain runs past the depth bound"
                 for _ in 0...64 {
-                    guard let link = await store.getByHash(h) else {
-                        throw IssuedRootsError(description: "issued roots: the chain under \(at) does not resolve")
-                    }
+                    guard let link = await store.getByHash(h) else { why = "the chain does not resolve"; break }
                     guard let ph = link.data.bytesAt("parent") else { reached = link; break }
                     h = ph
                 }
                 guard let root = reached else {
-                    throw IssuedRootsError(description: "issued roots: the chain under \(at) runs past the depth bound")
+                    unjudged.append(UnjudgedEntry(path: at, reason: why))
+                    continue
                 }
-                if try await rootNamed(root, h, for: identityHash, now: now, at: at),
-                   seen.insert(HashKey(h)).inserted { roots.append(root) }
+                switch await rootNamed(root, h, for: identityHash, now: now) {
+                case .named: if seen.insert(HashKey(h)).inserted { roots.append(root) }
+                case .notNamed: break
+                case .unjudged(let why): unjudged.append(UnjudgedEntry(path: at, reason: why))
+                }
             }
         }
-        return roots
+        return IssuedRoots(roots: roots, unjudged: unjudged)
     }
 
+    /// F3's verdict on one root (F14: three-valued, so a root that cannot be judged is reported,
+    /// never thrown).
+    enum RootJudgement { case named, notNamed, unjudged(String) }
+
     /// F3's test of one root: its grantee is `identityHash` and it is unrevoked. A root that names
-    /// no grantee cannot be judged: an error, never a skip.
+    /// no grantee cannot be judged (F14: `unjudged`, never a skip).
     ///
     /// -F F10 (Amendment 3 §12.1): THE NAMING READS NO CLOCK. Every UNREVOKED root is named,
     /// expired or not — an expiry read at the naming is a reading against one clock, and a clock
     /// that steps back makes an unnamed expired root valid again after a complete withdrawal. A
-    /// marker is permanent; it is the one filter. (`now` is still taken: nothing here reads it.)
-    /// BEFORE (until 2026-12-07): a root at or past `expires_at + S` was not named.
-    private func rootNamed(_ root: Entity, _ h: [UInt8], for identityHash: [UInt8], now: UInt64,
-                           at what: String) async throws(IssuedRootsError) -> Bool {
-        guard let grantee = root.data.bytesAt("grantee") else {
-            throw IssuedRootsError(description: "issued roots: the root at \(what) names no grantee")
-        }
-        guard grantee.elementsEqual(identityHash) else { return false }
-        return !(await revocationMarkerExists(h))
+    /// peer does not drop a marker while anything it ends is held (§5.1, -F §13 F-13); it is the
+    /// one filter. (`now` is still taken: nothing here reads it.)
+    /// BEFORE (until 2026-12-07): a root at or past `expires_at + S` was not named; a root with no
+    /// grantee threw.
+    private func rootNamed(_ root: Entity, _ h: [UInt8], for identityHash: [UInt8], now: UInt64) async -> RootJudgement {
+        guard let grantee = root.data.bytesAt("grantee") else { return .unjudged("the root names no grantee") }
+        guard grantee.elementsEqual(identityHash) else { return .notNamed }
+        return await revocationMarkerExists(h) ? .notNamed : .named
     }
 
     /// Every bound path at or below `prefix` (a directory), depth-first.

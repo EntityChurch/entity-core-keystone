@@ -42,13 +42,31 @@ extension Peer {
                 return try errorResponse(requestID: requestID, status: 403, code: "forbidden_pattern",
                     message: "section 6.2: user-installed handlers MUST NOT register at system/* paths: " + pattern)
             }
+            // -F F17 (Amendment 5 §14.4, §6.2 `register` as replaced: `presented =
+            // authority_of_this_access(request, ctx)`; `if not own_act and presented is null:
+            // return error(403, "capability_denied")`): the authority this register's access runs
+            // under — the principal's capability when it serves a caller's request (every request
+            // dispatch delivers here), or the executing handler's own grant when a handler
+            // registers on its own behalf (`ctx.ownBehalfGrant`, set only by the in-process seat
+            // `registerOnOwnBehalf`). The peer's own act never reaches this handler: it is the
+            // explicit `RegisterAuthority.ownAct` of a direct `registerHandler` call. So neither
+            // present is a mint at no authority → 403 capability_denied, nothing written.
+            // BEFORE (until 2026-12-07): a null caller capability was read as no bound — an empty
+            // requested scope installed, with an empty grant carrying no `minted_under`, as if it
+            // were the peer's own act; a non-empty one answered 403 scope_exceeds_authority.
+            guard let presented = ctx.callerCapability ?? ctx.ownBehalfGrant else {
+                return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
+            }
             // S-15 (B1): a handler a CALLER registers gets a grant ⊆ the caller's presented
             // capability, by `request`'s subset test — beyond it, 403
-            // scope_exceeds_authority, before anything is written.
-            // Each side in its own frame (§5.5a surface 4, 0.8.3.32): `presentedFrame`.
-            let callerGrants = ctx.callerCapability.map(Capability.grants(of:)) ?? []
-            if !scopeWithinCaller(callerRegisteredGrantScope(params(ctx.execute)), callerGrants,
-                                  presentedFrame: await presentedFrame(ctx)) {
+            // scope_exceeds_authority, before anything is written. F17: the same bound for a
+            // handler registering on its own behalf, against its own grant.
+            // Each side in its own frame (§5.5a surface 4, 0.8.3.32): `presentedFrame` for a
+            // caller's capability; a handler's own grant is granted by THIS peer
+            // (`validateOwnGrant` checks its granter), so its frame is local.
+            let frame: String? = ctx.callerCapability != nil ? await presentedFrame(ctx) : localPeerID
+            if !scopeWithinCaller(callerRegisteredGrantScope(params(ctx.execute)), Capability.grants(of: presented),
+                                  presentedFrame: frame) {
                 return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
             }
             // §6.2 *Mints at a caller's request* rule 2 (0.8.3.26): the grant's `expires_at`
@@ -56,7 +74,7 @@ extension Peer {
             // would not be later is refused, 403 capability_expired — a peer never stores a
             // grant that is already empty. Nothing is written.
             let mintAt = nowMillis()
-            if mintWouldBeEmpty(presented: ctx.callerCapability, createdAt: mintAt) {
+            if mintWouldBeEmpty(presented: presented, createdAt: mintAt) {
                 return try errorResponse(requestID: requestID, status: 403, code: "capability_expired")
             }
             // B1 (rev-14 M1 round): every write register makes is a `system/tree:put` under
@@ -68,11 +86,11 @@ extension Peer {
             // The five §6.13a writes (manifest, types, grant, grant-sig, interface), the grant
             // attenuated from the caller's presented capability (S-15 rules 2–3), and what
             // verifying that capability later needs persisted (S-10, B5).
-            // K9: a register reaching this handler is AT A CALLER'S REQUEST (`atCallerRequest`),
-            // and so performs all five writes, an empty grant scope included.
+            // K9: a register reaching this handler is never the peer's own act (F17: it runs
+            // under `presented`), and so performs all five writes, an empty grant scope included.
             guard let grant = try await registerHandler(pattern: pattern, request: params(ctx.execute),
-                                                        presented: ctx.callerCapability, view: ctx.included,
-                                                        createdAt: mintAt, atCallerRequest: true) else {
+                                                        authority: .presented(presented), view: ctx.included,
+                                                        createdAt: mintAt) else {
                 return try errorResponse(requestID: requestID, status: 500, code: "internal_error")
             }
             // register-result (§3.12): `{pattern, grant}`, the grant the handler now holds,
@@ -131,15 +149,21 @@ extension Peer {
     /// handler, the peer's own included. BEFORE (rev-12 tree): a handler the PEER registered
     /// with no declared scope took 0.8.2.3's default self-grant `{*, *, /*/*}`.
     ///
-    /// `presented`: the caller's presented capability, when the registration is at a
-    /// caller's request (S-15). The grant then carries `expires_at` = the presented
-    /// capability's (none if it has none) and `parent` = its content hash, both set here and
-    /// never read from the request; and the presented chain is persisted (`persistAuthority`).
-    /// `nil` is the peer's own act: no `parent`, no caller bound.
+    /// `authority` (-F F17, Amendment 5 §14.4): the authority this register's access runs under,
+    /// stated explicitly (`RegisterAuthority`) so that a null is never read as the peer's own act.
+    /// `.presented(cap)` — a caller's presented capability (S-15) or, for a handler registering on
+    /// its own behalf, that handler's own grant: the grant then carries `expires_at` = `cap`'s
+    /// (none if it has none) and `minted_under` = its content hash, both set here and never read
+    /// from the request; and `cap`'s chain is persisted (`persistAuthority`). The caller bounds
+    /// the requested scope by `cap` BEFORE calling (`handlersHandler`). `.ownAct` — the peer's own
+    /// act: no `minted_under`, no `expires_at`, no bound.
+    /// BEFORE (until 2026-12-07): `presented: Entity?` with `nil` read as the peer's own act, and
+    /// an `atCallerRequest` flag beside it; the handlers handler passed a null caller capability
+    /// through as `nil`, so a register at no authority minted an unbounded grant.
     ///
     /// K9 (keystone drift 3, 2026-12-07; §6.2's register pseudocode, `no_grant_scope` → grant
-    /// absent, *"writes 3 and 4 do not occur"*): the PEER'S OWN `register` (`atCallerRequest`
-    /// false — the administrative entry; the handlers handler always passes true) of a COMPILED
+    /// absent, *"writes 3 and 4 do not occur"*): the PEER'S OWN `register` (`.ownAct` — the
+    /// administrative entry; F17: keyed on the own act, never on the absence of a capability) of a COMPILED
     /// handler (no `expression_path`) with an EMPTY grant scope (the request's `requested_scope`
     /// and the manifest's `internal_scope` each absent or empty — `grantScopeEmpty`'s reading;
     /// `max_scope` never counts) mints NO grant: no issuance record, no grant (write 3), no grant
@@ -148,9 +172,14 @@ extension Peer {
     /// CALLER'S REQUEST performs all five writes whatever its scope, an empty grant included.
     /// BEFORE (until 2026-12-07): the peer's own register wrote an EMPTY grant (and its record).
     @discardableResult
-    func registerHandler(pattern: String, request: CBORValue? = nil, presented: Entity? = nil,
-                         view: [HashKey: Entity] = [:], createdAt: UInt64? = nil,
-                         atCallerRequest: Bool = false) async throws -> BuiltEntity? {
+    func registerHandler(pattern: String, request: CBORValue? = nil, authority: RegisterAuthority,
+                         view: [HashKey: Entity] = [:], createdAt: UInt64? = nil) async throws -> BuiltEntity? {
+        // F17: `own_act` / `presented`, read once from the explicit authority.
+        let presented: Entity?
+        switch authority {
+        case .ownAct: presented = nil
+        case .presented(let cap): presented = cap
+        }
         let p = identity.peerID
         // The manifest arrives as a plain map (§3.12 `manifest: system/handler/manifest`);
         // a materialized `{type, data}` wrapper is tolerated and unwrapped.
@@ -167,7 +196,7 @@ extension Peer {
         }
         let handlerEntity = try Model.make(type: "system/handler", fields: handlerFields)
         // K9: the peer's own register of a compiled handler with no grant scope — writes 1 and 5.
-        if !atCallerRequest, presented == nil, manifest?.mapValue("expression_path") == nil,
+        if case .ownAct = authority, manifest?.mapValue("expression_path") == nil,
            [request?.mapValue("requested_scope"), manifest?.mapValue("internal_scope")].allSatisfy({
                $0 == nil || $0?.arrayValue?.isEmpty == true }) {
             await store.bind(path: "/" + p + "/" + pattern, handlerEntity.entity)
@@ -236,6 +265,54 @@ extension Peer {
         ])
         await store.bind(path: "/" + p + "/system/handler/" + pattern, iface.entity)
         return grant
+    }
+
+    /// -F F17 (Amendment 5 §14.4): THE AUTHORITY A `register`'S ACCESS RUNS UNDER — §6.2's
+    /// `presented = authority_of_this_access(request, ctx)` and `own_act = ctx.peer_own_act` as ONE
+    /// explicit value, so no null is ever read as the peer's own act (§5.2's three-valued
+    /// authority; F13's shape at `register`).
+    enum RegisterAuthority {
+        /// The peer's own act (startup, local configuration): no bound, no `minted_under`, no
+        /// `expires_at`, and K9's no-grant-scope rule applies. An explicit state, set only by a
+        /// direct in-process call of `registerHandler` — the administrative entry — and reachable
+        /// from no request and from no handler's sub-dispatch. (Bootstrap does not reach
+        /// `register`: `installHandler` is the peer's own write of its built-ins.)
+        case ownAct
+        /// An authority that bounds the mint and that the grant is minted under: the principal's
+        /// capability for a register serving a caller's request, or the executing handler's own
+        /// grant for one a handler makes on its own behalf (§6.8's table).
+        case presented(Entity)
+    }
+
+    /// -F F17 (Amendment 5 §14.4) — THE IN-PROCESS SEAT for a handler registering ON ITS OWN BEHALF
+    /// (§6.8: *"For autonomous operations (no external caller) … The handler grant is the sole
+    /// authority"*). Shaped like the own-act seat (a direct call, unreachable from the wire and
+    /// from every handler; no handler on this peer registers on its own behalf, so this is the one
+    /// road). The executing handler at `handler` (peer-relative pattern) must hold a valid own
+    /// grant (`validateOwnGrant`, as dispatch validates it) that covers `system/handler`
+    /// `register` at `resource` (`check_grant_covers`, in this peer's frame — the grant's granter
+    /// is this peer), else 403 capability_denied and nothing is written. Then `register` runs in
+    /// the handlers handler with NO caller capability and that grant as `ctx.ownBehalfGrant`: the
+    /// requested scope must be within it (403 scope_exceeds_authority), and the grant minted
+    /// carries `minted_under` = its content hash and its `expires_at`, exactly as under a caller's
+    /// capability. `request` is the `system/handler/register-request` data.
+    func registerOnOwnBehalf(handler: String, resource: String, request: CBORValue,
+                             requestID: String = "own-behalf-register") async throws -> BuiltEntity {
+        let rt = Capability.ResourceTarget(targets: [resource], exclude: [])
+        guard let own = await validateOwnGrant(pattern: handler),
+              Capability.checkGrantCovers(handlerPath: "system/handler", operation: "register",
+                                          resourceTarget: rt, capability: own,
+                                          localPeerID: localPeerID, frame: localPeerID) else {
+            return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
+        }
+        let params = try Model.make(type: "system/handler/register-request", data: request)
+        let exec = try Wire.buildExecute(requestID: requestID, uri: "system/handler", operation: "register",
+                                         params: params, author: identity.identityHash, resourceTargets: [resource])
+        let ctx = HandlerContext(execute: exec.entity, included: [:], pattern: "system/handler", suffix: "",
+                                 resourceTarget: rt, callerIdentityHash: identity.identityHash,
+                                 callerCapability: nil, handlerGrant: await validateOwnGrant(pattern: "system/handler"),
+                                 serveBound: nil, outbound: nil, ownBehalfGrant: own)
+        return try await handlersHandler(operation: "register", requestID: requestID, ctx: ctx)
     }
 
     /// Revision 14 S-10, *a handler that stores authority for later* (rev-14 M1 round, B5):

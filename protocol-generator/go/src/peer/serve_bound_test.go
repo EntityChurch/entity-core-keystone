@@ -40,9 +40,9 @@ func registerDemo(t *testing.T, p *Peer, pattern string, extra ...cbor.Pair) {
 	t.Helper()
 	pairs := append([]cbor.Pair{cbor.Entry("name", cbor.Text(pattern)), cbor.Entry("operations", emptyMap())}, extra...)
 	req := mustEntity("system/handler/register-request", cbor.NewMap(cbor.Entry("manifest", cbor.NewMap(pairs...))))
-	exec := MakeExecute("rc", "/"+p.localPeer+"/system/handler", "register", req,
-		withResource(ResourceTarget("system/handler/"+pattern)))
-	if out := (handlersHandler{p}).register(&dispatchCtx{exec: exec}); out.status != 200 {
+	// Core -F Am. 5 F17: the peer's own register is the explicit own-act state
+	// (peerActHandlers); a null capability is no authority (403 capability_denied).
+	if out := p.peerActHandlers("register", "system/handler/"+pattern, req); out.status != 200 {
 		t.Fatalf("register %s: status %d", pattern, out.status)
 	}
 }

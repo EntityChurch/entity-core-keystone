@@ -215,7 +215,7 @@ func TestF11NamingCountsAnExpiredRoot(t *testing.T) {
 		if v := validityVerdict(t1, nowMillis()); v != VerdictExpired {
 			t.Fatalf("antecedent: T1 is not expired at the moved clock (%v)", v)
 		}
-		roots, err := p.IssuedRootsFor(f.y.IdentityHash())
+		roots, err := rootsComplete(p.IssuedRootsFor(f.y.IdentityHash()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -224,7 +224,7 @@ func TestF11NamingCountsAnExpiredRoot(t *testing.T) {
 		}
 		r4Expect(t, p.peerAct("revoke", mustEntity("system/capability/revoke-request",
 			cbor.NewMap(cbor.Entry("token", cbor.Bytes(t1.Hash))))), 200, "", "F-11 control: revoke T1")
-		roots, err = p.IssuedRootsFor(f.y.IdentityHash())
+		roots, err = rootsComplete(p.IssuedRootsFor(f.y.IdentityHash()))
 		if err != nil || rootSet(roots)[hexOf(t1.Hash)] {
 			t.Errorf("F-11 control: T1 revoked, still named (err %v)", err)
 		}
@@ -267,7 +267,7 @@ func TestK3NamingReadsATokenShapedPolicyEntryCarryingMintedUnder(t *testing.T) {
 				pairs = append(pairs, cbor.Entry("minted_under", cbor.Bytes(T.Hash)))
 			}
 			p.store.Bind("/"+p.localPeer+"/system/capability/policy/"+k.PeerID(), mustEntity(row.typ, cbor.NewMap(pairs...)))
-			roots, err := p.IssuedRootsFor(f.y.IdentityHash())
+			roots, err := rootsComplete(p.IssuedRootsFor(f.y.IdentityHash()))
 			if err != nil {
 				t.Fatalf("%s: %v", row.why, err)
 			}
@@ -321,7 +321,7 @@ func TestF12UndecodablePolicyEntryIsDead(t *testing.T) {
 		if c := p.requestCeiling(&dispatchCtx{included: kInc(r.PeerEntity())}, r.IdentityHash()); c == nil || len(c.grants) != 0 {
 			t.Errorf("F-12 (%s): request's ceiling for R is not the dead entry's (nothing)", shape)
 		}
-		if _, err := p.IssuedRootsFor(r.IdentityHash()); err == nil {
+		if _, err := rootsComplete(p.IssuedRootsFor(r.IdentityHash())); err == nil {
 			t.Errorf("F-12 (%s): the naming read an entry that does not decode without failing closed", shape)
 		}
 
@@ -391,7 +391,7 @@ func TestK5NullMintedUnderIsAbsent(t *testing.T) {
 			t.Errorf("K5 policy entry: %s: live %v", row.why, live)
 		}
 		// The naming: a null hop is a root by the peer's own act (skipped, no error).
-		if _, err := p.IssuedRootsFor(f.y.IdentityHash()); (err != nil) != row.refused {
+		if _, err := rootsComplete(p.IssuedRootsFor(f.y.IdentityHash())); (err != nil) != row.refused {
 			t.Errorf("K5 naming: %s: err %v, error want %v", row.why, err, row.refused)
 		}
 	}

@@ -378,7 +378,9 @@ kat() {
 #         identities (G7), a granter-less caller cap at configure (F2), an unrun-format
 #         "non-matching" expected_hash (Z2), and ZT (Z-h: 200).
 #  3213 = 3211 + 2 (K-07f-1 alignment AL4: a non-token link answers 403 before the unrun-format 400).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3213}"
+#  3259 = 3213 + 46 (2026-12-07, K-07g-1 / -F Amendments 4-5: test/m1_k07i.ml -- F-17 16, F-14 10,
+#         F-15 6, F-16 4, H-4 3, F-13 7; plants in its header).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3270}"
 
 core() {
   local out

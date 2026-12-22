@@ -281,7 +281,7 @@ final class FoldFTests: XCTestCase {
         let revoked = try await recorded(r)
         try await mark(p, revoked.hash)
         let others = try await recorded(other)
-        let got = names(try await p.issuedRootsFor(r.identityHash, now: now))
+        let got = names(completeNaming(await p.issuedRootsFor(r.identityHash, now: now)))
         for (name, t) in [("T1 (authenticate)", t1), ("T2 (a second authenticate)", t2), ("T3 (request)", t3),
                           ("an expired root (F10)", expired)] {
             XCTAssertTrue(got.contains(Hex.encode(t.hash)), "F3: \(name) is not named")
@@ -292,7 +292,10 @@ final class FoldFTests: XCTestCase {
         XCTAssertEqual(got.count, 4, "F3: \(got.count) roots named, want 4")
     }
 
-    /// F3 fails closed: a record or a stored chain it cannot judge is an error, never a skip.
+    /// F3 fails closed: a record or a stored chain it cannot judge is reported, never a skip.
+    /// -F F14 (Amendment 5 §14.1, 2026-12-07): it is UNJUDGED — the naming names every root it can
+    /// judge (here `a` and `b`, through their records) and reports itself incomplete, listing the
+    /// path. BEFORE: each case below THREW and the naming named nothing (`do { … XCTFail } catch {}`).
     func testF3IssuedRootsForFailsClosed() async throws {
         let p = try await Peer(seed: localSeed)
         func token(_ fields: [(String, CBORValue)]) throws -> BuiltEntity {
@@ -304,20 +307,24 @@ final class FoldFTests: XCTestCase {
         let b = try token([("grantee", .bytes(r.identityHash))])
         _ = await p.recordIssuance(a)
         _ = await p.recordIssuance(b)
-        var names0 = try await p.issuedRootsFor(r.identityHash, now: now)
+        var names0 = completeNaming(await p.issuedRootsFor(r.identityHash, now: now))
         XCTAssertEqual(names0.count, 2, "antecedent: both named")
         // A record whose path names one root and whose binding is another.
         await p.store.bind(path: p.issuanceRecordPath(a.hash), b.entity)
-        do { _ = try await p.issuedRootsFor(r.identityHash, now: now); XCTFail("F3: a record binding another root was skipped") }
-        catch {}
+        var n = await p.issuedRootsFor(r.identityHash, now: now)
+        XCTAssertFalse(n.complete, "F3: a record binding another root was skipped")
+        XCTAssertEqual(n.unjudged.map(\.path), [p.issuanceRecordPath(a.hash)], "F14: the record is listed unjudged")
+        XCTAssertEqual(names(n.roots), [Hex.encode(b.hash)], "F14: b, judged through its own record, is still named")
         await p.store.bind(path: p.issuanceRecordPath(a.hash), a.entity)
         // A record that names no grantee.
         let odd = try token([])
         await p.store.bind(path: p.issuanceRecordPath(odd.hash), odd.entity)
-        do { _ = try await p.issuedRootsFor(r.identityHash, now: now); XCTFail("F3: a record naming no grantee was skipped") }
-        catch {}
+        n = await p.issuedRootsFor(r.identityHash, now: now)
+        XCTAssertFalse(n.complete, "F3: a record naming no grantee was skipped")
+        XCTAssertEqual(n.unjudged.map(\.path), [p.issuanceRecordPath(odd.hash)], "F14: the record is listed unjudged")
+        XCTAssertEqual(n.roots.count, 2, "F14: a and b are still named")
         await p.store.unbind(path: p.issuanceRecordPath(odd.hash))
-        names0 = try await p.issuedRootsFor(r.identityHash, now: now)
+        names0 = completeNaming(await p.issuedRootsFor(r.identityHash, now: now))
         XCTAssertEqual(names0.count, 2, "control: the records judge again")
         // F3 widened: a stored entry carrying `minted_under` whose persisted chain's root names no
         // grantee (and has no record) — an error, never a skip.
@@ -325,16 +332,20 @@ final class FoldFTests: XCTestCase {
         let entry = try Model.make(type: "system/capability/policy-entry", fields: [
             ("grants", .array([])), ("peer_pattern", .text(q.peerID)), ("minted_under", .bytes(odd.hash))])
         await p.store.bind(path: lp + "system/capability/policy/" + q.peerID, entry.entity)
-        do { _ = try await p.issuedRootsFor(r.identityHash, now: now); XCTFail("F3: a stored chain whose root names no grantee was skipped") }
-        catch {}
+        let qPath = lp + "system/capability/policy/" + q.peerID
+        n = await p.issuedRootsFor(r.identityHash, now: now)
+        XCTAssertFalse(n.complete, "F3: a stored chain whose root names no grantee was skipped")
+        XCTAssertEqual(n.unjudged.map(\.path), [qPath], "F14: the entry is listed unjudged")
+        XCTAssertEqual(n.roots.count, 2, "F14: a and b are still named")
         // -F F9 (Am. 2 §11.3): the naming reads no reader's verdict. BEFORE (Amendment 1 build):
         // this entry, once its root was revoked, was one `storedAuthorityHolds` refuses, and the
         // naming SKIPPED it ("a refused stored entry is skipped", names0.count == 2). INVERTED:
         // the entry is walked to its root whatever its readers say, and a root naming no grantee
         // cannot be judged — an error, revoked or not.
         try await mark(p, odd.hash)
-        do { _ = try await p.issuedRootsFor(r.identityHash, now: now); XCTFail("F9: a refused entry whose root names no grantee was skipped") }
-        catch {}
+        n = await p.issuedRootsFor(r.identityHash, now: now)
+        XCTAssertFalse(n.complete, "F9: a refused entry whose root names no grantee was skipped")
+        XCTAssertEqual(n.unjudged.map(\.path), [qPath], "F14: the entry is listed unjudged")
         // …and an entry whose chain does not resolve (its readers refuse it too) fails closed.
         // BEFORE: skipped, by the same reader-verdict gate.
         let dangling = try Model.make(type: "system/capability/policy-entry", fields: [
@@ -343,8 +354,10 @@ final class FoldFTests: XCTestCase {
         await p.store.bind(path: lp + "system/capability/policy/" + q.peerID, dangling.entity)
         let refused = await p.entryIsLive(dangling.entity)
         XCTAssertFalse(refused, "antecedent: the readers refuse an entry whose chain does not resolve")
-        do { _ = try await p.issuedRootsFor(r.identityHash, now: now); XCTFail("F9: an entry whose chain does not resolve was skipped") }
-        catch {}
+        n = await p.issuedRootsFor(r.identityHash, now: now)
+        XCTAssertFalse(n.complete, "F9: an entry whose chain does not resolve was skipped")
+        XCTAssertEqual(n.unjudged.map(\.path), [qPath], "F14: the entry is listed unjudged")
+        XCTAssertEqual(n.roots.count, 2, "F14: a and b are still named")
         // Control: a well-formed revoked root, under a refused entry, is judged and not named.
         let gone = try token([("grantee", .bytes(r.identityHash))])
         await p.store.putEntity(gone.entity)
@@ -352,7 +365,7 @@ final class FoldFTests: XCTestCase {
         let onGone = try Model.make(type: "system/capability/policy-entry", fields: [
             ("grants", .array([])), ("peer_pattern", .text(q.peerID)), ("minted_under", .bytes(gone.hash))])
         await p.store.bind(path: lp + "system/capability/policy/" + q.peerID, onGone.entity)
-        names0 = try await p.issuedRootsFor(r.identityHash, now: now)
+        names0 = completeNaming(await p.issuedRootsFor(r.identityHash, now: now))
         XCTAssertEqual(names0.count, 2, "control: a revoked root is judged, and not named")
     }
 
@@ -367,12 +380,12 @@ final class FoldFTests: XCTestCase {
         expect(try await register(peer, by: r, cap: t1, i1, pattern: "app/f3w", rid: "f3w-reg"), 200, nil, "register under T1")
         expect(try await configure(peer, by: r, cap: t2, i2, for: q, grants: [tget], rid: "f3w-cfg"), 200, nil,
                "configure under T2")
-        var got = names(try await peer.issuedRootsFor(r.identityHash, now: now))
+        var got = names(completeNaming(await peer.issuedRootsFor(r.identityHash, now: now)))
         XCTAssertTrue(got.contains(Hex.encode(t1.hash)) && got.contains(Hex.encode(t2.hash)), "antecedent: both named")
         let withRecords = got.count
         await dropRecord(peer, t1.hash)
         await dropRecord(peer, t2.hash)
-        let roots = try await peer.issuedRootsFor(r.identityHash, now: now)
+        let roots = completeNaming(await peer.issuedRootsFor(r.identityHash, now: now))
         got = names(roots)
         XCTAssertTrue(got.contains(Hex.encode(t1.hash)), "F3 widened: T1, which the handler grant rests on, is not named")
         XCTAssertTrue(got.contains(Hex.encode(t2.hash)), "F3 widened: T2, which the policy entry rests on, is not named")
@@ -387,14 +400,14 @@ final class FoldFTests: XCTestCase {
                     try local.signatureEntity(target: root.hash), try other.signatureEntity(target: l.hash)]
         expect(try await register(peer, by: r, cap: l, linc, pattern: "app/f3d", rid: "f3w-reg2"), 200, nil, "register under L")
         await dropRecord(peer, root.hash)
-        let forOther = names(try await peer.issuedRootsFor(other.identityHash, now: now))
+        let forOther = names(completeNaming(await peer.issuedRootsFor(other.identityHash, now: now)))
         XCTAssertTrue(forOther.contains(Hex.encode(root.hash)), "F3 widened: the delegated chain's root is not named for its grantee")
-        got = names(try await peer.issuedRootsFor(r.identityHash, now: now))
+        got = names(completeNaming(await peer.issuedRootsFor(r.identityHash, now: now)))
         XCTAssertFalse(got.contains(Hex.encode(l.hash)), "F3: a delegated link is named as a root")
 
         // A revoked root: what rests on it is refused, and it is named no more.
         try await mark(peer, t1.hash)
-        got = names(try await peer.issuedRootsFor(r.identityHash, now: now))
+        got = names(completeNaming(await peer.issuedRootsFor(r.identityHash, now: now)))
         XCTAssertFalse(got.contains(Hex.encode(t1.hash)), "F3: a revoked root is named")
         XCTAssertTrue(got.contains(Hex.encode(t2.hash)), "control: T2 still named")
     }
@@ -468,7 +481,7 @@ final class FoldFTests: XCTestCase {
         let empty = try Model.make(type: "system/capability/policy-entry", fields: [
             ("grants", .array([])), ("peer_pattern", .text(r.peerID))])
         await peer.store.bind(path: lp + "system/capability/policy/" + r.peerID, empty.entity)
-        let roots = try await peer.issuedRootsFor(r.identityHash, now: now)
+        let roots = completeNaming(await peer.issuedRootsFor(r.identityHash, now: now))
         XCTAssertTrue(names(roots).contains(Hex.encode(t1.hash)), "F-8: the naming does not reach T1, whose record is dropped")
         for (i, root) in roots.enumerated() {
             let h = try XCTUnwrap(root.contentHash)
@@ -479,7 +492,7 @@ final class FoldFTests: XCTestCase {
         let g = try await authenticateQ(peer, conn: 801)
         XCTAssertEqual(g.count, floorCount, "F-8: Q receives more than the floor after R's withdrawal")
         XCTAssertFalse(hasEntryGrant(g), "F-8: Q still receives R's entry's grant")
-        let left = try await peer.issuedRootsFor(r.identityHash, now: now)
+        let left = completeNaming(await peer.issuedRootsFor(r.identityHash, now: now))
         XCTAssertTrue(left.isEmpty, "F-8: a root is still named after the withdrawal")
     }
 

@@ -122,8 +122,9 @@ images-audit:
 # Every packet a counterpart committed since the tip our tracker recorded, and which of
 # them name us with no row. Keyed on the TIP, never the date: a packet committed later the
 # same day as the watermark is invisible to a date listing (missed twice, 2026-10-02 and
-# 2026-10-26). Not in `lint` — it reads sibling trees and a sibling's packet must not
-# block our commit. Run at every session start and before moving a watermark line.
+# 2026-10-26). Not in `lint` as a whole — a sibling's packet must not block an ordinary
+# commit — but `--sending` is: it blocks only a commit that SENDS while a packet naming us
+# is unrowed. Run this at every session start and before moving a watermark line.
 watermarks:
 	@python3 tools/watermark-scan.py --fetch
 
@@ -202,6 +203,10 @@ lint:
 	@# at the pinned oracle commit, HOLDS in both phases — a re-pin that skips the probe fails here.
 	@# Regression suite: `python3 tools/kprobe-gate.py --self-test`.
 	@python3 tools/kprobe-gate.py
+	@# Sending gate: a packet of ours new under docs/outbox/ while a packet naming us is unrowed
+	@# fails (2026-12-07: -07-g sat unread while we reported K-07f-1 done). A no-op unless sending.
+	@# Regression suite: `python3 tools/watermark-scan.py --self-test`.
+	@python3 tools/watermark-scan.py --sending
 	@# S3 is in the sign-off (arch -02-i §3). haskell's smoke was red 11/24 for five days after a CODE change
 	@# with the pin standing still, so every M1 peer carries status/S3-REPORT.json, GREEN, at the pinned
 	@# oracle AND at its current tree: change a peer and this fails until

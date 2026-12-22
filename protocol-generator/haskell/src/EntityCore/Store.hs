@@ -59,6 +59,8 @@ module EntityCore.Store
   , snapshotTreeMember
   , bindingsUnder
   , snapshotGetFn
+    -- * -F F15 test seam: a binding whose entity is not held
+  , bindUnheldForTest
   ) where
 
 import Control.Concurrent.STM
@@ -194,6 +196,15 @@ putEntity st e = do
 
 getByHash :: Store -> ByteString -> IO (Maybe Entity)
 getByHash st h = Map.lookup h <$> readTVarIO (stContent st)
+
+-- | -F F15 (core PROPOSAL-POST-0.8.4-F Amendment 5 §14.2) TEST SEAM: bind @path@ to the
+-- hash @h@ WITHOUT the content store holding its bytes — the state "the tree maps a
+-- path to a hash, and the content store may not hold that hash's bytes" (§1.4), which
+-- sync or a lost content store produce and which no exported bind of this store can
+-- (every bind stores the entity first). Called by the unit rows only; no production
+-- code calls it. No tree-change event fires: nothing a consumer could read is held.
+bindUnheldForTest :: Store -> Text -> ByteString -> IO ()
+bindUnheldForTest st path h = atomically (modifyTVar' (stTree st) (Map.insert path h))
 
 -- ── entity tree (location index) ─────────────────────────────────────────────
 

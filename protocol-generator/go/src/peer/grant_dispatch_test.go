@@ -92,9 +92,8 @@ func (f rdFixture) entityNative(name string, exprPath string, extra ...cbor.Pair
 		pairs = append(pairs, cbor.Entry("expression_path", cbor.Text(exprPath)))
 	}
 	req := mustEntity("system/handler/register-request", cbor.NewMap(cbor.Entry("manifest", cbor.NewMap(pairs...))))
-	exec := MakeExecute("rd", "/"+f.p.localPeer+"/system/handler", "register", req,
-		withResource(ResourceTarget("system/handler/app/"+name)))
-	if out := (handlersHandler{f.p}).register(&dispatchCtx{exec: exec}); out.status != 200 {
+	// F17: the peer's own register is peerActHandlers, never a null capability.
+	if out := f.p.peerActHandlers("register", "system/handler/app/"+name, req); out.status != 200 {
 		f.t.Fatalf("register app/%s: %d", name, out.status)
 	}
 	if exprPath != "" {

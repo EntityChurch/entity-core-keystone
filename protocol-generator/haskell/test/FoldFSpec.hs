@@ -31,10 +31,9 @@ module FoldFSpec
   ( spec
     -- helpers shared with FoldGSpec (-G G1, -F Amendment 2)
   , anyP, treeGet, registerG, configureG, hexI, d, q, answer, tokenOf, callD, runAppD, revokeD
-  , issuedRel, markerAt, withPolicy, handshake, namesFor, hashes
+  , issuedRel, markerAt, withPolicy, handshake, namesFor, hashes, presentRaw
   ) where
 
-import Data.Either (isLeft)
 import Data.IORef (readIORef)
 import Data.List (sort)
 import Data.Maybe (isJust, listToMaybe)
@@ -46,7 +45,7 @@ import EntityCore.Capability (issuedBase)
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Conn (..), Peer (..), issuedRootsFor, newConn, ownGrantVerdict)
+import EntityCore.Peer (Conn (..), Naming (..), Peer (..), issuedRootsFor, namingComplete, newConn, ownGrantVerdict)
 import qualified EntityCore.Peer as P
 import qualified EntityCore.Store as Store
 import EntityCore.Wire (makeConnectExecute, makeExecute)
@@ -176,13 +175,15 @@ recordedRoot h grantee extra = do
   bindAt h (issuedRel t) t
   pure t
 
-namesFor :: H -> Identity -> IO (Either Text [Entity])
+-- | The withdrawal naming for @who@ (-F F14: the roots named and what was left unjudged).
+namesFor :: H -> Identity -> IO Naming
 namesFor h who = do
   now <- nowMsIO
   issuedRootsFor (hPeer h) (idIdentityHash who) now
 
-hashes :: Either Text [Entity] -> Either Text [Text]
-hashes = fmap (sort . map (hexOf . entHash))
+-- | The named roots' hashes, sorted, and whether the naming is complete (-F F14).
+hashes :: Naming -> ([Text], Bool)
+hashes n = (sort (map (hexOf . entHash) (namedRoots n)), namingComplete n)
 
 -- | F-7's setup: under T1 (R's authenticate token), R registers app/<name> and
 -- configures a policy entry for Q granting tree get. Answers T1.
@@ -258,9 +259,13 @@ spec = describe "core -F DRAFT 1 + Amendment 1: a mint revokes nothing; withdraw
         (makeEntity "system/capability/revocation" (VMap [(VText "token", VBytes (entHash revoked)), (VText "revoked_at", VUInt 1)]))
       _ <- recordedRoot h (Just q) [(VText "tag", VText "other")]
       named <- namesFor h (hClient h)
-      (answer reqEnv, hashes named) `shouldBe` ((200, Nothing), Right (sort (map (hexOf . entHash) [fst t1, fst t2, t3, expired])))
+      (answer reqEnv, hashes named) `shouldBe` ((200, Nothing), (sort (map (hexOf . entHash) [fst t1, fst t2, t3, expired]), True))
 
-    it "(F3b) fails closed: a record binding another root, a record with no grantee, a failed listing, an unreadable stored entry, a stored root with no grantee are each an error" $ do
+    -- RE-POINTED 2026-12-07 (-F Amendment 5 F14, §14.1, replacing F9's last sentence):
+    -- each input below WAS asserted to fail the naming closed (an error, nothing named).
+    -- An entry the naming cannot judge now leaves it INCOMPLETE, the path listed, and
+    -- every root it can judge is still named (the a/b record pair names b).
+    it "(F3b) an unjudgeable input reports the naming incomplete, its path listed: a record binding another root (b still named), a record with no grantee, a failed listing, an unreadable stored listing, a stored root with no grantee" $ do
       -- a record whose path names one root and whose binding is another
       h1 <- newH False
       a <- recordedRoot h1 (Just (hClient h1)) [(VText "tag", VText "a")]
@@ -287,7 +292,20 @@ spec = describe "core -F DRAFT 1 + Amendment 1: a mint revokes nothing; withdraw
       Store.putEntity (peerStore (hPeer h5)) root0
       bindAt h5 "system/capability/grants/app/f3b" g
       storedNoGrantee <- namesFor h5 (hClient h5)
-      map isLeft [anotherRoot, noGrantee, listingFails, grantUnreadable, storedNoGrantee] `shouldBe` replicate 5 True
+      let at h rel = relPath h ("system/capability/" <> rel)
+      ( map namingComplete [anotherRoot, noGrantee, listingFails, grantUnreadable, storedNoGrantee]
+        , (hashes anotherRoot, unjudgedPaths anotherRoot)
+        , unjudgedPaths listingFails
+        , unjudgedPaths grantUnreadable
+        , unjudgedPaths storedNoGrantee
+        )
+        `shouldBe` ( replicate 5 False
+                   , (([hexOf (entHash b)], False), [relPath h1 (issuedRel a)])
+                   , ["/" <> peerLocal (hPeer h3) <> "/system/capability/issued/"]
+                   , [at h4 "grants/"]
+                   , [at h5 "grants/app/f3b"]
+                   )
+      length (unjudgedPaths noGrantee) `shouldBe` 1
 
     it "(F3c) widened: T1's record dropped after R registered and configured under it -> T1 is still named (once); revoked -> named no more, no error" $ do
       h <- withPolicy [treeGet, registerG, configureG]
@@ -298,7 +316,7 @@ spec = describe "core -F DRAFT 1 + Amendment 1: a mint revokes nothing; withdraw
       revokeD h (fst t1) `shouldReturn` (200, Nothing)
       afterRevoke <- namesFor h (hClient h)
       (hashes held, hashes dropped, hashes afterRevoke)
-        `shouldBe` (Right [hexOf (entHash (fst t1))], Right [hexOf (entHash (fst t1))], Right [])
+        `shouldBe` (([hexOf (entHash (fst t1))], True), ([hexOf (entHash (fst t1))], True), ([], True))
 
   -- ── F6 ────────────────────────────────────────────────────────────────────
   describe "F6 (Amendment 1 section 10.1): every minted_under reader skips the root's record" $
@@ -336,7 +354,7 @@ spec = describe "core -F DRAFT 1 + Amendment 1: a mint revokes nothing; withdraw
       t1 <- f7Setup h "f8"
       unbindAt h (issuedRel (fst t1))
       bindAt h ("system/capability/policy/" <> hexI (hClient h)) (policyEntry (hexI (hClient h)) [] [])
-      Right named <- namesFor h (hClient h)
+      Naming named [] <- namesFor h (hClient h)
       revokes <- mapM (revokeD h) named
       refused <- runAppD h "f8"
       qFloor <- not <$> qGetsEntry h

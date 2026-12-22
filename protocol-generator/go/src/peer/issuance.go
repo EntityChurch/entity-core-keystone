@@ -24,7 +24,7 @@ package peer
 //	reciprocal grant       ClientConnection's handshake (transport.go, cc.serve != nil)
 //	                       → mintHandshakeToken, before the authenticate is sent
 //	request                capabilityHandler.mintBounded (parent == nil)
-//	register (own act)     handlersHandler.register, no caller capability (no minted_under)
+//	register (own act)     handlersHandler.register via peerActHandlers (ctx.peerAct; F17)
 //	L0 owner capability    NewPeer (bootstrap.go)
 //	handler grants         bootstrapHandlerEntities (bootstrap.go)
 //
@@ -132,11 +132,26 @@ func (p *Peer) SweepIssuanceRecords(now uint64) int {
 // withdrawn. No issuer test is asked of a (b) root: §5.5 *Root trust* admitted every link
 // when the chain was persisted.
 //
-// It FAILS CLOSED: a record or stored entry that is listed but cannot be read, a record
-// that does not bind the root its path names, a root (from either branch) that names no
-// grantee, or a stored entry's chain that does not resolve (or cycles) — INCLUDING one
-// its readers refuse for exactly that reason — is an error, never a skip: a withdrawal
-// that silently missed one would leave a token live without saying so.
+// -F Am. 5 F14 (§14.1): WHAT IT READS is the authority this peer stores — an entry a
+// reader at this peer honors by its `minted_under` — and nothing else: the issuance
+// records (/{local}/system/capability/issued/), the handler grants dispatch reads (§6.8
+// item 5, /{local}/system/capability/grants/) and the policy entries resolution reads
+// (/{local}/system/capability/policy/). This peer stores authority for later in no other
+// home (it hosts no extension that does, §6.5), so an entity anywhere else — an `app/`
+// path, another peer's namespace — carrying a field named `minted_under` is data: the
+// naming neither reads it nor fails on it.
+//
+// AN ENTRY IT CANNOT JUDGE DOES NOT STOP IT (F14, replacing F9's last sentence): it names
+// every root it CAN judge and reports the rest in RootsNaming.Unjudged, by path, so the
+// answer cannot be read as complete (Complete() is false) — and a withdrawal is not
+// complete while such an entry is stored. Unjudged: a record bound but not held, or
+// binding another root than its path names; a stored entry bound but not held (F15,
+// §14.2: "whose bound entity this peer does not hold"); one that does not decode (at the
+// policy home policyEntryDecodes, at the grants home a token whose `minted_under` is
+// bytes, null or absent), its hop not a byte string included; a chain that does not
+// resolve or cycles; a root (either branch) naming no grantee. An entry that does not
+// decode but whose chain walks still names that root (fail closed toward the revoke: the
+// root is one the withdrawal must end) and is still reported.
 // THE NAMING READS NO CLOCK (-F Am. 3 F10): its one filter on a root is a marker, which no
 // clock changes. An expired root still held is named, and costs one `revoke`: a clock
 // that steps back past its expires_at must not return it after a complete withdrawal.
@@ -146,22 +161,26 @@ func (p *Peer) SweepIssuanceRecords(now uint64) int {
 // BEFORE (-F DRAFT 1, 2026-12-07): branch (a) only. BEFORE (Am. 1 build, 2026-12-07): an
 // entry storedAuthorityVerdict refused was skipped, its root unnamed and an unresolvable
 // chain read as "nothing to name" rather than an error.
-func (p *Peer) IssuedRootsFor(identityHash []byte) ([]Entity, error) {
-	var roots []Entity
+// BEFORE (Am. 2/3 build, until 2026-12-07, F14): `([]Entity, error)` — FAILED CLOSED on
+// any entry it could not judge, naming NOTHING, so one undecodable entry at an authority
+// home left every root of the identity live; and an entry stored but not held was an
+// error rather than an unjudged path.
+func (p *Peer) IssuedRootsFor(identityHash []byte) RootsNaming {
+	var n RootsNaming
 	seen := map[string]bool{}
-	name := func(root Entity, where string) error {
+	name := func(root Entity, where string) {
 		grantee, ok := root.Bytes("grantee")
 		if !ok {
-			return errors.New("issued roots: the root at " + where + " names no grantee")
+			n.Unjudged = append(n.Unjudged, where) // a root naming no grantee
+			return
 		}
 		if !bytesEqual(grantee, identityHash) || revocationMarkerExists(p.localPeer, p.store, root.Hash) {
-			return nil
+			return
 		}
 		if k := hexOf(root.Hash); !seen[k] {
 			seen[k] = true
-			roots = append(roots, root)
+			n.Roots = append(n.Roots, root)
 		}
-		return nil
 	}
 
 	// (a) the issuance records.
@@ -173,24 +192,30 @@ func (p *Peer) IssuedRootsFor(identityHash []byte) ([]Entity, error) {
 		path := prefix + row.Segment
 		e, ok := p.store.GetAt(path)
 		if !ok {
-			return nil, errors.New("issued roots: record unreadable at " + path)
+			n.Unjudged = append(n.Unjudged, path) // a record bound and not held
+			continue
 		}
 		if hexOf(e.Hash) != row.Segment {
-			return nil, errors.New("issued roots: record at " + path + " binds another root")
+			n.Unjudged = append(n.Unjudged, path) // a record binding another root
+			continue
 		}
-		if err := name(e, path); err != nil {
-			return nil, err
-		}
+		name(e, path)
 	}
 
 	// (b) the roots stored `minted_under` entries rest on.
 	for _, base := range []string{"system/capability/grants/", "system/capability/policy/"} {
-		entries, err := p.boundUnder("/" + p.localPeer + "/" + base)
-		if err != nil {
-			return nil, err
-		}
+		entries, unheld := p.boundUnder("/" + p.localPeer + "/" + base)
+		n.Unjudged = append(n.Unjudged, unheld...) // F15: bound, the entity not held
 		for _, se := range entries {
-			if _, ok, bad := storedHop(se.e); !ok && !bad {
+			decodes := policyEntryDecodes(se.e)
+			if base == "system/capability/grants/" {
+				decodes = decodes && se.e.Type == "system/capability/token"
+			}
+			_, ok, bad := storedHop(se.e)
+			if !ok && !bad {
+				if !decodes {
+					n.Unjudged = append(n.Unjudged, se.path) // does not decode: what it rests on is unknown
+				}
 				continue // minted by the peer's own act: a root, recorded (branch a) if presentable
 			}
 			// -F Am. 2 F9: NO reader's verdict is read here. An entry storedAuthorityVerdict
@@ -201,15 +226,32 @@ func (p *Peer) IssuedRootsFor(identityHash []byte) ([]Entity, error) {
 			// lists for one store.
 			root, err := p.storedChainRoot(se.e, se.path)
 			if err != nil {
-				return nil, err
+				n.Unjudged = append(n.Unjudged, se.path) // a hop that does not decode, unresolvable, cycles
+				continue
 			}
-			if err := name(root, se.path+" (its persisted chain)"); err != nil {
-				return nil, err
+			if !decodes {
+				n.Unjudged = append(n.Unjudged, se.path)
 			}
+			name(root, se.path) // a root naming no grantee is reported at the entry resting on it
 		}
 	}
-	return roots, nil
+	return n
 }
+
+// RootsNaming is the withdrawal naming's answer (core -F Am. 5 F14, §14.1: "the naming
+// names every root it can judge and reports that it is incomplete"): Roots are the roots
+// it judged, deduplicated by hash; Unjudged are the paths of the stored entries and
+// records it could not judge. The text fixes no shape, only that it "cannot be read as
+// complete": a caller asks Complete(), and a withdrawal is complete only when it is true
+// and every root is revoked.
+// BEFORE (until 2026-12-07): `([]Entity, error)` — an error and no roots.
+type RootsNaming struct {
+	Roots    []Entity
+	Unjudged []string
+}
+
+// Complete reports whether every stored entry the naming reads was judged.
+func (n RootsNaming) Complete() bool { return len(n.Unjudged) == 0 }
 
 type boundEntry struct {
 	path string
@@ -217,36 +259,40 @@ type boundEntry struct {
 }
 
 // boundUnder is every entity bound under prefix at any depth (a handler grant's pattern
-// has segments). A path the listing names whose entity cannot be read is an error.
-func (p *Peer) boundUnder(prefix string) ([]boundEntry, error) {
+// has segments), and — separately — every path bound there whose entity this peer does
+// not hold (F14/F15: unjudged, never an error that stops the naming).
+// BEFORE (until 2026-12-07): a path whose entity could not be read was an error.
+func (p *Peer) boundUnder(prefix string) ([]boundEntry, []string) {
 	var out []boundEntry
+	var unheld []string
 	for _, row := range p.store.Listing(prefix) {
 		path := prefix + row.Segment
 		if row.Hash != "" {
 			e, ok := p.store.GetAt(path)
 			if !ok {
-				return nil, errors.New("issued roots: stored entry unreadable at " + path)
+				unheld = append(unheld, path)
+			} else {
+				out = append(out, boundEntry{path: path, e: e})
 			}
-			out = append(out, boundEntry{path: path, e: e})
 		}
 		if row.HasChildren {
-			deeper, err := p.boundUnder(path + "/")
-			if err != nil {
-				return nil, err
-			}
+			deeper, du := p.boundUnder(path + "/")
 			out = append(out, deeper...)
+			unheld = append(unheld, du...)
 		}
 	}
-	return out, nil
+	return out, unheld
 }
 
 // storedChainRoot walks e's persisted chain (storedHop, resolved from durable state as
 // storedAuthorityVerdict resolves it) to the link carrying neither `minted_under` nor
-// `parent`. An unresolvable link or a cycle is an error, whatever storedAuthorityVerdict
-// says of the entry: since -F Am. 2 F9 the caller asks it of EVERY stored `minted_under`
-// entry, admitted or refused, and a chain that cannot be walked is one the naming cannot
-// judge, so the naming fails closed. (BEFORE, Am. 1 build: asked only of an entry
-// storedAuthorityVerdict admitted, whose chain had resolved a moment ago.)
+// `parent`. An unresolvable link, a hop that does not decode or a cycle is an error,
+// whatever storedAuthorityVerdict says of the entry: since -F Am. 2 F9 the caller asks it
+// of EVERY stored `minted_under` entry, admitted or refused, and a chain that cannot be
+// walked is one the naming cannot judge — since -F Am. 5 F14 the caller reports that
+// entry unjudged and goes on. (BEFORE, Am. 1 build: asked only of an entry
+// storedAuthorityVerdict admitted, whose chain had resolved a moment ago. BEFORE, Am. 2/3
+// build: the error failed the whole naming.)
 func (p *Peer) storedChainRoot(e Entity, where string) (Entity, error) {
 	resolve := capResolve(nil, p.store)
 	visited := map[string]bool{}

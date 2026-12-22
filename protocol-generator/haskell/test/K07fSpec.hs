@@ -54,7 +54,7 @@ import qualified EntityCore.Capability as Cap
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Outcome (..), Peer (..), capabilityHandler, issuedRootsFor, ownGrantVerdict)
+import EntityCore.Peer (Naming (..), Outcome (..), Peer (..), capabilityHandler, issuedRootsFor, namingComplete, ownGrantVerdict)
 import qualified EntityCore.Store as Store
 import EntityCore.Wire (makeExecute)
 import FoldFSpec (anyP, handshake, hexI, markerAt, namesFor, q, revokeD)
@@ -218,12 +218,12 @@ spec = describe "pass 2 K-07f-1: -H, -F Amendment 3, -G Amendment 1, drifts 1 an
       t1 <- recordRoot h [(VText "created_at", VUInt now), (VText "expires_at", VUInt (now + 3600000))]
       t0 <- recordRoot h [(VText "tag", VText "empty"), (VText "created_at", VUInt 10), (VText "expires_at", VUInt 10)]
       let past = now + 2 * 3600000 :: Word64
-          names = fmap (map entHash) <$> issuedRootsFor (hPeer h) (idIdentityHash (hClient h)) past
+          names = (\n -> (map entHash (namedRoots n), namingComplete n)) <$> issuedRootsFor (hPeer h) (idIdentityHash (hClient h)) past
       named0 <- names
       revokeD h t1 `shouldReturn` (200, Nothing)
       named1 <- names
-      (fmap (\hs -> (entHash t1 `elem` hs, entHash t0 `elem` hs)) named0, fmap (entHash t1 `elem`) named1)
-        `shouldBe` (Right (True, True), Right False)
+      ((\(hs, c) -> (entHash t1 `elem` hs, entHash t0 `elem` hs, c)) named0, (\(hs, c) -> (entHash t1 `elem` hs, c)) named1)
+        `shouldBe` ((True, True, True), (False, True))
 
   -- ── K4 ────────────────────────────────────────────────────────────────────
   describe "K4 (-F F12): a policy entry that does not decode is dead at every reader" $ do
@@ -282,7 +282,9 @@ spec = describe "pass 2 K-07f-1: -H, -F Amendment 3, -G Amendment 1, drifts 1 an
       mapM run [MUNull, MUText, MUUInt, MUAbsent]
         `shouldReturn` [(200, Nothing), (403, Just "scope_exceeds_authority"), (403, Just "scope_exceeds_authority"), (200, Nothing)]
 
-    it "(K5-naming) the naming over a stored grant / policy entry with minted_under null -> no error, nothing named (as absent); controls: text -> an error; bytes -> its root named" $ do
+    -- RE-POINTED 2026-12-07 (-F Amendment 5 F14): the text control WAS an error; it
+    -- is now an incomplete naming.
+    it "(K5-naming) the naming over a stored grant / policy entry with minted_under null -> complete, nothing named (as absent); controls: text -> incomplete (F14); bytes -> its root named" $ do
       let run at mu = do
             h <- newH False
             extra <- muField h mu
@@ -290,9 +292,9 @@ spec = describe "pass 2 K-07f-1: -H, -F Amendment 3, -G Amendment 1, drifts 1 an
               "grant" -> bindOwnGrant h "app/k5n" (tok (hOwner h) (hOwner h) Nothing [] extra)
               _ -> bindAt h ("system/capability/policy/" <> hexI q) (policyEntry (hexI q) [] extra)
             r <- namesFor h (hClient h)
-            pure (either (const "error") (\rs -> if null rs then "none" else "named") r :: Text)
+            pure (if not (namingComplete r) then "incomplete" else if null (namedRoots r) then "none" else "named" :: Text)
       rs <- sequence [run at mu | at <- ["grant", "policy" :: Text], mu <- [MUNull, MUText, MUAbsent, MUBytes]]
-      rs `shouldBe` concat (replicate 2 ["none", "error", "none", "named"])
+      rs `shouldBe` concat (replicate 2 ["none", "incomplete", "none", "named"])
 
     it "(K5-presented) a presented token with minted_under null -> served (200); controls: text / bytes -> 403 capability_denied (carried), absent -> 200" $ do
       let run mu = do

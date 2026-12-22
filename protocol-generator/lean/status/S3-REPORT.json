@@ -4,12 +4,12 @@
   "result": "GREEN",
   "rc": 0,
   "seconds": 47,
-  "oracle_commit": "98a98e47e58dec51d0e6c327fc493c983dd29372",
-  "tree_digest": "c6a07809ea6dd1dea65756f44fde9227fa0072a97bacd6f7bac684125c22d1e7",
-  "taken_at": "2026-12-08T00:52:34Z",
+  "oracle_commit": "890e97e40d7206df7dc9ecd81c8e4291ba18843a",
+  "tree_digest": "9c1b97272a4ddbb3ca07dafe5ded2b844722b0181aa136d539c80685fdc9ccdd",
+  "taken_at": "2026-12-08T04:11:56Z",
   "log_tail": [
     "Build completed successfully (58 jobs).",
-    "verdict-core selftest: 2760 pass \u00b7 0 fail (of 2760)",
-    "selftest-floor: OK \u2014 2760 of 2760 passed, 0 failed (floor 2760)"
+    "verdict-core selftest: 2806 pass \u00b7 0 fail (of 2806)",
+    "selftest-floor: OK \u2014 2806 of 2806 passed, 0 failed (floor 2806)"
   ]
 }

@@ -24,8 +24,22 @@ WHAT IT DOES NOT DO
   reports without a listing. It does not fetch unless asked (`--fetch`): a tree you have not
   fetched compares against a stale ref and looks clean, and the report says which it did.
 
+SENDING (`--sending`, in `make lint`)
+  A packet of ours sent while a packet naming us sits unread answers a conversation that has
+  moved. 2026-12-07: arch's `-07-g` (To us, "build it with K-07f-1") landed at 17:15 while our
+  builders ran; at 19:00 we sent arch "K-07f-1 is built" without rescanning, and `-07-g` came
+  back carried in `-07-i` as unbuilt — a round lost to a scan nobody ran. `make watermarks` was
+  the enforcement point and it was prose. So `--sending` is a gate, and it is narrow on purpose:
+  it does nothing unless a packet of OURS is new under `docs/outbox/` (untracked, staged, or in
+  a commit `origin/dev` lacks), so a sibling's packet never blocks an ordinary commit. When one
+  is, it scans without fetching (offline, as lint is) and FAILS on any unrowed packet naming
+  us. Unfetched, a sibling's local `dev` is read where it is ahead of its `origin/dev`: the
+  seats share this machine, and their `dev` is where a packet lands first.
+
 EXIT  0 clean · 1 an unrowed packet names us · 2 a counterpart could not be looked at
+      (`--sending`: 1 only; could-not-look is printed and does not block)
 USAGE tools/watermark-scan.py [--fetch] [--root DIR]    (siblings at DIR/<counterpart>, default ..)
+      tools/watermark-scan.py --sending                 (the lint gate; a no-op unless sending)
       tools/watermark-scan.py --self-test
 """
 from __future__ import annotations
@@ -58,6 +72,32 @@ def watermark(tracker: Path) -> tuple[str, str] | None:
     return None
 
 
+def newest_ref(sib: Path) -> str | None:
+    """dev where a seat has one, master where it works on master (meta). Of a local branch
+    and its origin, the one that DESCENDS from the other: unfetched, origin/ is stale, and a
+    seat on this machine commits to its local branch first (2026-12-07, `--sending`)."""
+    have = lambda r: git(sib, "rev-parse", "-q", "--verify", r)[0] == 0
+    for br in ("dev", "master"):
+        cands = [r for r in (f"origin/{br}", br) if have(r)]
+        if len(cands) == 2 and git(sib, "merge-base", "--is-ancestor", cands[0], cands[1])[0] == 0:
+            return cands[1]
+        if cands:
+            return cands[0]
+    return None
+
+
+def sending(repo_root: Path) -> list[str]:
+    """Packets of ours under docs/outbox/ that are new: untracked, staged/modified-as-added,
+    or added by a commit origin/dev lacks. Empty → we are not sending."""
+    new = set()
+    _, out = git(repo_root, "ls-files", "--others", "--exclude-standard", "--", "docs/outbox")
+    new |= set(out.splitlines())
+    base = "origin/dev" if git(repo_root, "rev-parse", "-q", "--verify", "origin/dev")[0] == 0 else "HEAD"
+    _, out = git(repo_root, "diff", "--name-only", "--diff-filter=A", base, "--", "docs/outbox")
+    new |= set(out.splitlines())
+    return sorted(f for f in new if f.endswith(".md") and not f.endswith("README.md"))
+
+
 def scan(repo_root: Path, sib_root: Path, fetch: bool) -> int:
     worst = 0
     trackers = sorted((repo_root / "docs/status").glob("TRACKER-*.md"))
@@ -87,9 +127,7 @@ def scan(repo_root: Path, sib_root: Path, fetch: bool) -> int:
             continue
         if fetch:
             git(sib, "fetch", "-q", "origin")
-        # dev where a seat has one; a seat that works on master (meta) is read there.
-        ref = next((r for r in ("origin/dev", "dev", "origin/master", "master")
-                    if git(sib, "rev-parse", "-q", "--verify", r)[0] == 0), None)
+        ref = newest_ref(sib)
         if ref is None or git(sib, "cat-file", "-e", f"{tip}^{{commit}}")[0] != 0:
             print(f"✗ {cp}: COULD NOT LOOK — {'no dev or master ref' if ref is None else f'recorded tip {tip} is not in the checkout'}")
             worst = max(worst, 2)
@@ -143,6 +181,17 @@ def self_test() -> int:
         assert scan(me, root, False) == 0, "rowed, and the packet not naming us is not owed a row"
         tracker.write_text(f"_Last read through 2026-10-01, at `dev` @ `deadbee`._\n")
         assert scan(me, root, False) == 2, "a tip the checkout lacks is could-not-look, never clean"
+        # --sending: nothing new of ours → not sending; a new packet of ours + an unrowed one → 1.
+        subprocess.run(["git", "init", "-q", "-b", "dev", str(me)], check=True)
+        tracker.write_text(f"_Last read through 2026-10-01, at `dev` @ `{t0}`._\nROUTING-2026-10-01-a-x\nROUTING-2026-10-01-b-y\n")
+        subprocess.run(["git", "-C", str(me), "add", "."], check=True, env=env)
+        subprocess.run(["git", "-C", str(me), "commit", "-qm", "t"], check=True, env=env)
+        assert sending(me) == [], "no new packet of ours: not sending"
+        (me / "docs/outbox").mkdir(parents=True)
+        (me / "docs/outbox/ROUTING-2026-10-02-a-reply.md").write_text("x")
+        assert sending(me) == ["docs/outbox/ROUTING-2026-10-02-a-reply.md"], "an untracked packet is a send"
+        commit("ROUTING-2026-10-02-a-later.md", f"**cc:** `{US}`\n")
+        assert scan(me, root, False) == 1, "sending while an unrowed packet names us fails"
     print("watermark-scan self-test: PASS")
     return 0
 
@@ -152,11 +201,28 @@ def main() -> int:
     ap.add_argument("--fetch", action="store_true")
     ap.add_argument("--root", type=Path)
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--sending", action="store_true")
     a = ap.parse_args()
     if a.self_test:
         return self_test()
     repo = Path(__file__).resolve().parent.parent
-    return scan(repo, (a.root or repo.parent).resolve(), a.fetch)
+    root = (a.root or repo.parent).resolve()
+    if a.sending:
+        ours = sending(repo)
+        if not ours:
+            return 0
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = scan(repo, root, False)
+        if rc == 1:
+            print("✗ watermark-scan --sending: we are sending " + ", ".join(Path(f).name for f in ours)
+                  + "\n  while a packet naming us is UNROWED. Read and row it first (it may change what you send):")
+            print("\n".join("  " + l for l in buf.getvalue().splitlines() if "UNROWED" in l or l.startswith("✗")))
+            return 1
+        print(f"watermark-scan --sending: {len(ours)} packet(s) of ours new; every packet naming us is rowed (unfetched, local refs)")
+        return 0
+    return scan(repo, root, a.fetch)
 
 
 if __name__ == "__main__":

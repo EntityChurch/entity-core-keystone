@@ -161,7 +161,7 @@ final class K07fTests: XCTestCase {
             let peer = try await Peer(seed: localSeed)
             let pattern = "app/h3"
             let manifest: CBORValue = .textMap([("manifest", .textMap([("internal_scope", .array([tget]))]))])
-            _ = try await peer.registerHandler(pattern: pattern, request: manifest)
+            _ = try await peer.registerHandler(pattern: pattern, request: manifest, authority: .ownAct)
             let x = try link(type, from: local, to: r, grants: [grant("*", "*")])
             await peer.store.putEntity(x.entity)
             let g = try Model.make(type: "system/capability/token", fields: [
@@ -204,12 +204,12 @@ final class K07fTests: XCTestCase {
         await peer.recordOffProtocolRoots([t1])
         let later = exp + 3_600_000
         XCTAssertEqual(Capability.validity(start: nil, end: exp, f: later), .expired, "antecedent: T1 is expired then")
-        var named = try await peer.issuedRootsFor(r.identityHash, now: later)
+        var named = completeNaming(await peer.issuedRootsFor(r.identityHash, now: later))
         XCTAssertTrue(named.contains { $0.contentHash == t1.hash }, "F-11: an expired, unrevoked root is named")
         let m = try Model.make(type: "system/capability/revocation",
                                data: .textMap([("token", .bytes(t1.hash)), ("revoked_at", .uint(now))]))
         await peer.store.bind(path: peer.revocationMarkerPath(t1.hash), m.entity)
-        named = try await peer.issuedRootsFor(r.identityHash, now: later)
+        named = completeNaming(await peer.issuedRootsFor(r.identityHash, now: later))
         XCTAssertFalse(named.contains { $0.contentHash == t1.hash }, "control: a revoked root is not named")
     }
 
@@ -299,8 +299,8 @@ final class K07fTests: XCTestCase {
             let live = await peer.entryIsLive(try entry(extra))
             XCTAssertEqual(live, absent, "policy reader, minted_under \(what)")
             await peer.store.bind(path: lp + "system/capability/policy/default", try entry(extra))
-            let named = try? await peer.issuedRootsFor(r.identityHash, now: now)
-            XCTAssertEqual(named != nil, absent, "the naming, minted_under \(what)")
+            let named = await peer.issuedRootsFor(r.identityHash, now: now)   // -F F14: complete, or not
+            XCTAssertEqual(named.complete, absent, "the naming, minted_under \(what)")
         }
     }
 
@@ -430,7 +430,8 @@ final class K07fTests: XCTestCase {
         let before = await peer.store.listing(prefix: issued).count
         let sigsBefore = await peer.store.listing(prefix: lp + "system/signature/").count
         let g = try await peer.registerHandler(pattern: "app/k9",
-                                               request: .textMap([("manifest", .textMap([("internal_scope", .array([]))]))]))
+                                               request: .textMap([("manifest", .textMap([("internal_scope", .array([]))]))]),
+                                               authority: .ownAct)
         XCTAssertNil(g, "no grant minted")
         let grantBound = await peer.store.isBound(path: Capability.grantPath(localPeerID: local.peerID, pattern: "app/k9"))
         XCTAssertFalse(grantBound, "write 3 did not occur")
@@ -456,7 +457,7 @@ final class K07fTests: XCTestCase {
         XCTAssertEqual(cg?.data.arrayAt("grants")?.count, 0, "control: a caller's register writes an EMPTY grant")
         // Control 2: not compiled (an expression_path) → a grant.
         let e = try await peer.registerHandler(pattern: "app/k9e", request: .textMap([("manifest", .textMap([
-            ("expression_path", .text("app/k9-expr"))]))]))
+            ("expression_path", .text("app/k9-expr"))]))]), authority: .ownAct)
         XCTAssertNotNil(e, "control: a handler with an expression_path gets a grant")
     }
 }

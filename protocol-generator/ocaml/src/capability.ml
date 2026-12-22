@@ -1329,7 +1329,16 @@ let check_delegation_caveats ?(as_sender = false) ~(f : int64) ~(parent : Model.
 (* core -H H1: a link is a capability only if its type says so (§7.3: domain separation
    between entities is by type, which is inside the hashed bytes). The one predicate the
    chain step ([chain_verdict]) and the stored-authority reader (Peer.minted_under_live)
-   share. *)
+   share.
+   core -H H1 exact (PROPOSAL-POST-0.8.4-H-A Amendment 1 §10): "That type exactly: a type that
+   `extends` it (§2.9) is not one, and type conformance (§2.11) is not this test." A STRING
+   compare of the entity's own `type`, never a resolution of a declared `extends`: this peer
+   has no type-conformance reader, and every link-type test in it (this predicate at the
+   chain step, verify_request's M3 arm and the stored-authority reader; check_grant_covers'
+   and check_path_permission_in's own `typ` compares; own_grant_verdict's and delegate's
+   parent test in peer.ml) compares the string.
+   PLANT P-H4 (accept a link whose type is declared at system/type/{name} to extend
+   system/capability/token) -> m1_k07i "H-4" row red. *)
 let is_capability_link (e : Model.entity) : bool = String.equal e.Model.typ "system/capability/token"
 
 (* A link CARRIES `minted_under` when the member is present and not null (§1.3: null is

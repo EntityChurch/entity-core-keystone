@@ -309,20 +309,33 @@ extension Peer {
     /// expired, or whose `parent` is expired or revoked, still matches and grants nothing: it
     /// suppresses the fallback … exactly as an entry with empty `grants` does" (§6.2
     /// `configure`, 0.8.3.26). The lookup never skips a bound entry to reach `default`.
-    func matchedPolicyEntry(identityHashHex: String, peerID: String?) async -> (entry: Entity, live: Bool)? {
+    ///
+    /// -F F15 (Amendment 5 §14.2, `configure`'s clause: *"… or whose bound entity this peer does
+    /// not hold"*): a policy path that is BOUND — the tree maps it to a hash — while the content
+    /// store does not hold that hash's entity MATCHES (the binding is at the path, so it suppresses
+    /// `default`) and is DEAD: `entry` is `nil`, `live` false, so it grants nothing
+    /// (`policyGrants`) and puts no lifetime term on the mint (`policyLifetimeTerms`: it has no
+    /// `ttl_ms` to read). One test, `hashAt`, at the one lookup every reader goes through — the
+    /// handshake mint (`authenticate`, `renew`, the dialer's grant: `mintGrant`) and `request`'s
+    /// ceiling. BEFORE (until 2026-12-07): the lookup read `getAt`, which answers `nil` for a
+    /// bound, unheld path, so the lookup fell through to `default` — losing an entry's bytes
+    /// widened what the identity was granted (§1.12 P-12).
+    func matchedPolicyEntry(identityHashHex: String, peerID: String?) async -> (entry: Entity?, live: Bool)? {
         let prefix = "/" + localPeerID + "/system/capability/policy/"
         for key in [identityHashHex, peerID, "default"].compactMap({ $0 }) {
-            if let e = await store.getAt(path: prefix + key) { return (e, await entryIsLive(e)) }
+            guard await store.hashAt(path: prefix + key) != nil else { continue }
+            guard let e = await store.getAt(path: prefix + key) else { return (nil, false) }   // F15: bound, not held → dead
+            return (e, await entryIsLive(e))
         }
         return nil
     }
 
     /// The grants a matched entry contributes to a mint (§6.2 0.8.3.26): its `grants` when
-    /// live and readable; NONE when dead ("still matches and grants nothing") or unreadable
-    /// (fail closed).
-    func policyGrants(_ m: (entry: Entity, live: Bool)?) -> [CBORValue]? {
+    /// live and readable; NONE when dead ("still matches and grants nothing"), unreadable
+    /// (fail closed) or not held (F15).
+    func policyGrants(_ m: (entry: Entity?, live: Bool)?) -> [CBORValue]? {
         guard let m else { return nil }
-        guard m.live, let g = m.entry.data.arrayAt("grants"), Capability.mintReadabilityRefusal(g) == nil else { return [] }
+        guard m.live, let e = m.entry, let g = e.data.arrayAt("grants"), Capability.mintReadabilityRefusal(g) == nil else { return [] }
         return g
     }
 
@@ -332,14 +345,16 @@ extension Peer {
     /// applied: it lies in the past (or bounds a parent that no longer holds), and applying
     /// it would mint the floor already expired — CAP-2: an entry "does not revoke the SHOULD
     /// floor". Its `ttl_ms` still applies (the text is silent; see the report).
-    func policyLifetimeTerms(_ m: (entry: Entity, live: Bool)?, createdAt: UInt64) -> [UInt64?] {
-        guard let m else { return [] }
+    ///
+    /// F15: an entry bound and not held has no field to read — no term (`entry` is `nil`).
+    func policyLifetimeTerms(_ m: (entry: Entity?, live: Bool)?, createdAt: UInt64) -> [UInt64?] {
+        guard let m, let entry = m.entry else { return [] }
         // AL2 (-F F12 with §4.4): an entry that does not decode is dead as an expired one is, and
         // §4.4's "A dead entry keeps its restrictions — … its `ttl_ms` sets the token's lifetime"
         // holds for it too: a `ttl_ms` that reads as a uint applies; one that does not reads as
         // absent (`uintAt` → nil). BEFORE (K4 first build): nothing from it applied.
-        var t: [UInt64?] = [Capability.addTTL(createdAt, m.entry.data.uintAt("ttl_ms"))]
-        if m.live && Peer.policyEntryDecodes(m.entry) { t.append(m.entry.data.uintAt("expires_at")) }
+        var t: [UInt64?] = [Capability.addTTL(createdAt, entry.data.uintAt("ttl_ms"))]
+        if m.live && Peer.policyEntryDecodes(entry) { t.append(entry.data.uintAt("expires_at")) }
         return t
     }
 
@@ -393,8 +408,9 @@ extension Peer {
     /// found by its path and suppresses `default` — and it is never read as absent and never as
     /// live. Readers: the handshake mint (`authenticate`, `renew`, the dialer's grant —
     /// `mintGrant`) and `request`'s ceiling, all through `matchedPolicyEntry`. (`configure` reads
-    /// no stored entry; the withdrawal naming reads `minted_under` alone, through
-    /// `Peer.mintedUnder`, and fails closed on one that does not decode, §11.3.)
+    /// no stored entry; the withdrawal naming reports an entry this refuses as UNJUDGED and the
+    /// naming incomplete, -F F14 §14.1 — BEFORE (until 2026-12-07): it read `minted_under` alone
+    /// and threw on one that did not decode, §11.3.)
     ///
     /// Decodes iff, against the entry's declared type:
     ///  * its type is `system/capability/policy-entry` (§6.9a.0, what `configure` writes) or

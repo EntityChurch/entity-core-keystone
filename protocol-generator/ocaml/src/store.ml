@@ -310,6 +310,19 @@ let get_at (t : t) ~(path : string) : Model.entity option =
     | Some h -> Hashtbl.find_opt t.content h
     | None -> None)
 
+(* [binding_at t ~path]: what the tree binds at [path], read in ONE critical section --
+   nothing bound, an entity this store holds, or a hash whose entity it does NOT hold (the
+   tree maps a path to a hash, §1.4, and the content store may not hold that hash's bytes).
+   [get_at] answers [None] for both of the last two's absence; a reader that must tell a
+   bound-but-unheld path from an unbound one (-F F15: a policy path bound to an entity the
+   peer does not hold MATCHES and is dead) reads this. *)
+let binding_at (t : t) ~(path : string) : [ `Unbound | `Held of Model.entity | `Unheld of string ] =
+  check_fault t `Read path;
+  with_lock t (fun () ->
+    match Hashtbl.find_opt t.tree path with
+    | None -> `Unbound
+    | Some h -> ( match Hashtbl.find_opt t.content h with Some e -> `Held e | None -> `Unheld h))
+
 (* One-level listing under [prefix] (a path ending in "/", or the empty key after
    the peer segment). Returns (segment, hash option, has_children) per
    system/tree/listing-entry (§3.9). A bound path contributes a hash; a path that

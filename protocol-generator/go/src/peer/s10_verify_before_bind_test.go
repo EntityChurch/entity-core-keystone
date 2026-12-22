@@ -100,8 +100,8 @@ func TestS10RegisterBindsVerifiedGrantSignatureAndUnregisterKeepsIt(t *testing.T
 		cbor.Entry("expression_path", cbor.Text("app/s10-expr")),
 	))))
 	res := withResource(ResourceTarget("system/handler/app/s10"))
-	reg := MakeExecute("s10", "/"+p.localPeer+"/system/handler", "register", man, res)
-	if o := (handlersHandler{p}).register(&dispatchCtx{exec: reg}); o.status != 200 {
+	// F17: the peer's own register is peerActHandlers, never a null capability.
+	if o := p.peerActHandlers("register", "system/handler/app/s10", man); o.status != 200 {
 		t.Fatalf("register: %d %q", o.status, ocCode(o))
 	}
 	g, ok := p.store.GetAt(grantPathFor(p.localPeer, "app/s10"))

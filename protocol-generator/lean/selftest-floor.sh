@@ -595,7 +595,28 @@
 #         built-in dropped (out of scope); the echo-overwrite row now asserts the body stays bound.
 #   2760 = alignment AL3: + another type at a policy path is dead; the unreadable-member row
 #         rewritten (the entry decodes); the naming fails closed on an undecodable minted_under.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2760}"
+#   2799 = 2760 + 39 (2026-12-07, K-07i-1: -F Amendment 4 F-13, Amendment 5 F14-F17, -H Amendment 1
+#         H-4; `k7iCases`): F-17/F17 13 · F-14/F14 8 · F-15/F15 6 · F-16 4 · H-4 2 · F-13 6.
+#         RE-DERIVED in place, not counted: the naming answers `IssuedRoots` (roots + unjudged), so
+#         F3-c x7, A2 naming x4 and F-12's naming row read "incomplete" where they read "an error";
+#         F3-c's control also asserts complete. Own-act `register` callers (registerDemo, KD-K9, K9)
+#         go through `registerOwnAct`. PLANTED red in scratch copies, restored from a green copy:
+#         batch 1 (each caught by its own rows) — (A-own) the own-act seat passes a null -> 44 fail
+#         overall, F-17 control x2 among them (the other 31 are own-act register rows elsewhere);
+#         (A-handler) the own-behalf seat runs as the own act -> F-17 x2 + F17 minted_under;
+#         (B-partial) roots dropped when incomplete -> F-14 (b) (c) + F14 grant; (C) a bound
+#         unheld entry read as absent -> F-15 x2 + F15; (H1-isa) the link type resolved through
+#         `extends` -> H-4. Batch 2 — (A-null) a null read as the own act -> F17 null x3;
+#         (B-incomplete) unjudged entries never listed -> F-14 (b) (c) + F14 grant + 12
+#         re-derived naming rows (18 total). Batch 3 — (B-reads) every binding read as stored
+#         authority -> F-14 (a) (a') (plus one S5 §4.0(3) timing row, green on the restore run).
+#         PROOF_FLOOR unchanged (`lake build EntityCoreProofs`: 76 graded, standard axioms only).
+#   2801 = K-07i-1 fail-closed reading of F14's "one that does not decode": an entry at an
+#         authority home that does not decode as what is stored there is unjudged, its
+#         minted_under still walked: + F14 (d) x2; F12's "the naming fails on none of them"
+#         re-derived to "incomplete on each". PLANT (B-decode) the entry not listed -> those 2 red.
+#   2806 = K-07i-1 alignment: formalization FM-07d-1 F-14 (c) x4 and a null minted_under root is a root.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2806}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

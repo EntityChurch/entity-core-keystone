@@ -1224,6 +1224,10 @@ request's chain (`verifyRequest`), stored authority (`storedAuthorityVerdict`, �
 presented-authority arm (`targetMintedPeersRelaxation`). The signature rule (§7.3) separates
 entities by type, which is inside the hashed bytes; read without its type, a signature over any
 entity the granter signed for another purpose would verify as a delegation.
+-H Amendment 1 (§10): **exact** — a STRING comparison of the link's `type`. A type that
+`extends` `system/capability/token` (§2.9) is not one, and type conformance (§2.11) is not this
+test: no definition is resolved and no `extends` is followed (this peer has no is-a resolver, and
+none may be added here).
 BEFORE (until 2026-12-07): no caller tested any link's type, so a `primitive/any` entity
 carrying a token's fields, signed by a holder, was that holder's delegation. -/
 def chainLinksAreTokens (chain : List Entity) : Bool :=
@@ -1251,7 +1255,8 @@ def checkGrantCovers (localPeer handlerPath operation : String) (resource : Opti
     (capability : Option Entity) (frame : Option String) (declaredKeys : List String := []) : Verdict :=
   match capability, frame with
   | some cap, some granterPeer =>
-    -- -H H2: "decodable as a capability" includes its type, `system/capability/token` (§5.5).
+    -- -H H2: "decodable as a capability" includes its type, exactly `system/capability/token`
+    -- (§5.5; -H §10: a string compare, never through `extends`).
     if cap.typ != "system/capability/token" then .deny else
     let targetPeer := extractPeer localPeer handlerPath
     if (grantsOfToken cap).any
@@ -1361,7 +1366,8 @@ def checkPathPermission (localPeer operation path : String) (token : Entity)
   -- foreign-granted relative pattern (`app/*`, the granter's `app`) was read as the
   -- LOCAL peer's and a listing showed entries the dispatch check refuses.
   let rf := resourceFrame.getD localPeer
-  -- -H H2: "decodable as a capability" includes its type, `system/capability/token` (§5.5).
+  -- -H H2: "decodable as a capability" includes its type, exactly `system/capability/token`
+  -- (§5.5; -H §10: a string compare, never through `extends`).
   token.typ == "system/capability/token" &&
   (grantsOfToken token).any (fun g =>
     g.wellTyped   -- §5.2 `grant_readable`, the same predicate dispatch calls (0.8.3.24, V-3)

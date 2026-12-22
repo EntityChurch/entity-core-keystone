@@ -79,7 +79,9 @@ let register_demo (p : Peer.t) pattern extra =
            (Cbor.Text "resource", Cbor.Map [ (Cbor.Text "targets", text_arr [ "system/handler/" ^ pattern ]) ]);
            (Cbor.Text "params", Model.to_cbor req) ])
   in
-  (Peer.handlers_handler p exec).Peer.status
+  (* RE-POINTED 2026-12-07 (-F F17): the peer's own act is [Peer.own_handler_act], never a
+     null capability ([handlers_handler] with none is refused 403 capability_denied). *)
+  (Peer.own_handler_act p exec).Peer.status
 
 (* ── R-c — the serve bound (§6.3 serve_bound, 0.8.3.2) and §6.8's default self-grant ── *)
 

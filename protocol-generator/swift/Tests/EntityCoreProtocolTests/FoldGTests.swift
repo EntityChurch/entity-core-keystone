@@ -320,7 +320,7 @@ final class FoldGTests: XCTestCase {
         let empty = try Model.make(type: "system/capability/policy-entry", fields: [
             ("grants", .array([])), ("peer_pattern", .text(who.peerID))])
         await peer.store.bind(path: lp + "system/capability/policy/" + who.peerID, empty.entity)
-        let roots = try await peer.issuedRootsFor(who.identityHash, now: now)
+        let roots = completeNaming(await peer.issuedRootsFor(who.identityHash, now: now))
         for (i, root) in roots.enumerated() {
             let h = try XCTUnwrap(root.contentHash)
             expect(try await revoke(peer, h, rid: "\(rid)-\(i)"), 200, nil, "withdraw \(who.peerID): revoke a named root")
@@ -373,17 +373,17 @@ final class FoldGTests: XCTestCase {
         await peer.store.unbind(path: peer.issuanceRecordPath(t1.hash))
         let held = await peer.holdsIssuanceRecord(t1.hash)
         XCTAssertFalse(held, "antecedent: T1's record is dropped")
-        var got = names(try await peer.issuedRootsFor(r.identityHash, now: now))
+        var got = names(completeNaming(await peer.issuedRootsFor(r.identityHash, now: now)))
         XCTAssertTrue(got.contains(Hex.encode(t1.hash)), "control: before the revoke of L, T1 is not named")
         expect(try await revoke(peer, l.hash, rid: "f10-revL"), 200, nil, "the operator revokes L")
         let live = await peer.validateOwnGrant(pattern: "app/f10") != nil
         XCTAssertFalse(live, "antecedent: the stored grant's readers refuse it once L is revoked")
         expect(try await run(peer, "app/f10", rid: "f10-run"), 403, "permission_denied", "antecedent: dispatch refuses it")
-        got = names(try await peer.issuedRootsFor(r.identityHash, now: now))
+        got = names(completeNaming(await peer.issuedRootsFor(r.identityHash, now: now)))
         XCTAssertTrue(got.contains(Hex.encode(t1.hash)), "F-10: the naming skipped an entry its readers refuse; T1 is not named")
         // Control: a `revoke` of T1 itself — it is named no more.
         expect(try await revoke(peer, t1.hash, rid: "f10-revT1"), 200, nil, "the operator revokes T1")
-        got = names(try await peer.issuedRootsFor(r.identityHash, now: now))
+        got = names(completeNaming(await peer.issuedRootsFor(r.identityHash, now: now)))
         XCTAssertFalse(got.contains(Hex.encode(t1.hash)), "F-10 control: a revoked T1 is named")
     }
 }

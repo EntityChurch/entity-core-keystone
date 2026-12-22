@@ -204,16 +204,16 @@ final class M1AlignTests: XCTestCase {
             XCTAssertFalse(live, "policy entry with a \(what) minted_under: does not decode, grants nothing")
         }
         // (3) F3/F9's withdrawal naming fails closed on such an entry (any stored entry, any grantee).
+        // -F F14 (2026-12-07): it is reported UNJUDGED and the naming incomplete; BEFORE, it threw.
         try await rebindGrant(p, "system/capability", [])
-        let clean = try? await p.issuedRootsFor(client.identityHash, now: now)
-        XCTAssertNotNil(clean, "control: no undecodable entry → the naming answers")
+        let clean = await p.issuedRootsFor(client.identityHash, now: now)
+        XCTAssertTrue(clean.complete, "control: no undecodable entry → the naming is complete")
         for (what, v) in bad {
             let e = try entry([("minted_under", v)])
             await p.store.bind(path: policyPath("default"), e)
-            do {
-                _ = try await p.issuedRootsFor(client.identityHash, now: now)
-                XCTFail("the naming skipped a policy entry with a \(what) minted_under")
-            } catch {}
+            let n = await p.issuedRootsFor(client.identityHash, now: now)
+            XCTAssertFalse(n.complete, "the naming skipped a policy entry with a \(what) minted_under")
+            XCTAssertEqual(n.unjudged.map(\.path), [policyPath("default")], "F14: \(what): the entry is listed unjudged")
             await p.store.unbind(path: policyPath("default"))
         }
     }

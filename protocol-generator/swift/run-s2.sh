@@ -28,6 +28,15 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 672 -> 675 (2026-12-07, K-07i-1 alignment: formalization FM-07d-1 F-14 (c); a null minted_under root is a root; AL-D).
+# RAISED 663 -> 672 (2026-12-07, K-07g-1 / K-07i: -F Amendment 4 F-13 and Amendment 5 F14-F17, -H Amendment 1
+# H-4): K07iTests, 9 cases — F-17 (own behalf beyond its grant -> 403 scope_exceeds_authority; within -> minted
+# under it; not covering register -> 403 capability_denied; a null capability, not the own act -> 403
+# capability_denied), F-14 (a)/(b)/(c), F-15 (authenticate + request ceiling), F-16 with its exact control,
+# H-4, F-13. Changed in place: the naming answers `IssuedRoots` (FoldFTests.testF3IssuedRootsForFailsClosed,
+# M1AlignTests, K07fTests.testK5 now assert INCOMPLETE where they caught a throw), every peer-own
+# `registerHandler` call names `.ownAct`, ServeBoundTests registers under the owner capability. Plants in
+# K07iTests' header.
 # RAISED 646 -> 663 (2026-12-07, K-07f-1 pass 2: core -H DRAFT 1, -F Amendment 3 F10-F13, -G Amendment 1
 # G4, keystone drifts 1 and 3; 651 ran before it): K07fTests, 12 cases — H-1, H-2, H-3, check_grant_covers'
 # type test, F-11, F-12, K5 x2 (null minted_under absent: stored readers + naming; presented chain), K6 (F13:
@@ -414,7 +423,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-663}"
+FLOOR="${SWIFT_TEST_FLOOR:-675}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

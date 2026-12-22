@@ -17,7 +17,8 @@
      F-12  -F F12: a policy entry that does not decode is DEAD: R's entry with `minted_under`
            a text string (and one with `ttl_ms` text, one with `grants` not an array) ->
            R's authenticate receives the FLOOR ONLY; control: R's entry removed -> `default`'s
-           (open) grants. The naming fails closed on it, as a value, never an exception.
+           (open) grants. The naming fails closed on it, as a value, never an exception
+           (since -F F14, 2026-12-07: reports itself incomplete, test/m1_k07i.ml).
      K5    §1.3: `minted_under: null` is absent at every stored reader (handler grant at
            dispatch, validate_own_grant; policy entry at entry_usable and the handshake;
            the naming) and on the presented chain. Controls: a text value (refused / dead)
@@ -212,9 +213,10 @@ let f11 ~check =
   let t1 = M1_roundf.recorded_root p r ~expires_at:ex () in
   let past = Int64.add ex (Int64.mul 10L Capability.skew_ms) in
   let names_at () =
-    match Peer.issued_roots_for p ~now:past ~identity:(h r) () with
-    | Ok l -> Some (List.exists (fun (e : Model.entity) -> String.equal e.Model.hash t1.Model.hash) l)
-    | Error _ -> None
+    (* -F F14: a complete naming's roots (an incomplete one reads as None, as an Error did) *)
+    let n = Peer.issued_roots_for p ~now:past ~identity:(h r) () in
+    if Peer.naming_complete n then Some (List.exists (fun (e : Model.entity) -> String.equal e.Model.hash t1.Model.hash) n.Peer.roots)
+    else None
   in
   rowb ~check "F-11 ANTECEDENT: T1 is expired at the clock the naming is given (past expires_at + S)"
     (Capability.request_expired ~now:past ex);
@@ -250,8 +252,12 @@ let f12 ~check =
        rowb ~check "F-12 ... entry_usable refuses it, and request's ceiling is nothing"
          ((not (Peer.entry_usable p e)) && Peer.policy_entry_bound p e = ([], None, None))
    | None -> rowb ~check "F-12 ... entry_usable refuses it, and request's ceiling is nothing" false);
-  rowb ~check "F-12 ... the naming for R fails closed on it, as a value (no exception)"
-    (match Peer.issued_roots_for p ~identity:(h r) () with Error _ -> true | Ok _ -> false | exception _ -> false);
+  (* REWRITTEN 2026-12-07 (-F F14): "fails closed on it" -> reports itself incomplete, the
+     entry's path listed. *)
+  rowb ~check "F-12 ... the naming for R reports itself INCOMPLETE on it, as a value (no exception)"
+    (match Peer.issued_roots_for p ~identity:(h r) () with
+     | n -> (not (Peer.naming_complete n)) && List.mem path n.Peer.unjudged
+     | exception _ -> false);
   Store.unbind p.Peer.store ~path;
   let _, (tok, _) = M1_k2.handshake p r in
   let g2 = match Model.field tok "grants" with Some (Cbor.Array l) -> l | _ -> [] in
@@ -269,13 +275,12 @@ let f12 ~check =
   let live = fst (Peer.mint_token p ~grantee_hash:(h r) ~grants:[ ga ] ()) in
   let put kvs = Store.bind p.Peer.store ~path:(abs p ("system/capability/policy/" ^ Model.hex (h r))) (Model.make ~typ:"system/capability/policy-entry" (m kvs)) in
   put (base @ [ ("minted_under", Cbor.Bytes live.Model.hash); ("ttl_ms", Cbor.Text "1000") ]);
-  rowb ~check "F-12 an entry with a live link and ttl_ms text: the naming fails closed (Error)"
-    (match Peer.issued_roots_for p ~identity:(h r) () with Error _ -> true | Ok _ -> false);
+  rowb ~check "F-12 an entry with a live link and ttl_ms text: the naming reports itself INCOMPLETE (-F F14)"
+    (not (Peer.naming_complete (Peer.issued_roots_for p ~identity:(h r) ())));
   put (base @ [ ("minted_under", Cbor.Bytes live.Model.hash) ]);
   rowb ~check "F-12 control: the same entry decoding: the naming answers and names the root"
-    (match Peer.issued_roots_for p ~identity:(h r) () with
-     | Ok l -> List.exists (fun (e : Model.entity) -> String.equal e.Model.hash live.Model.hash) l
-     | Error _ -> false)
+    (let n = Peer.issued_roots_for p ~identity:(h r) () in
+     Peer.naming_complete n && List.exists (fun (e : Model.entity) -> String.equal e.Model.hash live.Model.hash) n.Peer.roots)
 
 (* ── K5: minted_under null is absent ────────────────────────────────────────── *)
 let k5 ~check =
@@ -287,7 +292,7 @@ let k5 ~check =
   rowb ~check "K5 handler grant, minted_under null -> the naming answers (treats it as absent)" (named <> None);
   let _, _, call, valid, named = M1_align5.a2_grant '\x43' (`Set (Some (Cbor.Text "x"))) in
   row ~check "K5 control: handler grant, minted_under text -> refused" call pd;
-  rowb ~check "K5 control: ... validate_own_grant refuses, the naming errors" ((not valid) && named = None);
+  rowb ~check "K5 control: ... validate_own_grant refuses, the naming is incomplete (-F F14)" ((not valid) && named = None);
   (* policy entry (entry_usable, the handshake, the naming) *)
   let usable, mentioned, named = M1_align5.a2_policy '\x46' (`V Cbor.Null) in
   rowb ~check "K5 policy entry, minted_under null -> entry_usable admits it" usable;

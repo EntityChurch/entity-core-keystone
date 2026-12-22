@@ -199,8 +199,8 @@ func TestRev14OwnRegistrationGetsNoDefault(t *testing.T) {
 	man := mustEntity("system/handler/register-request", cbor.NewMap(cbor.Entry("manifest", cbor.NewMap(
 		cbor.Entry("name", cbor.Text("own")), cbor.Entry("operations", cbor.NewMap(cbor.Entry("run", emptyMap()))),
 		cbor.Entry("expression_path", cbor.Text("app/own-expr"))))))
-	own := MakeExecute("r14", "/"+p.localPeer+"/system/handler", "register", man, withResource(ResourceTarget("system/handler/app/own")))
-	if o := (handlersHandler{p}).register(&dispatchCtx{exec: own}); o.status != 200 {
+	// F17: the peer's own register is peerActHandlers, never a null capability.
+	if o := p.peerActHandlers("register", "system/handler/app/own", man); o.status != 200 {
 		t.Fatalf("the peer's own register: %d %q", o.status, ocCode(o))
 	}
 	g := r14GrantAt(t, p, "app/own")

@@ -295,7 +295,7 @@ func TestA2NonBytesMintedUnderDoesNotDecode(t *testing.T) {
 		}
 
 		// The withdrawal naming (F3/F9): an entry that does not decode is an error.
-		roots, err := p.IssuedRootsFor(f.y.IdentityHash())
+		roots, err := rootsComplete(p.IssuedRootsFor(f.y.IdentityHash()))
 		if (err != nil) != row.refused {
 			t.Errorf("A2 withdrawal: %s: err %v, error want %v", row.why, err, row.refused)
 		}
@@ -314,7 +314,7 @@ func TestA2NonBytesMintedUnderDoesNotDecode(t *testing.T) {
 	p.store.Bind("/"+p.localPeer+"/system/capability/policy/a2", mustEntity("system/capability/policy-entry",
 		cbor.NewMap(cbor.Entry("peer_pattern", cbor.Text("a2")), cbor.Entry("grants", valList()),
 			cbor.Entry("minted_under", text))))
-	if _, err := p.IssuedRootsFor(f.y.IdentityHash()); err == nil {
+	if _, err := rootsComplete(p.IssuedRootsFor(f.y.IdentityHash())); err == nil {
 		t.Error("A2 withdrawal: a stored policy entry whose minted_under is a text string named without error")
 	}
 }

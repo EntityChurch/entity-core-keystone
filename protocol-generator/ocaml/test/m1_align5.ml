@@ -297,7 +297,7 @@ let a2 ~check =
       let _, _, call, valid, named = a2_grant c (`Set (Some v)) in
       row ~check ("A2 handler grant, minted_under a " ^ what ^ " -> the dispatch through it") call pd;
       rowb ~check ("A2 handler grant, minted_under a " ^ what ^ " -> validate_own_grant refuses") (not valid);
-      rowb ~check ("A2 handler grant, minted_under a " ^ what ^ " -> the withdrawal naming ERRORS") (named = None))
+      rowb ~check ("A2 handler grant, minted_under a " ^ what ^ " -> the withdrawal naming is INCOMPLETE (-F F14)") (named = None))
     [ ("text string", Cbor.Text "not-a-hash", '\x53'); ("integer", Cbor.Uint 7L, '\x56') ];
   let _, _, call, valid, named = a2_grant '\x59' (`Set None) in
   row ~check "A2 control: handler grant, minted_under ABSENT -> the dispatch is served" call ok200;
@@ -309,7 +309,7 @@ let a2 ~check =
       rowb ~check ("A2 policy entry, minted_under a " ^ what ^ " -> entry_usable refuses") (not usable);
       rowb ~check ("A2 policy entry, minted_under a " ^ what ^ " -> the handshake's token carries none of its grants")
         (not mentioned);
-      rowb ~check ("A2 policy entry, minted_under a " ^ what ^ " -> the withdrawal naming ERRORS") (named = None))
+      rowb ~check ("A2 policy entry, minted_under a " ^ what ^ " -> the withdrawal naming is INCOMPLETE (-F F14)") (named = None))
     [ ("text string", Cbor.Text "not-a-hash", '\x60'); ("integer", Cbor.Uint 7L, '\x62') ];
   let usable, mentioned, named = a2_policy '\x64' `Absent in
   rowb ~check "A2 control: policy entry, minted_under ABSENT -> usable, its grant delivered, the naming answers"

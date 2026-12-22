@@ -311,7 +311,16 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        end-to-end (system/tree rebound → an installed body), fold_f's two expiry rows, and
 #        five own registers that needed a grant (now entity-native or scoped).
 #  470 = K-07f-1 alignment: + TestAL3PolicyEntryDecodeIsTypeLevelAndAL2DeadTTL (AL2, AL3).
-FLOOR="${GO_TEST_FLOOR:-470}"
+#  477 = core -F Am. 4/5 (F-13, F14-F17) and -H Am. 1 (H-4), 2026-12-07: + seven in
+#        k07i_test.go — F-17 and its null-not-own-act row, F-14 (a)(b)(c), F-15, F-16, H-4,
+#        F-13 — the F17, F14, F15 and H-4 rows each planted red. Rewritten in place, not
+#        added: TestF3IssuedRootsForFailsClosed, TestF3WidenedFailsClosedOnStoredEntries (an
+#        error and no roots → incomplete, judged roots named); five own registers re-pointed
+#        to peerActHandlers (a null capability is no authority at register, F17).
+#  479 = K-07i-1 alignment, 2026-12-07: + formalization FM-07d-1 F-14 (c) (planted red) and a null
+#        minted_under root is a root (green from the start: go already read it so).
+#  480 = + AL-D (an undecodable entry is listed and its root named; green at go from the build).
+FLOOR="${GO_TEST_FLOOR:-480}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

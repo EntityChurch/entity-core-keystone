@@ -159,27 +159,101 @@ type dispatchCtx struct {
 	// peerAct is the peer's OWN administrative act (core -F Am. 3 F13, §6.2 / §6.8
 	// *Peer-level writes*): the operator's withdrawal (configure the entry, then revoke
 	// every root the naming names), local configuration. It is SET IN ONE PLACE ONLY,
-	// peerAct() below — the administrative entry, which builds its own context and is
+	// peerActAt() below (behind peerAct and peerActHandlers) — the administrative entry, which builds its own context and is
 	// reachable from no request: runChain, the connect route and every handler's
 	// sub-dispatch build contexts that leave it false. It is NEVER inferred from a null
 	// capability: a context with no capability and no peerAct is no authority, and
 	// revoke and configure deny it 403 capability_denied (check_grant_covers on a null).
+	// Core -F Am. 5 F17 (§14.4): `register` reads it too — own act is the one road with
+	// no bound and no `minted_under`, and no other context reaches that road.
 	peerAct bool
+
+	// ownBehalf / handlerGrant: an access a handler makes on its OWN behalf (core -F Am. 5
+	// F17, §14.4; §6.8's table: "the executing handler's own grant for one it makes on its
+	// own behalf"). handlerGrant is that handler's own grant, and it is the authority the
+	// access runs under (accessAuthority). Set in ONE place only, handlerOwnBehalf() below,
+	// which no request and no wire route reaches.
+	ownBehalf    bool
+	handlerGrant Entity
+}
+
+// accessAuthority is §14.4's `authority_of_this_access(request, ctx)` (core -F Am. 5
+// F17, reading §6.8's table at the access): the principal's capability when the access
+// serves a caller's request; the executing handler's own grant when a handler acts on its
+// own behalf; otherwise none (ok == false). The peer's own act is NOT an authority here —
+// it is ctx.peerAct, an explicit state, never inferred from the none this answers.
+func (ctx *dispatchCtx) accessAuthority() (Entity, bool) {
+	switch {
+	case ctx == nil:
+		return Entity{}, false
+	case ctx.hasCap:
+		return ctx.callerCap, true
+	case ctx.ownBehalf:
+		return ctx.handlerGrant, true
+	}
+	return Entity{}, false
 }
 
 // peerAct runs a system/capability operation (`revoke`, `configure`) as the peer's own
 // administrative act — §6.8 *Peer-level writes*, outside the dispatch chain: no
 // capability is presented, none is checked, and nothing is minted under one (the entry
-// carries neither `minted_under` nor `expires_at`). It is the one place dispatchCtx's
-// peerAct is set (core -F Am. 3 F13: "an explicit state, set only at its administrative
-// entry and reachable from no request and no handler's sub-dispatch").
+// carries neither `minted_under` nor `expires_at`). peerActAt is the one place
+// dispatchCtx's peerAct is set (core -F Am. 3 F13: "an explicit state, set only at its
+// administrative entry and reachable from no request and no handler's sub-dispatch").
 // BEFORE (until 2026-12-07): the peer's own act was a handler call with NO capability,
 // and revoke/configure read that null as the peer's own act — so any in-process caller
 // reaching system/capability with no capability wrote markers and policy entries.
 func (p *Peer) peerAct(op string, params Entity) outcome {
-	exec := MakeExecute("peer-act", "/"+p.localPeer+"/system/capability", op, params,
-		withAuthor(p.identity.IdentityHash()))
-	return capabilityHandler{p}.handleOp(op, &dispatchCtx{exec: exec, included: make(Included), peerAct: true})
+	return p.peerActAt(capabilityHandler{p}, "system/capability", op, params)
+}
+
+// peerActHandlers runs a system/handler operation (`register`, `unregister`) at target
+// (system/handler/{pattern}) as the peer's own act (core -F Am. 5 F17, §14.4: "The peer's
+// own act (startup, local configuration) is an explicit state, never inferred from a
+// null"). The grant it mints carries neither `minted_under` nor `expires_at`. Bootstrap
+// does not reach `register` (bootstrapHandlerEntities binds the five writes itself), so
+// no peer-internal code calls this today; it is the road one must take.
+// BEFORE (until 2026-12-07): the peer's own register was a handler call with NO
+// capability, and register read that null as the peer's own act.
+func (p *Peer) peerActHandlers(op, target string, params Entity) outcome {
+	return p.peerActAt(handlersHandler{p}, "system/handler", op, params, withResource(ResourceTarget(target)))
+}
+
+// peerActAt builds the own-act context: the ONE place peerAct is set.
+func (p *Peer) peerActAt(h handler, rel, op string, params Entity, opts ...execOpt) outcome {
+	exec := MakeExecute("peer-act", "/"+p.localPeer+"/"+rel, op, params,
+		append([]execOpt{withAuthor(p.identity.IdentityHash())}, opts...)...)
+	return h.handleOp(op, &dispatchCtx{exec: exec, included: make(Included), peerAct: true})
+}
+
+// handlerOwnBehalf is the in-process seat for a handler that reaches system/handler on
+// its OWN behalf — an autonomous sub-dispatch, no caller (core -F Am. 5 F17, §14.4; §6.8:
+// "For autonomous operations (no external caller) … The handler grant is the sole
+// authority"). This peer has no production road for it (no handler of ours sub-dispatches
+// to system/handler); the seat exists so the rule is built and driven, and it is
+// unreachable from the wire: runChain and the connect route never set ownBehalf.
+//
+// It first runs §5.2's check_grant_covers("system/handler", op, {targets: [target]},
+// handlerGrant) — the dispatch check the sub-dispatch would face — and a grant that does
+// not cover it is 403 capability_denied, nothing written. Then the operation runs with
+// handlerGrant as the authority of the access (accessAuthority): `register` bounds the
+// requested grant by it (403 scope_exceeds_authority), mints under its content hash and
+// takes its expires_at, exactly as for a caller's capability. The handlers handler's own
+// writes stay under its own grant (ownPut), validated here as dispatch validates it.
+func (p *Peer) handlerOwnBehalf(handlerGrant Entity, op, target string, params Entity) outcome {
+	res := ResourceTarget(target)
+	exec := MakeExecute("own-behalf", "/"+p.localPeer+"/system/handler", op, params,
+		withAuthor(p.identity.IdentityHash()), withResource(res))
+	if !p.checkGrantCovers("system/handler", op, &res, handlerGrant, true, capResolve(nil, p.store)) {
+		return errOutcome(403, "capability_denied", "own behalf: the handler's grant does not cover "+op+" at "+target)
+	}
+	pattern := "/" + p.localPeer + "/system/handler"
+	ownGrant, code := p.validateOwnGrantCode(pattern)
+	if code != "" {
+		return errOutcome(403, code, "")
+	}
+	return handlersHandler{p}.handleOp(op, &dispatchCtx{exec: exec, included: make(Included),
+		pattern: pattern, ownGrant: ownGrant, ownBehalf: true, handlerGrant: handlerGrant})
 }
 
 // matchedGrant is the entry a handler applies (-G G4): dispatch's matched entry, or ok ==
@@ -443,6 +517,19 @@ func policyEntryDecodes(e Entity) bool {
 // matchedPolicyEntry is §6.2's resolution for a remote identity: exact match on its
 // hex system/peer hash, then its Base58 peer-id (the pre-contact form), then `default`.
 // An entry that matches suppresses the fallback even when its grants are empty.
+//
+// Core -F Am. 5 F15 (§14.2): a policy path BOUND to a hash whose entity this peer does
+// not hold MATCHES — the binding is at the path, and resolution finds an entry by its
+// path — and is DEAD: it answers unheldPolicyEntry, an entity of no type, which
+// policyEntryDecodes refuses, so every reader of the matched entry reads it as F12's
+// undecodable entry: authenticate and renew (deriveSeedGrants → the floor only;
+// mintHandshakeToken → no ttl_ms term, it has none it can read), the dialer's reciprocal
+// grant (the same mint), and `request` (requestCeiling → an empty ceiling; mintBounded →
+// no entry term). `default` is suppressed. If the bytes return (sync, a fetch by hash)
+// the entry is read as written.
+// BEFORE (until 2026-12-07): GetAt alone, so a bound entry whose bytes were not held read
+// as NO entry and fell through to `default`, which may grant more — losing state widened
+// what the peer honored.
 func (p *Peer) matchedPolicyEntry(remotePeer Entity, remotePeerID string) (Entity, bool) {
 	base := "/" + p.localPeer + "/system/capability/policy/"
 	for _, key := range []string{hexOf(remotePeer.Hash), remotePeerID, "default"} {
@@ -456,9 +543,18 @@ func (p *Peer) matchedPolicyEntry(remotePeer Entity, remotePeerID string) (Entit
 			// reader's question (policyEntryLive), never resolution's.
 			return e, true
 		}
+		if p.store.HashAt(base+key) != "" {
+			return unheldPolicyEntry(), true // F15: bound, not held — matches, dead
+		}
 	}
 	return Entity{}, false
 }
+
+// unheldPolicyEntry stands for an entry bound at a policy path whose entity this peer does
+// not hold (core -F Am. 5 F15). It has no type and no fields: policyEntryDecodes refuses
+// it, so it is dead at every reader, and no reader can find a term (grants, ttl_ms,
+// expires_at) in it.
+func unheldPolicyEntry() Entity { return Entity{} }
 
 // deriveSeedGrants is the §6.9a authenticate-time derivation: dual-form lookup
 // (hex -> Base58 -> default), then UNION the matched scope with the §4.4
@@ -569,9 +665,11 @@ func (p *Peer) outboundDispatch(c *conn, uri, operation string, params Entity, c
 // path is a `system/tree:put` on it, so the check is check_path_permission on the
 // handler grant dispatch validated, in the local frame. A context with no caller
 // capability is the peer's own in-process act (bootstrap, a test driving a handler
-// directly) and is not a dispatch; it is not checked.
+// directly) and is not a dispatch; it is not checked. A handler acting on its own behalf
+// (handlerOwnBehalf, core -F Am. 5 F17) carries no caller capability and IS checked: the
+// seat validated the handlers handler's grant into ctx.ownGrant as dispatch does.
 func (p *Peer) ownPut(ctx *dispatchCtx, path string) bool {
-	if ctx == nil || !ctx.hasCap {
+	if ctx == nil || (!ctx.hasCap && !ctx.ownBehalf) {
 		return true
 	}
 	return checkPathPermission(p.localPeer, "put", path, ctx.ownGrant, "system/tree")
@@ -630,14 +728,19 @@ func (c chainPlan) keepSigs(p *Peer) {
 
 // chainPersistPlan collects the presented capability's chain through the request's view.
 // ok == false: a chain that does not collect (it verified at dispatch, so this is not
-// expected). No caller capability: nothing to persist.
+// expected). No authority (the peer's own act): nothing to persist.
+// Core -F Am. 5 F17: the chain is the access's authority (accessAuthority) — the caller's
+// capability, or, for a handler registering on its own behalf, that handler's own grant,
+// which the new grant is minted under. BEFORE (until 2026-12-07): the caller's capability
+// alone.
 func (p *Peer) chainPersistPlan(ctx *dispatchCtx) (chainPlan, bool) {
 	var plan chainPlan
-	if ctx == nil || !ctx.hasCap {
+	authority, ok := ctx.accessAuthority()
+	if !ok {
 		return plan, true
 	}
 	resolve := capResolve(ctx.included, p.store)
-	chain, ok := collectChain(ctx.callerCap, resolve)
+	chain, ok := collectChain(authority, resolve)
 	if !ok {
 		return plan, false
 	}

@@ -319,6 +319,14 @@ public actor Store {
 
     public func isBound(path: String) -> Bool { tree[path] != nil }
 
+    /// -F F15 TEST SEAM (in process only; no road from the wire or from any handler): drop `h`'s
+    /// ENTITY from the content store and leave every binding of it — the BOUND, NOT HELD state
+    /// Amendment 5 §14.2 names (*"the tree maps a path to a hash (§1.4), and the content store may
+    /// not hold that hash's bytes"*). Nothing in this peer evicts content on its own; the state
+    /// arrives by sync ahead of the bytes or by storage loss, neither of which this peer runs, so
+    /// a row produces it here. Not internal state any reader may rely on.
+    func evictContent(_ h: [UInt8]) { content.removeValue(forKey: HashKey(h)) }
+
     // MARK: listing (§3.9) — one level under a prefix path
 
     /// §11.1 of -K DRAFT 2 ("a listing whose store read fails partway answers `500

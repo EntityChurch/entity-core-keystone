@@ -213,13 +213,13 @@ final class Rev14Tests: XCTestCase {
     /// (K07fTests.testK9…); a peer-own register that declares a scope still gets exactly it.
     func testX3NoDeclaredScopeIsAnEmptyGrant() async throws {
         let peer = try await Peer(seed: localSeed, conformanceHandlers: true)
-        let none = try await peer.registerHandler(pattern: "app/own")
+        let none = try await peer.registerHandler(pattern: "app/own", authority: .ownAct)
         XCTAssertNil(none, "K9: the peer's own register of a compiled empty-scope handler mints no grant")
         for p in ["system/type", "system/protocol/connect", "system/validate/echo", "system/tree", "app/own"] {
             let g = await ownGrant(peer, p)
             XCTAssertNil(g, "\(p): a compiled no-scope handler holds no grant (B-2, K9)")
         }
-        try await peer.registerHandler(pattern: "app/own-scoped", request: k9ScopedRequest())
+        try await peer.registerHandler(pattern: "app/own-scoped", request: k9ScopedRequest(), authority: .ownAct)
         let g = await ownGrant(peer, "app/own-scoped")
         XCTAssertNotNil(g, "a peer-own register that declares a scope has a grant")
         XCTAssertNil(g?.data.mapValue("minted_under"), "the peer's own act carries no minted_under (B C-10)")

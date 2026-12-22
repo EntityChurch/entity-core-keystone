@@ -90,7 +90,7 @@ final class GrantDispatchTests: XCTestCase {
             manifest.append(("internal_scope", .array([SeedGrant(handlers: ["system/tree"], resources: [rel + "/*"],
                                                                  operations: ["get"]).toValue()])))
         }
-        try await p.registerHandler(pattern: rel, request: .textMap([("manifest", .textMap(manifest))]))
+        try await p.registerHandler(pattern: rel, request: .textMap([("manifest", .textMap(manifest))]), authority: .ownAct)
     }
 
     func assertAnswer(_ r: (UInt64?, String?), _ status: UInt64, _ code: String, _ why: String,

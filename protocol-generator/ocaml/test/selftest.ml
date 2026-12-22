@@ -129,7 +129,9 @@ let () =
            (Cbor.Text "resource", Cbor.Map [ (Cbor.Text "targets", Cbor.Array [ Cbor.Text ("system/handler/" ^ pp) ]) ]);
            (Cbor.Text "params", Model.to_cbor reg_req) ])
   in
-  let r = Peer.handlers_handler peer reg_exec in
+  (* RE-POINTED 2026-12-07 (-F F17): the peer's own register is the explicit own-act state,
+     [Peer.own_handler_act]; [handlers_handler] with no capability is a null, refused 403. *)
+  let r = Peer.own_handler_act peer reg_exec in
   check "F1 register → 200" (r.Peer.status = 200 && String.equal r.Peer.result.Model.typ "system/handler/register-result");
   let typ_at rel = match Store.get_at peer.Peer.store ~path:(at rel) with Some e -> e.Model.typ | None -> "" in
   check "F1 write: manifest" (String.equal (typ_at pp) "system/handler");
@@ -838,6 +840,9 @@ let () =
      -G G4 (G-5), minted_under null is absent (K5), our drifts 1 (K8) and 3 (K9)
      (test/m1_k07f.ml). *)
   M1_k07f.k07f ~check;
+  (* 2026-12-07: K-07g-1 / -F Amendments 4 and 5 -- F17 (F-17), F14 (F-14), F15 (F-15), F16
+     (F-16), -H H1 exact (H-4), F-13 (test/m1_k07i.ml). *)
+  M1_k07i.k07i ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1123,7 +1128,13 @@ let () =
      granted (our drift 3): m1_rules R-c / R-d 7a / R-l', m1_s10 S10r, m1_rev56 U, m1_rev12 C2,
      m1_rev14 B2, m1_rev15 R3 x2, m1_c5 C5-KEPT. Plants in m1_k07f's header. *)
   (* 3213 = 3211 + 2 (K-07f-1 alignment AL4: H1 before the unrun-format test, + control). *)
-  let floor = 3213 in
+  (* 3259 = 3213 + 46 (2026-12-07, K-07g-1 / -F Amendments 4-5: test/m1_k07i.ml 46 -- F-17 16,
+     F-14 10, F-15 6, F-16 4, H-4 3, F-13 7). Rewritten, count unchanged (-F F14: the naming
+     reports itself incomplete instead of an Error): m1_roundf F3 CLOSED x3, F3W x4 (and its
+     [named] helper), m1_align5 A2 x4, m1_k07f F-11's helper, F-12 x3, K5 control. Re-pointed
+     to the explicit own act [Peer.own_handler_act] (-F F17): selftest F1, m1_rules
+     [register_demo]. Plants in m1_k07i's header. *)
+  let floor = 3270 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

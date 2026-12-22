@@ -49,7 +49,7 @@ import qualified EntityCore.Capability as Cap
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Peer (..), admitsNothing, builtinNoGrantScope, declaresNoScope, ownGrantVerdict, ownNoScopeHandler)
+import EntityCore.Peer (Naming (..), Peer (..), admitsNothing, builtinNoGrantScope, declaresNoScope, namingComplete, ownGrantVerdict, ownNoScopeHandler)
 import qualified EntityCore.Store as Store
 import FoldFSpec (anyP, hexI, markerAt, namesFor, q)
 import PeerHarness
@@ -202,7 +202,10 @@ spec = describe "M1 alignment round (A1-A4)" $ do
       mapM run [MUText, MUUInt, MUAbsent, MUBytes]
         `shouldReturn` [(403, Just "scope_exceeds_authority"), (403, Just "scope_exceeds_authority"), (200, Nothing), (200, Nothing)]
 
-    it "(A2-naming) the withdrawal naming over a stored grant / policy entry whose minted_under is text / an integer -> an error; controls: absent -> not named, no error; valid bytes -> its root named" $ do
+    -- RE-POINTED 2026-12-07 (-F Amendment 5 F14, §14.1): text / integer WAS an error
+    -- (the naming failed closed); such an entry is now unjudged — the naming is
+    -- incomplete and still names every root it can judge.
+    it "(A2-naming) the withdrawal naming over a stored grant / policy entry whose minted_under is text / an integer -> incomplete (F14); controls: absent -> not named, complete; valid bytes -> its root named" $ do
       let run at mu = do
             h <- newH False
             extra <- muField h mu
@@ -210,9 +213,9 @@ spec = describe "M1 alignment round (A1-A4)" $ do
               "grant" -> bindOwnGrant h "app/a2n" (tok (hOwner h) (hOwner h) Nothing [] extra)
               _ -> bindAt h ("system/capability/policy/" <> hexI q) (policyEntry (hexI q) [] extra)
             r <- namesFor h (hClient h)
-            pure (either (const "error") (\rs -> if null rs then "none" else "named") r :: Text)
+            pure (if not (namingComplete r) then "incomplete" else if null (namedRoots r) then "none" else "named" :: Text)
       rs <- sequence [run at mu | at <- ["grant", "policy" :: Text], mu <- [MUText, MUUInt, MUAbsent, MUBytes]]
-      rs `shouldBe` concat (replicate 2 ["error", "error", "none", "named"])
+      rs `shouldBe` concat (replicate 2 ["incomplete", "incomplete", "none", "named"])
 
   -- ── A3 ────────────────────────────────────────────────────────────────────
   describe "A3: max_scope never counts toward the grant scope; install and dispatch use one predicate" $ do

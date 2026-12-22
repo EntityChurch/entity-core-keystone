@@ -151,7 +151,7 @@ final class KDraft2Tests: XCTestCase {
         // `delegate` signs a CHILD, which is not recorded — its chain's root carries the record.
         // `register` (the handler grant minted at a caller's request) is recorded.
         // K9 (2026-12-07): a peer-own register of a compiled empty-scope handler writes no grant; this row needs one, so it declares a scope.
-        let registered = try await p.registerHandler(pattern: "app/k3", request: k9ScopedRequest())
+        let registered = try await p.registerHandler(pattern: "app/k3", request: k9ScopedRequest(), authority: .ownAct)
         let grant = try XCTUnwrap(registered)
         let gHeld = await p.holdsIssuanceRecord(grant.hash)
         XCTAssertTrue(gHeld, "the handler grant `register` mints is recorded")
@@ -297,7 +297,7 @@ final class KDraft2Tests: XCTestCase {
         await p.store.injectWriteFault(prefix: issuedPrefix)
         do {
             // K9 (2026-12-07): a peer-own register of a compiled empty-scope handler writes no grant; this row needs one, so it declares a scope.
-            _ = try await p.registerHandler(pattern: "app/k3f", request: k9ScopedRequest())
+            _ = try await p.registerHandler(pattern: "app/k3f", request: k9ScopedRequest(), authority: .ownAct)
             XCTFail("register minted a handler grant whose record it could not write")
         } catch is Peer.IssuanceError {}
         let manifest = await p.store.isBound(path: lp + "app/k3f")

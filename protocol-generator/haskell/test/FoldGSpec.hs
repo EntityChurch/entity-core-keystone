@@ -14,7 +14,9 @@
 --      entry to its root "whatever the state of that chain's other links": an entry
 --      its readers refuse (here: an interior link revoked) still names its root.
 --      An entry whose chain does not resolve still fails the naming closed.
---                                                     → (F-10) (F9, fail closed)
+--      (RE-POINTED 2026-12-07 by -F Amendment 5 F14: such an entry leaves the naming
+--      INCOMPLETE, its path listed — no longer an error.)
+--                                                     → (F-10) (F9 -> F14, unjudged)
 --   F7 (-F Amendment 2 §11.1) a withdrawal of R ends what this peer issued to R, not
 --      what a delegator S delegated to R.                                  → (F-9)
 --
@@ -50,7 +52,7 @@
 --   Suite after restore: 1226 examples, 0 failures (1215 + 11 here).
 module FoldGSpec (spec) where
 
-import Data.Either (isLeft, isRight)
+import Data.Either (isRight)
 import Data.Maybe (isJust)
 import Data.Text (Text)
 import Test.Hspec
@@ -59,7 +61,7 @@ import qualified EntityCore.Capability as Cap
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Peer (..), ownGrantVerdict, serveBound)
+import EntityCore.Peer (Naming (..), Peer (..), namingComplete, ownGrantVerdict, serveBound)
 import qualified EntityCore.Store as Store
 import FoldFSpec
   ( anyP
@@ -301,17 +303,21 @@ spec = describe "core -G G1 and -F Amendment 2 (F7 row, F9)" $ do
       namedFinal <- namesFor h (hClient h)
       let t1h = [hexOf (entHash (fst t1))]
       (liveBefore, refusedAfter, recordGone, hashes namedBefore, hashes namedAfter, hashes namedFinal)
-        `shouldBe` (True, True, True, Right t1h, Right t1h, Right [])
+        `shouldBe` (True, True, True, (t1h, True), (t1h, True), ([], True))
 
     -- INVERTED from Amendment 1's naming (BEFORE: an entry whose persisted chain does
     -- not resolve — one the readers refuse — was SKIPPED, 'Right []'). F9: it still
     -- fails the naming closed. No earlier row asserted the skip; this one pins the error.
-    it "(F9, fail closed) a stored entry whose minted_under does not resolve fails the naming (error), not a skip" $ do
+    -- RE-POINTED 2026-12-07 (-F Amendment 5 F14, §14.1, which replaces F9's last
+    -- sentence): an error (the naming failed closed, nothing named) -> the naming is
+    -- INCOMPLETE and lists the entry's path. Still never a skip.
+    it "(F9 -> F14, unjudged) a stored entry whose minted_under does not resolve leaves the naming incomplete, its path listed, not a skip" $ do
       h <- newH False
       let missing = tok (hOwner h) (hClient h) Nothing [treeGet] [(VText "tag", VText "never-stored")]
           g = tok (hOwner h) (hOwner h) Nothing [] [(VText "minted_under", VBytes (entHash missing))]
       bindAt h "system/capability/grants/app/f9u" g
-      isLeft <$> namesFor h (hClient h) `shouldReturn` True
+      n <- namesFor h (hClient h)
+      (namingComplete n, unjudgedPaths n) `shouldBe` (False, [absPath h "system/capability/grants/app/f9u"])
 
   -- ── F-9 ───────────────────────────────────────────────────────────────────
   describe "F-9 (-F Amendment 2 section 11.1, F7): a withdrawal of a delegate" $ do
@@ -327,7 +333,7 @@ spec = describe "core -G G1 and -F Amendment 2 (F7 row, F9)" $ do
           pure (h, fst ts, l)
         withdraw h who = do
           bindAt h ("system/capability/policy/" <> hexI who) (policyEntry (hexI who) [] [])
-          Right named <- namesFor h who
+          Naming named [] <- namesFor h who
           revokes <- mapM (revokeD h) named
           pure (map (hexOf . entHash) named, all (== (200, Nothing)) revokes)
     it "(F-9) S holds T_S, delegates L to R, R registers under L; R withdrawn -> R's naming is empty and the dispatch is served; control: revoke of L -> 403 permission_denied" $ do

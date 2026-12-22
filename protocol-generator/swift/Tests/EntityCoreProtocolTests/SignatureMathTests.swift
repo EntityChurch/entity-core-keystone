@@ -441,7 +441,7 @@ final class SignatureMathTests: XCTestCase {
     func testEveryLocalSignatureIsFoundByTheReadRecipe() async throws {
         let peer = try await Peer(seed: localSeed, conformanceHandlers: true)
         // K9 (2026-12-07): a peer-own register of a compiled empty-scope handler writes no grant; this row needs one, so it declares a scope.
-        try await peer.registerHandler(pattern: "app/c30", request: k9ScopedRequest())
+        try await peer.registerHandler(pattern: "app/c30", request: k9ScopedRequest(), authority: .ownAct)
         let prefix = "/" + local.peerID + "/system/signature/"
         let entries = await peer.store.listing(prefix: prefix)
         XCTAssertGreaterThan(entries.count, 5, "precondition: bootstrap and register stored signatures")
@@ -459,7 +459,7 @@ final class SignatureMathTests: XCTestCase {
     func testUnregisterRemovesNoSignature() async throws {
         let peer = try await Peer(seed: localSeed)
         // K9 (2026-12-07): a peer-own register of a compiled empty-scope handler writes no grant; this row needs one, so it declares a scope.
-        try await peer.registerHandler(pattern: "app/c30u", request: k9ScopedRequest())
+        try await peer.registerHandler(pattern: "app/c30u", request: k9ScopedRequest(), authority: .ownAct)
         guard let g = await peer.store.getAt(path: "/" + local.peerID + "/system/capability/grants/app/c30u"),
               let gh = g.contentHash else { return XCTFail("precondition: the grant is bound") }
         do { let v = await peer.store.isBound(path: pointer(local, gh)); XCTAssertTrue(v, "precondition") }

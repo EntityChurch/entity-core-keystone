@@ -168,7 +168,7 @@ func TestF3IssuedRootsForNamesEveryRoot(t *testing.T) {
 		y, _ := MakeIdentity(fixedSeed(0xE6))
 		other := recordedRoot(t, f.p, y.IdentityHash(), nil)
 
-		roots, err := f.p.IssuedRootsFor(f.x.IdentityHash())
+		roots, err := rootsComplete(f.p.IssuedRootsFor(f.x.IdentityHash()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -190,7 +190,10 @@ func TestF3IssuedRootsForNamesEveryRoot(t *testing.T) {
 	})
 }
 
-// F3 fails closed: a record it cannot judge is an error, never a skip.
+// F3 fails closed: a record it cannot judge is never a skip.
+// REWRITTEN 2026-12-07 (-F Am. 5 F14, §14.1): "fails closed" was an error and NO roots; it
+// is now a naming that names every root it can judge and reports itself incomplete,
+// listing the record it could not judge. Both shapes keep their input.
 func TestF3IssuedRootsForFailsClosed(t *testing.T) {
 	withoutFixtureRecords(func() {
 		f := newKFix(t, 0xD8)
@@ -198,15 +201,23 @@ func TestF3IssuedRootsForFailsClosed(t *testing.T) {
 		a := recordedRoot(t, f.p, f.x.IdentityHash(), nil)
 		b := recordedRoot(t, f.p, f.x.IdentityHash(), nil)
 		f.p.store.Bind(issuedPath(f.p.localPeer, a.Hash), b)
-		if _, err := f.p.IssuedRootsFor(f.x.IdentityHash()); err == nil {
-			t.Error("F3: a record binding another root was skipped, not an error")
+		nm := f.p.IssuedRootsFor(f.x.IdentityHash())
+		if nm.Complete() || !unjudgedHas(nm, issuedPath(f.p.localPeer, a.Hash)) {
+			t.Errorf("F3/F14: a record binding another root was not reported unjudged (%v)", nm.Unjudged)
+		}
+		if !rootSet(nm.Roots)[hexOf(b.Hash)] || !rootSet(nm.Roots)[hexOf(f.tok.Hash)] {
+			t.Error("F14: the roots it can judge were not named beside the unjudged record")
 		}
 		f.p.store.Bind(issuedPath(f.p.localPeer, a.Hash), a)
 		// A record that names no grantee.
 		odd := mustEntity("system/capability/revocation", cbor.NewMap(cbor.Entry("token", cbor.Bytes(a.Hash))))
 		f.p.store.Bind(issuedPath(f.p.localPeer, odd.Hash), odd)
-		if _, err := f.p.IssuedRootsFor(f.x.IdentityHash()); err == nil {
-			t.Error("F3: a record naming no grantee was skipped, not an error")
+		nm = f.p.IssuedRootsFor(f.x.IdentityHash())
+		if nm.Complete() || !unjudgedHas(nm, issuedPath(f.p.localPeer, odd.Hash)) {
+			t.Errorf("F3/F14: a record naming no grantee was not reported unjudged (%v)", nm.Unjudged)
+		}
+		if got := rootSet(nm.Roots); !got[hexOf(a.Hash)] || !got[hexOf(b.Hash)] {
+			t.Error("F14: the roots it can judge were not named beside the grantee-less record")
 		}
 	})
 }
@@ -298,32 +309,32 @@ func (f f7Fix) named(roots []Entity, err error) bool {
 func TestF3WidenedNamesTheRootAStoredEntryRestsOn(t *testing.T) {
 	withoutFixtureRecords(func() {
 		f := newF7(t, 0xDA)
-		if !f.named(f.p.IssuedRootsFor(f.x.IdentityHash())) {
+		if !f.named(rootsComplete(f.p.IssuedRootsFor(f.x.IdentityHash()))) {
 			t.Fatal("antecedent: T1, recorded, is not named")
 		}
 		f.drop()
-		if !f.named(f.p.IssuedRootsFor(f.x.IdentityHash())) {
+		if !f.named(rootsComplete(f.p.IssuedRootsFor(f.x.IdentityHash()))) {
 			t.Error("F3 widened: T1's record dropped, the root two stored entries rest on is not named")
 		}
 		grant := r14GrantAt(t, f.p, "app/h")
 		entry, _ := f.p.store.GetAt(f.policyPath(f.q.PeerID()))
 		f.p.store.Unbind(f.policyPath(f.q.PeerID()))
-		if !f.named(f.p.IssuedRootsFor(f.x.IdentityHash())) {
+		if !f.named(rootsComplete(f.p.IssuedRootsFor(f.x.IdentityHash()))) {
 			t.Error("F3 widened: T1 not named through the handler grant alone")
 		}
 		f.p.store.Bind(f.policyPath(f.q.PeerID()), entry)
 		f.p.store.Unbind(grantPathFor(f.p.localPeer, "app/h"))
-		if !f.named(f.p.IssuedRootsFor(f.x.IdentityHash())) {
+		if !f.named(rootsComplete(f.p.IssuedRootsFor(f.x.IdentityHash()))) {
 			t.Error("F3 widened: T1 not named through the policy entry alone")
 		}
 		f.p.store.Unbind(f.policyPath(f.q.PeerID()))
-		if f.named(f.p.IssuedRootsFor(f.x.IdentityHash())) {
+		if f.named(rootsComplete(f.p.IssuedRootsFor(f.x.IdentityHash()))) {
 			t.Error("F3 widened: T1 named with no record and no stored entry resting on it")
 		}
 		// Grantee and revocation still bind the stored branch: another identity's naming
 		// does not name T1, and a revoked T1 is not named. Expiry does not (F10, below).
 		f.p.store.Bind(grantPathFor(f.p.localPeer, "app/h"), grant)
-		if f.named(f.p.IssuedRootsFor(f.q.IdentityHash())) {
+		if f.named(rootsComplete(f.p.IssuedRootsFor(f.q.IdentityHash()))) {
 			t.Error("F3 widened: T1 (grantee R) named for Q")
 		}
 		// Expiry (T1 has no expires_at on this open-grants peer): an expiring root R holds
@@ -337,19 +348,19 @@ func TestF3WidenedNamesTheRootAStoredEntryRestsOn(t *testing.T) {
 		f.p.store.Bind(f.policyPath(y.PeerID()), mustEntity("system/capability/policy-entry", cbor.NewMap(
 			cbor.Entry("peer_pattern", cbor.Text(y.PeerID())), cbor.Entry("grants", valList()),
 			cbor.Entry("expires_at", cbor.Uint(exp)), cbor.Entry("minted_under", cbor.Bytes(er.Hash)))))
-		if roots, err := f.p.IssuedRootsFor(f.x.IdentityHash()); err != nil || !rootSet(roots)[hexOf(er.Hash)] {
+		if roots, err := rootsComplete(f.p.IssuedRootsFor(f.x.IdentityHash())); err != nil || !rootSet(roots)[hexOf(er.Hash)] {
 			t.Errorf("F3 widened: an expiring stored-branch root not named before expires_at + S (err %v)", err)
 		}
 		func() {
 			prev := nowMillis
 			nowMillis = func() uint64 { return exp + VALIDITY_SKEW_MS + 1 }
 			defer func() { nowMillis = prev }()
-			if roots, err := f.p.IssuedRootsFor(f.x.IdentityHash()); err != nil || !rootSet(roots)[hexOf(er.Hash)] {
+			if roots, err := rootsComplete(f.p.IssuedRootsFor(f.x.IdentityHash())); err != nil || !rootSet(roots)[hexOf(er.Hash)] {
 				t.Errorf("F3 widened (F10): a stored-branch root not named past expires_at + S (err %v)", err)
 			}
 		}()
 		f.revoke(f.tok.Hash)
-		if f.named(f.p.IssuedRootsFor(f.x.IdentityHash())) {
+		if f.named(rootsComplete(f.p.IssuedRootsFor(f.x.IdentityHash()))) {
 			t.Error("F3 widened: T1 named after its revoke")
 		}
 	})
@@ -357,11 +368,24 @@ func TestF3WidenedNamesTheRootAStoredEntryRestsOn(t *testing.T) {
 
 // F3 widened fails closed on the stored branch: a listed entry it cannot read, a root that
 // names no grantee, and (-F Am. 2 F9) an entry whose chain does not resolve — even though
-// every reader already refuses it for exactly that reason — are errors.
+// every reader already refuses it for exactly that reason — are never skipped.
+// REWRITTEN 2026-12-07 (-F Am. 5 F14): each was an error and no roots; each is now an
+// unjudged path in an incomplete naming that still names the root it can judge (f.tok,
+// recorded).
 func TestF3WidenedFailsClosedOnStoredEntries(t *testing.T) {
 	withoutFixtureRecords(func() {
 		f := newKFix(t, 0xDC)
 		y, _ := MakeIdentity(fixedSeed(0xDE))
+		incomplete := func(path, why string) {
+			t.Helper()
+			nm := f.p.IssuedRootsFor(f.x.IdentityHash())
+			if nm.Complete() || !unjudgedHas(nm, path) {
+				t.Errorf("F3 widened/F14: %s was not reported unjudged (%v)", why, nm.Unjudged)
+			}
+			if !rootSet(nm.Roots)[hexOf(f.tok.Hash)] {
+				t.Errorf("F14: %s: the recorded root it can judge was not named", why)
+			}
+		}
 		// The grantee-less root is a system/capability/token (K-07f-1 K1): it was a
 		// system/capability/revocation until 2026-12-07, which -H H1 now refuses at the
 		// stored-authority walk, so the antecedent (the reader admits it) no longer held.
@@ -383,9 +407,7 @@ func TestF3WidenedFailsClosedOnStoredEntries(t *testing.T) {
 				t.Fatalf("antecedent: %s minted under a grantee-less root is admitted by the reader", c.what)
 			}
 			f.p.store.Bind(c.path, c.e)
-			if _, err := f.p.IssuedRootsFor(f.x.IdentityHash()); err == nil {
-				t.Errorf("F3 widened: %s resting on a root that names no grantee was skipped, not an error", c.what)
-			}
+			incomplete(c.path, c.what+" resting on a root that names no grantee")
 			f.p.store.Unbind(c.path)
 		}
 		// Listed, unreadable: the tree names a hash the content store does not hold.
@@ -393,9 +415,7 @@ func TestF3WidenedFailsClosedOnStoredEntries(t *testing.T) {
 		f.p.store.mu.Lock()
 		f.p.store.tree[path] = hexOf(odd.Hash) + "00"
 		f.p.store.mu.Unlock()
-		if _, err := f.p.IssuedRootsFor(f.x.IdentityHash()); err == nil {
-			t.Error("F3 widened: a listed handler grant that cannot be read was skipped, not an error")
-		}
+		incomplete(path, "a listed handler grant that cannot be read")
 		f.p.store.Unbind(path)
 		// An entry the reader already refuses (its minted_under resolves to nothing): an ERROR
 		// since -F Am. 2 F9 — the naming reads no reader's verdict, and a chain it cannot walk
@@ -409,9 +429,7 @@ func TestF3WidenedFailsClosedOnStoredEntries(t *testing.T) {
 		if f.p.storedAuthorityVerdict(dead) == VerdictAllow {
 			t.Fatal("antecedent: an unresolvable minted_under is admitted")
 		}
-		if _, err := f.p.IssuedRootsFor(f.x.IdentityHash()); err == nil {
-			t.Error("F9: an entry whose chain does not resolve was skipped, not an error (the naming must not read the reader's verdict)")
-		}
+		incomplete(grantPathFor(f.p.localPeer, "app/dead"), "F9: an entry whose chain does not resolve (the naming must not read the reader's verdict)")
 	})
 }
 
@@ -474,7 +492,7 @@ func TestF8WithdrawalReachesWhatADroppedRecordLeaves(t *testing.T) {
 		r4Expect(t, f.ownAct("configure", mustEntity("system/capability/policy-entry", cbor.NewMap(
 			cbor.Entry("peer_pattern", cbor.Text(f.x.PeerID())), cbor.Entry("grants", valList())))),
 			200, "", "F-8: the policy write — R's entry empty")
-		roots, err := f.p.IssuedRootsFor(f.x.IdentityHash())
+		roots, err := rootsComplete(f.p.IssuedRootsFor(f.x.IdentityHash()))
 		if !f.named(roots, err) {
 			t.Error("F-8: the naming for R does not name T1, whose record was dropped")
 		}
@@ -526,7 +544,7 @@ func TestF10NamingCountsAnEntryItsReadersRefuse(t *testing.T) {
 			t.Fatalf("antecedent: Z's handler grant does not validate: %s", code)
 		}
 		f.drop()
-		if !f.named(f.p.IssuedRootsFor(f.x.IdentityHash())) {
+		if !f.named(rootsComplete(f.p.IssuedRootsFor(f.x.IdentityHash()))) {
 			t.Error("F-10 control: before L's revoke, T1 (record dropped) is not named for R")
 		}
 
@@ -537,12 +555,12 @@ func TestF10NamingCountsAnEntryItsReadersRefuse(t *testing.T) {
 		if v := f.p.storedAuthorityVerdict(r14GrantAt(t, f.p, "app/hz")); v == VerdictAllow {
 			t.Fatal("antecedent: L revoked, storedAuthorityVerdict still admits Z's grant")
 		}
-		if !f.named(f.p.IssuedRootsFor(f.x.IdentityHash())) {
+		if !f.named(rootsComplete(f.p.IssuedRootsFor(f.x.IdentityHash()))) {
 			t.Error("F-10: L revoked and T1's record dropped, the naming for R does not include T1 (it read the reader's verdict)")
 		}
 
 		f.revoke(f.tok.Hash)
-		if f.named(f.p.IssuedRootsFor(f.x.IdentityHash())) {
+		if f.named(rootsComplete(f.p.IssuedRootsFor(f.x.IdentityHash()))) {
 			t.Error("F-10 control: T1 revoked, T1 is still named")
 		}
 	})
@@ -591,7 +609,7 @@ func (g f9Fix) withdraw(id Identity) int {
 	r4Expect(g.t, g.ownAct("configure", mustEntity("system/capability/policy-entry", cbor.NewMap(
 		cbor.Entry("peer_pattern", cbor.Text(id.PeerID())), cbor.Entry("grants", valList())))),
 		200, "", "the policy write — the withdrawn identity's entry, empty")
-	roots, err := g.p.IssuedRootsFor(id.IdentityHash())
+	roots, err := rootsComplete(g.p.IssuedRootsFor(id.IdentityHash()))
 	if err != nil {
 		g.t.Fatalf("IssuedRootsFor: %v", err)
 	}

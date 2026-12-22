@@ -149,9 +149,8 @@ func TestS13r4ConstraintsSkipNotDeny(t *testing.T) {
 		cbor.Entry("operations", cbor.NewMap(cbor.Entry("run", emptyMap()))),
 		cbor.Entry("constraint_keys", strList("region")),
 	))))
-	reg := MakeExecute("r4", "/"+p.localPeer+"/system/handler", "register", man,
-		withResource(ResourceTarget("system/handler/app/geo")))
-	if o := (handlersHandler{p}).register(&dispatchCtx{exec: reg}); o.status != 200 {
+	// F17: the peer's own register is peerActHandlers, never a null capability.
+	if o := p.peerActHandlers("register", "system/handler/app/geo", man); o.status != 200 {
 		t.Fatalf("register app/geo: %d", o.status)
 	}
 	he, _ := p.store.GetAt("/" + p.localPeer + "/app/geo")

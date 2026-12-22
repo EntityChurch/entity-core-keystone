@@ -382,7 +382,14 @@ run() {
 #         (A1-A4), added at 1238 without a raise. Re-pointed: GrantDispatchSpec (4) and
 #         (B2d), AlignM1Spec (A4) (403 -> 501, drift 1), FoldFSpec (F3a) (the expired root
 #         is named, F10). Eleven plants, each red on its named rows.
-FLOOR="${HS_TEST_FLOOR:-1255}"
+#   1270 = 2026-12-07, K-07i-1 alignment: formalization FM-07d-1 F-14 (c); a null minted_under root is a root; AL-D.
+#   1267 = 2026-12-07, pass 3 K-07i (-F Amendment 5 F14-F17, Amendment 4's F-13 row, -H
+#         Amendment 1's H-4): + K07iSpec 12 (F-17, F17-null, F17-behalf, F17-seat,
+#         F17-own-no-grant, F-14a/b/c, F-15, F-16, H-4, F-13). Re-pointed (F14 replaces
+#         F9's fail-closed with an incomplete naming): FoldFSpec (F3b), FoldGSpec (F9 ->
+#         F14), AlignM1Spec (A2-naming), K07fSpec (K5-naming). Seven plants, each red on
+#         its named rows.
+FLOOR="${HS_TEST_FLOOR:-1270}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

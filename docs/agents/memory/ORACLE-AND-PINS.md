@@ -655,3 +655,11 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   exactly the added rows (here: +`session_42a_p7a_preauth_close_no_byte`, nothing removed). Then write the new digest
   and retire the old one. **Candidate check (not built):** the gate could print *"pin lags: all N report <digest>, none
   starved"* instead of the starved-run message when that holds.
+
+- **"WAITING ON GO'S ORACLE" IS A CLAIM, AND IT ROTS BY THE HOUR (2026-12-07).** K-07f-1's handoff said the re-measure
+  waited on go's oracle carrying H-1/H-2. Go had pushed them (`34cc3b98`, in `890e97e4`) before that handoff was written,
+  and its own packet said *"keystone re-measures once against this oracle at its pace"*; the next session found it
+  only because it read go's packet. **Mechanism:** a dependency recorded as prose is never re-asked. **Enforcement
+  point, until it is a tool:** before carrying a "waits on go" line, run
+  `git -C ../entity-core-go log --oneline <pin>..origin/dev -- cmd/internal/validate` and say what it lists. Candidate
+  for a check: `oracle-bootstrap.sh --behind` printing the declared-check delta from the pin to go's `origin/dev`.

@@ -265,7 +265,7 @@ final class Rev56Tests: XCTestCase {
     func testRev5UnregisterRemovesNoSignature() async throws {
         let peer = try await Peer(seed: localSeed)
         // K9 (2026-12-07): a peer-own register of a compiled empty-scope handler writes no grant; this row needs one, so it declares a scope.
-        try await peer.registerHandler(pattern: "app/u56", request: k9ScopedRequest())
+        try await peer.registerHandler(pattern: "app/u56", request: k9ScopedRequest(), authority: .ownAct)
         let p = "/" + local.peerID + "/"
         guard let g = await peer.store.getAt(path: p + "system/capability/grants/app/u56"),
               let gh = g.contentHash else { return XCTFail("precondition: the grant is bound") }

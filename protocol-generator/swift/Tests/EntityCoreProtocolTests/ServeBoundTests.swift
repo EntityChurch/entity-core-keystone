@@ -42,7 +42,14 @@ final class ServeBoundTests: XCTestCase {
         // K9 (2026-12-07): these rows read the grant `register` writes, so each is a register AT A
         // CALLER'S REQUEST (all five writes); the peer's own register of a compiled empty-scope
         // handler now writes no grant (K07fTests.testK9…).
-        try await peer.registerHandler(pattern: pattern, request: .textMap(req), atCallerRequest: true)
+        // -F F17 (2026-12-07): a register that is not the peer's own act runs under an authority,
+        // never a null — here the peer's owner capability (`*` over its namespace, no expiry), so
+        // the grant is the requested scope, `minted_under` the owner capability. BEFORE: a null
+        // capability with `atCallerRequest: true`, which F17 refuses 403 capability_denied.
+        let ownerEntry = await peer.store.getAt(path: "/" + peer.localPeerID + "/system/capability/policy/"
+                                                + Hex.encode(peer.identity.identityHash))
+        let owner = try XCTUnwrap(ownerEntry)
+        try await peer.registerHandler(pattern: pattern, request: .textMap(req), authority: .presented(owner))
     }
 
     // (testBootstrapTreeTakesTheDefaultSelfGrant, testDefaultSelfGrantShape and

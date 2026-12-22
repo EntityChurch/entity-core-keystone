@@ -82,10 +82,14 @@ let marker (tok : Model.entity) =
 let bind_marker (p : Peer.t) (tok : Model.entity) =
   Store.bind p.Peer.store ~path:(Capability.revocation_marker_path ~local_peer:p.Peer.local_peer tok.Model.hash) (marker tok)
 
+(* RE-POINTED 2026-12-07 (-F F14, Amendment 5 §14.1): the naming answers a [Peer.naming] --
+   the roots it judged and the paths it could not judge. [named] is [Some roots] only when the
+   naming is COMPLETE; [fails_closed] now reads "reports itself incomplete" (until 2026-12-07
+   the naming was an [Error] naming nothing). The partial roots of an incomplete naming are
+   asserted in m1_k07i's F-14 rows. *)
 let named (p : Peer.t) (who : Identity.t) =
-  match Peer.issued_roots_for p ~identity:(h who) () with
-  | Ok roots -> Some (List.map (fun (r : Model.entity) -> r.Model.hash) roots)
-  | Error _ -> None
+  let n = Peer.issued_roots_for p ~identity:(h who) () in
+  if Peer.naming_complete n then Some (List.map (fun (r : Model.entity) -> r.Model.hash) n.Peer.roots) else None
 let names p who (tok : Model.entity) = match named p who with Some l -> List.mem tok.Model.hash l | None -> false
 let fails_closed p who = named p who = None
 
@@ -162,24 +166,25 @@ let f3 ~check =
   let in_skew = recorded_root p x ~expires_at:(Int64.sub (Peer.now_ms ()) 1_000L) () in
   rowb ~check "F3 a root past expires_at but within S is named" (names p x in_skew)
 
-(* F3 fails closed: a record it cannot judge is an error, never a skip. *)
+(* F3 fails closed: a record it cannot judge leaves the naming INCOMPLETE, never a silent skip
+   (-F F14; until 2026-12-07 an error naming nothing). *)
 let f3_closed ~check =
   let p = fresh '\xf4' in
   let x = Identity.of_seed (String.make 32 '\xf5') in
   let a = recorded_root p x () and b = recorded_root p x () in
   rowb ~check "F3 CLOSED antecedent: two records, named" (names p x a && names p x b);
   Store.bind p.Peer.store ~path:(Capability.issuance_record_path ~local_peer:p.Peer.local_peer a.Model.hash) b;
-  rowb ~check "F3 CLOSED a record binding another root is an error" (fails_closed p x);
+  rowb ~check "F3 CLOSED a record binding another root leaves the naming incomplete" (fails_closed p x);
   Store.bind p.Peer.store ~path:(Capability.issuance_record_path ~local_peer:p.Peer.local_peer a.Model.hash) a;
   let odd = Model.make ~typ:"system/capability/revocation" (m [ ("token", Cbor.Bytes a.Model.hash) ]) in
   Store.bind p.Peer.store ~path:(Capability.issuance_record_path ~local_peer:p.Peer.local_peer odd.Model.hash) odd;
-  rowb ~check "F3 CLOSED a record naming no grantee is an error" (fails_closed p x);
+  rowb ~check "F3 CLOSED a record naming no grantee leaves the naming incomplete" (fails_closed p x);
   Store.unbind p.Peer.store ~path:(Capability.issuance_record_path ~local_peer:p.Peer.local_peer odd.Model.hash);
   rowb ~check "F3 CLOSED control: healed, named again" (names p x a);
   fail_at p [ `Read ] "/system/capability/issued/" (Store.Storage_error "injected");
   let r = fails_closed p x in
   heal p;
-  rowb ~check "F3 CLOSED a listed record whose read fails is an error" r
+  rowb ~check "F3 CLOSED a listed record whose read fails leaves the naming incomplete" r
 
 (* ── F3W / F6 / F-7 / F-8 fixture: R holds T1 and builds under it ──────────── *)
 type built = { p : Peer.t; r : Identity.t; q : Identity.t; z : Identity.t; zconn : Peer.conn; t1 : Model.entity * Model.entity list; pat : string }
@@ -237,9 +242,9 @@ let f3w ~check =
   Store.bind b.p.Peer.store ~path:(abs b.p "system/capability/policy/rf-exp")
     (Model.make ~typ:"system/capability/policy-entry"
        (m [ ("peer_pattern", Cbor.Text "rf-exp"); ("grants", Cbor.Array []); ("minted_under", Cbor.Bytes root.Model.hash) ]));
-  let names_at now = match Peer.issued_roots_for b.p ~now ~identity:(h b.r) () with
-    | Ok l -> List.exists (fun (e : Model.entity) -> String.equal e.Model.hash root.Model.hash) l
-    | Error _ -> false in
+  let names_at now =
+    let n = Peer.issued_roots_for b.p ~now ~identity:(h b.r) () in
+    Peer.naming_complete n && List.exists (fun (e : Model.entity) -> String.equal e.Model.hash root.Model.hash) n.Peer.roots in
   rowb ~check "F3W-X an expiring root, record dropped, a stored entry resting on it: named within expires_at + S"
     (names_at (Int64.add ex (Int64.sub Capability.skew_ms 1L)));
   (* REWRITTEN 2026-12-07 (-F F10): this row pinned "not named at expires_at + S". The naming
@@ -256,18 +261,18 @@ let f3w ~check =
   in
   Store.bind p.Peer.store ~path:(Capability.grant_path_for ~local_peer:p.Peer.local_peer "app/rf/orphan") orphan;
   Store.bind p.Peer.store ~path:(abs p ("system/signature/" ^ Model.hex orphan.Model.hash)) sg;
-  rowb ~check "F3W (F9) an entry whose link resolves nowhere (its readers refuse it) fails the naming closed, never a skip"
+  rowb ~check "F3W (F9) an entry whose link resolves nowhere (its readers refuse it) leaves the naming incomplete, never a silent skip"
     (fails_closed p b.r);
   Store.unbind p.Peer.store ~path:(Capability.grant_path_for ~local_peer:p.Peer.local_peer "app/rf/orphan");
   (* fail closed: a listed stored entry whose read fails *)
   fail_at p [ `Read ] "/system/capability/grants/app/rf/" (Store.Storage_error "injected");
   let r = fails_closed p b.r in
   heal p;
-  rowb ~check "F3W CLOSED a listed handler grant whose read fails is an error" r;
+  rowb ~check "F3W CLOSED a listed handler grant whose read fails leaves the naming incomplete" r;
   fail_at p [ `List ] "/system/capability/policy/" (Store.Storage_error "injected");
   let r = fails_closed p b.r in
   heal p;
-  rowb ~check "F3W CLOSED a policy listing that fails is an error" r;
+  rowb ~check "F3W CLOSED a policy listing that fails leaves the naming incomplete" r;
   (* fail closed: a live entry whose chain's root names no grantee *)
   let nog = Model.make ~typ:"system/capability/token"
       (m [ ("granter", Cbor.Bytes (h p.Peer.identity)); ("grants", Cbor.Array []); ("created_at", Cbor.Uint (Peer.now_ms ())) ]) in
@@ -275,7 +280,7 @@ let f3w ~check =
   let e = Model.make ~typ:"system/capability/policy-entry"
       (m [ ("peer_pattern", Cbor.Text "rf-nog"); ("grants", Cbor.Array []); ("minted_under", Cbor.Bytes nog.Model.hash) ]) in
   Store.bind p.Peer.store ~path:(abs p "system/capability/policy/rf-nog") e;
-  rowb ~check "F3W CLOSED a live stored entry whose root names no grantee is an error" (fails_closed p b.r);
+  rowb ~check "F3W CLOSED a live stored entry whose root names no grantee leaves the naming incomplete" (fails_closed p b.r);
   Store.unbind p.Peer.store ~path:(abs p "system/capability/policy/rf-nog");
   rowb ~check "F3W CLOSED control: healed, T1 named again" (names p b.r (fst b.t1))
 

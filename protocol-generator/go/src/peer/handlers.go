@@ -1471,21 +1471,39 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	} else if hasInternal && internalScope.Kind == cbor.KindArray {
 		grantScope = internalScope
 	}
-	if ctx.hasCap && !grantsWithinCapability(p.localPeer, grantScope, ctx.callerCap, capResolve(ctx.included, p.store)) {
-		return errOutcome(403, "scope_exceeds_authority", "register: the handler's grant exceeds the caller's capability")
+	// Core -F Am. 5 F17 (§14.4, §6.2 register's `presented` line): the mint is bounded by,
+	// and minted under, the AUTHORITY THIS ACCESS RUNS UNDER (accessAuthority, §6.8's
+	// table) — the caller's capability when register serves a caller's request; the
+	// executing handler's own grant when a handler registers on its own behalf
+	// (handlerOwnBehalf). The peer's own act is the explicit state ctx.peerAct
+	// (peerActHandlers), never a null: not own act and no authority is a mint at no
+	// authority, 403 capability_denied, nothing written. Every later `presented is null`
+	// test reads `own act`.
+	// BEFORE (until 2026-12-07): `presented = caller capability; null for the peer's own
+	// acts` — a register reached with no capability (any in-process caller, a handler's
+	// autonomous sub-dispatch) was read as the peer's own act: unbounded, no
+	// `minted_under`, so authority to install a handler at a pattern was authority to
+	// grant it anything.
+	authority, hasAuthority := ctx.accessAuthority()
+	ownAct := ctx.peerAct
+	if !ownAct && !hasAuthority {
+		return errOutcome(403, "capability_denied", "register: a mint at no authority")
+	}
+	if !ownAct && !grantsWithinCapability(p.localPeer, grantScope, authority, capResolve(ctx.included, p.store)) {
+		return errOutcome(403, "scope_exceeds_authority", "register: the handler's grant exceeds the authority of this access")
 	}
 
 	// (3a) the self-issued handler grant, minted (not yet bound). Revision 14 S-15
-	// rules 2–3 (B2): a grant minted at a caller's request carries `expires_at` = the
-	// presented capability's (none if it has none) and `minted_under` = its content hash
-	// (B C-10: the field was `parent` until 2026-10-15), set by the peer. The peer's own
-	// registration carries neither.
+	// rules 2–3 (B2): a grant minted under an authority (F17: the caller's capability, or
+	// the executing handler's own grant) carries `expires_at` = that authority's (none if
+	// it has none) and `minted_under` = its content hash (B C-10: the field was `parent`
+	// until 2026-10-15), set by the peer. The peer's own act carries neither.
 	var parentH []byte
 	var expiry *uint64
 	createdAt := nowMillis()
-	if ctx.hasCap {
-		parentH = ctx.callerCap.Hash
-		if ex, ok := ctx.callerCap.Uint("expires_at"); ok {
+	if !ownAct {
+		parentH = authority.Hash
+		if ex, ok := authority.Uint("expires_at"); ok {
 			// §6.2 rule 2 (0.8.3.26): a mint whose expires_at is not later than its
 			// created_at is refused — a peer never stores a grant that is already empty.
 			if ex <= createdAt {
@@ -1498,14 +1516,17 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	// and internal_scope (each absent, null or empty); for the peer's OWN register (no
 	// presented capability) of a COMPILED handler (no expression_path) it means NO grant:
 	// writes 3 and 4 do not occur, nothing is minted or recorded, and dispatch admits the
-	// absence (absentGrantAdmitted → 501, no body). A register at a caller's request
-	// always writes all five.
+	// absence (absentGrantAdmitted → 501, no body). A register under an authority always
+	// writes all five.
 	// BEFORE (until 2026-12-07): the own register minted, recorded and bound an EMPTY grant.
+	// Core -F Am. 5 F17: "the peer's own register" is ctx.peerAct, never the absence of a
+	// capability (a handler on its own behalf has none, and is not the peer's own act).
+	// BEFORE (until 2026-12-07, F17): keyed on !ctx.hasCap.
 	rsV, hasRS := req.Field("requested_scope")
 	noGrantScope := (!hasRS || rsV.Kind == cbor.KindNull || (rsV.Kind == cbor.KindArray && len(rsV.Array) == 0)) &&
 		(!hasInternal || internalScope.Kind == cbor.KindNull || (internalScope.Kind == cbor.KindArray && len(internalScope.Array) == 0))
 	compiled := !hasExpr || exprPath.Kind == cbor.KindNull
-	noGrant := !ctx.hasCap && noGrantScope && compiled
+	noGrant := ownAct && noGrantScope && compiled
 	token, sig := p.mintTokenMintedUnder(createdAt, p.identity.IdentityHash(), grantScope, parentH, expiry)
 
 	// Every path register binds is checked against the handlers handler's own grant

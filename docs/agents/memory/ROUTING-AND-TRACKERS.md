@@ -317,6 +317,15 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   body a row. Scan **every** tracker's counterpart each session, not only the ones expected to write `To:` us.
   Candidate for a check: a tracker whose watermark date is older than the newest packet naming us anywhere.
 
+- **NEVER SEND WHILE A PACKET NAMING US IS UNREAD — now a lint gate (2026-12-07).** Arch's `-07-g` (To us: *"build it
+  with K-07f-1"*) landed at 17:15 while our builders ran. At 19:00 we sent ours `-07-f`, *"K-07f-1 is built"*, without
+  rescanning, and arch carried `-07-g` back in `-07-i` as unbuilt: one round trip lost, nine packets naming us unrowed
+  across six seats. **Mechanism:** the scan was a session-start ritual (`make watermarks`), and a long session's send
+  happens hours after it; nothing tied the send to a fresh scan. **Enforcement:** `tools/watermark-scan.py --sending`
+  in `make lint`, a no-op unless a packet of ours is new under `docs/outbox/` (untracked, staged, or unpushed), and
+  then it fails on any unrowed packet naming us. Unfetched, it reads a sibling's local `dev` where that is ahead of its
+  `origin/dev` — on its first run it found formalization's `-07-d` before their push. Self-tested in lint.
+
 - **A DEADLINE WRITTEN INTO A TRACKER IS NOT WATCHED BY ANYTHING — K-10's "by the next re-pin"
   lapsed across three re-pins unnoticed (2026-11-29).** On 2026-09-16 we accepted formalization's
   offer to prove `IdPatternTrans`, and wrote a deadline: *if the patch has not landed by the next
