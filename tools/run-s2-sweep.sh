@@ -65,6 +65,8 @@
 #   0  no RED gates (NO-GATE peers are reported, and do not fail the run unless
 #      --gate-missing is given — see the note on permanently-red gates below)
 #   1  at least one peer's S2 gate FAILED
+#   3  (--gate) no RED, but at least one peer NOT-RUN: podman could not create
+#      its container (rc=125). A could-not-look, reported as one, never as RED
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -111,8 +113,8 @@ mkdir -p "$OUT"
 SUMMARY="$OUT/SUMMARY.tsv"
 : > "$SUMMARY"
 
-n_green=0 n_red=0 n_nogate=0
-red_peers=() nogate_peers=()
+n_green=0 n_red=0 n_nogate=0 n_notrun=0
+red_peers=() nogate_peers=() notrun_peers=()
 
 printf '%-22s %-8s %s\n' PEER RESULT SECONDS
 printf '%-22s %-8s %s\n' '----------------------' '--------' '-------'
@@ -136,6 +138,13 @@ for p in "${PEERS[@]}"; do
     printf '%-22s %-8s %s\n' "$p" "GREEN" "${secs}s"
     printf '%s\t%s\t%s\n' "$p" "GREEN" "$secs" >> "$SUMMARY"
     n_green=$((n_green + 1))
+  elif [ "$rc" -eq 125 ]; then
+    # podman could not create the container (image not built here, runtime
+    # down). That is a could-not-look about THIS HOST, never a peer verdict:
+    # on a box with one image built, all 46 used to print RED (meta's K-2).
+    printf '%-22s %-8s %s (rc=%s, container not created)\n' "$p" "NOT-RUN" "${secs}s" "$rc"
+    printf '%s\t%s\t%s\trc=%s\n' "$p" "NOT-RUN" "$secs" "$rc" >> "$SUMMARY"
+    n_notrun=$((n_notrun + 1)); notrun_peers+=("$p")
   else
     printf '%-22s %-8s %s (rc=%s)\n' "$p" "RED" "${secs}s" "$rc"
     printf '%s\t%s\t%s\trc=%s\n' "$p" "RED" "$secs" "$rc" >> "$SUMMARY"
@@ -143,13 +152,14 @@ for p in "${PEERS[@]}"; do
   fi
 done
 
-total=$(( n_green + n_red + n_nogate ))
+total=$(( n_green + n_red + n_notrun + n_nogate ))
 echo
 # ALWAYS PRINT THE COUNT. A gate that examined zero things prints the same word
 # as one that examined forty-six; the count is the only thing that tells them
 # apart, and this repo has shipped that exact defect twice.
-echo "s2-sweep: $total peer(s) attempted — ${n_green} GREEN, ${n_red} RED, ${n_nogate} NO-GATE"
+echo "s2-sweep: $total peer(s) attempted — ${n_green} GREEN, ${n_red} RED, ${n_notrun} NOT-RUN, ${n_nogate} NO-GATE"
 [ "$n_red" -gt 0 ]    && echo "  RED:     ${red_peers[*]}"
+[ "$n_notrun" -gt 0 ] && echo "  NOT-RUN: ${notrun_peers[*]}  (container could not be created — could not look)"
 [ "$n_nogate" -gt 0 ] && echo "  NO-GATE: ${nogate_peers[*]}"
 echo "  logs:    output/scratch/s2-sweep/<peer>.log"
 
@@ -161,5 +171,7 @@ if [ "$GATE" -eq 1 ]; then
   # this ratchets one way. Use --gate-missing to require full coverage.
   [ "$n_red" -gt 0 ] && exit 1
   if [ "$GATE_MISSING" -eq 1 ] && [ "$n_nogate" -gt 0 ]; then exit 1; fi
+  # Not measured is not passed, and it is not failed either: its own code.
+  [ "$n_notrun" -gt 0 ] && exit 3
 fi
 exit 0

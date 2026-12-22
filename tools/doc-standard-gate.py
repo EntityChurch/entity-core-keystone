@@ -244,42 +244,96 @@ def check_trackers(root: Path, r: Result) -> None:
     r.note(f"trackers: {len(trackers)} examined, all carry a watermark naming a tip")
 
 
+def _seat_checkouts(root: Path) -> list[Path]:
+    """Every checkout a counterpart can live in: our siblings AND our ancestors.
+
+    Siblings alone missed a coordinating checkout that CONTAINS ours two levels up:
+    nine packets to us, no tracker of ours, ten weeks unanswered (2026-12-05). The ancestor
+    walk stops at $HOME, so it cannot wander the filesystem."""
+    seen: list[Path] = []
+    sib_root = root.parent
+    if sib_root.is_dir():
+        for d in sorted(sib_root.iterdir()):
+            try:  # a sibling we may not stat (e.g. /tmp's systemd-private-*) is not a repo
+                if (d / ".git").exists() and d.name != root.name:
+                    seen.append(d)
+            except OSError:
+                continue
+    stop = Path.home().resolve()
+    for a in root.resolve().parents:
+        if a == stop or a == a.parent:
+            break
+        if (a / ".git").exists():
+            seen.append(a)
+    return seen
+
+
+_FROM_RE = re.compile(r"^\*\*From:\*\*\s*`([a-z0-9][a-z0-9-]*)`", re.M)
+
+
+def _senders_to(me: str, repo: Path) -> set[str]:
+    """Seats whose packets in `repo` put `me` in To: or cc: — keyed on the packet's From:,
+    never the directory name (a second checkout of one seat is still one seat)."""
+    out: set[str] = set()
+    for d in (repo / "docs/outbox", repo / "docs/archive/outbox"):
+        if not d.is_dir():
+            continue
+        for p in d.glob("*.md"):
+            try:
+                head = "\n".join(p.read_text(errors="replace").splitlines()[:8])
+            except OSError:
+                continue
+            addressed = any(l.lower().startswith(("**to:**", "**cc:**")) and f"`{me}`" in l
+                            for l in head.splitlines())
+            m = _FROM_RE.search(head)
+            if addressed and m and m.group(1) != me:
+                out.add(m.group(1))
+    return out
+
+
 def check_counterpart_set(root: Path, r: Result) -> None:
     """8. THE SET MUST COME FROM THE WORLD, NOT FROM THE ARTIFACTS WE HAVE ALREADY MADE.
 
     A reconciliation keyed on the trackers you KEEP cannot see the counterpart you OMITTED —
     a seat with no file is not an unrowed packet, it is an absent row in an absent table, and
-    the control reports clean. This has cost this repo four times. So: ask which sibling repos
-    keep a tracker for US, and require one of ours for each.
+    the control reports clean. This has cost this repo five times. So two questions, asked of
+    every checkout beside us or above us: which seats keep a tracker for US, and which seats
+    have ADDRESSED us (To:/cc:) — and we require one of ours for each.
 
-    REPORTS rather than fails — the sibling checkouts are not guaranteed present (a clean
-    clone has none), and a gate that is red on every clone is a gate people switch off.
-    A missing sibling tree is 'could not look', which is NOT 'nothing to see' and says so."""
+    FAILS when a present checkout says we owe a tracker: the fifth time, papers' tracker of us
+    sat beside ours raising a warning for three months and nobody read it. A clean clone has
+    no checkouts beside it, so that case still only REPORTS: a missing tree is 'could not
+    look', which is NOT 'nothing to see' and says so."""
     me = root.name
-    siblings = root.parent
-    keep_one_for_us, looked = [], 0
-    if siblings.is_dir():
-        for d in sorted(siblings.iterdir()):
-            try:  # a sibling we may not stat (e.g. /tmp's systemd-private-*) is not a repo
-                is_repo = (d / ".git").exists()
-            except OSError:
-                continue
-            if not is_repo or d.name == me:
-                continue
-            looked += 1
-            if (d / "docs/status" / f"TRACKER-{me}.md").is_file():
-                keep_one_for_us.append(d.name)
-    if looked == 0:
-        r.note("counterpart set: NO sibling checkouts beside this repo — could not look. That "
+    checkouts = _seat_checkouts(root)
+    if not checkouts:
+        r.note("counterpart set: NO sibling or ancestor checkouts — could not look. That "
                "is not 'nothing to see'; re-run where the siblings are checked out.")
         return
-    ours = {p.name[len("TRACKER-"):-3] for p in root.glob(TRACKER_GLOB)}
-    missing = sorted(set(keep_one_for_us) - ours)
+    track_us = {d.name for d in checkouts if (d / "docs/status" / f"TRACKER-{me}.md").is_file()}
+    addressed_us: set[str] = set()
+    for d in checkouts:
+        addressed_us |= _senders_to(me, d)
+    ours = set()
+    for p in root.glob(TRACKER_GLOB):
+        ours.add(p.name[len("TRACKER-"):-3])
+        # A renamed seat is one seat: a tracker that says "formerly `old-name`" in its
+        # opening lines also answers for packets its counterpart sent under the old name.
+        head = "\n".join(p.read_text(errors="replace").splitlines()[:12])
+        ours |= set(re.findall(r"formerly `([a-z0-9][a-z0-9-]*)`", head))
+    need = track_us | addressed_us
+    missing = sorted(need - ours)
     for m in missing:
-        r.warn(f"`{m}` keeps a TRACKER-{me}.md and we keep no tracker for them — every packet "
-               f"they address to us is an absent row in an absent table")
-    r.note(f"counterpart set: {looked} sibling repo(s) examined, {len(keep_one_for_us)} track us, "
-           f"we keep {len(ours)}, {len(missing)} missing")
+        why = []
+        if m in track_us:
+            why.append(f"keeps a TRACKER-{me}.md")
+        if m in addressed_us:
+            why.append("has addressed packets to us")
+        r.err(f"`{m}` {' and '.join(why)}, and we keep no tracker for them — every packet "
+              f"they address to us is an absent row in an absent table")
+    r.note(f"counterpart set: {len(checkouts)} checkout(s) examined (siblings and ancestors), "
+           f"{len(track_us)} track us, {len(addressed_us)} have addressed us, we keep "
+           f"{len(ours)}, {len(missing)} missing")
 
 
 def check_make_verbs(root: Path, r: Result) -> None:
@@ -585,6 +639,40 @@ def self_test() -> int:
                        subprocess.run(["git", "add", "-A"], cwd=work, check=True)),
               lambda: (stray.unlink(),
                        subprocess.run(["git", "add", "-A"], cwd=work, check=True)))
+
+        # 8 counterpart set: a seat that tracks us, a seat that only ADDRESSED us, and a seat
+        # that CONTAINS us (meta, two levels up) — each with no tracker of ours. The baseline
+        # above had no checkout beside it, so it only reported 'could not look'.
+        me = work.name
+
+        def seat(path: Path, tracker: bool = False, sender: str | None = None) -> None:
+            path.mkdir(parents=True, exist_ok=True)
+            (path / ".git").mkdir(exist_ok=True)
+            if tracker:
+                (path / "docs/status").mkdir(parents=True, exist_ok=True)
+                (path / "docs/status" / f"TRACKER-{me}.md").write_text("x\n")
+            if sender:
+                (path / "docs/outbox").mkdir(parents=True, exist_ok=True)
+                (path / "docs/outbox" / "ROUTING-2026-12-05-a-x.md").write_text(
+                    f"**To:** `someone`\n**From:** `{sender}`\n**cc:** `{me}`\n")
+
+        sib_t, sib_s = Path(td) / "seat-tracks-us", Path(td) / "seat-wrote-us"
+        plant("a sibling keeps a tracker of us, we keep none of them",
+              lambda: seat(sib_t, tracker=True), lambda: shutil.rmtree(sib_t))
+        plant("a sibling addressed us (cc) and keeps no tracker, we keep none of them",
+              lambda: seat(sib_s, sender="seat-wrote-us"), lambda: shutil.rmtree(sib_s))
+        plant("an ANCESTOR checkout keeps a tracker of us (the meta shape)",
+              lambda: seat(Path(td), tracker=True),
+              lambda: (shutil.rmtree(Path(td) / ".git"), shutil.rmtree(Path(td) / "docs")))
+        # and the rename: a tracker saying "formerly `old`" answers for packets sent as `old`
+        alias_tr = work / "docs/status" / "TRACKER-seat-new-name.md"
+        seat(sib_s, sender="seat-old-name")
+        alias_tr.write_text("# x\n\n(formerly `seat-old-name`)\n\n"
+                            "_Last read `seat-new-name`'s outbox through 2026-12-05, at `dev` @ `abc1234`._\n")
+        renamed = run(work, strict=False)
+        plants.append(("a renamed seat's tracker answers for its old name (no false red)",
+                       "CAUGHT" if not renamed.errors else "INERT"))
+        alias_tr.unlink(); shutil.rmtree(sib_s)
 
         inert = [n for n, s in plants if s == "INERT"]
         for n, s in plants:

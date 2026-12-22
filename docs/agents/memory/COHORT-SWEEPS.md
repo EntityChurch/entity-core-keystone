@@ -12,6 +12,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 - CURRENT STATE 2026-08-21 — the `c1b0708` re-pin IS landed; M1 is 5/5 at 0-FAIL
 - BRING ONE OR TWO PEERS ALL THE WAY TO THE TARGET BEFORE SWEEPING 45 — IT IS THE ONLY THING THAT ANSWERS "IS THE TEXT IMPLEMENTABLE AS WRITTEN", AND IT PAYS FOR ITSELF IN ONE CORRECTION
+- A CATCH-UP COSTS WHAT A FRESH BUILD COSTS WHEN IT FOLLOWS A SETTLED TEXT, AND 6-7x WHEN IT BUILDS AHEAD OF ONE — MEASURE IT WITH `make cost`, NEVER FROM MEMORY
 - RATIFIED, SECOND OCCURRENCE AND FIRST IN A GATE — A SELECTOR KEYED ON ONE SPELLING OF A CONVENTION ACCUSES THE COMMITS THAT DEVIATE FROM IT, AND THE DEVIANTS ARE THE ONES THAT HAD A REASON TO
 - THIRD OCCURRENCE, AND IT IS A MEASUREMENT RATHER THAN A SELECTOR — A COHORT GREP KEYED ON `<peer>/src/` EXAMINES 41 OF 46, AND THE FIVE IT CANNOT SEE ARE THE FIVE WITH AN IDIOMATIC SOURCE ROOT
 - A READ-LOOP FIX IS NOT INHERITED BY A PEER THAT REIMPLEMENTS THE READ LOOP — and depending on the crate that holds the fix looks exactly like inheriting it
@@ -113,6 +114,23 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   overlay, same file naming. **Enforcement, and it is the cheap one this repo already prescribes:
   when `tier-status.py` and `check-set-gate.py --tracked` disagree about which peers are green,
   suspect the INPUT before the peers.** They disagreed here, and the tracked gate was right.
+
+- **A CATCH-UP COSTS WHAT A FRESH BUILD COSTS WHEN IT FOLLOWS A SETTLED TEXT, AND 6-7x WHEN IT BUILDS AHEAD OF ONE — MEASURE IT WITH `make cost`, NEVER FROM MEMORY.** 2026-12-05, measured from every
+  Claude Code transcript this repo has (2026-07-11 on; the internal cost ledger `make cost` writes), output tokens
+  per peer: **from-scratch second-wave builds ~0.3M** (median; assembly and wasm 1.2-1.7M), **the
+  September `.25 → .31` recipe sweep ~0.22M**, **M1's `.31 → 0.8.4` ~1.7-2.2M**. The spec doubled in
+  that time (core text 49k → 109k words, 682 → 1028 checks), which explains ~2x. The rest: M1 built
+  ~17 revisions ahead of any reference and ~27% of what it wrote was later deleted, and **every
+  revision carries a floor of ~0.25M per peer** whatever it adds (a 1-check revision cost more than a
+  64-check one). **And since August half or more of all output (50-63% a month) is cohort-wide work —
+  packets, trackers, re-pins, docs, gates — not any peer.** So the impression that a ground-up
+  build was cheaper than a catch-up was real, and the variable is *following vs leading*,
+  not *patching vs rebuilding*: a sweep that follows a settled text with a working reference is
+  translation, which is what was cheap. Whether REGENERATING a lagging peer against an M1 reference
+  beats PATCHING it is still unmeasured — run one of each and compare their ledger rows before
+  choosing for 41. Mechanism of the ledger: `tools/cost/harvest.py` (attribution, pins by segment,
+  merge; its `--self-test` is in `make lint`). **Enforcement point: `make cost` at every handoff, and a
+  sweep's closing claim cites its ledger rows** — the claim is not yet gated; the self-test is.
 
 - **BRING ONE OR TWO PEERS ALL THE WAY TO THE TARGET BEFORE SWEEPING 45 — IT IS THE ONLY THING THAT
   ANSWERS "IS THE TEXT IMPLEMENTABLE AS WRITTEN", AND IT PAYS FOR ITSELF IN ONE CORRECTION.**

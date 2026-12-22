@@ -286,11 +286,20 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   ⇒ **The obligation that puts on us is to be GREPPABLE, not to route more.** Our 46 rows are the
   cohort's largest population and the one nobody opens, so whenever a ruling turns on *"what do
   implementations do"*, the evidence is here and is only usable by a counterpart who knows to look.
-  **Enforcement: `tools/doc-standard-gate.py` check 8 derives the counterpart set from the sibling
-  checkouts rather than from our own trackers, and REPORTS rather than fails** — a clean clone has
-  no siblings, and a gate that is red on every clone is a gate people switch off. Its zero case
-  prints *"could not look — that is not 'nothing to see'"*, because those two must never print the
-  same word.
+  **Enforcement: `tools/doc-standard-gate.py` check 8, and since 2026-12-05 it FAILS.** It derives the
+  counterpart set from two questions asked of every checkout **beside us or above us** (siblings, and
+  ancestors up to `$HOME`): *which seats keep a `TRACKER-entity-core-keystone.md`*, and *which seats'
+  `docs/outbox/` or `docs/archive/outbox/` put us in `To:`/`cc:`* (keyed on the packet's `From:`, header
+  read as a block, lines 1–8). Each needs a tracker of ours; a tracker saying *formerly `old-name`* in its
+  opening lines answers for the old name. `--self-test` plants all four shapes.
+  *It used to examine siblings only and only REPORT, and that is how the fifth miss happened:*
+  **meta** (two levels up, so never examined: nine packets to us, two asks unanswered ten weeks),
+  **papers** (a sibling: its tracker of us raised this check's WARNING for three months and nobody
+  read it), **browser-rust** (addressed us twice, keeps no tracker of us, so invisible to the
+  tracker-only question). A report nobody reads is not an enforcement point. A clean clone has no
+  checkouts beside it, and that case still only reports *"could not look — that is not 'nothing to
+  see'"*. `tools/watermark-scan.py` finds an ancestor counterpart the same way and reads a seat with no
+  `dev` on `master`.
 
 - **READ A PACKET'S HEADER BLOCK WHOLE — a scan that takes the first N `To:`/`cc:` matches misses the `cc:` behind three `To:` lines** 2026-10-01: a scan for packets naming us used `grep -m3 -E '^\*\*(To|cc):'` per file and
   **missed py's `-10-01-a`**, whose header has three `To:` lines before its `cc: entity-core-keystone`. The

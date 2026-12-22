@@ -79,7 +79,11 @@ stage() { # <label> <logfile> <command...>
   "$@" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}   # never the tee -- a `cmd | tee` reports tee.
   NAMES+=("$label")
-  if [ "$rc" -eq 0 ]; then RESULTS+=("GREEN"); else RESULTS+=("FAILED"); overall=1; fi
+  # A sweep's exit 3 is "no RED, but containers could not be created here":
+  # still not a pass, and said as what it is rather than as FAILED.
+  if [ "$rc" -eq 0 ]; then RESULTS+=("GREEN")
+  elif [ "$rc" -eq 3 ]; then RESULTS+=("COULD-NOT-LOOK"); overall=1
+  else RESULTS+=("FAILED"); overall=1; fi
   # Carry the sweep's own count line into the summary, so this gate cannot print
   # a verdict without printing how many things produced it.
   # [a-z0-9-], not [a-z-]: the axis keys are `s2` and `s3`, and a character class
@@ -120,7 +124,11 @@ fi
 echo
 if [ "$overall" -eq 0 ]; then
   echo "GATE: GREEN"
-else
+elif [[ " ${RESULTS[*]} " == *" FAILED "* ]]; then
   echo "GATE: FAILED"
+else
+  # Nothing failed, something could not be looked at. Not a pass, and not a
+  # statement about any peer: the toolchain images are not on this host.
+  echo "GATE: COULD NOT LOOK — containers could not be created on this host (build the images; see NOT-RUN above). This is not a verdict on any peer."
 fi
 exit "$overall"

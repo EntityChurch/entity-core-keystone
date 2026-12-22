@@ -72,6 +72,11 @@ def scan(repo_root: Path, sib_root: Path, fetch: bool) -> int:
             continue
         cp, tip = wm
         sib = sib_root / cp
+        if not (sib / ".git").exists():
+            # A counterpart can CONTAIN us: a coordinating checkout two levels up. Siblings
+            # alone left it unscanned for ten weeks (2026-12-05).
+            sib = next((a for a in repo_root.resolve().parents
+                        if a.name == cp and (a / ".git").exists()), sib)
         if not tip:
             print(f"✗ {cp}: the watermark records no tip — could not compare")
             worst = max(worst, 2)
@@ -82,9 +87,11 @@ def scan(repo_root: Path, sib_root: Path, fetch: bool) -> int:
             continue
         if fetch:
             git(sib, "fetch", "-q", "origin")
-        ref = next((r for r in ("origin/dev", "dev") if git(sib, "rev-parse", "-q", "--verify", r)[0] == 0), None)
+        # dev where a seat has one; a seat that works on master (meta) is read there.
+        ref = next((r for r in ("origin/dev", "dev", "origin/master", "master")
+                    if git(sib, "rev-parse", "-q", "--verify", r)[0] == 0), None)
         if ref is None or git(sib, "cat-file", "-e", f"{tip}^{{commit}}")[0] != 0:
-            print(f"✗ {cp}: COULD NOT LOOK — {'no dev ref' if ref is None else f'recorded tip {tip} is not in the checkout'}")
+            print(f"✗ {cp}: COULD NOT LOOK — {'no dev or master ref' if ref is None else f'recorded tip {tip} is not in the checkout'}")
             worst = max(worst, 2)
             continue
         head = git(sib, "rev-parse", ref)[1]

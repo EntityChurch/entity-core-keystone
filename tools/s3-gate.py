@@ -99,6 +99,14 @@ def check(root):
 
 
 def record(root, peer, rc, secs, log):
+    # rc=125 is podman refusing to create the container (image absent, runtime
+    # down): a could-not-look, never a peer verdict. Writing RED here would
+    # overwrite a real measurement with a statement about this host. The
+    # sweep reports it as NOT-RUN; the last measured report stands.
+    if int(rc) == 125:
+        print(f"s3-gate: {peer}: container could not be created (rc=125) — "
+              "not recorded; the existing report stands", file=sys.stderr)
+        return 0
     tail = []
     lp = Path(log)
     if lp.exists():
@@ -171,7 +179,17 @@ def self_test():
     }
     for name, fn in plants.items():
         assert check(tree(fn)), f"plant '{name}' was not caught"
-    print(f"s3-gate self-test: control clean (a status/-only edit, and committing a file present at the run, stay clean), {len(plants)} plants caught")
+
+    # A could-not-look (rc=125) must leave a GREEN report untouched; a real
+    # failure (rc=1) must overwrite it with RED.
+    t = tree(ok)
+    rp = t / "protocol-generator" / "go" / "status" / REPORT
+    before = rp.read_text()
+    record(t, "go", 125, 0, t / "absent.log")
+    assert rp.read_text() == before, "rc=125 overwrote a measured report"
+    record(t, "go", 1, 0, t / "absent.log")
+    assert json.loads(rp.read_text())["result"] == "RED", "rc=1 was not recorded RED"
+    print(f"s3-gate self-test: control clean (a status/-only edit, and committing a file present at the run, stay clean), {len(plants)} plants caught, rc=125 not recorded")
     return 0
 
 

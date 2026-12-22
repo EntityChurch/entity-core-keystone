@@ -60,7 +60,7 @@ PODMAN_BUILD_CAPS := --memory=$(_cap_mem) --memory-swap=$(_cap_swap) $(_cap_cgp)
 PODMAN_RUN_CAPS   := --memory=$(_cap_mem) --memory-swap=$(_cap_swap) \
                      --pids-limit=$(_cap_pids) --cpus=$(_cap_cpus) $(_cap_cgp)
 
-.PHONY: build images images-cold images-audit watermarks caps test lint fmt check clean help $(TOOLCHAINS)
+.PHONY: build images images-cold images-audit watermarks cost caps test lint fmt check clean help $(TOOLCHAINS)
 
 .DEFAULT_GOAL := help
 
@@ -82,6 +82,7 @@ help:
 	@echo "  images-audit  network audit: every pinned RPM still resolves, digests match,"
 	@echo "                and each pin group carries its version-locked siblings"
 	@echo "  watermarks    fetch every counterpart and list packets naming us since the tracker's tip"
+	@echo "  cost     harvest session token use into docs/status/COST-LEDGER.csv and summarise"
 	@echo "  <name>   build one toolchain image, e.g. 'make go' / 'make lean-toolchain'"
 	@echo "  test     substrate smoke (base image builds); per-language conformance"
 	@echo "           runs per-toolchain via /entity-rosetta + the oracles"
@@ -125,6 +126,13 @@ images-audit:
 # block our commit. Run at every session start and before moving a watermark line.
 watermarks:
 	@python3 tools/watermark-scan.py --fetch
+
+# What keeping the cohort in step costs: harvest this repo's Claude Code transcripts into
+# docs/status/COST-LEDGER.csv (one row per session x peer; `-` is cohort-wide work), then
+# print totals. Tokens, ids and pins only, never transcript text. Not in `lint`: it reads
+# ~/.claude, which a clean clone does not have. Run it at every session end and handoff.
+cost:
+	@python3 tools/cost/harvest.py --summary
 
 # Per-toolchain image, e.g. `make go`, `make dotnet9`, `make zig-toolchain`.
 $(TOOLCHAINS):
@@ -343,6 +351,7 @@ lint:
 	@python3 tools/ascii-wire-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: ascii-wire-gate — re-run: python3 tools/ascii-wire-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/spec-pin-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: spec-pin-gate — re-run: python3 tools/spec-pin-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/doc-standard-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: doc-standard-gate — re-run: python3 tools/doc-standard-gate.py --self-test" >&2; exit 1; }
+	@python3 tools/cost/harvest.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: cost-harvest — re-run: python3 tools/cost/harvest.py --self-test" >&2; exit 1; }
 	@python3 tools/watermark-scan.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: watermark-scan — re-run: python3 tools/watermark-scan.py --self-test" >&2; exit 1; }
 	@python3 tools/kprobe-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: kprobe-gate — re-run: python3 tools/kprobe-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/s3-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: s3-gate — re-run: python3 tools/s3-gate.py --self-test" >&2; exit 1; }
