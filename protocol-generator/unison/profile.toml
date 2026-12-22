@@ -231,7 +231,7 @@ build_in_container = true                      # BUILT + spike-verified at S1 (u
 # step is the one-time toolchain pull (the container build). If a later phase elects to use
 # @unison/base convenience combinators, that adds ONE networked `pull` from Unison Share at
 # S2/S3 setup — but the core floor does not require it (hand-roll the few list/text helpers).
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/unison entity-core-keystone/unison-toolchain:latest ucm transcript transcripts/conformance.md"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/unison entity-core-keystone/unison-toolchain:latest ucm transcript transcripts/conformance.md"
 offline_after_toolchain = true                 # builtins are in the binary — the core build runs fully --network=none after the toolchain image is built (no per-build pull for the builtins-only floor)
 
 [idiom]

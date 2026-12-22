@@ -37,6 +37,19 @@ packet that earned it:
   overruled by "the keyless principal exists", which -12-d itself refuted a packet later. The
   premise attack was asked and won; an untraced rebuttal lost it. Third occurrence.
 
+  CHECK 4 (GATING), every spec-data/<version>/MANIFEST.md read on or after 2026-12-10: its
+  "What this text obliges" table has a "Counterparty" column, and every row answers it — who
+  depends on the obligation, or who is protected by it (arch's DC-10, both prongs). A cell that
+  opens "none" cites the finding we routed about it (F<NN>); a cell that opens "n/a" is for a
+  removal and says so. WHY: core -I (`open_connection_only`, 0.8.4.12) was a MUST no other peer
+  could observe, depend on or be protected by. We built it at all five M1 peers with unit rows and
+  plants, and F361 saw the symptom ("a peer can implement §6.8 exactly and still not be
+  measurable on it") and asked for test plumbing. Check 2 never fired: it keys on a DRAFT in the
+  pin, and -I reached us already folded (draft to fold in under seven hours). Arch removed it at
+  0.8.4.15. Fourth occurrence of the 2026-11-12 entry; this puts the question where folded text
+  enters our tree, which is vendoring. A manifest with no "Read at" date fails closed unless it is
+  in LEGACY_MANIFESTS.
+
 A phrase satisfies the letter of this gate and not its point: the section is read by the
 reviewer of the packet, and an empty or ritual one is a finding against the packet. The gate
 only makes "we never asked" impossible to ship silently.
@@ -65,6 +78,10 @@ VERDICT = re.compile(
     r"\bholds\b|\bis right\b|\bis sound\b|\bsurvives?\b|\bthe right repair\b|\bno objection\b", re.I
 )
 DATED = re.compile(r"ROUTING-(\d{4}-\d{2}-\d{2})-")
+SPEC_DATA = ROOT / "protocol-generator" / "shared" / "spec-data"
+SINCE4 = "2026-12-10"
+LEGACY_MANIFESTS = {"v0.8.0"}  # predates the Provenance table's "Read at" row
+READ_AT = re.compile(r"^\|\s*Read at\s*\|\s*(\d{4}-\d{2}-\d{2})", re.M)
 
 
 def verdict_region(text):
@@ -145,12 +162,51 @@ def check_built_drafts(snapshot, packets):
     return errs
 
 
+def cells(line):
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def check_manifest(name, text, legacy=False):
+    """CHECK 4: a snapshot read on or after SINCE4 answers who each new obligation is for."""
+    m = READ_AT.search(text)
+    if not m:
+        return [] if legacy else [f"{name}: no '| Read at | <date> |' row; cannot tell whether check 4 applies"]
+    if m.group(1) < SINCE4:
+        return []
+    sec = re.search(r"^## What this text obliges[^\n]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    if not sec:
+        return [f"{name}: no 'What this text obliges' section"]
+    rows = [l for l in sec.group(1).splitlines() if l.lstrip().startswith("|")]
+    if len(rows) < 2:
+        return [f"{name}: 'What this text obliges' has no table"]
+    head = [c.lower() for c in cells(rows[0])]
+    col = next((i for i, c in enumerate(head) if "counterparty" in c), None)
+    if col is None:
+        return [f"{name}: the obligations table has no 'Counterparty' column"]
+    errs = []
+    for r in rows[2:]:
+        c = cells(r)
+        v = c[col] if col < len(c) else ""
+        low = v.lower().strip("*` ")
+        label = c[0][:50]
+        if low in ("", "-", "—", "?", "tbd"):
+            errs.append(f"{name}: obligation '{label}' does not say who depends on it or is protected by it")
+        elif low.startswith("none") and not re.search(r"\bF\d+\b", v):
+            errs.append(f"{name}: obligation '{label}' has no counterparty and cites no finding (F<NN>) routed about it")
+        elif low.startswith("n/a") and "remov" not in low:
+            errs.append(f"{name}: obligation '{label}' says n/a and is not a removal")
+    return errs
+
+
 def run():
     errs = []
     packets = [(p.name, p.read_text(encoding="utf-8"))
                for d in (OUTBOX, ARCHIVE) if d.is_dir() for p in sorted(d.glob("ROUTING-*.md"))]
     if PIN.exists():
         errs += check_built_drafts(live_snapshot(PIN.read_text(encoding="utf-8")), packets)
+    for mf in sorted(SPEC_DATA.glob("v*/MANIFEST.md")):
+        errs += check_manifest(f"{mf.parent.name}/MANIFEST.md", mf.read_text(encoding="utf-8"),
+                               legacy=mf.parent.name in LEGACY_MANIFESTS)
     for p in sorted(OUTBOX.glob("ROUTING-*.md")):
         m = DATED.match(p.name)
         if not m or m.group(1) < SINCE or p.name in HISTORY:
@@ -201,7 +257,28 @@ def self_test():
         (held + "## §2 Premise attack\n" + nec + "**Why we still keep it:**\n- Case: grantee unknown (§4.2). "
          "Checked: read §4.2(iii).\n", 0, "case cited and traced"),
     ]
+    tbl = "## What this text obliges a generated peer to change\n\n"
+    prov = "| Field | Value |\n|---|---|\n| Read at | {} |\n\n"
+    good = tbl + "| where | obligation | Counterparty |\n|---|---|---|\n| §4.7 | a dial names a peer | the dialer: it reaches the peer it chose |\n"
+    manifests = [
+        (prov.format("2026-12-09") + tbl + "| where | obligation |\n|---|---|\n| §6.8 | x |\n", False, 0, "read before the cutoff"),
+        (prov.format("2026-12-10") + good, False, 0, "every row answered"),
+        (prov.format("2026-12-10") + tbl + "| where | obligation |\n|---|---|\n| §6.8 | x |\n", False, 1, "no column"),
+        (prov.format("2026-12-10") + good + "| §6.8 | a mark | |\n", False, 1, "an empty cell"),
+        (prov.format("2026-12-10") + good + "| §6.8 | a mark | none: local only |\n", False, 1, "none, no finding"),
+        (prov.format("2026-12-10") + good + "| §6.8 | a mark | none: local only, routed F361 |\n", False, 0, "none, finding cited"),
+        (prov.format("2026-12-10") + good + "| §6.8 | a mark | n/a |\n", False, 1, "n/a that is not a removal"),
+        (prov.format("2026-12-10") + good + "| §6.8 | gone | n/a: removes -I |\n", False, 0, "n/a for a removal"),
+        (prov.format("2026-12-10"), False, 1, "no obligations section"),
+        ("# no provenance\n", False, 1, "no Read at fails closed"),
+        ("# no provenance\n", True, 0, "legacy manifest"),
+    ]
     bad = 0
+    for text, legacy, want, label in manifests:
+        got = len(check_manifest("m", text, legacy))
+        if got != want:
+            print(f"self-test FAIL: {label}: {got} errors, want {want}")
+            bad += 1
     for text, want, label in traced:
         got = len(check_traced("t", text))
         if got != want:
@@ -220,7 +297,7 @@ def self_test():
     if HISTORY and not all((OUTBOX / h).exists() for h in HISTORY):
         print("self-test FAIL: a HISTORY packet is absent; the exemption would cover nothing")
         bad += 1
-    print("self-test:", "FAIL" if bad else f"ok ({len(cases) + len(built) + len(traced)} plants)")
+    print("self-test:", "FAIL" if bad else f"ok ({len(cases) + len(built) + len(traced) + len(manifests)} plants)")
     return 1 if bad else 0
 
 

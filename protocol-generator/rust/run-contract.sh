@@ -29,7 +29,7 @@ mkdir -p "$REPO_ROOT/$OUT"
 . "$REPO_ROOT/$PEER_REL/contract/artifacts.env"
 
 podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
-  -v "$REPO_ROOT":/work:Z -w "/work/$PEER_REL" \
+  -v "$REPO_ROOT":/work -w "/work/$PEER_REL" \
   -e KPC_SKIP_LOCAL="${KPC_SKIP_LOCAL:-0}" -e TARGET_REL="$TARGET_REL" \
   entity-core-keystone/rust-toolchain:latest \
   bash -c '

@@ -137,7 +137,7 @@ base_image        = "entity-core-keystone/zig-toolchain:latest"
 build_in_container = true
 # --network=none is honored: the peer is std-only (no build.zig.zon network fetch),
 # so the codec builds fully offline once the toolchain image exists.
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/zig entity-core-keystone/zig-toolchain:latest zig build test"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/zig entity-core-keystone/zig-toolchain:latest zig build test"
 
 [idiom]
 # Hints that don't fit elsewhere.

@@ -44,9 +44,9 @@ EC_NAME="${EC_NAME:-conformance}"
 MODE="${1:-gates}"
 
 run() {
-  podman run $PODMAN_RUN_CAPS --rm --network=none \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
     -e EC_NAME="$EC_NAME" -e PORT="$PORT" -e MODE="$MODE" \
-    -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" bash -lc "$1"
+    -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" bash -lc "$1"
 }
 
 run '

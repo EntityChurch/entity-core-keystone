@@ -40,8 +40,8 @@ WORKDIR="/work/protocol-generator/pd"
 MODE="${1:-gates}"
 
 run() {
-  podman run $PODMAN_RUN_CAPS --rm --network=none \
-    -e MODE="$MODE" -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" bash -lc "$1"
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
+    -e MODE="$MODE" -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" bash -lc "$1"
 }
 
 run '

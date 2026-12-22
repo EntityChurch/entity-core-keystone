@@ -59,7 +59,7 @@ rm -rf output/peer-contract/entity-core-go && mkdir -p output/peer-contract/enti
 git -C "$GO_REPO" archive "$GO_REF" core | tar -x -C output/peer-contract/entity-core-go
 echo "peer-contract: building the driver (channel: entity-core-go core/session @ $GO_REF)"
 podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable \
-  -v "$PWD":/work:Z -w /work/tools/peer-contract/driver \
+  -v "$PWD":/work -w /work/tools/peer-contract/driver \
   -e CGO_ENABLED=0 -e GOFLAGS=-mod=readonly -e GOWORK=off -e GOTOOLCHAIN=local \
   -e GOCACHE=/tmp/gocache -e GOPATH=/tmp/gopath \
   "$GO_IMAGE" go build -trimpath \

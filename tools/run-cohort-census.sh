@@ -137,9 +137,9 @@ run_direct_envjson() {
 # Mode B: no self-relaunch — construct the documented podman invocation.
 run_podman() {
   local peer="$1"; local image="$2"; shift 2
-  podman run $PODMAN_RUN_CAPS --rm "$@" ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm "$@" ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
     ${SESSION:+-e SESSION="$SESSION"} \
-    -v "$REPO_ROOT":/work:Z "$image" \
+    -v "$REPO_ROOT":/work "$image" \
     sh /work/protocol-generator/"$peer"/run-s4.sh -profile core ${ORACLE_FLAGS:-} \
     -json-out "$(jout_for "$peer")"
 }
@@ -147,9 +147,9 @@ run_podman() {
 # Same peer, with an explicit -timeout (see the run_direct case-statement note above).
 run_podman_timeout() {
   local peer="$1"; local image="$2"; local budget="$3"; shift 3
-  podman run $PODMAN_RUN_CAPS --rm "$@" ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm "$@" ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
     ${SESSION:+-e SESSION="$SESSION"} \
-    -v "$REPO_ROOT":/work:Z "$image" \
+    -v "$REPO_ROOT":/work "$image" \
     sh /work/protocol-generator/"$peer"/run-s4.sh -profile core ${ORACLE_FLAGS:-} -timeout "$budget" \
     -json-out "$(jout_for "$peer")"
 }
@@ -218,7 +218,7 @@ census_one() {
       lean)
         run_podman "$peer" localhost/entity-core-keystone/lean-toolchain:latest \
           --network=none -e INCONTAINER=1 -e HOME=/root \
-          -v "$REPO_ROOT/ffi-generator/c-abi/entity-core-codec-ffi-rust/target/release":/codec:z,ro \
+          -v "$REPO_ROOT/ffi-generator/c-abi/entity-core-codec-ffi-rust/target/release":/codec:ro \
           -e LD_LIBRARY_PATH=/codec >>"$log" 2>&1; rc=$?; probed=1 ;;
       unison)
         # Entered directly, so the repo is at /work here regardless of what
@@ -297,21 +297,21 @@ census_one() {
     php)
       run_podman "$peer" entity-core-keystone/php-toolchain:latest --network=none >>"$log" 2>&1; rc=$? ;;
     prolog)
-      podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w /work \
+      podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w /work \
         ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
         -e JSON_OUT="$jout" entity-core-keystone/prolog-toolchain:latest \
         protocol-generator/prolog/run-s4.sh >>"$log" 2>&1; rc=$? ;;
     rust)
       run_podman "$peer" entity-core-keystone/rust-toolchain:latest --network=none --security-opt label=disable >>"$log" 2>&1; rc=$? ;;
     rust-wasm)
-      podman run $PODMAN_RUN_CAPS --rm --network=none \
+      podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
         ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
-        -v "$REPO_ROOT":/work:Z -v kc-rw-cargo:/cargo:Z localhost/entity-core-keystone/rust-wasm-toolchain:latest \
+        -v "$REPO_ROOT":/work -v kc-rw-cargo:/cargo localhost/entity-core-keystone/rust-wasm-toolchain:latest \
         sh -c "NOBUILD=1 sh /work/protocol-generator/$peer/run-s4.sh -profile core -json-out $jout" >>"$log" 2>&1; rc=$? ;;
     rust-wasm-wasmtime)
-      podman run $PODMAN_RUN_CAPS --rm --network=none \
+      podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
         ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
-        -v "$REPO_ROOT":/work:Z -v kc-rw-cargo:/cargo:Z localhost/entity-core-keystone/rust-wasm-wasmtime-toolchain:latest \
+        -v "$REPO_ROOT":/work -v kc-rw-cargo:/cargo localhost/entity-core-keystone/rust-wasm-wasmtime-toolchain:latest \
         sh -c "NOBUILD=1 sh /work/protocol-generator/$peer/run-s4.sh -profile core -json-out $jout" >>"$log" 2>&1; rc=$? ;;
     swift)
       run_podman "$peer" entity-core-keystone/swift-toolchain:latest --network=none >>"$log" 2>&1; rc=$? ;;

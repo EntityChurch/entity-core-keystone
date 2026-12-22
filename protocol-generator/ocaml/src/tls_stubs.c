@@ -109,6 +109,15 @@ static SSL_CTX *make_ctx(int server, const char *groups, int tickets, int early)
   ok = ok && SSL_CTX_set1_groups_list(ctx, groups) == 1;
   SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
   SSL_CTX_set_keylog_callback(ctx, keylog_cb);
+  /* The transport ending without close_notify is the session's to judge, not TLS's:
+     truncation is decided by the core's CLOSE alone (core §4.0 C-5; ENTITY-CHANNEL-TLS13 §3:
+     close_notify is TLS's housekeeping). Without this option OpenSSL 3 makes an unexpected
+     EOF fatal: it sends a decode_error alert and every later SSL_write fails, so §4.11's
+     400 invalid_request for a frame the transport cut was never written. With it the EOF
+     reads as 0 (SSL_ERROR_ZERO_RETURN) and the write direction stays open, as TLS 1.3's
+     half-close allows. Found by go's session_frame_cut_by_transport_end_invalid_request
+     under -channel tls13 (2026-12-09): ecs and plain passed, tls13 failed 3 of 3. */
+  SSL_CTX_set_options(ctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
   if (tickets) {
     SSL_CTX_set_session_cache_mode(ctx, server ? SSL_SESS_CACHE_SERVER : SSL_SESS_CACHE_CLIENT);
   } else {

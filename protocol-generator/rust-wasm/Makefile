@@ -5,8 +5,8 @@
 # Makefile only orchestrates the cross-build + stages out/peer.wasm for run-s4.sh.
 #
 # Dev loop (assemble, cargo cache mounted so crate fetch is one-time):
-#   podman run --memory=6g --memory-swap=6g --pids-limit=2048 --cpus=4 --rm \
-#     -v "$PWD":/work:Z -v <cargo-cache>:/cargo:Z -w /work/protocol-generator/rust-wasm \
+#   podman run --security-opt label=disable --memory=6g --memory-swap=6g --pids-limit=2048 --cpus=4 --rm \
+#     -v "$PWD":/work -v <cargo-cache>:/cargo -w /work/protocol-generator/rust-wasm \
 #     localhost/entity-core-keystone/rust-wasm-toolchain:latest make peer
 
 TARGET   := wasm32-wasip1

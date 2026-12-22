@@ -113,7 +113,7 @@ WORKDIR /work
 # ── How this is USED ────────────────────────────────────────────────────────
 # Every run is sealed. There is no phase 1.
 #
-#    podman run --rm --network=none -v <repo>:/work:Z \
+#    podman run --security-opt label=disable --rm --network=none -v <repo>:/work \
 #      localhost/entity-core-keystone/node24:latest \
 #      sh -c 'cd /work/protocol-generator/typescript && npm ci --offline && npx tsc -p tsconfig.json'
 #

@@ -11,6 +11,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 ## Entries
 
 - "NO ORACLE CHECK" IS SEARCHED IN THE NAMES THE ORACLE DECLARES, NOT THE NAMES OUR REPORTS CARRY — ~700 CHECKS RUN ONLY OUTSIDE `--profile core`
+- THE PIN FILE'S `spec_snapshot` LINE ROTTED AT A RE-PIN WHILE THE ROSTER MOVED, AND THE GATE THAT READS IT ONLY CHECKED THAT THE BANNERS AGREED WITH IT
 - **"NO ORACLE CHECK" IS SEARCHED IN THE NAMES THE ORACLE DECLARES, NOT THE NAMES OUR REPORTS CARRY — ~700 CHECKS RUN ONLY OUTSIDE `--profile core`.** CANDIDATE 2026-12-08 (catch-up research, verification pass). **What happened:** a convergence review called
   22 obligations "no oracle check" after searching the 1002 check names our census reports carry; `strings` on
   `output/s4-oracles/validate-peer` declares **1439** (`r.Declare(…)`), ~700 of them in categories `--profile core` skips.
@@ -693,3 +694,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   point, until it is a tool:** before carrying a "waits on go" line, run
   `git -C ../entity-core-go log --oneline <pin>..origin/dev -- cmd/internal/validate` and say what it lists. Candidate
   for a check: `oracle-bootstrap.sh --behind` printing the declared-check delta from the pin to go's `origin/dev`.
+
+- **THE PIN FILE'S `spec_snapshot` LINE ROTTED AT A RE-PIN WHILE THE ROSTER MOVED, AND THE GATE THAT READS IT ONLY CHECKED THAT THE BANNERS AGREED WITH IT** (2026-12-09, found in the fifth session). The `0.8.4.13` re-pin moved `tools/peer-tiers.tsv` (M1 `spec_pin`
+  `0.8.4.13`) and `AGENTS.md`, but left `oracle-pin.env`'s live `spec_snapshot = v0.8.4.11 (… M1 built to it …)`.
+  `coherence-gate` copies that line into all five M1 `CONFORMANCE-REPORT.md` banners and checks only that the banners
+  AGREE with it, so five published reports under-claimed the text and every gate was green. **Mechanism:** a gate that
+  checks copy-against-copy cannot see that the source is wrong; one fact (what M1 is built to) lived in three places
+  and only two were compared. This is the third rot of a pin sentence while the numbers held. **Enforcement:**
+  `spec-pin-gate` check 5 (4 plants, one is this rot verbatim): the live `spec_snapshot` must equal every M1 row's
+  `spec_pin`. At a re-pin, move the line and run `tools/status-banner.py` for each M1 peer.

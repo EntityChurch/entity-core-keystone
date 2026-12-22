@@ -11,12 +11,12 @@ cp protocol-generator/shared/test-vectors/ed448-strict/ed448-strict-vectors.json
 cp -r tools/vectors/ed448-libdiff/go tools/vectors/ed448-libdiff/rs tools/vectors/ed448-libdiff/py_diff.py "$W/"
 echo "== go: circl, and go's seat"
 podman run --rm $CAPS --security-opt label=disable -e GOWORK=off -e GOFLAGS=-mod=mod -e GOMODCACHE=/work/.modcache -e GOCACHE=/work/.gocache \
-  -v "$PWD/$W:/work:Z" -v "$PWD/../entity-core-go:/go-src:ro,z" -w /work/go \
+  -v "$PWD/$W:/work" -v "$PWD/../entity-core-go:/go-src:ro" -w /work/go \
   localhost/entity-core-keystone/go:latest sh -c 'go mod tidy >/dev/null 2>&1; go run . /work/vectors.json'
 echo "== py: OpenSSL through cryptography, and py's seat"
-podman run --rm $CAPS --security-opt label=disable -v "$PWD/$W:/work:Z" -v "$PWD/../entity-core-py:/py-src:ro,z" \
+podman run --rm $CAPS --security-opt label=disable -v "$PWD/$W:/work" -v "$PWD/../entity-core-py:/py-src:ro" \
   -e PYTHONPATH=/py-src/packages/entity-core/src -w /work --entrypoint python3 \
   localhost/entity-core-py:latest py_diff.py vectors.json
 echo "== rust: ed448-goldilocks 0.14.0-pre.15 (rust's seat calls it with nothing in front)"
-podman run --rm $CAPS --security-opt label=disable -e CARGO_HOME=/work/.cargo -e CARGO_TARGET_DIR=/work/target -v "$PWD/$W:/work:Z" -w /work/rs \
+podman run --rm $CAPS --security-opt label=disable -e CARGO_HOME=/work/.cargo -e CARGO_TARGET_DIR=/work/target -v "$PWD/$W:/work" -w /work/rs \
   localhost/entity-core-rust-toolchain:latest sh -c 'cargo run -q --release -- /work/vectors.json'

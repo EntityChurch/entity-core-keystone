@@ -38,8 +38,8 @@ git -C "$GO_REPO" archive "$COMMIT" | tar -x -C "$TMP"
 
 # 2. Build the oracle in the go container; OUTPUT stays inside the temp dir.
 podman run $PODMAN_RUN_CAPS --rm \
-  -v "$TMP":/src:Z \
-  -v "$HOME/go/pkg/mod":/root/go/pkg/mod:Z \
+  -v "$TMP":/src \
+  -v "$HOME/go/pkg/mod":/root/go/pkg/mod \
   -e GOWORK=off -e GOFLAGS=-mod=mod -e GOTOOLCHAIN=local \
   --security-opt label=disable \
   "$GO_IMAGE" \
@@ -47,7 +47,7 @@ podman run $PODMAN_RUN_CAPS --rm \
 
 # 3. Go emission over the vendored corpus.
 podman run $PODMAN_RUN_CAPS --rm \
-  -v "$TMP":/src:Z -v "$VEC":/vec:ro \
+  -v "$TMP":/src -v "$VEC":/vec:ro \
   --security-opt label=disable "$GO_IMAGE" \
   /src/wire-conformance emit-canonical --input /vec/conformance-vectors.cbor \
     --out /src/emit-go.cbor --impl-version go-oracle
@@ -58,7 +58,7 @@ cp "$TMP/emit-go.cbor" "$OUT/emit-go.cbor"
 #    byte-IDENTICAL when the codec payload converges — the impl/impl_version fields are
 #    metadata, NOT codec output, and would otherwise be the only (spurious) difference.
 podman run $PODMAN_RUN_CAPS --rm --network=none \
-  -v "$WORKTREE":/work:Z --security-opt label=disable \
+  -v "$WORKTREE":/work --security-opt label=disable \
   -w /work/protocol-generator/kotlin \
   -e EMIT_IMPL=core-go -e EMIT_IMPL_VERSION=go-oracle "$KT_IMAGE" \
   bash -c 'gradle --offline --no-daemon -q classes >/dev/null 2>&1; \

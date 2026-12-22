@@ -11,8 +11,8 @@
 # image carries the dependency closure at /opt/cabal-home, seeded from this
 # peer's own cabal.project.freeze. This used to name a gitignored in-tree
 # `.cabal-home` that existed only on the machine that had warmed it.
-#   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none \
-#     -v "$PWD":/work:Z \
+#   podman run --security-opt label=disable --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none \
+#     -v "$PWD":/work \
 #     entity-core-keystone/ghc-toolchain:latest \
 #     sh /work/protocol-generator/haskell/run-s4.sh [validate-peer-args...]
 #
@@ -76,7 +76,18 @@ printf '%s\n%s\n%s\n' \
   'ERERERERERERERERERERERERERERERERERERERERERE=' \
   '-----END ENTITY PRIVATE KEY-----' > "$KPDIR/keypair"
 
-"$HOST_BIN" --port "$PORT" --name "$NAME" --debug-open-grants $VALIDATE_FLAG +RTS -N -RTS \
+# The channel axis: the host listens on the channel the ORACLE is told to dial (`-channel X` in
+# this script's own arguments, e.g. ORACLE_FLAGS="-channel plain" from the census), so the two can
+# never disagree. ecs is both defaults; plain is the operator's opt-in (ENTITY-CHANNEL-PLAIN).
+HOST_CHANNEL=""; prev=""
+for a in "$@"; do
+  [ "$prev" = "-channel" ] && HOST_CHANNEL="$a"
+  case "$a" in -channel=*) HOST_CHANNEL="${a#-channel=}" ;; esac
+  prev="$a"
+done
+CHANNEL_FLAG=""; [ -n "$HOST_CHANNEL" ] && [ "$HOST_CHANNEL" != ecs ] && CHANNEL_FLAG="-channel $HOST_CHANNEL"
+
+"$HOST_BIN" --port "$PORT" --name "$NAME" --debug-open-grants $VALIDATE_FLAG $CHANNEL_FLAG +RTS -N -RTS \
   >/tmp/host.out 2>/tmp/host.err &
 HOST_PID=$!
 # Deterministic teardown. kill(1) only DELIVERS the signal, so a fire-and-forget

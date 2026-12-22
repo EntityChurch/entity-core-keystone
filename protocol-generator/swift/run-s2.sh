@@ -446,7 +446,7 @@ FLOOR="${SWIFT_TEST_FLOOR:-706}"
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).
 out="$(podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
-  -v "$REPO_ROOT":/work:Z -w /work/protocol-generator/swift \
+  -v "$REPO_ROOT":/work -w /work/protocol-generator/swift \
   entity-core-keystone/swift-toolchain:latest \
   bash -lc 'swift test' 2>&1)" || { echo "$out"; echo "run-s2: swift test FAILED" >&2; exit 1; }
 echo "$out"

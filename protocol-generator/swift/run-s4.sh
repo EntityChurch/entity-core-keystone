@@ -8,7 +8,7 @@
 # waits for its LISTENING line, points validate-peer at it, tears the host down.
 #
 # Invoke from the repo root:
-#   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work:Z \
+#   podman run --security-opt label=disable --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work \
 #     entity-core-keystone/swift-toolchain:latest sh /work/protocol-generator/swift/run-s4.sh [validate-peer-args...]
 #
 # Default args: -profile core. ORACLE/PORT/NOBUILD/CONFORMANCE env overrides.
@@ -78,6 +78,18 @@ if [ "${CONFORMANCE:-1}" = "1" ]; then
   HOST_ARGS="$HOST_ARGS --validate"
 fi
 
+# The channel axis: the host listens on the channel the ORACLE is told to dial (`-channel X` in
+# this script's own arguments, e.g. ORACLE_FLAGS="-channel plain" from the census), so the two can
+# never disagree. ecs is both defaults; plain is the operator's opt-in (ENTITY-CHANNEL-PLAIN).
+HOST_CHANNEL=""; prev=""
+for a in "$@"; do
+  [ "$prev" = "-channel" ] && HOST_CHANNEL="$a"
+  case "$a" in -channel=*) HOST_CHANNEL="${a#-channel=}" ;; esac
+  prev="$a"
+done
+CHANNEL_FLAG=""; [ -n "$HOST_CHANNEL" ] && [ "$HOST_CHANNEL" != ecs ] && CHANNEL_FLAG="-channel $HOST_CHANNEL"
+
+HOST_ARGS="$HOST_ARGS $CHANNEL_FLAG"
 # shellcheck disable=SC2086
 "$HOST" $HOST_ARGS >/tmp/host.out 2>/tmp/host.err &
 HOST_PID=$!

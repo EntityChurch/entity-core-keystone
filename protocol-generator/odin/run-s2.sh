@@ -18,5 +18,5 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 IMAGE="entity-core-keystone/odin-toolchain:latest"
 WORKDIR="/work/protocol-generator/odin"
 
-podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
   sh -c 'odin test test'

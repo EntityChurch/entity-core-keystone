@@ -7,8 +7,8 @@
 # then `wasmtime compile`s out/peer.cwasm — native code, compiled once.
 #
 # Dev loop (cargo cache mounted so crate fetch is one-time):
-#   podman run --memory=6g --memory-swap=6g --pids-limit=2048 --cpus=4 --rm \
-#     -v "$PWD":/work:Z -v <cargo-cache>:/cargo:Z \
+#   podman run --security-opt label=disable --memory=6g --memory-swap=6g --pids-limit=2048 --cpus=4 --rm \
+#     -v "$PWD":/work -v <cargo-cache>:/cargo \
 #     -w /work/protocol-generator/rust-wasm-wasmtime \
 #     localhost/entity-core-keystone/rust-wasm-wasmtime-toolchain:latest make aot
 

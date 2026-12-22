@@ -100,7 +100,7 @@ api_reference_tool = "docfx"                # for later S5 documentation generat
 [container]
 base_image        = "entity-core-keystone/dotnet9:latest"
 build_in_container = true
-dev_loop          = "podman run --rm -v $PWD:/work entity-core-keystone/dotnet9:latest dotnet build"
+dev_loop          = "podman run --security-opt label=disable --rm -v $PWD:/work entity-core-keystone/dotnet9:latest dotnet build"
 
 [idiom]
 # Hints to the agent on idiom that doesn't fit elsewhere.

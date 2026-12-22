@@ -8,7 +8,7 @@
 # LISTENING line, points validate-peer at it, tears the host down.
 #
 # Invoke from the repo root:
-#   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work:Z \
+#   podman run --security-opt label=disable --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work \
 #     entity-core-keystone/beam:latest sh /work/protocol-generator/elixir/run-s4.sh [validate-peer-args...]
 #
 # Default args: -profile core (all 14 core-profile categories). ORACLE/PORT/NOBUILD env overrides.

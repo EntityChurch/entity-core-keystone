@@ -34,7 +34,7 @@ for p in "${probes[@]}"; do
   [ -f "tools/$p/main.go" ] || { echo "build-probes: no tools/$p/main.go" >&2; exit 2; }
   echo "build-probes: $p"
   podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable \
-    -v "$PWD":/work:Z -w "/work/tools/$p" \
+    -v "$PWD":/work -w "/work/tools/$p" \
     -e CGO_ENABLED=0 -e GOFLAGS= -e GOWORK=off -e GOCACHE=/tmp/gocache -e GOPATH=/tmp/gopath \
     "$GO_IMAGE" go build -o "/work/$OUT/$p" .
 done

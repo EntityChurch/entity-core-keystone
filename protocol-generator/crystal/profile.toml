@@ -178,7 +178,7 @@ standalone_runner = "bin-target"             # compiled thin oracle-driver entry
 base_image        = "entity-core-keystone/crystal-toolchain:latest"
 build_in_container = true
 network_policy    = "pull-once-then-offline"  # deps vendored in one network-on step; conformance RUN sealed --network=none. Core peer has ZERO shard runtime deps (system libsodium pre-installed), so offline is clean.
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/crystal entity-core-keystone/crystal-toolchain:latest sh -c 'crystal spec'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/crystal entity-core-keystone/crystal-toolchain:latest sh -c 'crystal spec'"
 
 [idiom]
 # Hints that don't fit elsewhere — the compiled-Ruby-like specifics.

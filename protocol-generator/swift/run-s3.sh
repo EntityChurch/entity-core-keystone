@@ -30,6 +30,6 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # executed successfully on a host with SELinux enforcing, because the one flag that
 # makes it work lives in the file next door.
 podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
-  -v "$REPO_ROOT":/work:Z \
+  -v "$REPO_ROOT":/work \
   entity-core-keystone/swift-toolchain:latest \
   bash -lc 'cd /work/protocol-generator/swift && swift run -c release smoke'

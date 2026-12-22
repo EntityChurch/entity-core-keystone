@@ -18,7 +18,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PROJ=/work/protocol-generator/rust
 
 podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
-  -v "$REPO_ROOT":/work:Z -w "$PROJ" \
+  -v "$REPO_ROOT":/work -w "$PROJ" \
   entity-core-keystone/rust-toolchain:latest \
   bash -lc '
     set -eu

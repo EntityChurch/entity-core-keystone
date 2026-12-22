@@ -220,7 +220,7 @@ build_in_container = true
 reuse_existing     = true                      # containers/c-toolchain/Containerfile is REUSED as-is for the core floor; no new Containerfile authored
 # --network=none is honored: the core peer is libsodium + hand-rolled code only, and
 # libsodium is pre-installed in the image, so the build is fully offline.
-dev_loop           = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/c entity-core-keystone/c-toolchain:latest make test"
+dev_loop           = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/c entity-core-keystone/c-toolchain:latest make test"
 
 [idiom]
 # Hints that don't fit elsewhere.

@@ -859,3 +859,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   that no declaration covers (plants in `--self-test`). **Still prose:** a `CONFORMANCE-REPORT.json` carries no tree
   digest at all, so a census report reads current after ANY change to its peer; S3's record is the only freshness
   signal, and only M1's is gated.
+
+- **THE CHANNEL AXIS WAS NEVER RUN — THE CENSUS OF RECORD IS `ecs` ONLY, AND THE FIRST `tls13` PASS FOUND A DETERMINISTIC RED AT
+  TWO M1 PEERS (2026-12-09).** No `run-s4.sh` passed `-channel` or could start its host on another binding. Now: the five M1
+  harnesses derive the host's `-channel` from the oracle's own arguments (`ORACLE_FLAGS="-channel plain|tls13"` drives both, so
+  they cannot disagree), and `shared/tools/refpeer.sh` starts the reference `-accept-plain` on a plain pass (without it every
+  origination probe is unreached behind one `reference_ready` FAIL — 15 F that are not the peer). Plain: 0F ×5. tls13:
+  haskell and ocaml fail `session_frame_cut_by_transport_end_invalid_request` 3/3 (the TLS close path ends the session
+  instead of answering `400`). **Enforcement point owed:** the channel passes are probes, not part of `--to-status`; a re-pin
+  should run all three bindings. The 41 non-M1 harnesses carry no channel block.
+

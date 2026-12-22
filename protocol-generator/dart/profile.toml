@@ -228,7 +228,7 @@ network_policy     = "pull-once-then-offline"  # deps (cryptography_plus, crypto
 # --network=none honored after the prefetch layer: the core build is the pinned SDK + the
 # pre-populated PUB_CACHE; the codec/base58/varint are hand-rolled in-repo; Ed25519 + SHA-256 come
 # from the pre-fetched pub packages.
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/dart entity-core-keystone/dart-toolchain:latest sh -c 'dart pub get --offline && dart test'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/dart entity-core-keystone/dart-toolchain:latest sh -c 'dart pub get --offline && dart test'"
 
 [idiom]
 # Hints that don't fit elsewhere. Dart-native shapes — where this peer reads as Dart a

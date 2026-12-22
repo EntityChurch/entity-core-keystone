@@ -123,7 +123,7 @@ alcotest_optional = true
 [container]
 base_image        = "entity-core-keystone/ocaml-toolchain:latest"
 build_in_container = true
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/ocaml entity-core-keystone/ocaml-toolchain:latest sh -c 'eval $(opam env --switch=ec-ocaml) && dune build'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/ocaml entity-core-keystone/ocaml-toolchain:latest sh -c 'eval $(opam env --switch=ec-ocaml) && dune build'"
 
 [idiom]
 # Hints that don't fit elsewhere.

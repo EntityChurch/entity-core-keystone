@@ -20,7 +20,7 @@ IMAGE="entity-core-keystone/php-toolchain:latest"
 WORKDIR="/work/protocol-generator/php"
 
 run() {
-  podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
     bash -lc "$*"
 }
 

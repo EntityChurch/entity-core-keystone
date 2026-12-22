@@ -2,8 +2,8 @@
 # Run inside containers/cobol-toolchain (S1). The codec C-ABI lib must be on
 # LD_LIBRARY_PATH at runtime; CODEC points at a built impl (c or rust).
 #
-#   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 \
-#     --rm --network=none -v "$PWD":/work:Z \
+#   podman run --security-opt label=disable --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 \
+#     --rm --network=none -v "$PWD":/work \
 #     -w /work/protocol-generator/cobol \
 #     -e LD_LIBRARY_PATH=/work/ffi-generator/c-abi/entity-core-codec-ffi-c/build \
 #     entity-core-keystone/cobol-toolchain:latest make test

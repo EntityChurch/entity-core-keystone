@@ -11,7 +11,7 @@
 # TCP server). Use the capped host-side launcher (run-s4-host.sh), which sources
 # tools/podman-caps.sh and runs, with $PODMAN_RUN_CAPS:
 #
-#   podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z \
+#   podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work \
 #     entity-core-keystone/julia-toolchain:latest sh /work/protocol-generator/julia/run-s4.sh [args...]
 #
 # Default args: -profile core (all core-profile categories; the oracle auto-allowlists

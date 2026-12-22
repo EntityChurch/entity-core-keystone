@@ -60,13 +60,13 @@ jobs:
       # the 69-vector corpus + the Ed25519/Ed448/SHA KAT pins through the foreign codec.
       - name: S2 — codec 69/69 + KAT 10/10
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z -w /work \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work -w /work \
             "$IMAGE" protocol-generator/prolog/run-s2.sh
 
       # Gate 2 — S3 type-registry 53/53 byte-identical + two-peer loopback smoke 11/11.
       - name: S3 — type-registry 53/53 + smoke 11/11
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z -w /work \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work -w /work \
             "$IMAGE" protocol-generator/prolog/run-s3.sh
 
       # Gate 3 — S4 live-peer validate-peer --profile core (must stay 0 FAIL). The SWI host + the
@@ -74,7 +74,7 @@ jobs:
       # status/CONFORMANCE-REPORT.json; we assert summary.failed == 0 (the green gate).
       - name: S4 — validate-peer --profile core (0 FAIL)
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z -w /work -e ORACLE_TIMEOUT=300s \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work -w /work -e ORACLE_TIMEOUT=300s \
             "$IMAGE" protocol-generator/prolog/run-s4.sh
           python3 - <<'PY'
           import json, sys

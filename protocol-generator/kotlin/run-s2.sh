@@ -33,8 +33,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 FLOOR="${KOTLIN_TEST_FLOOR:-24}"
 
-podman run $PODMAN_RUN_CAPS --rm --network=none \
-  -v "$REPO_ROOT":/work:Z -w /work/protocol-generator/kotlin \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
+  -v "$REPO_ROOT":/work -w /work/protocol-generator/kotlin \
   entity-core-keystone/kotlin-toolchain:latest \
   bash -lc '
     set -eu

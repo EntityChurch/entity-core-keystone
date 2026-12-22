@@ -11,8 +11,8 @@
 #
 # Invoke from the repo root (the oracle binary is a gitignored local tool — build it
 # first with tools/oracle-bootstrap.sh):
-#   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none \
-#     -v "$PWD":/work:Z entity-core-keystone/rexx-toolchain:latest sh /work/protocol-generator/rexx/run-s4.sh [validate-peer-args...]
+#   podman run --security-opt label=disable --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none \
+#     -v "$PWD":/work entity-core-keystone/rexx-toolchain:latest sh /work/protocol-generator/rexx/run-s4.sh [validate-peer-args...]
 #
 # Or via the run wrapper: ./run-s4.sh  (which drives podman for you).
 #
@@ -42,8 +42,8 @@ if [ ! -d /work/protocol-generator/rexx ]; then
   # Measured 2026-09-06: 5 of these 8 harnesses did exactly that during the §6.3
   # put-admission sweep. `${VAR:+...}` so an unset var adds no flag and the inner
   # default still decides -- forwarding, never policy.
-  exec podman run ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} ${RPORT:+-e RPORT="$RPORT"} ${JSON_OUT:+-e JSON_OUT="$JSON_OUT"} ${NOBUILD:+-e NOBUILD="$NOBUILD"} ${VALIDATE:+-e VALIDATE="$VALIDATE"} \
-    $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z \
+  exec podman run --security-opt label=disable ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} ${RPORT:+-e RPORT="$RPORT"} ${JSON_OUT:+-e JSON_OUT="$JSON_OUT"} ${NOBUILD:+-e NOBUILD="$NOBUILD"} ${VALIDATE:+-e VALIDATE="$VALIDATE"} \
+    $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work \
     -w /work/protocol-generator/rexx "$IMAGE" sh /work/protocol-generator/rexx/run-s4.sh "$@"
 fi
 

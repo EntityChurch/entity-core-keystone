@@ -18,8 +18,8 @@ IMAGE="entity-core-keystone/julia-toolchain:latest"
 FIXTURE="/work/protocol-generator/shared/test-vectors/ecf-conformance/conformance-vectors.cbor"
 
 run_one() {
-  podman run $PODMAN_RUN_CAPS --rm --network=none \
-    -v "$REPO_ROOT:/work:Z" -w /work/protocol-generator/julia \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
+    -v "$REPO_ROOT:/work" -w /work/protocol-generator/julia \
     "$IMAGE" julia --project=. "$1" ${2:-}
 }
 

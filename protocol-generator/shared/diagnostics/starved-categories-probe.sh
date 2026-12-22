@@ -19,7 +19,7 @@
 #     output/scratch/census/<peer>.json
 #
 # Then run this INSIDE the peer's toolchain container, from the repo root:
-#   podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z \
+#   podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work \
 #     localhost/entity-core-keystone/<peer>-toolchain:latest \
 #     sh /work/protocol-generator/shared/diagnostics/starved-categories-probe.sh <peer> [category...]
 #

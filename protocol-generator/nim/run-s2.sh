@@ -10,8 +10,8 @@
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
-podman run $PODMAN_RUN_CAPS --rm --network=none \
-  -v "$REPO_ROOT":/work:Z -w /work/protocol-generator/nim \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
+  -v "$REPO_ROOT":/work -w /work/protocol-generator/nim \
   entity-core-keystone/nim-toolchain:latest \
   bash -lc 'set -e
     echo "── ECF conformance corpus ──"

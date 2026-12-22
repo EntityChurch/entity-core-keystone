@@ -268,6 +268,22 @@ def _seat_checkouts(root: Path) -> list[Path]:
     return seen
 
 
+def _seat_name(d: Path) -> str:
+    """The seat a checkout belongs to. A linked git worktree (`.git` is a FILE reading
+    `gitdir: <main>/.git/worktrees/<x>`) is a second checkout of its main repo's seat, not a
+    seat of its own: `entity-core-rust-b349` (rust on a branch, 2026-12-09) carries rust's
+    TRACKER-entity-core-keystone.md and was reported as a counterpart with no tracker."""
+    g = d / ".git"
+    try:
+        if g.is_file():
+            m = re.match(r"gitdir:\s*(.+?)/\.git/worktrees/", g.read_text(errors="replace").strip())
+            if m:
+                return Path(m.group(1)).name
+    except OSError:
+        pass
+    return d.name
+
+
 _FROM_RE = re.compile(r"^\*\*From:\*\*\s*`([a-z0-9][a-z0-9-]*)`", re.M)
 
 
@@ -310,7 +326,7 @@ def check_counterpart_set(root: Path, r: Result) -> None:
         r.note("counterpart set: NO sibling or ancestor checkouts — could not look. That "
                "is not 'nothing to see'; re-run where the siblings are checked out.")
         return
-    track_us = {d.name for d in checkouts if (d / "docs/status" / f"TRACKER-{me}.md").is_file()}
+    track_us = {_seat_name(d) for d in checkouts if (d / "docs/status" / f"TRACKER-{me}.md").is_file()}
     addressed_us: set[str] = set()
     for d in checkouts:
         addressed_us |= _senders_to(me, d)

@@ -153,7 +153,7 @@ publish           = "0.1.0-pre"                  # probe-tier, seam-hybrid — p
 [container]
 toolchain         = "sqlite-toolchain"           # containers/sqlite-toolchain/ — SQLite 3.50.4 amalgamation (SHA-pinned), libentitycore_codec built from source, + the baked GO-gate self-test
 build_in_container = true
-dev_loop          = "podman run --rm --network=none --memory=2g --memory-swap=2g --pids-limit=1024 --cpus=2 -v $PWD:/work:Z -w /work/protocol-generator/sql entity-core-keystone/sqlite-toolchain:latest sh -c 'make check'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none --memory=2g --memory-swap=2g --pids-limit=1024 --cpus=2 -v $PWD:/work -w /work/protocol-generator/sql entity-core-keystone/sqlite-toolchain:latest sh -c 'make check'"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CONFORMANCE — reachable DIRECTLY (native C sockets), like pd's native transport.

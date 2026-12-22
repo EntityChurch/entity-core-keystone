@@ -214,7 +214,7 @@ plunit_optional   = true                      # library(plunit) ships with SWI (
 [container]
 base_image        = "entity-core-keystone/prolog-toolchain:latest"
 build_in_container = true
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/prolog entity-core-keystone/prolog-toolchain:latest sh -c 'swipl -g run_conformance_tests -t halt -l test/run_conformance.pl'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/prolog entity-core-keystone/prolog-toolchain:latest sh -c 'swipl -g run_conformance_tests -t halt -l test/run_conformance.pl'"
 
 [idiom]
 # Logic-programming hints that don't fit elsewhere. These are the paradigm seams.

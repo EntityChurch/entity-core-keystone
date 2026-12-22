@@ -57,13 +57,13 @@ jobs:
       # Gate 1 — release build (sealed offline; Package.resolved committed).
       - name: swift build -c release
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work \
             -w /work/protocol-generator/swift "$IMAGE" swift build -c release
 
       # Gate 2 — unit tests: S2 codec 69/69 + 25 selftests + the A-SW-009 53-type byte-diff.
       - name: swift test (codec 69/69 + selftests + 53-type byte-diff)
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work \
             -w /work/protocol-generator/swift "$IMAGE" swift test
 
       # Gate 3 — S4 live-peer validate-peer --profile core (must stay 0 FAIL). The Swift peer
@@ -72,7 +72,7 @@ jobs:
       # we assert summary.failed == 0 (the green gate).
       - name: validate-peer --profile core (0 FAIL)
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work \
             -e CONFORMANCE=1 "$IMAGE" sh /work/protocol-generator/swift/run-s4.sh
           python3 - <<'PY'
           import json, sys

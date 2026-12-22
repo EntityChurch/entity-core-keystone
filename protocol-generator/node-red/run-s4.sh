@@ -7,8 +7,8 @@
 # points validate-peer at it, tears it down.
 #
 # Invoke from the repo root:
-#   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none \
-#     -v "$PWD":/work:Z entity-core-keystone/node24:latest \
+#   podman run --security-opt label=disable --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none \
+#     -v "$PWD":/work entity-core-keystone/node24:latest \
 #     sh /work/protocol-generator/node-red/run-s4.sh [validate-peer-args...]
 #
 # Default: -profile core. Pass args to override (e.g. -category connectivity).

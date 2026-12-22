@@ -184,7 +184,7 @@ build_in_container = true                     # BUILT + spike-verified at S1 (sw
 # --network=none is honored AFTER the swift-crypto/swift-asn1 resolve (the only
 # networked step): once Package.resolved is committed + .build is populated (or deps
 # vendored), `swift build` runs fully offline. PROVEN at S1 (offline rebuild green).
-dev_loop          = "podman run --rm -v $PWD:/work:Z -w /work/protocol-generator/swift entity-core-keystone/swift-toolchain:latest swift test"
+dev_loop          = "podman run --security-opt label=disable --rm -v $PWD:/work -w /work/protocol-generator/swift entity-core-keystone/swift-toolchain:latest swift test"
 offline_after_resolve = true                  # resolve once (network on) -> commit Package.resolved -> build/test --network=none
 
 [idiom]

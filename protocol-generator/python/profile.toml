@@ -225,7 +225,7 @@ property_testing  = "hypothesis (optional, dev-only)"  # if fuzz/property wanted
 base_image        = "entity-core-keystone/python-toolchain:latest"  # built from containers/python-toolchain/Containerfile (AUTHORED this phase, NOT built — S1 boundary)
 build_in_container = true
 network_policy    = "pull-once-then-offline"    # the ONE runtime dep (`cryptography` wheel) is installed in one network-on image-build step; subsequent dev-loop runs are --network=none. CBOR/base58/varint hand-rolled; hashlib/threading/socket stdlib.
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/python entity-core-keystone/python-toolchain:latest sh -c 'pip install --no-build-isolation -e . && python -m pytest'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/python entity-core-keystone/python-toolchain:latest sh -c 'pip install --no-build-isolation -e . && python -m pytest'"
 containerfile_decision = "authored-new"          # NO existing containers/python*/ — authored containers/python-toolchain/Containerfile (fedora:43 base per S1)
 
 [idiom]

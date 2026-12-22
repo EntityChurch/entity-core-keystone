@@ -12,8 +12,8 @@
 #
 # Invoke from the repo root:
 #   . tools/podman-caps.sh
-#   podman run $PODMAN_RUN_CAPS --rm --network=none \
-#     -v "$PWD":/work:Z -w /work/protocol-generator/unison \
+#   podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
+#     -v "$PWD":/work -w /work/protocol-generator/unison \
 #     localhost/entity-core-keystone/unison-toolchain:latest \
 #     sh /work/protocol-generator/unison/run-s4.sh [validate-peer-args...]
 #
@@ -50,10 +50,10 @@ if [ "${INCONTAINER:-0}" != "1" ]; then
   # Measured 2026-09-06: 5 of these 8 harnesses did exactly that during the §6.3
   # put-admission sweep. `${VAR:+...}` so an unset var adds no flag and the inner
   # default still decides -- forwarding, never policy.
-  exec podman run ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} ${RPORT:+-e RPORT="$RPORT"} ${JSON_OUT:+-e JSON_OUT="$JSON_OUT"} ${NOBUILD:+-e NOBUILD="$NOBUILD"} ${VALIDATE:+-e VALIDATE="$VALIDATE"} \
+  exec podman run --security-opt label=disable ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} ${RPORT:+-e RPORT="$RPORT"} ${JSON_OUT:+-e JSON_OUT="$JSON_OUT"} ${NOBUILD:+-e NOBUILD="$NOBUILD"} ${VALIDATE:+-e VALIDATE="$VALIDATE"} \
     $PODMAN_RUN_CAPS --rm --network=none \
     -e INCONTAINER=1 \
-    -v "$HOSTREPO":/work:Z -w /work/protocol-generator/unison \
+    -v "$HOSTREPO":/work -w /work/protocol-generator/unison \
     localhost/entity-core-keystone/unison-toolchain:latest \
     sh /work/protocol-generator/unison/run-s4.sh "$@"
 fi

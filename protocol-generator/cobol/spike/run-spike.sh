@@ -9,8 +9,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 IMG="entity-core-keystone/cobol-toolchain:latest"
 CODEC_C="ffi-generator/c-abi/entity-core-codec-ffi-c/build"
 
-podman run $PODMAN_RUN_CAPS --rm \
-  -v "$REPO_ROOT":/work:z \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm \
+  -v "$REPO_ROOT":/work \
   -w /work/protocol-generator/cobol/spike \
   -e LD_LIBRARY_PATH="/work/$CODEC_C" \
   "$IMG" bash -ec '

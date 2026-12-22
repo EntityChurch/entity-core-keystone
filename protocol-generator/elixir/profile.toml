@@ -147,7 +147,7 @@ standalone_runner = "escript"                  # optional thin oracle-driver ent
 [container]
 base_image        = "entity-core-keystone/beam:latest"
 build_in_container = true
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/elixir entity-core-keystone/beam:latest sh -c 'mix compile && mix test'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/elixir entity-core-keystone/beam:latest sh -c 'mix compile && mix test'"
 
 [idiom]
 # Hints that don't fit elsewhere.

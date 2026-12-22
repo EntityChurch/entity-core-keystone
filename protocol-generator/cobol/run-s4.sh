@@ -13,7 +13,7 @@
 #   protocol-generator/cobol/run-s4-host.sh [validate-peer-args...]
 #
 # which runs, with $PODMAN_RUN_CAPS (memory + zero-swap + pids + cpus):
-#   podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z \
+#   podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work \
 #     -e LD_LIBRARY_PATH=/work/ffi-generator/c-abi/entity-core-codec-ffi-c/build \
 #     localhost/entity-core-keystone/cobol-toolchain:latest \
 #     sh /work/protocol-generator/cobol/run-s4.sh [validate-peer-args...]

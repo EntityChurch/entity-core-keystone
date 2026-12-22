@@ -27,7 +27,7 @@ WORKDIR="/work/protocol-generator/java"
 FLOOR="${JAVA_TEST_FLOOR:-33}"
 
 run() {
-  podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
     mvn -o -B "$@"
 }
 
@@ -36,7 +36,7 @@ assert_count() {
   # without it, so `python3 -` reads an empty script, prints nothing and exits 0. Caught
   # by the planted-floor test below, which is the entire reason to have one -- the first
   # cut of this counter was itself the vacuous gate it exists to prevent.
-  podman run $PODMAN_RUN_CAPS --rm -i --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm -i --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
     python3 - "$FLOOR" <<'PY'
 import glob, sys, xml.etree.ElementTree as ET
 floor = int(sys.argv[1])

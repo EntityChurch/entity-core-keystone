@@ -10,8 +10,8 @@
 # Run from repo root — sealed offline, loopback only. There is no first-run
 # network step and no kc-npm volume: the npm closure is baked into the node24
 # image from the committed lockfiles (containers/node24/Containerfile).
-#   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm \
-#     --network=none -v "$PWD":/work:Z entity-core-keystone/node24:latest \
+#   podman run --security-opt label=disable --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm \
+#     --network=none -v "$PWD":/work entity-core-keystone/node24:latest \
 #     sh /work/protocol-generator/turbowarp/run-s4.sh [validate-peer-args...]
 #
 # JSON_OUT — WHERE A BARE RUN WRITES ITS REPORT (changed 2026-09-08)

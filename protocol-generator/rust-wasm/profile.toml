@@ -92,7 +92,7 @@ build_in_container = true
 # First build needs network for the one-time cargo fetch (Cargo.lock committed); after the
 # /cargo cache is warm it runs offline. Loopback works in the container netns, so run-s4 (Go
 # oracle + wasm peer over 127.0.0.1) stays sealed.
-dev_loop          = "podman run --rm -v $PWD:/work:Z -v <cargo-cache>:/cargo:Z -w /work/protocol-generator/rust-wasm entity-core-keystone/rust-wasm-toolchain:latest make peer"
+dev_loop          = "podman run --security-opt label=disable --rm -v $PWD:/work -v <cargo-cache>:/cargo -w /work/protocol-generator/rust-wasm entity-core-keystone/rust-wasm-toolchain:latest make peer"
 
 [idiom]
 transport_via_crate           = "wasmedge_wasi_socket (WasmEdge wasi_snapshot_preview1 Berkeley sockets); byte-for-byte the same import surface host.wat binds by hand"

@@ -7,8 +7,8 @@
 # validate-peer at it, tears it down.
 #
 # Invoke from the repo root:
-#   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none \
-#     -v "$PWD":/work:Z entity-core-keystone/wasm-wat-toolchain:latest \
+#   podman run --security-opt label=disable --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none \
+#     -v "$PWD":/work entity-core-keystone/wasm-wat-toolchain:latest \
 #     sh /work/protocol-generator/wasm-wat/run-s4.sh [validate-peer-args...]
 #
 # Identity is the hardcoded cohort conformance seed (0x11×32 → the same peer_id --name

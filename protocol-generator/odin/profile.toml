@@ -171,7 +171,7 @@ build_in_container = true
 # core: covers crypto/hash/threads/testing), so the conformance RUN is fully
 # offline once the image exists.
 network_policy    = "build-network-then-offline"  # git clone + dnf at image build; --network=none for the conformance run
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/odin entity-core-keystone/odin-toolchain:latest sh -c 'odin test test'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/odin entity-core-keystone/odin-toolchain:latest sh -c 'odin test test'"
 
 [idiom]
 # Hints that don't fit elsewhere — the data-oriented systems specifics.

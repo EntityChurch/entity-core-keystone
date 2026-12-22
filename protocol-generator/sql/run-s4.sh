@@ -60,9 +60,9 @@ EC_NAME="${EC_NAME:-conformance}"
 # Default: the full core-profile gate with the JSON report.
 if [ "$#" -eq 0 ]; then set -- -profile core -json-out "${JSON_OUT:-/tmp/ec-s4-sql.json}"; fi
 
-podman run $PODMAN_RUN_CAPS --rm --network=none \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
   -e ORACLE="$ORACLE" -e PORT="$PORT" -e EC_NAME="$EC_NAME" \
-  -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+  -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
   bash -lc '
     set -e
     [ -x "$ORACLE" ] || { echo "oracle not found at $ORACLE — run tools/oracle-bootstrap.sh" >&2; exit 2; }

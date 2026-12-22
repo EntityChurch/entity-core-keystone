@@ -23,7 +23,7 @@ WORKDIR="/work/protocol-generator/ada"
 VECTORS="/work/protocol-generator/shared/test-vectors/ecf-conformance/conformance-vectors.cbor"
 
 run() {
-  podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
     bash -c "$1"
 }
 

@@ -11,8 +11,8 @@
 # sealed). Mount a cargo cache at /cargo so the one-time crate fetch is reused.
 #
 # Invoke from the repo root:
-#   podman run --memory=6g --memory-swap=6g --pids-limit=2048 --cpus=4 --rm --network=none \
-#     -v "$PWD":/work:Z -v <cargo-cache>:/cargo:Z \
+#   podman run --security-opt label=disable --memory=6g --memory-swap=6g --pids-limit=2048 --cpus=4 --rm --network=none \
+#     -v "$PWD":/work -v <cargo-cache>:/cargo \
 #     localhost/entity-core-keystone/rust-wasm-wasmtime-toolchain:latest \
 #     sh /work/protocol-generator/rust-wasm-wasmtime/run-s4.sh [validate-peer-args...]
 #

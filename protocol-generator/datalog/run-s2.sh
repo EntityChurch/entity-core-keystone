@@ -25,7 +25,7 @@ WORKDIR="/work/protocol-generator/datalog"
 # written next to Cargo.toml on the mount (a plain file write) → persists to the host.
 CARGO_ENV="export CARGO_TARGET_DIR=/tmp/dl-target"
 run() {
-  podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
     bash -lc "$CARGO_ENV; $*"
 }
 

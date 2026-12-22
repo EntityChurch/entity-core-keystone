@@ -19,7 +19,7 @@ set -eu
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 exec timeout 1800 podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable \
-  -v "$REPO_ROOT":/work:Z \
+  -v "$REPO_ROOT":/work \
   -w /work/ffi-generator/c-abi/entity-core-codec-ffi-rust \
   -e CARGO_TARGET_DIR=/work/protocol-generator/lean/.lake/codec-seeds \
   localhost/entity-core-keystone/cargo:latest \

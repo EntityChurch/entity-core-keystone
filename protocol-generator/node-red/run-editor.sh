@@ -8,8 +8,8 @@
 # the flow in the browser.
 #
 # Run from the repo root (note: NOT --network=none, and publish the admin port):
-#   podman run --rm --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 \
-#     -p 1880:1880 -p 7801:7801 -v "$PWD":/work:Z \
+#   podman run --security-opt label=disable --rm --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 \
+#     -p 1880:1880 -p 7801:7801 -v "$PWD":/work \
 #     entity-core-keystone/node24:latest sh /work/protocol-generator/node-red/run-editor.sh
 #
 # Then open http://localhost:1880 in your browser:

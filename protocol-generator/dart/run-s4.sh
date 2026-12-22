@@ -13,7 +13,7 @@
 # LISTENING readiness line, points validate-peer at it, tears the host down.
 #
 # Invoke from the repo root:
-#   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work:Z \
+#   podman run --security-opt label=disable --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work \
 #     entity-core-keystone/dart-toolchain:latest sh /work/protocol-generator/dart/run-s4.sh [validate-peer-args...]
 #
 # Default validate-peer args: -profile core (all core-profile categories; the oracle

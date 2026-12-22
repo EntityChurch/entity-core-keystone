@@ -168,7 +168,7 @@ build_in_container = true
 # --network=none honored: wabt + wasmedge + binaryen are baked into the image; the codec.wasm
 # is a repo build artifact (reached via the mounted /work tree, like asm's .so). Loopback
 # still works in the container netns, so run-s4 (oracle + peer over 127.0.0.1) stays sealed.
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/wasm-wat entity-core-keystone/wasm-wat-toolchain:latest make ffi-smoke"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/wasm-wat entity-core-keystone/wasm-wat-toolchain:latest make ffi-smoke"
 
 [idiom]
 # Hints specific to hand-authoring .wat.

@@ -120,7 +120,7 @@ api_reference_tool = "typedoc"               # S5 doc generation (dev-dep, defer
 base_image        = "entity-core-keystone/node24:latest"
 build_in_container = true
 network_policy    = "pull-once-then-offline" # deps locked in one network-on build step; all subsequent runs --network=none (no registry egress). The user's hard requirement.
-dev_loop          = "podman run --rm --network=none -v $PWD:/work entity-core-keystone/node24:latest sh -c 'npm ci --offline && npx tsc'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work entity-core-keystone/node24:latest sh -c 'npm ci --offline && npx tsc'"
 
 [idiom]
 prefer_readonly          = true              # readonly fields / ReadonlyArray for value-shaped types (records analogue)

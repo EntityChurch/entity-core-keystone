@@ -13,7 +13,7 @@
 ## carrier would silently overflow.
 ##
 ## Reproduce (in-container, sealed offline):
-##   podman run $PODMAN_RUN_CAPS --rm --network=none -v $PWD:/work:Z \
+##   podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v $PWD:/work \
 ##     -w /work/protocol-generator/nim entity-core-keystone/nim-toolchain:latest \
 ##     nim c -r --mm:orc --overflowChecks:on -d:release --hints:off \
 ##       -o:/tmp/tconformance tests/tconformance.nim \

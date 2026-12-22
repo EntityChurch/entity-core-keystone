@@ -87,9 +87,15 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   ⭐ **That guard is the good half of this entry and it is worth copying: the failure it prevents is
   a clean-looking run whose artifact is the PREVIOUS run's file.** An exit code of 0 plus a report on
   disk is indistinguishable from a measurement, and the two differ only in a timestamp nobody reads.
-  ⇒ **Orchestration rule: when work is farmed out in parallel, the workers get SOURCE EDITS and their own
-  compile/test runs under `--security-opt label=disable` with NO `:Z`/`:z` on any mount (they relabel nothing);
-  every `run-s*.sh`, probe and census — each mounts `:Z` — is serialized by the coordinator.** *(Was: "nothing
+  ⇒ **Orchestration rule (superseded 2026-12-09):** it USED to say every `run-s*.sh`, probe and census *"mounts
+  `:Z`"* and so is serialized by the coordinator. **The root cause was ours to remove, and it is removed:** every
+  mount in the tree now carries `--security-opt label=disable` and no `:z`/`:Z` (meta's CONVENTION-BUILD-MAKE-PODMAN
+  invariant 6, amended 2026-11-28; we had applied it to builder workers only), and `zlabel-gate` is strict at 0.
+  Nothing we run relabels the tree, so nothing can revoke a concurrent run's access. **Another seat's
+  `validate-peer` (go's `validate-complete.sh` runs from go's tree) was never a reason to wait** — the lead
+  waited on it for an hour on 2026-12-09 and the operator called it out; our containers run `--network=none`, so
+  loopback ports are private. What remains shared is a peer's own `output/scratch/census/<peer>.json` and the
+  host's memory budget (the caps), so one census per PEER, not one per host. *(Was: "nothing
   that mounts the repo in a container". 2026-12-07: five `-F` builders ran `label=disable` builds concurrently with
   no relabel loss; the serial `run-s2`/`run-s3` passes after them were the counts of record.)* **Recurrence
   2026-12-07, at the brief:** the lead's first brief told five builders to run `run-s2.sh`/`run-s3.sh` themselves;

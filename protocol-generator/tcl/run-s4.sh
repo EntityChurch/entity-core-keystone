@@ -11,8 +11,8 @@
 #
 # Invoke from the repo root (the oracle binary is a gitignored local tool — build it
 # first with tools/oracle-bootstrap.sh):
-#   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none \
-#     -v "$PWD":/work:Z entity-core-keystone/tcl-toolchain:latest sh /work/protocol-generator/tcl/run-s4.sh [validate-peer-args...]
+#   podman run --security-opt label=disable --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none \
+#     -v "$PWD":/work entity-core-keystone/tcl-toolchain:latest sh /work/protocol-generator/tcl/run-s4.sh [validate-peer-args...]
 #
 # Default validate-peer args: -profile core (all core-profile categories; the oracle
 # auto-allowlists the §9.0 extension-carve-out skips). Pass args to override (e.g. a

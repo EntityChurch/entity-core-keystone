@@ -131,7 +131,7 @@ framework         = "hand-rolled"
 [container]
 base_image        = "entity-core-keystone/cobol-toolchain:latest"
 build_in_container = true
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/cobol entity-core-keystone/cobol-toolchain:latest make"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/cobol entity-core-keystone/cobol-toolchain:latest make"
 
 [idiom]
 recursive_clause_required = true              # RECURSIVE + LOCAL-STORAGE for any per-frame recursion (P1)

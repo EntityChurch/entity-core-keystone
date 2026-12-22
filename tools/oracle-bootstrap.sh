@@ -359,7 +359,7 @@ echo "oracle-bootstrap: core-gate fingerprint = $CORE_FP  (raw sha256 $CORE_SHA)
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 ( cd "$GO_REPO" && git archive "$ARCHIVE_REF" ) | tar -x -C "$TMP"
 rm -f "$TMP/mise.toml"
-podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable -v "$TMP":/src:Z -w /src \
+podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable -v "$TMP":/src -w /src \
   -e CGO_ENABLED=0 -e GOFLAGS= "$GO_IMAGE" sh -c '
     export GOWORK=off
     for m in core ext cmd; do (cd /src/$m && go mod tidy); done

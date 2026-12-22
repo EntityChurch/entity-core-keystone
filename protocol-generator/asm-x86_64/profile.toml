@@ -158,7 +158,7 @@ base_image        = "entity-core-keystone/asm-x86_64-toolchain:latest"
 build_in_container = true
 # --network=none honored: binutils + gcc + the prebuilt libentitycore_codec.so/.a +
 # headers are all baked into the image; assemble + link is fully offline.
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/asm-x86_64 entity-core-keystone/asm-x86_64-toolchain:latest make s2"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/asm-x86_64 entity-core-keystone/asm-x86_64-toolchain:latest make s2"
 
 [idiom]
 # Hints specific to hand-authoring asm.

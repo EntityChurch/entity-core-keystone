@@ -4,7 +4,7 @@
 #   k16 <go|haskell> <binding> <session_layer|core>   go's validate-peer against our spike peer
 # Runs as the container's main process, so its background servers end with the container (no kill).
 # Stage into /k: entity-peer, validate-peer (go oracle), go-host$SFX, haskell-host-patched$SFX; then e.g.
-#   podman run --rm $PODMAN_RUN_CAPS --network=none -e SFX=.fix -v <dir>:/k:Z \
+#   podman run --security-opt label=disable --rm $PODMAN_RUN_CAPS --network=none -e SFX=.fix -v <dir>:/k \
 #     localhost/entity-core-keystone/ghc-toolchain:spike-tls13 /k/k16-cell.sh k16 go plain core
 set -u
 K=/k; GOP=$K/entity-peer; VP=$K/validate-peer

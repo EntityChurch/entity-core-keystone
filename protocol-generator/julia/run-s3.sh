@@ -15,6 +15,6 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
 IMAGE="entity-core-keystone/julia-toolchain:latest"
 
-exec podman run $PODMAN_RUN_CAPS --rm --network=none \
-    -v "$REPO_ROOT:/work:Z" -w /work/protocol-generator/julia \
+exec podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
+    -v "$REPO_ROOT:/work" -w /work/protocol-generator/julia \
     "$IMAGE" julia --project=. src/smoke.jl

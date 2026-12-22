@@ -178,7 +178,7 @@ api_reference_tool = "go doc / pkg.go.dev"     # native; no external doc tool ne
 base_image        = "entity-core-keystone/go:latest"   # built from containers/go/Containerfile (REUSED)
 build_in_container = true
 network_policy    = "offline-capable"          # zero third-party modules → builds fully offline once the image exists (--network=none honored)
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/go entity-core-keystone/go:latest go test ./..."
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/go entity-core-keystone/go:latest go test ./..."
 containerfile_decision = "reused-existing"     # containers/go/Containerfile is adequate as-is; NOT re-authored
 
 [idiom]

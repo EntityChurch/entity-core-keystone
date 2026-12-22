@@ -21,14 +21,14 @@ WORKDIR="/work/protocol-generator/kotlin"
 
 # sealed-offline run (codec/multisig/type-registry — no sockets)
 run_offline() {
-  podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
     gradle --offline --no-daemon "$@"
 }
 
 # loopback-TCP run (the two-peer smoke); a netns is needed for 127.0.0.1 sockets, but the
 # image stays dependency-sealed (deps pre-fetched; --offline). Loopback flows only.
 run_loopback() {
-  podman run $PODMAN_RUN_CAPS --rm -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
     gradle --offline --no-daemon "$@"
 }
 

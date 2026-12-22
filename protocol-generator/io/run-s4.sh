@@ -44,9 +44,9 @@ EC_NAME="${EC_NAME:-conformance}"
 # slow; -timeout keeps a slow category from starving the ones that follow it).
 if [ "$#" -eq 0 ]; then set -- -profile core -timeout 15m; fi
 
-podman run $PODMAN_RUN_CAPS --rm --network=none \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
   -e ORACLE="$ORACLE" -e PORT="$PORT" -e EC_NAME="$EC_NAME" \
-  -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+  -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
   bash -lc '
     set -e
     [ -x "$ORACLE" ] || { echo "oracle not found at $ORACLE — run tools/oracle-bootstrap.sh" >&2; exit 2; }

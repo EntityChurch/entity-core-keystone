@@ -161,7 +161,7 @@ fiveam_optional   = true                       # FiveAM (or rove) layerable at S
 [container]
 base_image        = "entity-core-keystone/common-lisp-toolchain:latest"
 build_in_container = true
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/common-lisp entity-core-keystone/common-lisp-toolchain:latest sh -c 'sbcl --non-interactive --eval \"(asdf:load-system :entity-core)\" --load test/run-conformance.lisp'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/common-lisp entity-core-keystone/common-lisp-toolchain:latest sh -c 'sbcl --non-interactive --eval \"(asdf:load-system :entity-core)\" --load test/run-conformance.lisp'"
 
 [idiom]
 # Hints that don't fit elsewhere.

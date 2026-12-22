@@ -265,7 +265,7 @@ reuse_existing     = false                     # NEW Containerfile authored (con
 # libsodium is pre-installed in the image, so the build is fully offline. vcpkg/conan are an
 # S5/publish concern (recipe authoring), NOT needed for the in-container conformance build —
 # the codec/peer have NO third-party C++ deps to fetch (everything but libsodium is in-repo).
-dev_loop           = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/cpp entity-core-keystone/cpp-toolchain:latest sh -c 'cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build'"
+dev_loop           = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/cpp entity-core-keystone/cpp-toolchain:latest sh -c 'cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build'"
 
 [idiom]
 # Hints that don't fit elsewhere — the C++-native shapes.

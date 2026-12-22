@@ -221,7 +221,7 @@ conformance_probe = "load spec-data v0.8.0 fixtures (test-vectors/ecf-conformanc
 [container]
 base_image        = "entity-core-keystone/fortran-toolchain:latest"
 build_in_container = true
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/fortran entity-core-keystone/fortran-toolchain:latest sh -c 'make && make test'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/fortran entity-core-keystone/fortran-toolchain:latest sh -c 'make && make test'"
 
 [idiom]
 # Fixed-width SIGNED-ONLY numeric-model + native-IEEE hints — the seams where this

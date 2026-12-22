@@ -98,7 +98,16 @@ refpeer_start() {
   fi
   echo "refpeer: starting $REFPEER" >&2
   _REF_SESSION="$(_transport_flag "$REFPEER")" || exit 3
-  "$REFPEER" -addr "127.0.0.1:$RPORT" -open-access $_REF_SESSION >/tmp/ref.out 2>"$REFPEER_LOG" &
+  # The channel axis: a run whose host serves plain (the caller's HOST_CHANNEL, derived from the
+  # oracle's own `-channel`) has the validator dial the reference over plain too, so the reference
+  # must accept it. Without this every origination probe goes unreached behind one `reference_ready`
+  # FAIL (measured 2026-12-09, go: 15 F, all of them this). tls13 is served by default.
+  _REF_CHANNEL=""
+  if [ "${HOST_CHANNEL:-}" = plain ]; then
+    if "$REFPEER" -h 2>&1 | grep -q -- '^  -accept-plain'; then _REF_CHANNEL="-accept-plain"
+    else echo "refpeer: ERROR $REFPEER has no -accept-plain; a plain pass cannot run its origination probes" >&2; exit 3; fi
+  fi
+  "$REFPEER" -addr "127.0.0.1:$RPORT" -open-access $_REF_SESSION $_REF_CHANNEL >/tmp/ref.out 2>"$REFPEER_LOG" &
   REF_PID=$!
 }
 

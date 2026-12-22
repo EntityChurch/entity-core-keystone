@@ -52,7 +52,7 @@ esac
   exit 3; }
 JSON_OUT="${JSON_OUT:-/tmp/ec-s4-ruby.json}"
 
-podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
   bash -c '
     set -eu
     PORT="'"$PORT"'"; ORACLE="'"$ORACLE"'"; JSON_OUT="'"$JSON_OUT"'"

@@ -339,7 +339,7 @@ FLOOR="${GO_TEST_FLOOR:-496}"
 # release check below proves the peer binary, built without the tag, has none of it.
 # No pipe: `cmd | tee` reports the exit status of tee.
 out="$(podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
-  -v "$REPO_ROOT":/work:Z -w /work/protocol-generator/go/src \
+  -v "$REPO_ROOT":/work -w /work/protocol-generator/go/src \
   entity-core-keystone/go:latest \
   bash -lc 'CGO_ENABLED=1 GOWORK=off go test -tags ecseeds -v -count=1 ./... && CGO_ENABLED=1 GOWORK=off go build -o /tmp/go-host ./cmd/host && n=$(go tool nm /tmp/go-host | grep -c "ec_session_new_seeded\|ec_session_test_split_keys\|gotest_" || true) && echo "release-seeded-symbols: $n" && [ "$n" -eq 0 ]' 2>&1)" || {
   echo "$out"; echo "run-s2: go test FAILED" >&2; exit 1; }

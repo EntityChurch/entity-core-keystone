@@ -4,8 +4,8 @@
 # protocol run on the stage. Optionally loops the oracle to generate live traffic.
 #
 # Run from the repo root (network for the one-time build; publish the ports):
-#   podman run --rm --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 \
-#     -p 8601:8601 -p 7802:7802 -p 7801:7801 -v "$PWD":/work:Z -v kc-npm:/root/.npm \
+#   podman run --security-opt label=disable --rm --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 \
+#     -p 8601:8601 -p 7802:7802 -p 7801:7801 -v "$PWD":/work -v kc-npm:/root/.npm \
 #     entity-core-keystone/node24:latest sh /work/protocol-generator/turbowarp/run-viz.sh
 #
 # ⚠ BROWSER LOCAL-NETWORK-ACCESS (LNA) BLOCK — read this first:

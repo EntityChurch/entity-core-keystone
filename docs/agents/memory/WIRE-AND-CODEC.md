@@ -40,6 +40,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - AN INFALLIBLE STORE CANNOT TELL THE TRUTH ABOUT A WRITE — the generator's store template returns `bool` for a bad hash and nothing else, so no peer of ours can answer `500 storage_error`, `507` or `207`, and the one peer on a real medium turned that into lost writes and errors-as-absence
 - A RESTART THAT KEEPS THE KEY RE-ADMITS EVERY TOKEN IT REVOKED, BECAUSE SINCE 0.8.3.26 A MISSING RECORD OF ISSUANCE IS "EVIDENCE OF NOTHING" — the fix is to make absence refuse, not to make anything survive
 ---
+- A TLS STACK THAT SEES THE TRANSPORT END WITHOUT `close_notify` KILLS THE WRITE DIRECTION TOO — and §4.11's `400` for the frame the transport cut is never written
 
 - **No platform CBOR lib suffices for canonical ECF** (incl. Rust `ciborium`, .NET
   `System.Formats.Cbor`): every peer hand-rolls the shortest-float ladder + recursive
@@ -820,3 +821,17 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   the unit test that runs both keystone corpora against the peer's own verify function
   (`python/tests/peer/test_strict_verification.py` is the pattern: every vector's `expect`, accept AND refuse); a
   catch-up peer runs it before its census. A census row covers Ed25519 links only.
+
+- **A TLS STACK THAT SEES THE TRANSPORT END WITHOUT `close_notify` KILLS THE WRITE DIRECTION TOO — and §4.11's `400` for the frame the transport cut is never written** (2026-12-09; haskell and ocaml, two stacks, two mechanisms). Go's
+  `session_frame_cut_by_transport_end_invalid_request` sends half a frame, then ends TCP's write direction with no
+  `CLOSE` and no TLS `close_notify`. The text (core §4.0 C-5; TLS13 §3, *"truncation is decided by `CLOSE` alone"*) owes
+  `400 invalid_request` on the direction still open, then the close. Under `ecs` and `plain` all five passed. Under
+  `tls13` haskell and ocaml failed 3 of 3, while go, lean and swift passed. **hs-tls 2.4.3** answers a short read with
+  `setEOF` (`Record/Recv.hs` `readExactBytes`), and from then on every `sendData` throws `Error_EOF` (`IO.hs`
+  `checkValid`). Our stream adapter swallowed that send error, so the answer vanished silently. Fix: the socket backend
+  throws its own `TransportEnded` on EOF, which leaves the flag unset (`Tls13.hs` `recvEnding`, at both ends).
+  **OpenSSL 3** makes an unexpected EOF fatal: it sends a `decode_error` alert and every later `SSL_write` fails. Fix:
+  `SSL_OP_IGNORE_UNEXPECTED_EOF` (`tls_stubs.c` `make_ctx`), so the EOF reads as 0 and TLS 1.3's half-close keeps the
+  write side. **Any catch-up peer with a TLS stack will meet one of these two**, and a binding that wraps OpenSSL has the
+  second by default. **Enforcement point:** the oracle row, under `-channel tls13` only. The channel passes are probes,
+  outside the census of record, so this stays prose until a re-pin runs all three bindings (owed).

@@ -89,7 +89,7 @@ for peer in "$@"; do
     # shellcheck source=../podman-caps.sh
     . "$REPO/tools/podman-caps.sh"
     podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
-      -v "$REPO":/work:Z -w /work \
+      -v "$REPO":/work -w /work \
       -e ORACLE=/work/output/s4-oracles/f68-probe \
       "$img" bash "/work/output/f68-harness/$peer-run-s4.sh" \
       -json-out "/work/output/scratch/f68/$peer.json" -peer "$peer" || true

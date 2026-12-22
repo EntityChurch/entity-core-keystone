@@ -15,7 +15,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
-podman run $PODMAN_RUN_CAPS --rm --network=none \
-  -v "$REPO_ROOT":/work:Z \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
+  -v "$REPO_ROOT":/work \
   entity-core-keystone/cpp-toolchain:latest \
   bash -lc 'cd /work/protocol-generator/cpp && cmake -S . -B /tmp/s3 -DCMAKE_BUILD_TYPE=Release >/dev/null && cmake --build /tmp/s3 -j4 >/dev/null && ctest --test-dir /tmp/s3 -R '^smoke$' --output-on-failure'

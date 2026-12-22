@@ -163,7 +163,7 @@ conformance_probe = "decode the v0.8.0 corpus with the addon itself (E.3: the de
 [container]
 base_image        = "entity-core-keystone/io-toolchain:latest"
 build_in_container = true
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/io entity-core-keystone/io-toolchain:latest bash -lc 'make s2'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/io entity-core-keystone/io-toolchain:latest bash -lc 'make s2'"
 
 [idiom]
 prototype_dispatch      = true   # §6.6 handler resolution rendered as the delegation walk on a HandlerNode proto tree — visible longest-prefix walk in Io, not a hidden resolve() seam (the FLOW-DESIGN wrapper-guard applies to text languages too)

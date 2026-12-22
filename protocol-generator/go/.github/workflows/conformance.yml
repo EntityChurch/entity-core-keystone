@@ -62,7 +62,7 @@ jobs:
       # Gate 1 — gofmt + go vet clean (the Go lint floor), sealed offline.
       - name: gofmt + go vet (clean)
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work \
             -w /work/protocol-generator/go/src "$IMAGE" \
             sh -c 'go vet ./... && test -z "$(gofmt -l .)"'
 
@@ -70,7 +70,7 @@ jobs:
       # (TestCoreTypeRegistryByteIdentical) + the S3 11/11 loopback smoke. Stdlib-only ⇒ offline.
       - name: go test ./... (codec 69/69 + registry 53/53 + smoke 11/11)
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work \
             -w /work/protocol-generator/go/src "$IMAGE" go test ./...
 
       # Gate 3 — S4 live-peer validate-peer --profile core (must stay 0 FAIL). The peer + the
@@ -78,9 +78,9 @@ jobs:
       # status/CONFORMANCE-REPORT.json; we assert summary.failed == 0 (the green gate).
       - name: validate-peer --profile core (0 FAIL)
         run: |
-          podman run --rm --network=none \
-            -v "$PWD/protocol-generator":/work/protocol-generator:Z \
-            -v "$PWD/output/s4-oracles":/work/output/s4-oracles:Z \
+          podman run --security-opt label=disable --rm --network=none \
+            -v "$PWD/protocol-generator":/work/protocol-generator \
+            -v "$PWD/output/s4-oracles":/work/output/s4-oracles \
             -e GOWORK=off "$IMAGE" sh /work/protocol-generator/go/run-s4.sh
           python3 - <<'PY'
           import json, sys

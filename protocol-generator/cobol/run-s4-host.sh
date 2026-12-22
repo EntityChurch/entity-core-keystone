@@ -29,8 +29,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 IMAGE="${IMAGE:-localhost/entity-core-keystone/cobol-toolchain:latest}"
 CODEC="/work/ffi-generator/c-abi/entity-core-codec-ffi-c/build"
 
-exec podman run $PODMAN_RUN_CAPS --rm --network=none \
-  -v "$REPO_ROOT":/work:Z \
+exec podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
+  -v "$REPO_ROOT":/work \
   -e "LD_LIBRARY_PATH=$CODEC" \
   -e "VALIDATE=${VALIDATE:-1}" -e "NOBUILD=${NOBUILD:-0}" -e "PORT=${PORT:-7777}" \
   "$IMAGE" \

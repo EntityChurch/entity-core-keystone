@@ -20,7 +20,7 @@ WORKDIR="/work/protocol-generator/common-lisp"
 # names the ASDF package — the reader resolves `asdf:...` at read time, before a
 # preceding form in the SAME --eval string executes.
 run() {
-  podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
     sbcl --non-interactive \
       --eval '(require :asdf)' \
       --eval '(load #p"/opt/quicklisp/setup.lisp")' \

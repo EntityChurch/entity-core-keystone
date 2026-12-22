@@ -66,8 +66,8 @@ echo "── [2/3] local §1.4 PD-2 gate test ──"
 . "$REPO_ROOT/tools/podman-caps.sh"
 PD2_OUT="$(mktemp)"
 set +e
-podman run $PODMAN_RUN_CAPS --rm --network=none \
-  -v "$REPO_ROOT":/work:Z \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
+  -v "$REPO_ROOT":/work \
   entity-core-keystone/node24:latest \
   bash -lc 'cd /work/protocol-generator/typescript \
     && { npm ci --offline --no-audit --no-fund >/dev/null 2>&1 || true; } \

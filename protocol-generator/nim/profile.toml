@@ -229,7 +229,7 @@ build_in_container = true
 # builds fully offline once the toolchain image exists. (nimble deps: NONE for the core
 # floor — no third-party nimble packages; the codec/base58/varint are hand-rolled and
 # crypto is a system libsodium binding.)
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/nim entity-core-keystone/nim-toolchain:latest nimble test"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/nim entity-core-keystone/nim-toolchain:latest nimble test"
 
 [idiom]
 # Hints that don't fit elsewhere — the seams where this substrate is distinctive.

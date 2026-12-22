@@ -214,7 +214,7 @@ base_image        = "entity-core-keystone/julia-toolchain:latest"
 build_in_container = true
 # --network=none is honored: the core peer pulls ZERO registered packages (stdlib-only +
 # system libsodium via ccall), so it loads/precompiles fully offline once the image exists.
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/julia entity-core-keystone/julia-toolchain:latest sh -c 'julia --project=. -e \"using Pkg; Pkg.test()\"'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/julia entity-core-keystone/julia-toolchain:latest sh -c 'julia --project=. -e \"using Pkg; Pkg.test()\"'"
 
 [idiom]
 # Julia-specific hints — the seams where this substrate is unlike (or a fresh mechanism

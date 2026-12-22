@@ -3,10 +3,10 @@
   "axis": "s3",
   "result": "GREEN",
   "rc": 0,
-  "seconds": 46,
+  "seconds": 48,
   "oracle_commit": "f2aa28ee88ae6e42621b233027025c2b2f69255c",
-  "tree_digest": "eaaeba9e175d396ec6e7174aa37f1608ab0c7177bfd419a61dda2a8312f260c0",
-  "taken_at": "2026-12-09T22:39:55Z",
+  "tree_digest": "99d705d8f754eba19f3ea38e5e062cd18a5a16ad2d6195fba92117bc59ef7823",
+  "taken_at": "2026-12-10T00:40:42Z",
   "log_tail": [
     "Build completed successfully (58 jobs).",
     "verdict-core selftest: 2930 pass \u00b7 0 fail (of 2930)",

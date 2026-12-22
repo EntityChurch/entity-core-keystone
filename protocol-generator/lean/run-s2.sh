@@ -26,14 +26,14 @@ if [ "${INCONTAINER:-0}" != "1" ]; then
   [ -f "$HOSTREPO/$CODEC_DIR_HOST_REL/libentitycore_codec.so" ] || {
     echo "run-s2: ERROR codec not built: $CODEC_DIR_HOST_REL/libentitycore_codec.so" >&2
     echo "  build it first, inside containers/cargo:" >&2
-    echo "  podman run \$PODMAN_RUN_CAPS --rm -v \"$HOSTREPO\":/work:Z \\" >&2
+    echo "  podman run --security-opt label=disable \$PODMAN_RUN_CAPS --rm -v \"$HOSTREPO\":/work \\" >&2
     echo "    -w /work/ffi-generator/c-abi/entity-core-codec-ffi-rust \\" >&2
     echo "    localhost/entity-core-keystone/cargo:latest cargo build --release" >&2
     exit 2; }
   exec podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable --network=none \
     -e INCONTAINER=1 -e PROOF_FLOOR="${PROOF_FLOOR:-}" -e SELFTEST_FLOOR="${SELFTEST_FLOOR:-}" \
-    -v "$HOSTREPO":/work:Z \
-    -v "$HOSTREPO/$CODEC_DIR_HOST_REL":/codec:z,ro \
+    -v "$HOSTREPO":/work \
+    -v "$HOSTREPO/$CODEC_DIR_HOST_REL":/codec:ro \
     -w /work/protocol-generator/lean -e LD_LIBRARY_PATH=/codec \
     localhost/entity-core-keystone/lean-toolchain:latest \
     sh /work/protocol-generator/lean/run-s2.sh "$@"

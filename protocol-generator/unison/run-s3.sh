@@ -35,8 +35,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # run that produces no verdict, and a verdict short of the floor each exit non-zero through
 # podman, and `set -e` stops the script. A step whose result is printed and not tested is a
 # gate that cannot go red (the `smalltalk` shape).
-podman run $PODMAN_RUN_CAPS --rm --network=none \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
   -e SMOKE_EXPECTED="$SMOKE_EXPECTED" \
-  -v "$REPO_ROOT":/work:Z \
+  -v "$REPO_ROOT":/work \
   localhost/entity-core-keystone/unison-toolchain:latest \
   bash -lc 'cd /work/protocol-generator/unison && cp -r transcripts /tmp/s3-tr && ucm transcript /tmp/s3-tr/smoke.md && grep -qF "$SMOKE_EXPECTED" /tmp/s3-tr/smoke.output.md && echo "unison S3 smoke: $SMOKE_EXPECTED"'

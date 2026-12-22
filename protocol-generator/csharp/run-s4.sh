@@ -11,7 +11,7 @@
 # Invoke from the repo root. Sealed offline like every sibling since 2026-09-02: the
 # NuGet closure is baked into the dotnet9 image from this peer's own packages.lock.json,
 # so there is no --network and no kc-nuget volume to have populated first.
-#   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work:Z \
+#   podman run --security-opt label=disable --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work \
 #     entity-core-keystone/dotnet9:latest sh /work/protocol-generator/csharp/run-s4.sh [validate-peer-args...]
 #
 # Default args: -profile core. ORACLE/PORT/NOBUILD env overrides.

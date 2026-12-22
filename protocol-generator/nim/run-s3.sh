@@ -22,7 +22,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
 # shellcheck disable=SC2086
-podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work \
   -w /work/protocol-generator/nim \
   entity-core-keystone/nim-toolchain:latest \
   nim c -r --mm:orc --overflowChecks:on -d:release --hints:off \

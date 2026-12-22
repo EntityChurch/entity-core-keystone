@@ -33,7 +33,7 @@ WORKDIR="/work/protocol-generator/haskell"
 # where warnings-as-errors belongs.
 run() {
   podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
-    -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+    -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
     sh -c "$1"
 }
 

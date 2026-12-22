@@ -16,7 +16,7 @@ WORKDIR   := /work/protocol-generator/odin
 PODMAN    ?= podman
 # Cap every podman run per RESOURCE-CAPS.md — source PODMAN_RUN_CAPS if present, else empty.
 RUN_CAPS  ?= $(shell . $(REPO_ROOT)/tools/podman-caps.sh 2>/dev/null && echo $$PODMAN_RUN_CAPS)
-RUN        = $(PODMAN) run $(RUN_CAPS) --rm --network=none -v "$(REPO_ROOT)":/work:Z -w $(WORKDIR) $(IMAGE) sh -c
+RUN        = $(PODMAN) run $(RUN_CAPS) --rm --network=none -v "$(REPO_ROOT)":/work -w $(WORKDIR) $(IMAGE) sh -c
 
 .PHONY: all build test check smoke clean dist
 

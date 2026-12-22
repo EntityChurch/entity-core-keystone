@@ -66,9 +66,9 @@ fi
 
 # Oracle args ("$@") ride into the container shell as positional parameters (bash -lc
 # '…' bash "$@") — no string interpolation, so args stay intact.
-podman run $PODMAN_RUN_CAPS --rm --network=none \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
   -e ORACLE="$ORACLE" -e PORT="$PORT" -e NAME="$NAME" \
-  -v "$REPO_ROOT":/work:Z -v "$TARGET_VOL":/tmp/dl-target -w "$WORKDIR" "$IMAGE" \
+  -v "$REPO_ROOT":/work -v "$TARGET_VOL":/tmp/dl-target -w "$WORKDIR" "$IMAGE" \
   bash -lc '
     set -eu
     export CARGO_TARGET_DIR=/tmp/dl-target

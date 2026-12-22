@@ -46,7 +46,7 @@ module EntityCore.Tls13
   , tlsBye
   ) where
 
-import Control.Exception (SomeException, try)
+import Control.Exception (Exception, SomeException, throwIO, try)
 import Control.Monad (void)
 import Crypto.Error (CryptoFailable (..))
 import qualified Crypto.PubKey.Ed25519 as Ed25519
@@ -207,13 +207,43 @@ tlsServerCounted o cred budget sock = tlsServerWith def o cred backend
         , TLS.backendSend = NSB.sendAll sock
         , TLS.backendRecv = \n -> do
             left <- atomicModifyIORef' budget (\b -> (b - n, b - n))
-            if left < 0 then pure BS.empty else recvAll n BS.empty
+            if left < 0 then pure BS.empty else recvEnding sock n
         }
-    recvAll n acc
+
+-- | The transport ended under TLS: the socket read EOF. Thrown from the backend
+-- instead of handing the package a short read, because the package answers a short
+-- read with 'TLS.setEOF' (tls-2.4.3 Record/Recv.hs readExactBytes, read), and from then
+-- on every 'TLS.sendData' throws @Error_EOF@ (IO.hs checkValid). The session would
+-- lose its WRITE direction when only the READ direction ended, and §4.11's
+-- @400 invalid_request@ for a frame the transport cut (core §4.0 C-5: a direction
+-- that ends without a CLOSE was truncated) could never be sent. Thrown, it passes
+-- out of 'TLS.recvData' with the flag unset; 'tlsStream' reads it as the end.
+-- Found by go's @session_frame_cut_by_transport_end_invalid_request@ under
+-- @-channel tls13@ (2026-12-09): ecs and plain passed, tls13 failed 3 of 3.
+data TransportEnded = TransportEnded deriving (Show)
+
+instance Exception TransportEnded
+
+-- | Exactly @n@ bytes from the socket, or 'TransportEnded' if it reads EOF first.
+recvEnding :: Socket -> Int -> IO ByteString
+recvEnding sock n = go BS.empty
+  where
+    go acc
       | BS.length acc >= n = pure acc
       | otherwise = do
           chunk <- NSB.recv sock (min 65536 (n - BS.length acc))
-          if BS.null chunk then pure acc else recvAll n (acc <> chunk)
+          if BS.null chunk then throwIO TransportEnded else go (acc <> chunk)
+
+-- | A socket backend whose EOF is 'TransportEnded' (the initiator's end: the same
+-- cut frame can arrive from a responder).
+endingBackend :: Socket -> TLS.Backend
+endingBackend sock =
+  TLS.Backend
+    { TLS.backendFlush = pure ()
+    , TLS.backendClose = NS.close sock
+    , TLS.backendSend = NSB.sendAll sock
+    , TLS.backendRecv = recvEnding sock
+    }
 
 -- | The initiator's end: a TLS 1.3 client over a connected socket. No SNI, no
 -- client certificate, and any server certificate is accepted (identity is layer
@@ -233,7 +263,7 @@ tlsClient o sock = do
                 }
           , TLS.clientUseEarlyData = False
           }
-  ctx <- TLS.contextNew sock params
+  ctx <- TLS.contextNew (endingBackend sock) params
   handshakeAndCheck ctx
 
 -- | The handshake, then the checks each end makes on what was negotiated: TLS 1.3,

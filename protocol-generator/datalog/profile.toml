@@ -160,7 +160,7 @@ accept_path_tests = "required"               # MANDATORY: unit-test the K-of-N +
 toolchain         = "datalog-toolchain"      # containers/datalog-toolchain/ — Rust 1.96.1 + Ascent 0.8.0 (fetched) + libentitycore_codec (built from source) + the baked GO-gate self-test
 base_image        = "entity-core-keystone/datalog-toolchain:latest"
 build_in_container = true
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/datalog entity-core-keystone/datalog-toolchain:latest cargo test --release"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/datalog entity-core-keystone/datalog-toolchain:latest cargo test --release"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # DISTINCTNESS FROM THE PROLOG PEER (protocol-generator/prolog/) — load-bearing: if

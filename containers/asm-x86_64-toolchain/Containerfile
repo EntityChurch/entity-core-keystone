@@ -26,8 +26,8 @@
 #     -f containers/asm-x86_64-toolchain/Containerfile .
 #
 # Dev loop (assemble + link + self-check, sealed offline):
-#   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none \
-#     -v "$PWD":/work:Z -w /work/protocol-generator/asm-x86_64 \
+#   podman run --security-opt label=disable --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none \
+#     -v "$PWD":/work -w /work/protocol-generator/asm-x86_64 \
 #     entity-core-keystone/asm-x86_64-toolchain:latest make s2
 # RE-PIN (2026-07-27, cohort image-rot sweep): the fedora:43 `updates` repo no longer
 #   serves gcc/gcc-c++/gcc-gnat/libstdc++*/libasan/libubsan 15.2.1-7.fc43 or

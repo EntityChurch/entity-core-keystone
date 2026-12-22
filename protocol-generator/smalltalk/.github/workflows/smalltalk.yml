@@ -65,7 +65,7 @@ jobs:
       - name: S2 — codec 69/69 + crypto accept + uint64 boundary
         run: |
           . tools/podman-caps.sh
-          podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work \
+          podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work -w /work \
             "$IMAGE" protocol-generator/smalltalk/run-s2.sh
 
       # Gate 2 — S3 peer machinery: foundation self-test 25/25 + two-peer loopback smoke 6/6
@@ -73,7 +73,7 @@ jobs:
       - name: S3 — foundation self-test 25/25 + loopback smoke 6/6
         run: |
           . tools/podman-caps.sh
-          podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work \
+          podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work -w /work \
             "$IMAGE" protocol-generator/smalltalk/run-s3.sh
 
       # Gate 3 — S4 live-peer validate-peer --profile core (must stay 0 FAIL). The Pharo host +
@@ -82,7 +82,7 @@ jobs:
       - name: S4 — validate-peer --profile core (0 FAIL)
         run: |
           . tools/podman-caps.sh
-          podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work -e ORACLE_TIMEOUT=10m \
+          podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work -w /work -e ORACLE_TIMEOUT=10m \
             "$IMAGE" protocol-generator/smalltalk/run-s4.sh
           python3 - <<'PY'
           import json, sys

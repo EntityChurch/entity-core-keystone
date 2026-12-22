@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""zlabel-gate — every `podman run` that mounts with `:Z` must also pass `--security-opt label=disable`.
+"""zlabel-gate — no `:Z`/`:z` on any mount, and every `podman run` that bind-mounts passes `--security-opt label=disable`.
 
 WHY THIS EXISTS
   `:Z` gives a bind mount a PRIVATE SELinux label. When two containers mount the same tree with
@@ -13,11 +13,13 @@ WHY THIS EXISTS
   (docs/agents/memory/CONTAINERS-AND-BUILD.md) named this gate as the promotion; this is it.
 
 WHAT IT ASSERTS
-  It counts, over every tracked shell script and makefile, the `podman run` invocations (backslash
-  continuations joined) that mount something `:Z` and do not carry `label=disable`. 108 legacy
-  invocations (100 once the FFI gate was fixed) carried the unlabelled form when the gate landed, so it is a RATCHET: the count may
-  not exceed CEILING, and when a change lowers it the gate fails until CEILING is lowered to match, so
-  the ratchet never silently loosens. New code therefore always carries the flag.
+  meta's CONVENTION-BUILD-MAKE-PODMAN invariant 6 (amended 2026-11-28): mount with `--security-opt
+  label=disable` and NO `:z`/`:Z` suffix. Over every tracked shell script and makefile, a `podman run`
+  (backslash continuations joined) is an offender if any `-v` carries a `z`/`Z` option, or if it has a
+  `-v` and no `label=disable`. The ceiling is 0. It was a ratchet at 100 unlabelled `:Z` runs until
+  2026-12-09, when all of them (and every labelled `:Z`, every `:z`, the profile `dev_loop`s, CI workflows
+  and commented examples) were converted in one pass; the census's own mount was one of the 100.
+  meta's `mount-label-check.sh` reported 4 of them: it does not read the `"$X":/work:Z` quoting.
 
 USAGE
   python3 tools/zlabel-gate.py [--quiet] [--list] | --self-test
@@ -30,9 +32,10 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CEILING = 100  # lower this when you fix one; never raise it
+CEILING = 0  # strict since 2026-12-09; never raise it
 
-ZMOUNT = re.compile(r"""-v\s+\S+:[^\s'"]*\bZ\b""")
+ZMOUNT = re.compile(r"""-v\s+\S+:[^\s'"]*\b[zZ]\b""")
+MOUNT = re.compile(r"""(^|\s)-v\s""")
 
 
 def invocations(text):
@@ -54,7 +57,8 @@ def invocations(text):
 
 
 def offenders_in(text):
-    return [(n, c) for n, c in invocations(text) if ZMOUNT.search(c) and "label=disable" not in c]
+    return [(n, c) for n, c in invocations(text)
+            if ZMOUNT.search(c) or (MOUNT.search(c) and "label=disable" not in c)]
 
 
 def tracked_files(root):
@@ -82,15 +86,15 @@ def run(quiet=False, show=False):
     if show:
         print("\n".join(found))
     if n > CEILING:
-        print(f"zlabel-gate: FAIL — {n} `podman run` with a `:Z` mount and no `--security-opt label=disable` "
-              f"(ceiling {CEILING}). Add the flag to the new one(s); `--list` names them.", file=sys.stderr)
+        print(f"zlabel-gate: FAIL — {n} `podman run` with a `:z`/`:Z` mount, or a mount without `--security-opt label=disable` "
+              f"(ceiling {CEILING}). Drop the suffix and add the flag; `--list` names them.", file=sys.stderr)
         return 1
     if n < CEILING:
         print(f"zlabel-gate: FAIL — the count fell to {n}; lower CEILING in tools/zlabel-gate.py from "
               f"{CEILING} to {n} so the ratchet holds.", file=sys.stderr)
         return 1
     if not quiet:
-        print(f"zlabel-gate: PASS — {n} unlabelled `:Z` runs, at the ceiling ({CEILING}); none new.")
+        print(f"zlabel-gate: PASS — no `:z`/`:Z` mount, every bind-mounting `podman run` carries label=disable.")
     return 0
 
 
@@ -106,10 +110,13 @@ def self_test():
 
     expect("plant: unlabelled :Z on one line", 'podman run --rm -v "$PWD":/work:Z img true\n', 1)
     expect("plant: unlabelled :Z across a continuation", 'podman run --rm \\\n  -v "$ROOT":/work:Z \\\n  img true\n', 1)
-    expect("plant: :z,ro form is not :Z", 'podman run -v a:/b:ro img\n', 0)
-    expect("labelled :Z is accepted", 'podman run --security-opt label=disable -v "$PWD":/work:Z img\n', 0)
+    expect("plant: a mount without label=disable", 'podman run -v a:/b:ro img\n', 1)
+    expect("plant: labelled :Z is still a relabel suffix", 'podman run --security-opt label=disable -v "$PWD":/work:Z img\n', 1)
+    expect("plant: :z,ro", 'podman run --security-opt label=disable -v a:/b:z,ro img\n', 1)
+    expect("labelled, no suffix, is accepted", 'podman run --security-opt label=disable -v "$PWD":/work img\n', 0)
     expect("labelled across a continuation is accepted",
-           'podman run \\\n  --security-opt label=disable \\\n  -v x:/w:Z img\n', 0)
+           'podman run \\\n  --security-opt label=disable \\\n  -v x:/w:ro img\n', 0)
+    expect("a run with no mount needs no flag", 'podman run --rm img true\n', 0)
     expect("a comment is not a run", '# podman run -v x:/w:Z img\n', 0)
     expect("podman build is not a run", 'podman build -v x:/w:Z .\n', 0)
     # The ratchet itself: one more offender in the tree must fail the real scan.

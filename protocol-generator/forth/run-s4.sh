@@ -38,8 +38,8 @@ if [ ! -d /work/protocol-generator/forth ]; then
   # Measured 2026-09-06: 5 of these 8 harnesses did exactly that during the §6.3
   # put-admission sweep. `${VAR:+...}` so an unset var adds no flag and the inner
   # default still decides -- forwarding, never policy.
-  exec podman run ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} ${RPORT:+-e RPORT="$RPORT"} ${JSON_OUT:+-e JSON_OUT="$JSON_OUT"} ${NOBUILD:+-e NOBUILD="$NOBUILD"} ${VALIDATE:+-e VALIDATE="$VALIDATE"} \
-    $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z \
+  exec podman run --security-opt label=disable ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} ${RPORT:+-e RPORT="$RPORT"} ${JSON_OUT:+-e JSON_OUT="$JSON_OUT"} ${NOBUILD:+-e NOBUILD="$NOBUILD"} ${VALIDATE:+-e VALIDATE="$VALIDATE"} \
+    $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work \
     -w /work/protocol-generator/forth "$IMAGE" sh /work/protocol-generator/forth/run-s4.sh "$@"
 fi
 

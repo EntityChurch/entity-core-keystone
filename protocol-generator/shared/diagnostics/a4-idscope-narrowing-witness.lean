@@ -3,8 +3,8 @@
 
     . tools/podman-caps.sh
     CODEC="ffi-generator/c-abi/entity-core-codec-ffi-rust/target/release"
-    podman run $PODMAN_RUN_CAPS --rm --network=none \
-      -v "$PWD":/work:Z -v "$PWD/$CODEC":/codec:z,ro \
+    podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
+      -v "$PWD":/work -v "$PWD/$CODEC":/codec:ro \
       -w /work/protocol-generator/lean -e LD_LIBRARY_PATH=/codec \
       localhost/entity-core-keystone/lean-toolchain:latest \
       sh -c 'lake build EntityCore >/dev/null 2>&1;

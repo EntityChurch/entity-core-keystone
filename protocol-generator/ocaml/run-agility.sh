@@ -6,7 +6,7 @@
 # entirely inside the ocaml-toolchain container, sealed-offline (--network=none).
 #
 # Invoke from the repo root:
-#   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work:Z \
+#   podman run --security-opt label=disable --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work \
 #     entity-core-keystone/ocaml-toolchain:latest sh /work/protocol-generator/ocaml/run-agility.sh
 #
 # FFI impl selection: defaults to the self-contained C impl (libc-only). Set

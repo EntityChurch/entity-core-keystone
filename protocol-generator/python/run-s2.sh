@@ -23,8 +23,8 @@ IMAGE="entity-core-keystone/python-toolchain:latest"
 WORKDIR="/work/protocol-generator/python"
 
 run() {
-  podman run $PODMAN_RUN_CAPS --rm --network=none \
-    -v "$REPO_ROOT":/work:Z -w "$WORKDIR" -e PYTHONPATH=src "$IMAGE" \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
+    -v "$REPO_ROOT":/work -w "$WORKDIR" -e PYTHONPATH=src "$IMAGE" \
     bash -lc "$1"
 }
 

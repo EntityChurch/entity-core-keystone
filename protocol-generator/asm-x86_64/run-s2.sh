@@ -30,9 +30,9 @@ set -euo pipefail
 if [ "${INCONTAINER:-0}" != "1" ]; then
   HOSTREPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
   . "$HOSTREPO/tools/podman-caps.sh"
-  exec podman run $PODMAN_RUN_CAPS --rm --network=none \
+  exec podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
     -e INCONTAINER=1 \
-    -v "$HOSTREPO":/work:Z -w /work/protocol-generator/asm-x86_64 \
+    -v "$HOSTREPO":/work -w /work/protocol-generator/asm-x86_64 \
     entity-core-keystone/asm-x86_64-toolchain:latest \
     bash /work/protocol-generator/asm-x86_64/run-s2.sh "$@"
 fi

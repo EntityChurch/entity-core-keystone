@@ -4,7 +4,7 @@
 #   patched: tls 2.4.3 + 01 (the F104 one-argument fix) + 02 (log-only instrumentation)
 #   stock:   tls 2.4.3 + 02 only — so the vector also pins what stock 2.4.3 computes
 # The tls source is the image's own Hackage tarball; nothing is fetched.
-#   podman run --rm $PODMAN_RUN_CAPS --network=none -v <worktree>:/work:Z -v <out>:/out:Z \
+#   podman run --security-opt label=disable --rm $PODMAN_RUN_CAPS --network=none -v <worktree>:/work -v <out>:/out \
 #     localhost/entity-core-keystone/ghc-toolchain:spike-tls13 sh /work/tools/spike/tls13-vector/build-hs.sh
 set -eu
 V=/work/tools/spike/tls13-vector

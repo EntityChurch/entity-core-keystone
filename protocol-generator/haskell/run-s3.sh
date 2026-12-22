@@ -16,6 +16,6 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
 podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
-  -v "$REPO_ROOT":/work:Z \
+  -v "$REPO_ROOT":/work \
   "${GHC_IMAGE:-entity-core-keystone/ghc-toolchain:latest}" \
   bash -lc 'cd /work/protocol-generator/haskell && cabal test smoke --offline --test-show-details=direct'

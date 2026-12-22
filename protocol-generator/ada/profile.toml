@@ -270,7 +270,7 @@ build_in_container = true                       # AUTHORED at S1, NOT built (S1 
 # hand-rolled), so the dev loop runs gprbuild fully offline under --network=none with no
 # registry resolve at all — the lightest-supply-chain story in the cohort alongside
 # Zig/Elixir/Java (achieved via the distro toolchain + a system libsodium).
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/ada entity-core-keystone/ada-toolchain:latest gprbuild -P entity_core_protocol.gpr -p"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/ada entity-core-keystone/ada-toolchain:latest gprbuild -P entity_core_protocol.gpr -p"
 
 [idiom]
 # Hints that don't fit elsewhere.

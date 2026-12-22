@@ -59,20 +59,20 @@ jobs:
       # design-by-contract Pre/Post/Type_Invariant aspects live, -gnatwa = all warnings).
       - name: gprbuild (offline)
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work \
             -w /work/protocol-generator/ada "$IMAGE" \
             gprbuild -P entity_core_protocol.gpr -p
 
       # Gate 1 — S2 codec wire-conformance (must stay 69/69 + the KAT self-tests), sealed offline.
       - name: run-s2 codec (69/69)
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work \
             "$IMAGE" sh /work/protocol-generator/ada/run-s2.sh
 
       # Gate 2 — S3 two-direction loopback smoke against the Go reference (must stay GREEN).
       - name: run-s3 loopback smoke
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work \
             "$IMAGE" sh /work/protocol-generator/ada/run-s3.sh
 
       # Gate 3 — S4 live-peer validate-peer --profile core (must stay 0 FAIL). The peer + the
@@ -80,7 +80,7 @@ jobs:
       # status/CONFORMANCE-REPORT.json; we assert summary.failed == 0 (the green gate).
       - name: validate-peer --profile core (0 FAIL)
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work \
             "$IMAGE" sh /work/protocol-generator/ada/run-s4.sh
           python3 - <<'PY'
           import json, sys

@@ -15,13 +15,13 @@ IMAGE="entity-core-keystone/io-toolchain:latest"
 WORKDIR="/work/protocol-generator/io"
 
 run() {
-  podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
     bash -lc "$*"
 }
 
 case "${1:-s2}" in
   smoke) run "make smoke" ;;
   clean) run "make clean" ;;
-  shell) podman run $PODMAN_RUN_CAPS --rm -it --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" bash ;;
+  shell) podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm -it --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" bash ;;
   *)     run "make smoke && make s2" ;;
 esac

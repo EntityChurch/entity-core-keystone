@@ -9,7 +9,7 @@ names goes FAIL and every ANTECEDENT it names stays PASS (C26c). The unplanted c
 "redden" for the wrong reason.
 
 Runs INSIDE the asm-arm64-toolchain container (the repo mounted at /work), never on the host:
-    podman run <caps> --rm --network=none -v "$PWD":/work:Z \\
+    podman run --security-opt label=disable <caps> --rm --network=none -v "$PWD":/work \\
       entity-core-keystone/asm-arm64-toolchain:latest \\
       python3 /work/protocol-generator/asm-arm64/tools/pd2-plants.py
 The tracked tree is never written: the copy lives in the container's /tmp and dies with it.

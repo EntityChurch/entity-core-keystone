@@ -173,9 +173,9 @@ Two conformance **oracles** are ground truth (built from `entity-core-go`, see B
   floor. Record the budget alongside the breakdown. To surface a starved category, prefer
   `-category <name>`: in a core category it runs the extension checks core skips, and a NON-core
   one needs `-profile full`. Read it for the one check you chase, never its Summary line.
-- **One census at a time.** Two concurrent runs share `output/scratch/`, ports and the host
-  budget, and the loser's failures read as peer defects. `CONCURRENCY` is a knob on the census
-  itself and its default is 1 for exactly this race.
+- **One census at a time** (they share the roster stamp). **Nothing else waits:** mounts are
+  `label=disable`, never `:z`/`:Z` (`zlabel-gate`, strict at 0), so runs and other seats'
+  validators run beside it.
   → [`memory/ORACLE-AND-PINS.md`](docs/agents/memory/ORACLE-AND-PINS.md) ·
   [`memory/CENSUS-AND-REPORTS.md`](docs/agents/memory/CENSUS-AND-REPORTS.md)
 - **A capability claim about a peer reads `unknown` until a harness executes it.** A source

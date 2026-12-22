@@ -18,7 +18,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 IMAGE="entity-core-keystone/common-lisp-toolchain:latest"
 WORKDIR="/work/protocol-generator/common-lisp"
 
-podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
   sbcl --non-interactive \
     --eval '(require :asdf)' \
     --eval '(require :sb-bsd-sockets)' \

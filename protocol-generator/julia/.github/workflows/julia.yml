@@ -81,7 +81,7 @@ jobs:
       - name: S4 — validate-peer --profile core (0 FAIL)
         run: |
           . tools/podman-caps.sh
-          podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -e PORT=7799 \
+          podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work -e PORT=7799 \
             "$IMAGE" sh /work/protocol-generator/julia/run-s4.sh
           python3 - <<'PY'
           import json, sys

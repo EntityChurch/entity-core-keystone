@@ -26,7 +26,7 @@ IMAGE="entity-core-keystone/ocaml-toolchain:latest"
 
 run() {
   podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable --network=none \
-    -v "$REPO_ROOT":/work:Z "$IMAGE" sh -c "$1"
+    -v "$REPO_ROOT":/work "$IMAGE" sh -c "$1"
 }
 
 # type_registry.exe takes the .diag corpus as argv(1) and dies with
@@ -59,7 +59,7 @@ KAT='set -e
 
 kat() {
   podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable --network=none \
-    -v "$REPO_ROOT":/work:Z entity-core-keystone/c-toolchain:latest sh -c "$KAT_LIB" || return 1
+    -v "$REPO_ROOT":/work entity-core-keystone/c-toolchain:latest sh -c "$KAT_LIB" || return 1
   run "$KAT"
 }
 

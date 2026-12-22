@@ -39,7 +39,7 @@ if [ "${INCONTAINER:-0}" != "1" ]; then
   [ -f "$HOSTREPO/$CODEC_DIR_HOST_REL/libentitycore_codec.so" ] || {
     echo "codec not built: $HOSTREPO/$CODEC_DIR_HOST_REL/libentitycore_codec.so missing" >&2
     echo "build it first, e.g. inside containers/cargo:" >&2
-    echo "  podman run \$PODMAN_RUN_CAPS --rm -v \"$HOSTREPO\":/work:Z -w /work/ffi-generator/c-abi/entity-core-codec-ffi-rust localhost/entity-core-keystone/cargo:latest cargo build --release" >&2
+    echo "  podman run --security-opt label=disable \$PODMAN_RUN_CAPS --rm -v \"$HOSTREPO\":/work -w /work/ffi-generator/c-abi/entity-core-codec-ffi-rust localhost/entity-core-keystone/cargo:latest cargo build --release" >&2
     exit 2
   }
   # Forward this script's OWN documented env overrides across the container
@@ -52,8 +52,8 @@ if [ "${INCONTAINER:-0}" != "1" ]; then
   exec podman run ${SESSION:+-e SESSION="$SESSION"} ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} ${RPORT:+-e RPORT="$RPORT"} ${JSON_OUT:+-e JSON_OUT="$JSON_OUT"} ${NOBUILD:+-e NOBUILD="$NOBUILD"} ${VALIDATE:+-e VALIDATE="$VALIDATE"} \
     $PODMAN_RUN_CAPS --rm --security-opt label=disable \
     -e INCONTAINER=1 \
-    -v "$HOSTREPO":/work:Z \
-    -v "$HOSTREPO/$CODEC_DIR_HOST_REL":/codec:z,ro \
+    -v "$HOSTREPO":/work \
+    -v "$HOSTREPO/$CODEC_DIR_HOST_REL":/codec:ro \
     -w /work/protocol-generator/lean -e LD_LIBRARY_PATH=/codec \
     localhost/entity-core-keystone/lean-toolchain:latest sh /work/protocol-generator/lean/run-s4.sh "$@"
 fi
@@ -102,7 +102,18 @@ printf '%s\n%s\n%s\n' \
   'ERERERERERERERERERERERERERERERERERERERERERE=' \
   '-----END ENTITY PRIVATE KEY-----' > "$KPDIR/keypair"
 
-./.lake/build/bin/host --port "$PORT" --name "$NAME" --debug-open-grants $VALIDATE_FLAG >/tmp/host.out 2>/tmp/host.err &
+# The channel axis: the host listens on the channel the ORACLE is told to dial (`-channel X` in
+# this script's own arguments, e.g. ORACLE_FLAGS="-channel plain" from the census), so the two can
+# never disagree. ecs is both defaults; plain is the operator's opt-in (ENTITY-CHANNEL-PLAIN).
+HOST_CHANNEL=""; prev=""
+for a in "$@"; do
+  [ "$prev" = "-channel" ] && HOST_CHANNEL="$a"
+  case "$a" in -channel=*) HOST_CHANNEL="${a#-channel=}" ;; esac
+  prev="$a"
+done
+CHANNEL_FLAG=""; [ -n "$HOST_CHANNEL" ] && [ "$HOST_CHANNEL" != ecs ] && CHANNEL_FLAG="-channel $HOST_CHANNEL"
+
+./.lake/build/bin/host --port "$PORT" --name "$NAME" --debug-open-grants $VALIDATE_FLAG $CHANNEL_FLAG >/tmp/host.out 2>/tmp/host.err &
 HOST_PID=$!
 # Deterministic teardown. kill(1) only DELIVERS the signal, so a fire-and-forget
 # trap returns while the peer still owns the listening socket and a second invocation

@@ -59,7 +59,7 @@ jobs:
       # runner restores a cached .cabal-home (the populated store is ~2.4G — cache it).
       - name: Warm the cabal store (committed freeze + pinned index-state)
         run: |
-          podman run --rm -e CABAL_DIR="$CABAL_DIR" -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm -e CABAL_DIR="$CABAL_DIR" -v "$PWD":/work \
             -w /work/protocol-generator/haskell "$IMAGE" \
             sh -c 'cabal build --dependencies-only -f dev || cabal build --dependencies-only'
 
@@ -67,7 +67,7 @@ jobs:
       # the two-peer smoke (7/7), warnings-as-errors (-f dev), sealed offline.
       - name: cabal test conformance + smoke (160/0 + 7/7)
         run: |
-          podml() { podman run --rm --network=none -e CABAL_DIR="$CABAL_DIR" -v "$PWD":/work:Z \
+          podml() { podman run --security-opt label=disable --rm --network=none -e CABAL_DIR="$CABAL_DIR" -v "$PWD":/work \
             -w /work/protocol-generator/haskell "$IMAGE" sh -c "$1"; }
           podml 'cabal build --offline -f dev'
           podml 'cabal test conformance --offline -f dev'
@@ -76,7 +76,7 @@ jobs:
       # Gate 2 — cabal check stays clean (publish hygiene).
       - name: cabal check (clean)
         run: |
-          podman run --rm --network=none -e CABAL_DIR="$CABAL_DIR" -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -e CABAL_DIR="$CABAL_DIR" -v "$PWD":/work \
             -w /work/protocol-generator/haskell "$IMAGE" cabal check
 
       # Gate 3 — S4 live-peer validate-peer --profile core (must stay 0 FAIL). The peer + the
@@ -84,7 +84,7 @@ jobs:
       # status/CONFORMANCE-REPORT.json; assert summary.failed == 0 (the green gate).
       - name: validate-peer --profile core (0 FAIL)
         run: |
-          podman run --rm --network=none -e CABAL_DIR="$CABAL_DIR" -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -e CABAL_DIR="$CABAL_DIR" -v "$PWD":/work \
             "$IMAGE" sh /work/protocol-generator/haskell/run-s4.sh
           python3 - <<'PY'
           import json, sys

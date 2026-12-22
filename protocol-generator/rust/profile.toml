@@ -200,7 +200,7 @@ api_reference_tool = "cargo doc / docs.rs"        # native; no external doc tool
 base_image        = "entity-core-keystone/rust-toolchain:latest"  # built from containers/rust-toolchain/Containerfile (AUTHORED, not built)
 build_in_container = true
 network_policy    = "offline-after-fetch"         # crates fetched once (network on) at first build -> Cargo.lock + vendored/.cargo cache committed-or-cached -> subsequent builds run --network=none. (3 registry crates: ed25519-dalek + sha2 + transitive; small closure.)
-dev_loop          = "podman run --rm -v $PWD:/work:Z -w /work/protocol-generator/rust entity-core-keystone/rust-toolchain:latest cargo test"
+dev_loop          = "podman run --security-opt label=disable --rm -v $PWD:/work -w /work/protocol-generator/rust entity-core-keystone/rust-toolchain:latest cargo test"
 containerfile_decision = "authored-new"           # NOT reusing containers/cargo (that's the FFI codec's); authored a peer-dedicated rust-toolchain image
 offline_after_fetch = true                        # `cargo fetch` once (network on) -> commit Cargo.lock -> `cargo build --offline` / --network=none thereafter
 

@@ -10,7 +10,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
-- RATIFIED (SECOND OCCURRENCE, 2026-11-12) — A REVIEW THAT ANSWERS THE DESIGN AS FRAMED IS A RUBBER STAMP: ATTACK WHY THE MECHANISM EXISTS BEFORE FILING ANYTHING ABOUT HOW IT WORKS, AND NEVER BUILD WHAT YOU HAVE NOT TRIED TO KILL
+- RATIFIED (SECOND OCCURRENCE, 2026-11-12; FOURTH, 2026-12-09: A RULE THAT ARRIVES FOLDED IS STILL UNREVIEWED) — A REVIEW THAT ANSWERS THE DESIGN AS FRAMED IS A RUBBER STAMP: ATTACK WHY THE MECHANISM EXISTS BEFORE FILING ANYTHING ABOUT HOW IT WORKS, AND NEVER BUILD WHAT YOU HAVE NOT TRIED TO KILL
 - A RAW CONTROL BYTE IN A SOURCE FILE MAKES IT INVISIBLE TO EVERY GREP-BASED AUDIT — and the audit reports "absent", not "could not look"
 - "THE SPEC DOES NOT SAY" IS A CLAIM ABOUT YOUR SEARCH, AND WE PUBLISHED ONE AS A CLAIM ABOUT THE SPEC — SEARCH THE SECTION THE BEHAVIOUR BELONGS TO, NOT THE WORDS THE QUESTION IS PHRASED IN
 - RATIFIED, FIFTH OCCURRENCE OF THE FALSE-NEGATIVE CLASS AND THE FIRST THAT UNDERSTATES A CAPABILITY: A SURVEY KEYED ON A LIST YOU AUTHORED CANNOT SEE WHAT YOU DID NOT THINK OF, AND IT REPORTS "ABSENT" RATHER THAN "COULD NOT LOOK."
@@ -38,7 +38,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A WHO-MOVES LIST BUILT FROM BUILDERS' AMBIGUITY LOGS IS A SOURCE READ — A LOG RECORDS WHAT ITS BUILDER NOTICED, NOT WHAT ITS PEER DOES
 ---
 
-- **RATIFIED (SECOND OCCURRENCE 2026-11-12; THIRD 2026-11-13) — A REVIEW THAT ANSWERS THE DESIGN AS FRAMED IS A RUBBER STAMP: ATTACK WHY THE MECHANISM EXISTS BEFORE FILING ANYTHING ABOUT HOW IT WORKS, AND NEVER BUILD WHAT YOU HAVE NOT TRIED TO KILL.** *This entry used to be a candidate titled "a review that answers the threat as framed
+- **RATIFIED (SECOND OCCURRENCE 2026-11-12; THIRD 2026-11-13; FOURTH 2026-12-09) — A REVIEW THAT ANSWERS THE DESIGN AS FRAMED IS A RUBBER STAMP: ATTACK WHY THE MECHANISM EXISTS BEFORE FILING ANYTHING ABOUT HOW IT WORKS, AND NEVER BUILD WHAT YOU HAVE NOT TRIED TO KILL.** *This entry used to be a candidate titled "a review that answers the threat as framed
   proposes a rule about who may act"; the second occurrence, in a different shape, ratifies it.*
   **Second occurrence (2026-11-12, ours):** `ROUTING-2026-11-12-a` opened *"the draft holds … the right
   repair of rule 3"* on core post-0.8.3.33-A, then filed F218–F223 about retention, order, depth and
@@ -84,6 +84,22 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   check every EXCEPTION a proposal makes against the proposal's own invariant. `-H`'s H2 exempted a delegated
   `register`, and that exception was a DC-6 violation inside the proposal restoring DC-6 (F253). A draft field the oracle still carries shows up as an
   open-type WARN on the type floor (`held`, 2026-11-12), not a FAIL; name it, and it clears at the next oracle re-pin.
+  **Fourth occurrence (2026-12-09, ours): the rule arrived folded, so no gate asked.** Core `-I`
+  (`open_connection_only`, `0.8.4.12`) was a MUST about which of a peer's OWN dispatches may dial. It was never on
+  the wire, and no other peer could depend on it, be protected by it, or tell whether it was honoured. We built it at
+  all five M1 peers with unit rows and plants. F361 then stated the symptom exactly (*"a peer can implement §6.8
+  exactly … and still not be measurable on it"*) and asked for scaffold plumbing. Arch removed it at `0.8.4.15`
+  (`-O`): *"no one at any step asked whether it was a rule between peers at all."* We are the seat that reads the
+  core most closely, and we did not ask either. **Mechanism:** check 2 keys on a DRAFT in the pin, and `-I`
+  went from draft to fold in under seven hours, so we only ever saw it folded. The operator's rule at the time
+  (*build folded text only*) then meant it was built with no premise attack at all. Folded is arch's decision; it
+  is not our review. **A core MUST that needs a new test-handler field before any check can see it is evidence the
+  rule is not between peers**, not a request for plumbing. **The question, from arch's DC-10, both prongs:** *who
+  depends on this, or who is protected by it?* If the answer is only this peer's own host, it is host policy.
+  **Enforcement:** `verdict-gate` check 4 (11 more plants, one cut from the real `v0.8.4.13` manifest). Every
+  `spec-data/<v>/MANIFEST.md` read on or after 2026-12-10 carries a `Counterparty` column in its obligations table.
+  A `none` cites the finding routed about it, and an `n/a` must be a removal. The question is asked at vendoring,
+  where folded text enters our tree.
   **First occurrence (2026-10-11, ours).** Arch asked us to "find a
   durable write a free identity can still make". `ROUTING-2026-10-08-a` found four, all real, and
   proposed fixes in the threat's own frame: R-2 *"binds only when the root grantee holds a policy

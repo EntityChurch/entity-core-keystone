@@ -203,7 +203,7 @@ conformance_probe = "load spec-data v0.8.0 fixtures; assert byte-identity vs han
 [container]
 base_image        = "entity-core-keystone/tcl-toolchain:latest"
 build_in_container = true
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/tcl entity-core-keystone/tcl-toolchain:latest sh -c 'tclsh test/all.tcl'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/tcl entity-core-keystone/tcl-toolchain:latest sh -c 'tclsh test/all.tcl'"
 
 [idiom]
 # EIAS-paradigm hints — the seams where this substrate is unlike every prior peer.

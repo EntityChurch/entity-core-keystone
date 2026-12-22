@@ -59,7 +59,7 @@ echo "using PINNED go reference from $ORACLE_DIR (see output/s4-oracles/PROVENAN
 
 # ── 2. Build the Ada peer (offline, in-container) ───────────────────────────────
 build() {
-  podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
     gprbuild -P entity_core_protocol.gpr -p
 }
 
@@ -71,7 +71,7 @@ fi
 build
 
 # ── 3. The two-direction smoke, inside the container over loopback ──────────────
-podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
   bash -c '
     set -u
     ORACLE=/work/output/s4-oracles

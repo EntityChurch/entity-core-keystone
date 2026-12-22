@@ -23,7 +23,7 @@
 #
 # HOW TO RUN IT (needs the peer built: make host)
 #   . tools/podman-caps.sh
-#   podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z \
+#   podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work \
 #     -e LD_LIBRARY_PATH=/work/ffi-generator/c-abi/entity-core-codec-ffi-c/build \
 #     localhost/entity-core-keystone/cobol-toolchain:latest \
 #     sh /work/protocol-generator/shared/diagnostics/cobol-ffi-encode-leak-probe.sh

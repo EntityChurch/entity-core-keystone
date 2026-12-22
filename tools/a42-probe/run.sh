@@ -27,7 +27,7 @@ rm -f "$SRC/mise.toml"
 cp tools/a42-probe/a42_probe.go "$SRC/cmd/internal/validate/zz_a42_probe.go"
 mkdir -p "$SRC/cmd/a42-probe" && cp tools/a42-probe/main/main.go "$SRC/cmd/a42-probe/main.go"
 echo "a42-probe: building at entity-core-go $REF"
-podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable -v "$SRC":/src:Z -w /src \
+podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable -v "$SRC":/src -w /src \
   -e CGO_ENABLED=0 -e GOFLAGS= -e GOCACHE=/tmp/gocache -e GOPATH=/tmp/gopath "$GO_IMAGE" sh -c '
     export GOWORK=off
     for m in core ext cmd; do (cd /src/$m && go mod tidy); done
@@ -39,7 +39,7 @@ cp "$SRC/_out/a42-probe" "$REPO/output/$ORACLE_SUB/a42-probe"
 if [ $# -eq 0 ]; then
   echo "=== reference (entity-core-go @ ${REF:0:12}) ==="
   podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
-    -v "$REPO":/work:Z -v "$SRC/_out":/bin2:Z -w /work -e HOME=/tmp "$GO_IMAGE" sh -c '
+    -v "$REPO":/work -v "$SRC/_out":/bin2 -w /work -e HOME=/tmp "$GO_IMAGE" sh -c '
       mkdir -p /tmp/.entity/peers/conformance
       printf "%s\n%s\n%s\n" "-----BEGIN ENTITY PRIVATE KEY-----" "ERERERERERERERERERERERERERERERERERERERERERE=" "-----END ENTITY PRIVATE KEY-----" > /tmp/.entity/peers/conformance/keypair
       /bin2/entity-peer --addr 127.0.0.1:7781 --name conformance --seed-policy-file /work/protocol-generator/shared/seed-policy/examples/debug-open.json >/tmp/p.out 2>/tmp/p.err &
@@ -61,7 +61,7 @@ for peer in "$@"; do
     img="$(grep -oE 'entity-core-keystone/[A-Za-z0-9._-]+:latest' "$h" | head -1 || true)"
     [ -n "$img" ] || { echo "a42-probe: $peer is container-only and names no image — NOT MEASURED" >&2; continue; }
     podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
-      -v "$REPO":/work:Z -w /work -e SESSION=1 -e ORACLE="/work/output/$ORACLE_SUB/a42-probe" \
+      -v "$REPO":/work -w /work -e SESSION=1 -e ORACLE="/work/output/$ORACLE_SUB/a42-probe" \
       "$img" bash "/work/$h" "${args[@]}" || true
   fi
   [ -f "$OUT/$peer.json" ] || echo "a42-probe: $peer wrote no report — NOT MEASURED" >&2

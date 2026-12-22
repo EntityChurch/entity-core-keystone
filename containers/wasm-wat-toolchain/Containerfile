@@ -27,8 +27,8 @@
 #     -f containers/wasm-wat-toolchain/Containerfile .
 #
 # Dev loop (assemble + validate, sealed offline):
-#   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none \
-#     -v "$PWD":/work:Z -w /work/protocol-generator/wasm-wat \
+#   podman run --security-opt label=disable --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none \
+#     -v "$PWD":/work -w /work/protocol-generator/wasm-wat \
 #     entity-core-keystone/wasm-wat-toolchain:latest make build
 # Base pinned BY DIGEST, not by tag (fedora:43, resolved 2026-08-27).
 # A tag is republished in place; a digest is not. Pinning the tag meant every

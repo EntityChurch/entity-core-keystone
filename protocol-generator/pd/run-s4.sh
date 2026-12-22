@@ -79,10 +79,10 @@ if [ "$#" -eq 0 ]; then set -- -profile core -json-out "$JSON_OUT"; fi
 
 # Oracle args ("$@") are forwarded as positional parameters into the container
 # shell (bash -lc '…' bash "$@") — no string interpolation, so args stay intact.
-podman run $PODMAN_RUN_CAPS --rm --network=none \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
   -e ORACLE="$ORACLE" -e PATCH="$PATCH" -e PORT="$PORT" \
   -e EC_OPEN_GRANTS="$EC_OPEN_GRANTS" -e EC_VALIDATE="$EC_VALIDATE" -e EC_NAME="$EC_NAME" \
-  -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+  -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
   bash -lc '
     set -e
     [ -x "$ORACLE" ] || { echo "oracle not found at $ORACLE — run tools/oracle-bootstrap.sh" >&2; exit 2; }

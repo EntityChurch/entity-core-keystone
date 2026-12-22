@@ -61,14 +61,14 @@ jobs:
       # Gate 1 — build (sealed offline; gradle.lockfile committed, deps pre-fetched into the image).
       - name: gradle build (offline)
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work \
             -w /work/protocol-generator/kotlin "$IMAGE" gradle --offline --no-daemon build -x test
 
       # Gate 2 — unit tests: the S2 69/69 codec corpus + Ed25519 KATs + the 53-type byte-diff +
       # the two-peer loopback smoke. Offline.
       - name: gradle test (codec 69/69 + KATs + 53-type byte-diff + smoke)
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work \
             -w /work/protocol-generator/kotlin "$IMAGE" gradle --offline --no-daemon test
 
       # Gate 3 — S4 live-peer validate-peer --profile core (must stay 0 FAIL). The Kotlin peer +
@@ -76,7 +76,7 @@ jobs:
       # status/CONFORMANCE-REPORT.json; assert summary.failed == 0 (the green gate).
       - name: validate-peer --profile core (0 FAIL)
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work \
             "$IMAGE" sh /work/protocol-generator/kotlin/run-s4.sh
           python3 - <<'PY'
           import json, sys

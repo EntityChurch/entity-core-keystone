@@ -57,6 +57,13 @@ WHAT IT CHECKS
      vendoring deliberately runs ahead of implementation, so a gap is the discipline working.
      What is checked is that the gap is STATED CORRECTLY.
 
+  5. THE PIN FILE'S `spec_snapshot` LINE, AGAINST THE M1 ROWS. `tools/oracle-pin.env`'s live
+     `spec_snapshot = v<X>` must name the `spec_pin` every M1 roster row carries. ERROR if not.
+     WHY: at the 0.8.4.13 re-pin (2026-12-09) the roster moved to `0.8.4.13`, and the pin file kept
+     `v0.8.4.11` with M1 described as "built to it". coherence-gate copies that line into all
+     five M1 banners and checks only that they AGREE with it, so five published reports said
+     `v0.8.4.11` and every gate was green. Third rot of a pin sentence while the numbers held.
+
   `--since <ref>`  THE SWEEP RECONCILIATION, and it is the check that would have caught the
      two unswept peers. It is a SET DIFFERENCE, not a measurement:
        (a) peer's source changed in the range, `spec_pin` row did NOT  -> the sweep moved the
@@ -478,12 +485,44 @@ def reconcile(ref, ack, pattern):
     return reconcile_sets(before, after, touched, ack, ref), len(after)
 
 
+PIN_ENV = REPO / "tools" / "oracle-pin.env"
+
+
+def check_snapshot_line(roster_text=None, pin_text=None):
+    """5. The live `spec_snapshot` names the version every M1 row is pinned to."""
+    rt = roster_text if roster_text is not None else ROSTER.read_text(encoding="utf-8")
+    pt = pin_text if pin_text is not None else PIN_ENV.read_text(encoding="utf-8")
+    m = re.search(r"^spec_snapshot\s*=\s*v?(\S+)", pt, re.M)
+    if not m:
+        return ["tools/oracle-pin.env: no live `spec_snapshot = v<X>` line"]
+    snap = m.group(1)
+    tier_i = pin_i = None
+    m1 = []
+    for line in rt.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        f = line.split("\t")
+        if f[0] == "peer":
+            tier_i = f.index("tier") if "tier" in f else 1
+            pin_i = f.index("spec_pin") if "spec_pin" in f else None
+            continue
+        if pin_i is not None and len(f) > max(tier_i, pin_i) and f[tier_i] == "M1":
+            m1.append((f[0], f[pin_i]))
+    if not m1:
+        return ["tools/peer-tiers.tsv: no M1 row found; check 5 examined nothing"]
+    bad = [f"{p} ({v})" for p, v in m1 if canonical(v) != canonical(snap)]
+    if bad:
+        return [f"tools/oracle-pin.env: spec_snapshot is v{snap}, but M1 rows are pinned otherwise: "
+                + ", ".join(bad) + ". Move the line (and regenerate the banners) with the pin"]
+    return []
+
+
 def run(quiet=False):
     roster = read_roster()
     specs = matrix_specs()
     errors, reports, n = check(roster, specs)
     v_errors, _, n_snaps = check_vendored()
-    errors = errors + v_errors + check_implemented(roster) + check_retained()
+    errors = errors + v_errors + check_implemented(roster) + check_retained() + check_snapshot_line()
 
     if errors:
         print("spec-pin-gate: FAIL")
@@ -657,6 +696,15 @@ def self_test():
     # Plant 10 — reworded past the regex.
     expect("plant: the IMPLEMENTS sentence is reworded past the regex",
            check_implemented(read_roster(), agents_src.replace("IMPLEMENTS is", "implements is", 1)), True)
+
+    # --- check 5: the pin file's spec_snapshot line vs the M1 rows ---------------------
+    _r = "peer\ttier\tref\tspec_pin\tnote\na\tM1\tx\t0.8.4.13\tn\nb\tM1\tx\t0.8.4.13\tn\nc\tM2\tx\t0.8.2.31\tn\n"
+    expect("clean tree: the pin file's spec_snapshot names the M1 pin", check_snapshot_line(), False)
+    expect("check 5: line agrees with M1", check_snapshot_line(_r, "spec_snapshot = v0.8.4.13  (x)\n"), False)
+    expect("plant: the 2026-12-09 rot (line left at v0.8.4.11)",
+           check_snapshot_line(_r, "spec_snapshot = v0.8.4.11  (x)\n#   (was) spec_snapshot = v0.8.4.13\n"), True)
+    expect("plant: no live spec_snapshot line", check_snapshot_line(_r, "#   (was) spec_snapshot = v0.8.4.13\n"), True)
+    expect("plant: no M1 rows", check_snapshot_line(_r.replace("M1", "M2"), "spec_snapshot = v0.8.4.13\n"), True)
 
     # --- the --since set difference, driven directly ------------------------------------
     # Three peers: `a` swept and recorded, `b` swept and NOT recorded, `c` recorded with no

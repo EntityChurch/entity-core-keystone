@@ -6,9 +6,9 @@
 #                         one-argument exporter fix (containers/ghc-toolchain/patches/) ONLY — the
 #                         stack the tls13 vector names; stock 2.4.3 is not a tls13 stack (§9)
 # The go-host build needs the go image; run the two halves in their own images:
-#   podman run --rm $PODMAN_RUN_CAPS --network=none -v <worktree>:/work:Z -v <out>:/out:Z \
+#   podman run --security-opt label=disable --rm $PODMAN_RUN_CAPS --network=none -v <worktree>:/work -v <out>:/out \
 #     localhost/entity-core-keystone/go:latest sh /work/tools/spike/build-hosts.sh go
-#   podman run --rm $PODMAN_RUN_CAPS --network=none -v <worktree>:/work:Z -v <out>:/out:Z \
+#   podman run --security-opt label=disable --rm $PODMAN_RUN_CAPS --network=none -v <worktree>:/work -v <out>:/out \
 #     localhost/entity-core-keystone/ghc-toolchain:spike-tls13 sh /work/tools/spike/build-hosts.sh haskell
 # Until 2026-10-16 the patched host was built from a scratch cabal.project.local nobody recorded.
 set -eu

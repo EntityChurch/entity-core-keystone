@@ -12,7 +12,7 @@
 # $PODMAN_RUN_CAPS (memory + zero-swap + pids + cpus):
 #
 #   . tools/podman-caps.sh
-#   podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z \
+#   podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work \
 #     entity-core-keystone/nim-toolchain:latest sh /work/protocol-generator/nim/run-s4.sh [validate-peer-args...]
 #
 # Default args: -profile core (the oracle auto-allowlists the §9.0 extension

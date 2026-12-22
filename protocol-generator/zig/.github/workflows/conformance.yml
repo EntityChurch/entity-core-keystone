@@ -56,13 +56,13 @@ jobs:
       # Gate 1 — unit tests (leak-checked under std.testing.allocator), sealed offline.
       - name: zig build test
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work \
             -w /work/protocol-generator/zig "$IMAGE" zig build test
 
       # Gate 2 — S2 codec wire-conformance (must stay 69/69, sealed offline).
       - name: zig build conformance (69/69)
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work \
             -w /work/protocol-generator/zig "$IMAGE" \
             zig build conformance -- \
               /work/protocol-generator/shared/test-vectors/ecf-conformance/conformance-vectors.cbor
@@ -72,7 +72,7 @@ jobs:
       # writes status/CONFORMANCE-REPORT.json; we assert summary.failed == 0 (the green gate).
       - name: validate-peer --profile core (0 FAIL)
         run: |
-          podman run --rm --network=none -v "$PWD":/work:Z \
+          podman run --security-opt label=disable --rm --network=none -v "$PWD":/work \
             "$IMAGE" sh /work/protocol-generator/zig/run-s4.sh
           python3 - <<'PY'
           import json, sys

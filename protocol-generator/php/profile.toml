@@ -249,7 +249,7 @@ build_in_container = true
 # pre-installed into the image at build time (the one network-on step), so dev-loop
 # runs are --network=none.
 network_policy    = "pull-once-then-offline"  # PHPUnit + autoload vendored in one network-on build step; subsequent runs --network=none. Core peer has ZERO runtime Composer deps.
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/php entity-core-keystone/php-toolchain:latest sh -c 'composer install --no-interaction && composer test'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/php entity-core-keystone/php-toolchain:latest sh -c 'composer install --no-interaction && composer test'"
 
 [idiom]
 # Hints that don't fit elsewhere — the PHP-native shapes + the head-form trap.

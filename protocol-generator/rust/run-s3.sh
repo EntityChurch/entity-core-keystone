@@ -15,7 +15,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
-podman run $PODMAN_RUN_CAPS --rm --network=none \
-  -v "$REPO_ROOT":/work:Z \
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
+  -v "$REPO_ROOT":/work \
   entity-core-keystone/rust-toolchain:latest \
   bash -lc 'cd /work/protocol-generator/rust && export CARGO_HOME=/tmp/cargo-home && mkdir -p "$CARGO_HOME" && printf "[source.crates-io]\nreplace-with = \"vendored-sources\"\n[source.vendored-sources]\ndirectory = \"/work/protocol-generator/rust/output/vendor\"\n" > "$CARGO_HOME/config.toml" && cargo test --offline --release --test loopback -- --nocapture'

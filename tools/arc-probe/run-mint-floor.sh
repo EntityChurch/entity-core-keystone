@@ -101,7 +101,7 @@ for peer in "${peers[@]}"; do
     # shellcheck source=../podman-caps.sh
     . "$REPO/tools/podman-caps.sh"
     podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
-      -v "$REPO":/work:Z -w /work \
+      -v "$REPO":/work -w /work \
       -e ORACLE=/work/output/s4-oracles/arc-probe ${NOBUILD:+-e NOBUILD="$NOBUILD"} \
       "$img" bash "/work/protocol-generator/$peer/run-s4.sh" \
       -json-out "/work/output/scratch/arc-mint-floor/$peer.json" -peer "$peer" || true

@@ -8,7 +8,7 @@
 # tears the host down.
 #
 # Invoke from the repo root:
-#   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work:Z -v kc-npm:/npm-cache \
+#   podman run --security-opt label=disable --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work -v kc-npm:/npm-cache \
 #     entity-core-keystone/node24:latest sh /work/protocol-generator/typescript/run-s4.sh [validate-peer-args...]
 #
 # Default validate-peer args: -profile core over the four single-peer-testable

@@ -186,7 +186,7 @@ build_in_container = true
 # all in the JDK); Maven deps (JUnit test-scope, optional BouncyCastle) are
 # pre-fetched into the image's local ~/.m2 repo at container BUILD time, so the dev
 # loop builds fully offline with `mvn -o`.
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/java entity-core-keystone/java-toolchain:latest mvn -o -B test"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/java entity-core-keystone/java-toolchain:latest mvn -o -B test"
 
 [idiom]
 # Hints that don't fit elsewhere.

@@ -197,7 +197,7 @@ build_in_container = true                       # BUILT + spike-verified at S1 (
 # on a cold store; the offline S2 loop pre-populates the store on the networked resolve, then
 # builds against the committed freeze (`cabal build --offline` with a warm store + a pinned
 # index-state). See A-HS-005 for the cabal-offline mechanics finding.
-dev_loop          = "podman run --rm -v $PWD:/work:Z -w /work/protocol-generator/haskell entity-core-keystone/ghc-toolchain:latest cabal test"
+dev_loop          = "podman run --security-opt label=disable --rm -v $PWD:/work -w /work/protocol-generator/haskell entity-core-keystone/ghc-toolchain:latest cabal test"
 offline_after_resolve = true                    # resolve+compile once (network on) -> commit cabal.project.freeze + warm store -> compiled artifact runs --network=none
 
 [idiom]

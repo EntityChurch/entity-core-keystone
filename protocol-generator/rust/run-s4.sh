@@ -22,7 +22,7 @@
 #
 # Invoke from the repo root:
 #   podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none --security-opt label=disable \
-#     -v "$PWD":/work:Z \
+#     -v "$PWD":/work \
 #     entity-core-keystone/rust-toolchain:latest \
 #     sh /work/protocol-generator/rust/run-s4.sh [validate-peer-args...]
 #

@@ -28,9 +28,9 @@ set -euo pipefail
 if [ "${INCONTAINER:-0}" != "1" ]; then
   HOSTREPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
   . "$HOSTREPO/tools/podman-caps.sh"
-  exec podman run $PODMAN_RUN_CAPS --rm --network=none \
+  exec podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
     -e INCONTAINER=1 \
-    -v "$HOSTREPO":/work:Z -w /work \
+    -v "$HOSTREPO":/work -w /work \
     entity-core-keystone/prolog-toolchain:latest \
     bash /work/protocol-generator/prolog/run-s2.sh "$@"
 fi

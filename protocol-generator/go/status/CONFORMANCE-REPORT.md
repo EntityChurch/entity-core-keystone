@@ -1,5 +1,5 @@
 <!-- current-pin-banner:c9e73748f2b2 -->
-> **CURRENT (2026-12-09) — spec snapshot `v0.8.4.11`, executed check set `c9e73748f2b2…`.**
+> **CURRENT (2026-12-09) — spec snapshot `v0.8.4.13`, executed check set `c9e73748f2b2…`.**
 > `validate-peer --profile core` → **PASS, 0 FAIL** · **1059 total · 597 pass · 332 warn · 0 FAIL · 130 skip** (elapsed 119981 ms).
 >
 > That digest is the pinned `core_executed_check_set_digest`, so this number is

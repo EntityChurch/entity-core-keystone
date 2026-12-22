@@ -22,7 +22,7 @@ IMAGE="entity-core-keystone/c-toolchain:latest"
 WORKDIR="/work/protocol-generator/c"
 
 run() {
-  podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+  podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
     bash -lc "$*"
 }
 

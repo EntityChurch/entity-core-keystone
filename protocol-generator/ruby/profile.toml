@@ -181,7 +181,7 @@ standalone_runner = "exe-script"              # optional thin oracle-driver entr
 base_image        = "entity-core-keystone/ruby-toolchain:latest"
 build_in_container = true
 network_policy    = "pull-once-then-offline"  # deps vendored in one network-on step; subsequent runs --network=none. Core peer has ZERO runtime gem deps, so even that is minimal.
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/ruby entity-core-keystone/ruby-toolchain:latest sh -c 'bundle install --local && bundle exec rake test'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/ruby entity-core-keystone/ruby-toolchain:latest sh -c 'bundle install --local && bundle exec rake test'"
 
 [idiom]
 # Hints that don't fit elsewhere — the dynamic/scripting-axis specifics.

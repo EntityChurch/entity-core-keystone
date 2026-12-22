@@ -9,7 +9,7 @@
 #
 # Invoke from the repo root:
 #   . tools/podman-caps.sh
-#   podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z \
+#   podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work \
 #     entity-core-keystone/crystal-toolchain:latest \
 #     sh /work/protocol-generator/crystal/run-s4.sh \
 #        -profile core -json-out /work/protocol-generator/crystal/the JSON report (scratch by default; see JSON_OUT below)

@@ -226,7 +226,7 @@ build_in_container = true
 # coroutines) + the hand-rolled codec; Gradle deps (Kotlin stdlib, kotlinx-coroutines,
 # kotlin-test, optional BouncyCastle) are pre-fetched into the image's gradle caches
 # at container BUILD time, so the dev loop builds fully offline with `gradle --offline`.
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/kotlin entity-core-keystone/kotlin-toolchain:latest gradle --offline --no-daemon test"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/kotlin entity-core-keystone/kotlin-toolchain:latest gradle --offline --no-daemon test"
 
 [idiom]
 # Hints that don't fit elsewhere. Kotlin-native shapes — where this peer reads as

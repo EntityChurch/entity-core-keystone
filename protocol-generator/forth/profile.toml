@@ -186,7 +186,7 @@ conformance_probe = "load spec-data v0.8.0 fixtures; assert byte-identity vs han
 [container]
 base_image        = "entity-core-keystone/forth-toolchain:latest"
 build_in_container = true
-dev_loop          = "podman run --rm --network=none -v $PWD:/work:Z -w /work/protocol-generator/forth entity-core-keystone/forth-toolchain:latest sh -c 'gforth test/all.fs'"
+dev_loop          = "podman run --security-opt label=disable --rm --network=none -v $PWD:/work -w /work/protocol-generator/forth entity-core-keystone/forth-toolchain:latest sh -c 'gforth test/all.fs'"
 
 [idiom]
 # STACK-MACHINE / TYPELESS hints — the seams where this substrate is unlike every

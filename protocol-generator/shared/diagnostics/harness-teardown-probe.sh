@@ -38,7 +38,7 @@
 # run the harness twice from the host instead and read the exit codes):
 #
 #   podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
-#     -v "$PWD":/work:Z entity-core-keystone/beam:latest \
+#     -v "$PWD":/work entity-core-keystone/beam:latest \
 #     sh /work/protocol-generator/shared/diagnostics/harness-teardown-probe.sh \
 #        /work/protocol-generator/elixir 7777 5
 set -u
