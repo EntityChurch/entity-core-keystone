@@ -306,6 +306,23 @@ def _scope(v: Any, what: str) -> dict:
     return out
 
 
+def _grant_data(v: Any, what: str) -> dict:
+    """A grant's constraints or allowances (seed-policy README §3): string keys; each value a
+    text string, a list of text strings, or a bool. Anything else is refused, naming the key,
+    never coerced or dropped. None is refused too: a constraint key read as absent widens."""
+    if not isinstance(v, dict):
+        raise SeedPolicyError(f"{what}: must be an object")
+    for key, val in v.items():
+        ok = isinstance(val, (str, bool)) or (
+            isinstance(val, list) and all(isinstance(x, str) for x in val)
+        )
+        if not ok:
+            raise SeedPolicyError(
+                f"{what}.{key}: must be a string, a list of strings, or a boolean"
+            )
+    return dict(v)
+
+
 def _grant(v: Any, what: str) -> dict:
     _check_keys(
         v,
@@ -321,8 +338,5 @@ def _grant(v: Any, what: str) -> dict:
         out["peers"] = _scope(v["peers"], f"{what}.peers")
     for extra in ("constraints", "allowances"):
         if extra in v:
-            if not isinstance(v[extra], dict):
-                raise SeedPolicyError(f"{what}.{extra}: must be an object")
-            # Carried verbatim: opaque grant data, not policy-file structure.
-            out[extra] = v[extra]
+            out[extra] = _grant_data(v[extra], f"{what}.{extra}")
     return out

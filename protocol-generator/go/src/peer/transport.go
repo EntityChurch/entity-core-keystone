@@ -89,8 +89,8 @@ type transportIO struct {
 	// signer signs every EXECUTE_RESPONSE this end sends (SPIKE plain §3, carried-request
 	// DRAFT 2 §3a). nil only on a connection that cannot answer (none on the wire).
 	signer *Identity
-	closed    bool
-	ended     chan struct{} // closed by closeIO: the transport has ended
+	closed bool
+	ended  chan struct{} // closed by closeIO: the transport has ended
 
 	// inflight counts ADMITTED inbound requests not yet answered: §4.0 *Close* sends
 	// CLOSE only when it is zero, and §4.11 forbids closing past one. Incremented on
@@ -1113,10 +1113,10 @@ type ClientConnection struct {
 	expectPeer string
 	// discover: no peer was named; the responder's proven peer_id is taken (the dial
 	// probe only — §4.7 has no discovery dial).
-	discover   bool
-	serve      *Peer // nil: serves nothing (an EXECUTE from the responder is refused 404)
-	io         *transportIO
-	c          *conn
+	discover bool
+	serve    *Peer // nil: serves nothing (an EXECUTE from the responder is refused 404)
+	io       *transportIO
+	c        *conn
 	// establishBy is -41-B G14's deadline: the dial's start + DialEstablishDeadline.
 	establishBy time.Time
 
@@ -1129,9 +1129,9 @@ type ClientConnection struct {
 	remoteHello    Entity
 	authRequest    []byte
 	authResponse   Envelope
-	capability   Entity
-	granterPeer  Entity
-	capSignature Entity
+	capability     Entity
+	granterPeer    Entity
+	capSignature   Entity
 }
 
 // (RemoteOnceMaxMs, which read the responder hello's once_max_ms, went with `once` at
@@ -1444,6 +1444,7 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 	cc.capability = token
 	cc.granterPeer = granterPeer
 	cc.capSignature = capSig
+	c.heldToken, c.heldGranter, c.heldTokenSig = token, granterPeer, capSig // row 68
 	return nil
 }
 
@@ -1463,6 +1464,9 @@ func (cc *ClientConnection) AdoptDeliveredGrant(r Envelope) bool {
 		return false
 	}
 	cc.capability, cc.granterPeer, cc.capSignature = token, granterPeer, capSig
+	if cc.c != nil {
+		cc.c.heldToken, cc.c.heldGranter, cc.c.heldTokenSig = token, granterPeer, capSig
+	}
 	return true
 }
 

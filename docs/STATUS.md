@@ -1,10 +1,27 @@
 # entity-core-keystone — status
 
-_Updated: 2026-12-03 · oracle pin: the 1028-check set `920cb19d…` · spec snapshot vendored: **`v0.8.4`** (the released text) · spec snapshot implemented: **`0.8.4`** on the 5 M1 rows, **`0.8.2.31`** on the other 41. Entries below this line are dated and record the state on their own date; `CONFORMANCE-MATRIX.md` is the current per-peer state._
+_Updated: 2026-12-13 · oracle pin: the 1083-check set `b35e97eb…` · spec snapshot vendored: **`v0.8.4.15`** · spec snapshot implemented: **`0.8.4.15`** on 9 rows (the 5 M1 peers, `python`, `c`, `rust`, `java`), **`0.8.2.31`** on the other 37. Entries below this line are dated and record the state on their own date; `CONFORMANCE-MATRIX.md` is the current per-peer state._
 
 > **Two spec facts, deliberately apart.** The vendored snapshot is what peers are WRITTEN against; the ORACLE pin is what turns a row red, and it moves on its own schedule. One released text is vendored, pinned by digest, and moving the pin deletes the old copy (2026-12-03). `spec_pin` is gated per peer (`tools/spec-pin-gate.py`).
 >
 > ⚠ **A `0.8.2.31` pin means SWEPT to `.31`, not that every `.31` rule is implemented.** Six behaviour items are outstanding cohort-wide and **none of them is gated by the pinned 778-check set**, so a `0F` row is silent about all six: `resolve_peer_scope` (0 of 46 name it; not driven), §7a.1b's per-call `deadline_ms` `[MUST]` (**0 of 46** — a wire field, so the name IS the property), §4.6 step 3's binding-not-form test, §4.11's bounded close, tag policy at any nesting depth (`pa-probe` `D5`), and `501`-only-after-`check_permission` (a confidentiality property; the `go` vanguard passes the candidate oracle's check for it, cohort unknown until driven). Enumerated per item in `CONFORMANCE-MATRIX.md` footnote ¹⁴.
+
+## 2026-12-13: a stable hold — nine peers current, 37 disclosed as behind, one re-pin left
+
+**Where things stand.** The vendored text is `0.8.4.15`. Nine peers are built to it and measured at the pinned
+1083-check set: every failure on those nine is a check the pin declares as testing a draft proposal
+(`tools/draft-rows.toml`). The other 37 are written against `0.8.2.31`, and `CONFORMANCE-MATRIX.md` says so row by
+row. **They will not be caught up in this release.** Keeping 46 implementations current with a moving specification
+costs more than this project's budget. A peer at `0.8.2.31` is a documented state, not a defect report: its row says
+what it was measured against.
+
+**What is left before this repository holds still.** The specification's core line is closing to a stable cut. When it
+lands, three things follow, once each: the folded text is vendored, the nine current peers move to the oracle at that
+cut, and the whole cohort is measured once against it. That one cohort run matters because the oracle now delivers a
+grant when it authenticates, and the 37 older peers have never been measured against that. After that, this repository
+reports conformance against what is landed and does not chase drafts.
+
+**Also this week:** a seed-policy file's `constraints` and `allowances` have a value shape (see `CHANGELOG.md`).
 
 ## 2026-09-27: the spec was released as `0.8.3` under us — vendored, measured at zero cost, and the pin vocabulary is now gated
 

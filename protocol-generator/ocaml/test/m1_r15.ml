@@ -55,7 +55,10 @@
 
    PLANTS (measured 2026-12-10; each one src/ edit, the whole selftest run, the green src/
    restored; the rows it reddened, nothing else in this file unless named):
-     P-L1    verify_request's author key-type arm dropped                 -> L1 9 (every unverifiable author)
+     P-L1    verify_request's author key-type arm dropped                 -> L1 7 (every unverifiable author;
+             9 until row 69 moved the absent and integer key_types to 401)
+     P-69A   verify_request's names_key_type arm dropped (2026-12-14)     -> 69 author 2
+     P-69G   chain_verdict's names_key_type arm dropped (2026-12-14)      -> 69 granter 2
      P-L2    chain_verdict's granter key-type arm dropped                 -> L2 5 (four leaf key types + ORDER)
      P-L3    verifying_signers COUNTS an unverifiable signer              -> L3 2 (the ed448-only 403 + in-process)
      P-L4    dispatch's params_unrun_format arm dropped                   -> L4 5 (signature ORDER, address ORDER,
@@ -151,9 +154,7 @@ let l1 ~check =
       ("ml-dsa-65 (Allocated)", Some (Cbor.Text "ml-dsa-65"));
       ("slh-dsa-sha2-128s (Reserved)", Some (Cbor.Text "slh-dsa-sha2-128s"));
       ("experimental-test (0xFE)", Some (Cbor.Text "experimental-test"));
-      ("rot13 (not in the table)", Some (Cbor.Text "rot13"));
-      ("absent (ours: no key_type is one this peer does not verify)", None);
-      ("an integer (ours: likewise)", Some (Cbor.Uint 1L)) ]
+      ("rot13 (not in the table)", Some (Cbor.Text "rot13")) ]
   in
   List.iter
     (fun (name, kt) ->
@@ -161,6 +162,17 @@ let l1 ~check =
       let k, ks = Peer.mint_token p ~grantee_hash:author.Model.hash ~grants:echo_grants () in
       row ~check ("L1 an author of key_type " ^ name) (send p cc ~author ~cap:k ~expires:true [ ks; pe ]) ukt)
     unverifiable;
+  (* core -C Am. 9 row 69: an author naming no key_type STRING verifies nothing -> 401, never
+     the named 400. BEFORE (until 2026-12-14) these two were in the list above, answering 400
+     ("ours: no key_type is one this peer does not verify"). The control is the ruling's own:
+     a key_type string naming no algorithm stays 400 (rot13, above). *)
+  List.iter
+    (fun (name, kt) ->
+      let author = peer_of kt in
+      let k, ks = Peer.mint_token p ~grantee_hash:author.Model.hash ~grants:echo_grants () in
+      row ~check ("69 an author whose key_type is " ^ name ^ ": verifies nothing")
+        (send p cc ~author ~cap:k ~expires:true [ ks; pe ]) (401, "authentication_failed"))
+    [ ("absent", None); ("an integer", Some (Cbor.Uint 1L)) ];
   let ed448 = peer_of (Some (Cbor.Text "ed448")) in
   row ~check "L1 ... with no capability at all (step 2 precedes the chain)" (send p cc ~author:ed448 ~expires:true []) ukt;
   row ~check "L1 ... signed by a real Ed25519 key over its public_key bytes (still not verified: the key type decides)"
@@ -201,6 +213,14 @@ let l2 ~check =
       row ~check ("L2 the leaf's granter is of key_type " ^ name) (two_link ~g ~leaf_sign:(fake_sig g)) ukt)
     [ ("ed448", "ed448"); ("ml-dsa-65", "ml-dsa-65"); ("slh-dsa-sha2-128s (Reserved)", "slh-dsa-sha2-128s");
       ("rot13 (not in the table)", "rot13") ];
+  (* core -C Am. 9 row 69: a single-sig granter naming no key_type string verifies nothing ->
+     403 capability_denied, never the named 400 *)
+  List.iter
+    (fun (name, kt) ->
+      let g = peer_of kt in
+      row ~check ("69 the leaf's granter's key_type is " ^ name ^ ": verifies nothing") (two_link ~g ~leaf_sign:(fake_sig g))
+        denied)
+    [ ("absent", None); ("an integer", Some (Cbor.Uint 1L)) ];
   (* the ROOT's granter: root trust denies first, 403 (§1.5's exception) *)
   let g = peer_of (Some (Cbor.Text "ed448")) in
   let root = link ~extra:pr ~granter_h:g.Model.hash ~grantee_h:(h c) () in

@@ -5,8 +5,8 @@
   "rc": 0,
   "seconds": 29,
   "oracle_commit": "e76822a4cbea13d19e7053805002084b131dbe1f",
-  "tree_digest": "71a6e8211579fbcc4003bc67fbdb4ea6ef782fbd6b4a49eb1b9c5f53d58627d9",
-  "taken_at": "2026-12-10T17:47:51Z",
+  "tree_digest": "f016f54873d3ea14e4b2c47c6c55900d0057ce044d1a8a1f24c32fafb906603a",
+  "taken_at": "2026-12-11T12:09:03Z",
   "log_tail": [
     "dial-probe: ok channel=ecs responder=2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg status=200 signed=yes",
     "dial-probe: ok channel=tls13 responder=2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg status=200 signed=yes",

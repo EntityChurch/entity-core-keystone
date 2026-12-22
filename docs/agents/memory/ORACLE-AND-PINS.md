@@ -10,6 +10,21 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
+- **"KEYSTONE WAITS FOR THE CUT" WAS A CLAIM ABOUT THE CORE, AND NOBODY MEASURED IT.** 2026-12-14. **Second occurrence, different shape,** of *"IS UPSTREAM
+  STABILIZING?" IS A MEASURABLE QUESTION* (below, 2026-09-16): there a version count, here a counterpart's milestone name,
+  stood in for the oracle. Due for ratification. It stays a candidate only because it has no gate yet. **What
+  happened:** handoff 2026-12-13 (a) parked every re-pin behind arch's "core cut", whose content was the REVISION fold, an
+  extension. The operator asked what we were waiting on. A candidate oracle at go's tip (`d722bfe2`, 2026-12-14) gave M1 go
+  **exactly** the numbers of the `0ab5d64b` candidate from three days before (1093 · 614P/330W/13F/136S). The 21 names
+  added since the pin are `proc_*` (host/process, an extension) and two `put_remove_null_entity_*`, and the protocol's core
+  text was still `0.8.4.15`. Nothing core was in flight, and a second M1 peer (ocaml) was brought up in the same session.
+  **Mechanism:** a counterpart's word for its milestone ("cut", "fold") was copied into our plan as if it named the core.
+  The question a wait has to answer is whether the oracle's core check set will move, and that can be measured.
+  **Enforcement point (a habit until scripted):** before writing *"waits on X"* in a handoff, build the candidate at the
+  counterpart's tip (`ORACLE_OUT=… REPIN=1 ORACLE_REF=<tip> tools/oracle-bootstrap.sh`, a few minutes) and census M1 go
+  against it. If the core numbers do not move, there is nothing to wait for. The gate this is owed: a `make` target that
+  does those two steps and prints the per-category delta.
+
 - "NO ORACLE CHECK" IS SEARCHED IN THE NAMES THE ORACLE DECLARES, NOT THE NAMES OUR REPORTS CARRY — ~700 CHECKS RUN ONLY OUTSIDE `--profile core`
 - THE PIN FILE'S `spec_snapshot` LINE ROTTED AT A RE-PIN WHILE THE ROSTER MOVED, AND THE GATE THAT READS IT ONLY CHECKED THAT THE BANNERS AGREED WITH IT
 - **"NO ORACLE CHECK" IS SEARCHED IN THE NAMES THE ORACLE DECLARES, NOT THE NAMES OUR REPORTS CARRY — ~700 CHECKS RUN ONLY OUTSIDE `--profile core`.** CANDIDATE 2026-12-08 (catch-up research, verification pass). **What happened:** a convergence review called
@@ -720,3 +735,18 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   (`-M` DRAFT 1 M1) SKIPs at all five as n/a, because our seed floor gives a harness entries. `skip-provenance-gate`
   caught it, and it is allowlisted there by name to retire at `-M`'s fold. So when pinning, classify every FAIL **and every
   SKIP** by `spec_ref`.
+- **An oracle row can keep a reading alive after the pinned spec removed it, and every oracle-tuned peer follows it
+  (2026-12-11, core `-C` Am. 9 row 66).** `deliver_token` joined §3.2's EXECUTE block at 0.8.4.11 (core `-E`). Go's D-9
+  row (`session_amend_d9_extension_member_not_core_typed`) still asserted *"a member §3.2 does not declare"* → `401` for
+  it at our pin `e76822a4`. So the M1 go peer, swept from 0.8.2.31 to 0.8.4.15, never added it to member types, and
+  passed. Only the text-only java build typed it, and the ruling sided with java. **Mechanism:** a sweep reads the
+  spec diff, but a member added to a declared block changes the meaning of a check that names no section. That check
+  stays green against the old behaviour. **Rule:** when a snapshot adds a member to a block a check judges (§3.2, a
+  type), grep the oracle's check messages for that member and read each assertion against the new text. **The cost of
+  getting it wrong is a pin you cannot fix in place:** the fix makes the pinned row FAIL, so it lands only WITH the
+  re-pin (branch `repin-0ab5d64b`). **Enforcement:** none. This is the first occurrence, so it is a candidate.
+- **A row the oracle cannot see is proven by unit tests, and they must prove BOTH roads (2026-12-11, row 68).** No check
+  asserts the ambient sub-dispatch's wire `capability`. At the M1 go peer the dial road already held the delivered
+  grant, but the reentry road (the responder) kept only `authenticate.grant`'s `{token: hash}`, never the token or its
+  signature. Without them it had nothing to present, a gap no census can show. The fix keeps the triple on `conn` at
+  both ends; `row68_ambient_test.go` covers responder, initiator and the send, each red with its site removed.

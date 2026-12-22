@@ -1756,6 +1756,10 @@ let chain_verdict ?root_peer ?(carried = false) ~local_peer ~store (capability :
                        BEFORE (until 2026-12-10): the signature simply did not verify (no
                        verifier for the key type), 403 capability_denied.
                        PLANT P-L2: drop this arm -> test/m1_r15.ml "L2" rows red. *)
+                    (* core -C Am. 9 row 69: a single-sig granter that names no key_type
+                       string verifies nothing, 403 capability_denied, never the named 400.
+                       PLANT P-69G: drop this arm -> test/m1_r15.ml "69" granter row red. *)
+                    | Some granter when not (Identity.names_key_type granter) -> ok := false
                     | Some granter when not (Identity.verifies_key_type granter) ->
                         ok := false; key_type_refused := true
                     | Some granter ->
@@ -1993,6 +1997,10 @@ let verify_request ?(deadline_passed = false) ~local_peer ~store (env : Model.en
      signature: a key the peer cannot verify is never read as a bad signature (401).
      BEFORE (until 2026-12-10): no verifier for the key type, so 401 authentication_failed.
      PLANT P-L1: drop this arm -> test/m1_r15.ml "L1" rows red. *)
+  (* core -C Am. 9 row 69: an author that names no key_type string verifies nothing, so the
+     request has no verified signer: 401, never the named 400 (which tells a caller which
+     algorithm to change). PLANT P-69A: drop this arm -> test/m1_r15.ml "69" author row red. *)
+  | Some _, Some author when not (Identity.names_key_type author) -> Req_authn_fail
   | Some _, Some author when not (Identity.verifies_key_type author) -> Req_unsupported_key_type
   | Some author_hash, Some author ->
       if not (signature_verifies ~target:exec.hash ~signer_id:author_hash ~signer:author included) then Req_authn_fail

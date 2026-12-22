@@ -314,12 +314,13 @@ func TestAL6MistypedExecute(t *testing.T) {
 		{"mistyped operation, uri failing the address gate", base(cbor.Uint(5)), 400, "invalid_request"},
 		{"mistyped audience, uri failing the address gate", base(cbor.Text("get"), cbor.Entry("audience", cbor.Uint(1))), 400, "invalid_request"},
 		// F126 at the fold: the member-types step covers what §3.2 declares, deliver_to
-		// included; deliver_token is EXTENSION-SUBSCRIPTION's, open content on an
-		// EXECUTE, so the address gate answers. BEFORE (2026-10-16): deliver_token → 400.
+		// included, and deliver_token too since 0.8.4.11 (core -C Am. 9 row 66).
+		// BEFORE (2026-10-16 until 2026-12-11): deliver_token was open content, the address
+		// gate answered 400 invalid_path; before that, 400 invalid_request as now.
 		{"mistyped deliver_to, uri failing the address gate", base(cbor.Text("get"), cbor.Entry("deliver_to", cbor.Text("x"))), 400, "invalid_request"},
 		{"mistyped resource, uri failing the address gate", base(cbor.Text("get"), cbor.Entry("resource", cbor.Text("x"))), 400, "invalid_request"},
 		{"mistyped bounds, uri failing the address gate", base(cbor.Text("get"), cbor.Entry("bounds", cbor.Uint(3))), 400, "invalid_request"},
-		{"a deliver_token (not §3.2's) is not typed: the address gate answers", base(cbor.Text("get"), cbor.Entry("deliver_token", cbor.Text("x"))), 400, "invalid_path"},
+		{"mistyped deliver_token (§3.2's since 0.8.4.11), uri failing the address gate", base(cbor.Text("get"), cbor.Entry("deliver_token", cbor.Text("x"))), 400, "invalid_request"},
 		{"control: well-typed, uri failing the address gate", base(cbor.Text("get")), 400, "invalid_path"},
 	} {
 		r, ok, timedOut := f.cc.SendWithin(row.env, 5*time.Second)

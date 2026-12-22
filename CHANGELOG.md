@@ -10,14 +10,23 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 ### Changed in ways that can break an existing caller
 
 - **The vendored specification text moves from `protocol-generator/shared/spec-data/v0.8.4/` to
-  `protocol-generator/shared/spec-data/v0.8.4.11/`, and `v0.8.4/` is removed.** `0.8.4.11` is the `0.8.4` text with its
-  history removed and six amendments folded: a fresh token revokes nothing, a withdrawal can name every root of an
-  identity, a path grant is checked against the peer it is scoped to, the order of a request's authorization tests
-  decides its answer, each type has one definition, and `validate` has one request and one result type. Anything
-  that pinned a file under `v0.8.4/` must read `v0.8.4.11/` instead, or take the `0.8.4` text from the
-  specification's own repository. The new snapshot also carries `ENTITY-CORE-CONFORMANCE-SUITE.md`, where the core's
-  §9 oracle mechanics now live. Each file's digest is in the snapshot's `MANIFEST.md`. (An intermediate
-  `v0.8.4.10/` existed on the development branch only, and is removed with it.)
+  `protocol-generator/shared/spec-data/v0.8.4.15/`, and `v0.8.4/` is removed.** `0.8.4.15` is the `0.8.4` text with its
+  history removed and the later core amendments folded. Among them: a fresh token revokes nothing, a withdrawal can
+  name every root of an identity, a path grant is checked against the peer it is scoped to, the order of a request's
+  authorization tests decides its answer, each type has one definition, `validate` has one request and one result type,
+  a key type the peer does not support is refused, and when a host dials a peer is the host's decision (the rule that a
+  dispatch travels only over an already-open connection is removed). Anything that pinned a file under `v0.8.4/` must
+  read `v0.8.4.15/` instead, or take the `0.8.4` text from the specification's own repository. The new snapshot also
+  carries `ENTITY-CORE-CONFORMANCE-SUITE.md`, where the core's §9 oracle mechanics now live. Each file's digest is in
+  the snapshot's `MANIFEST.md`. (Intermediate snapshots between `0.8.4` and `0.8.4.15` existed on the development
+  branch only, and are removed with it.)
+- **Nine peers are built to `0.8.4.15`: tier M1's five (`go`, `haskell`, `lean`, `ocaml`, `swift`) and `python`, `c`,
+  `rust` and `java`.** The other 37 remain at `0.8.2.31`, and `CONFORMANCE-MATRIX.md` says so for each.
+- **A seed-policy file's `constraints` and `allowances` now have a value shape**
+  (`protocol-generator/shared/seed-policy/`). Each value is a string, an array of strings, or a boolean, and maps one
+  to one onto the CBOR map a grant entry carries. A file with any other value (`null`, a number, a nested object) is
+  refused when it is read, naming the key. Before, the schema accepted any object, and the generated `python` peer
+  carried such values unchecked. A file that put a number, `null` or a nested object there is now refused.
 
 ### Added
 

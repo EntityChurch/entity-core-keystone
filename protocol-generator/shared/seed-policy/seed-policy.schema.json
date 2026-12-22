@@ -46,8 +46,19 @@
         "resources": { "$ref": "#/$defs/scope" },
         "operations": { "$ref": "#/$defs/scope" },
         "peers": { "$ref": "#/$defs/scope" },
-        "constraints": { "type": "object" },
-        "allowances": { "type": "object" }
+        "constraints": { "$ref": "#/$defs/grant_data" },
+        "allowances": { "$ref": "#/$defs/grant_data" }
+      }
+    },
+    "grant_data": {
+      "description": "A grant entry's constraints or allowances (core §3.6: string keys, handler-interpreted values). Each JSON value maps one to one onto the CBOR map the grant entry carries: text -> text string, array of text -> array of text strings, true/false -> bool. Any other value (null, a number, a nested object, an array holding a non-string) is refused when the file is read, never coerced or dropped. null is refused rather than read as absent: a constraint key written null would otherwise widen the grant silently.",
+      "type": "object",
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string" },
+          { "type": "boolean" },
+          { "type": "array", "items": { "type": "string" } }
+        ]
       }
     },
     "scope": {

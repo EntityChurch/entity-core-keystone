@@ -3639,7 +3639,8 @@ let resource_inadmissible (t : t) (exec : Model.entity) : bool =
      bounds      system/bounds: ttl, budget, cascade_depth, chain_depth uint; chain_id,
                  parent_chain_id text; visited an array of paths -- each optional.
      deliver_to  system/delivery-spec: `uri` (required) a path, `operation` text.
-   A member none of these types declares is open (§2.10) and never judged (D-9).
+   A member none of these types declares is open (§2.10) and never judged (D-9);
+   `deliver_token` is declared, and typed (core -C Am. 9 row 66).
    Until DRAFT 2 the structured members were typed by their CBOR major type only, so
    `params = {}` reached the handler's params read and answered 500, and
    `resource: {targets: 5}` reached check_permission and answered 403.
@@ -3720,6 +3721,13 @@ let execute_mistyped (exec : Model.entity) : bool =
      ([Capability.verify_request]). BEFORE (until 2026-12-01): any byte string passed, and a
      non-decoding author answered 401 at the signature step. *)
   || List.exists (present_not is_hash) [ "author"; "capability" ]
+  (* core -C Am. 9 row 66: `deliver_token` is a member §3.2 DECLARES (system/hash, its meaning
+     an extension's; since 0.8.4.11, -E), so §5.2 types it like `deliver_to`: a mistyped one
+     is 400 invalid_request here, ahead of the signature. §5.2's "MUST NOT refuse an
+     extension's member" is about members §3.2 does NOT declare. BEFORE (until 2026-12-14):
+     left untyped as an extension's member, the reading D-9's oracle row asserted from before
+     it joined §3.2 (session_amend_d9_extension_member_not_core_typed answered 401). *)
+  || present_not is_hash "deliver_token"
   || present_not resource_target "resource"
   (* core 0.8.4.14 §5.2 *How deep member types goes* (-L): a `params` under a format this
      peer does not run is WELL-TYPED here (its hash decodes) and is refused after every

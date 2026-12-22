@@ -116,10 +116,13 @@ let d_rows ~check =
     (sc (d (echo p ~extra:nonce_false other))) "400 invalid_request";
   row ~check "D2 a carried request with once:false and a live expires_at runs"
     (sc (d (echo p ~extra:(live @ nonce_false) other))) "200";
-  (* member types cover every member §3.2 declares, deliver_to included; a field it does
-     not declare is open (F126's note: deliver_token is SUBSCRIPTION's, not an EXECUTE's) *)
-  row ~check "D2b an undeclared field (deliver_token, text) is open: ignored"
-    (sc (d (echo p ~extra:[ (Cbor.Text "deliver_token", Cbor.Text "t") ] who))) "200";
+  (* member types cover every member §3.2 declares, deliver_to and (since 0.8.4.11, -E;
+     core -C Am. 9 row 66) deliver_token included; a field it does not declare is open.
+     BEFORE (until 2026-12-14) the open-field row used deliver_token, from F126's note. *)
+  row ~check "D2b an undeclared field (x_extension_member, text) is open: ignored"
+    (sc (d (echo p ~extra:[ (Cbor.Text "x_extension_member", Cbor.Text "t") ] who))) "200";
+  row ~check "D2b deliver_token is declared: text is not a system/hash (row 66)"
+    (sc (d (echo p ~extra:[ (Cbor.Text "deliver_token", Cbor.Text "t") ] who))) "400 invalid_request";
   List.iter
     (fun (k, v) ->
       row ~check (Printf.sprintf "D2b member types: %s not of its declared type" k)

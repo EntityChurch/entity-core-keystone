@@ -70,14 +70,17 @@ def test_no_default_entry_means_the_discovery_floor():
 
 
 def test_exclude_survives_and_constraints_carry_verbatim():
+    # README §3 (go K-13h-1): a value is text, a list of text, or a bool, carried as written.
     p = SeedPolicy.from_json(
         '{"version":1,"entries":[{"grantee":"default","grants":[{"handlers":{"include":["app/x"]},'
         '"resources":{"include":["app/x/*"],"exclude":["app/x/secret"]},"operations":{"include":["get"]},'
-        '"constraints":{"max":18446744073709551615,"min":-5,"nested":{"ok":true,"none":null}}}]}]}'
+        '"constraints":{"region":"eu","tags":["a","b"],"none":[]},'
+        '"allowances":{"programs":["/usr/bin/bash"],"terminal":true}}]}]}'
     )
     g = p.default_grants[0]
     assert g["resources"]["exclude"] == ["app/x/secret"]
-    assert g["constraints"] == {"max": (1 << 64) - 1, "min": -5, "nested": {"ok": True, "none": None}}
+    assert g["constraints"] == {"region": "eu", "tags": ["a", "b"], "none": []}
+    assert g["allowances"] == {"programs": ["/usr/bin/bash"], "terminal": True}
     assert "peers" not in g
 
 
@@ -164,13 +167,17 @@ _REFUSALS = [
     ("trailing comma", '{"version":1,"entries":[],}'),
     ("unpaired surrogate", _wrap('{"grantee":"default","_c":"\\ud800",' + _G + "}")),
     ("integer out of range", _grant_with(',"constraints":{"n":18446744073709551616}')),
+    ("grant data: a number", _grant_with(',"constraints":{"n":5}')),
+    ("grant data: null", _grant_with(',"constraints":{"n":null}')),
+    ("grant data: a nested object", _grant_with(',"allowances":{"n":{"ok":true}}')),
+    ("grant data: a list holding a non-string", _grant_with(',"allowances":{"n":["a",1]}')),
 ]
 
 
 def test_refusals():
     # One assertion per case, and the count is asserted so a list that silently lost its
     # entries cannot pass.
-    assert len(_REFUSALS) == 31
+    assert len(_REFUSALS) == 35
     accepted = []
     for why, text in _REFUSALS:
         try:

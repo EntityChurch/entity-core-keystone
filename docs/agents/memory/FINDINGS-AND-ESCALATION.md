@@ -937,3 +937,11 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   this second occurrence. It prints every changed word run between two revisions, numbered, so each run is mapped to
   a row and the unclaimed runs are counted (173 at `f64486f`, all claimed). The quote-the-home step is a reading
   discipline with no gate. It stays a candidate until a third round shows whether it can be checked.
+- **"Go's peer does X" must name WHICH go peer: our generated `protocol-generator/go/` is not `entity-core-go` (2026-12-11,
+  F366 / `-C` row 68).** Our `-10-c` §5 told arch that *"go's oracle and peer"* send no `capability` on an ambient
+  sub-dispatch. The measurement was of our GENERATED go peer (M1). `entity-core-go` always carried one
+  (`Connection.selectOutboundCapability`), and go had to say so (`-10-i` §3). Arch's ruling was unaffected. But a
+  ruling's "nobody moves" is judged against the kernels, so the false attribution hid that the move lands on us (M1 and
+  java). **Mechanism:** both are "go", and the census tables key rows by language. **Rule:** in a packet, write
+  `entity-core-go` or `keystone go (M1)`, never "go's peer". **Enforcement:** none yet. This is the first occurrence, so
+  it is a candidate. A grep for `go's peer` in `docs/outbox/` is the obvious check if it recurs.

@@ -27,7 +27,8 @@
      P-D6S  outbound_dispatch authors connect         -> D6 sender rows
      P-D7   once judged ahead of the operation        -> D7 "unimplemented" row
      P-D8S  drop Transport.check_outbound's id test   -> D8 sender row
-     P-D9   deliver_token typed as a core member      -> D9 rows
+     P-D9   deliver_token left untyped (the pre--C Am. 9
+            reading)                                  -> D9 deliver_token rows (2), m1_fold D2b row 66 (1); measured 2026-12-14
      P-ZH   well_formed_hash accepts the zero hash    -> F135 and ZT rows
      P-PB2  an absent grant dispatched for EVERY compiled handler (0.8.3.28's
             wide item 1)                              -> PB "absent" row, R-d rows 1, 4 *)
@@ -352,13 +353,20 @@ let d8 ~check =
 
 let d9 ~check =
   let p, who, _, d = fixture () in
-  row ~check "D9 a mistyped deliver_token on a request whose signature fails -> 401"
-    (sc (d (echo p ~bad:true ~extra:[ (Cbor.Text "deliver_token", Cbor.Uint 3L) ] who))) "401 authentication_failed";
+  (* core -C Am. 9 row 66: deliver_token is a member §3.2 declares (system/hash), so a
+     mistyped one is 400 invalid_request at member types, ahead of the signature. BEFORE
+     (until 2026-12-14) these two rows wanted 401 and 200: D-9's reading from before
+     deliver_token joined §3.2. The control is the spec's: the same failing request with
+     no deliver_token is 401. *)
+  row ~check "D9 a mistyped deliver_token on a request whose signature fails -> 400 (row 66)"
+    (sc (d (echo p ~bad:true ~extra:[ (Cbor.Text "deliver_token", Cbor.Uint 3L) ] who))) "400 invalid_request";
+  row ~check "D9 CONTROL: the same failing request with no deliver_token -> 401"
+    (sc (d (echo p ~bad:true who))) "401 authentication_failed";
   row ~check "D9 a member nothing defines, mistyped, signature failing -> 401"
     (sc (d (echo p ~bad:true ~extra:[ (Cbor.Text "frobnicate", Cbor.Map [ (Cbor.Text "x", Cbor.Uint 1L) ]) ] who)))
     "401 authentication_failed";
-  row ~check "D9 a mistyped deliver_token, signature valid -> served (ignored)"
-    (sc (d (echo p ~extra:[ (Cbor.Text "deliver_token", Cbor.Uint 3L) ] who))) "200";
+  row ~check "D9 a mistyped deliver_token, signature valid -> 400 (row 66)"
+    (sc (d (echo p ~extra:[ (Cbor.Text "deliver_token", Cbor.Uint 3L) ] who))) "400 invalid_request";
   row ~check "D9 ANTECEDENT: a mistyped DECLARED member (deliver_to), signature failing -> 400"
     (sc (d (echo p ~bad:true ~extra:[ (Cbor.Text "deliver_to", Cbor.Uint 3L) ] who))) "400 invalid_request"
 

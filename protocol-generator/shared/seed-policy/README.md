@@ -58,6 +58,15 @@ A seed-policy file is JSON: an object with an `entries` array. Each entry has a 
 }
 ```
 
+**`constraints` and `allowances`** (optional on any grant, core §3.6) are objects with string keys. Each value is a
+text string, an array of text strings, or `true`/`false`, and maps one to one onto the CBOR map the grant entry carries
+(text string, array of text strings, bool). A reader **refuses the file at startup, naming the key**, on any other value:
+`null`, a number, a nested object, or an array holding a non-string. Nothing is coerced, and nothing is dropped. `null` is
+refused rather than read as absent, because a constraint key written `null` would otherwise widen the grant without
+anyone saying so. Example, an operator's consent for `EXTENSION-HOST-PROCESS` §13.3:
+`"allowances": { "programs": ["/usr/bin/bash"], "terminal": true }`. A number is the first shape to add when a key
+needs one.
+
 **Key forms** (§6.9a.1):
 - `"self"` — sugar for the peer's own identity-hash-hex (always available locally; the owner cap). The generated peer materializes the owner cap regardless of whether `self` appears in the file.
 - `"default"` — the literal sentinel `system/capability/policy/default` (v7.63 F8 — renamed from `*`).

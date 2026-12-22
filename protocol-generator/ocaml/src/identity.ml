@@ -123,11 +123,21 @@ let sign_entity (t : t) (target : Model.entity) : Model.entity =
    an identity it is asked to verify alone (§7.3) -- an author (§5.2 step 2), a single-sig
    granter (§5.5), keep's signer (§6.2). The one verifier this peer has is Ed25519
    ([verify_over]); a key_type string the §1.5 table lists as Reserved, one it does not
-   list, one this peer does not implement (Ed448, ML-DSA-65: A-OC-002), and an absent or
-   non-text key_type are all one it does not verify (400 unsupported_key_type at those
-   sites; not counted at a multi-granter). *)
+   list, and one this peer does not implement (Ed448, ML-DSA-65: A-OC-002) are all one it
+   does not verify (400 unsupported_key_type at those sites; not counted at a
+   multi-granter). An absent or non-text key_type is [names_key_type]'s (row 69). *)
 let verifies_key_type (peer : Model.entity) : bool =
   Model.text_field peer "key_type" = Some "ed25519"
+
+(* core -C Am. 9 row 69 (§1.5 *Where this binds*, §5.2 step 2, §5.5's single-sig signature):
+   "An identity entity that names no `key_type` string is not refused for its key type. It
+   verifies nothing: `401` as an `author`, `403 capability_denied` as a granter." The 400 is
+   for a key_type the caller can act on (a string naming an algorithm this peer does not
+   verify); an absent or non-text one names no algorithm, so the request has no verified
+   signer. Asked BEFORE [verifies_key_type] at those two sites. BEFORE (until 2026-12-14):
+   an absent key_type was one this peer does not verify, 400 unsupported_key_type. *)
+let names_key_type (peer : Model.entity) : bool =
+  match Model.text_field peer "key_type" with Some _ -> true | None -> false
 
 let verify_over ~(target : string) (signature : Model.entity) (signer_peer : Model.entity) : bool =
   match Model.text_field signer_peer "key_type",

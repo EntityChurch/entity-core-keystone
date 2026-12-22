@@ -43,7 +43,6 @@ type Peer struct {
 	// grant stays a refusal.
 	noGrant map[string]bool
 
-
 	netOnce sync.Once
 	netSt   *netState // the sessions' shared bounds and records (transport.go)
 }
@@ -73,9 +72,18 @@ type conn struct {
 	remotePeer   Entity
 	// receivedGrant is `authenticate.grant` — the initiator's capability for us (§4.4).
 	receivedGrant Entity
-	sessionID     string // §3.13 {session}
-	establishedAt uint64
-	outbound      outboundFn
+	// heldToken, heldGranter and heldTokenSig are the credential the OTHER end of this
+	// session delivered at establishment (§4.4: each end of a session between serving
+	// peers holds a grant from the other): the token, the identity that granted it, and
+	// its signature. Filled at the responder from `authenticate.grant` and the token and
+	// signature its `included` carried, and at the initiator from the grant the
+	// authenticate response delivered (renew's included). It is what this peer presents
+	// to that end on dispatch-outbound's ambient arm (core -C Am. 9 row 68). Empty when
+	// the other end delivered none, or delivered a hash it did not carry.
+	heldToken, heldGranter, heldTokenSig Entity
+	sessionID                            string // §3.13 {session}
+	establishedAt                        uint64
+	outbound                             outboundFn
 	// outboundWithin is the same seam with a per-request deadline (R-h). nil on a
 	// connection that cannot honour one — the caller then refuses a requested
 	// deadline rather than silently waiting without it.
@@ -617,11 +625,14 @@ func (p *Peer) outboundDispatch(c *conn, uri, operation string, params Entity, c
 		env, ok = c.outbound(req)
 		return env, ok, false
 	}
-	// The AMBIENT arm carries no credential (GUIDE-CONFORMANCE §7a.1: omitting the
-	// triple selects it), so the EXECUTE carries no `capability` field and the
-	// bundle carries no cap, granter or cap-signature. It still authenticates as
-	// this peer — author plus request signature — because §5.2a's auth class is a
-	// separate question from whether any capability covers the request.
+	// The AMBIENT arm presents no credential AT THIS PEER'S GATE (GUIDE-CONFORMANCE §7a.1:
+	// omitting the triple selects it), but the EXECUTE still carries a `capability`, as
+	// every authored EXECUTE does (§3.2): the grant the target delivered when this session
+	// was established (§4.4), with its granter and signature in `included` (core -C Am. 9
+	// row 68; GUIDE-CONFORMANCE 1.1 §7a.1 step 4). A session whose other end delivered
+	// none sends none, and a conformant target refuses it 403 (§5.2 step 3).
+	// BEFORE (until 2026-12-11): the ambient arm sent no `capability` and no chain, read
+	// off "no credential is presented" as a claim about the wire.
 	opts := []execOpt{
 		withAuthor(p.identity.IdentityHash()),
 		withAudience(c.remotePeerID), // §3.2: required with author — the session's peer
@@ -630,6 +641,12 @@ func (p *Peer) outboundDispatch(c *conn, uri, operation string, params Entity, c
 		opts = append(opts, withResource(resource))
 	}
 	ambient := len(granterPeers) == 0 && len(capSigs) == 0
+	if ambient && c.heldToken.Hash != nil {
+		capability = c.heldToken
+		granterPeers = []Entity{c.heldGranter}
+		capSigs = []Entity{c.heldTokenSig}
+		ambient = false
+	}
 	if !ambient {
 		opts = append(opts, withCapability(capability.Hash))
 	}

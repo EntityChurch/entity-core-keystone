@@ -173,6 +173,7 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	// named-type value as an entity envelope). An envelope `{type, data, content_hash}` has
 	// no `token` member, so it is not of its declared type: §4.7 step 4.
 	var grant Entity
+	var grantToken []byte
 	if gv, present := auth.Field("grant"); present {
 		if gv.Kind != cbor.KindMap {
 			return errOutcome(400, "invalid_request", "grant")
@@ -193,6 +194,7 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 			return errOutcome(400, "invalid_request", "grant")
 		}
 		grant = g
+		grantToken = tok.Bytes
 	}
 	parsed, decodes := peerIDDecodes(claimed)
 	if !decodes {
@@ -242,6 +244,15 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	c.remotePeerID = claimed
 	c.remotePeer = remotePeer
 	c.receivedGrant = grant
+	// Row 68: hold the delivered token, with the initiator as its granter, when this
+	// request carried it and its signature by that initiator. Nothing here judges it
+	// (§4.4: nothing at authenticate resolves `token`); the target judges it when it is
+	// presented back.
+	if tokEnt, held := ctx.included.Get(grantToken); grantToken != nil && held {
+		if sig, ok := signatureVerifies(tokEnt.Hash, remotePeer.Hash, remotePeer, ctx.included); ok {
+			c.heldToken, c.heldGranter, c.heldTokenSig = tokEnt, remotePeer, sig
+		}
+	}
 	c.established = true
 	return okOutcome(
 		mustEntity("system/capability/grant", cbor.NewMap(cbor.Entry("token", cbor.Bytes(token.Hash)))),
@@ -1109,7 +1120,9 @@ func (h capabilityHandler) request(ctx *dispatchCtx) outcome {
 	if !ok {
 		return errOutcome(403, "capability_denied", "")
 	}
-	within := func(g cbor.Value) bool { return grantsWithinCapability(h.p.localPeer, g, ctx.callerCap, capResolve(ctx.included, h.p.store)) }
+	within := func(g cbor.Value) bool {
+		return grantsWithinCapability(h.p.localPeer, g, ctx.callerCap, capResolve(ctx.included, h.p.store))
+	}
 	return h.mintBounded(ctx, reqGrants(params), author, nil, h.p.requestCeiling(ctx, author), mintBound{within: within})
 }
 

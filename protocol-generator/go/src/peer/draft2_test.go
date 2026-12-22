@@ -634,15 +634,32 @@ func TestDraft2D8EmptyRequestID(t *testing.T) {
 
 // ── D-9 · core member types judges only §3.2's members ──────────────────────
 
-// D-9: a mistyped `deliver_token` (or any member nothing in §3.2 defines) on a request
-// whose signature fails is 401, never a core 400.
+// D-9: a member nothing in §3.2 defines, mistyped, on a request whose signature fails is
+// 401, never a core 400. `deliver_token` IS §3.2's (since 0.8.4.11), so a mistyped one is
+// 400 invalid_request at member types, signed or not (core -C Am. 9 row 66).
+// BEFORE (until 2026-12-11): deliver_token: 5 was in the 401 set.
 func TestDraft2D9OnlyCoreMembers(t *testing.T) {
 	f := newRDOn(t, session.ChannelECS)
 	defer f.done()
 	tree := "/" + f.p.LocalPeer() + "/system/tree"
 	res := cbor.Entry("resource", ResourceTarget("system/handler/system/tree"))
+	{
+		extra := cbor.Entry("deliver_token", cbor.Uint(5))
+		env := authoredEnv(f, tree, "get", EmptyParams().ToCbor(), []cbor.Pair{res, extra})
+		for k, e := range env.Included {
+			if e.Type == "system/signature" {
+				if tg, _ := e.Bytes("target"); bytes.Equal(tg, env.Root.Hash) {
+					delete(env.Included, k)
+				}
+			}
+		}
+		s, c := sendStatus(t, f, env, "deliver_token: 5")
+		wantRow(t, "row 66 deliver_token: 5, signature failing", s, c, 400, "invalid_request")
+		good := authoredEnv(f, tree, "get", EmptyParams().ToCbor(), []cbor.Pair{res, extra})
+		s, c = sendStatus(t, f, good, "deliver_token: 5")
+		wantRow(t, "row 66 deliver_token: 5, signed", s, c, 400, "invalid_request")
+	}
 	for what, extra := range map[string]cbor.Pair{
-		"deliver_token: 5":  cbor.Entry("deliver_token", cbor.Uint(5)),
 		"x_unknown: [true]": cbor.Entry("x_unknown", valList(cbor.Bool(true))),
 		// EXTENSION-DURABILITY retired (2026-11-17): durability_request is an unknown member.
 		"durability_request: 7": cbor.Entry("durability_request", cbor.Uint(7)),
@@ -736,7 +753,7 @@ func TestDraft2PartBCompiledHandlerGrant(t *testing.T) {
 // Re-derived at -41-A Z-h / Z-i (CSF-14, decided once Z1 gives the zero hash its bytes):
 // `grant: {token: ZERO_HASH}` establishes — nothing at authenticate resolves `token`
 // (§4.4), so a well-formed hash naming nothing confers nothing and is refused nowhere.
-// `token: h''`, or a zero run that is not ZERO_HASH (0x00 ‖ 0x00×31: a wrong width), is
+// `token: h”`, or a zero run that is not ZERO_HASH (0x00 ‖ 0x00×31: a wrong width), is
 // not of its declared type: §4.7 step 4's 400 invalid_request.
 // BEFORE (2026-10-18 until 2026-12-01): ZERO_HASH was 400 invalid_request, read off §3.9.
 func TestDraft2ZeroGrantToken(t *testing.T) {

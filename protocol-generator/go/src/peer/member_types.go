@@ -20,8 +20,10 @@ import "github.com/entity-core/entity-core-protocol-go/internal/cbor"
 //
 // Typing a path checks string-ness only — validate_absolute_path is never called here,
 // so the `invalid_path` arms (§6.5's address gate, F128's resource admission) stay
-// reachable. A field §3.2 does not declare is open content (§2.10; D-9: a mistyped
-// `deliver_token` is not a core 400).
+// reachable. A field §3.2 does not declare is open content (§2.10; D-9). `deliver_token`
+// IS declared (§3.2 since 0.8.4.11, core -E), so a mistyped one is 400 invalid_request here
+// (core -C Am. 9 row 66). BEFORE (until 2026-12-11): it was left untyped as an extension's
+// member, the reading D-9's oracle row asserted from before it joined §3.2.
 //
 // A REQUIRED member that is absent is not of its declared type either (§3.2: `request_id`,
 // `uri`, `operation` and `params` are not optional; §5.2 member types judges presence), so
@@ -80,22 +82,23 @@ var executeRequiredMembers = []string{"request_id", "uri", "operation", "params"
 // member. Order-independent by construction: each predicate is total and the step's
 // answer is the conjunction.
 var executeMemberTypes = map[string]func(cbor.Value) bool{
-	"request_id": isNonEmptyText,      // primitive/string, "any non-empty string" (D-11)
-	"uri":        isText,              // system/tree/path
-	"operation":  isText,              // primitive/string
-	"resource":   resourceTargetTyped, // system/protocol/resource-target
-	"params":     paramsEntityTyped,   // core/entity, its content_hash binding
-	"bounds":     boundsTyped,         // system/bounds
-	"deliver_to": deliverySpecTyped,   // system/delivery-spec
-	"author":     hashDecodes,         // system/hash
-	"capability": hashDecodes,         // system/hash
-	"audience":   isText,              // system/peer-id
-	"expires_at": isUint,              // primitive/uint
+	"request_id":    isNonEmptyText,      // primitive/string, "any non-empty string" (D-11)
+	"uri":           isText,              // system/tree/path
+	"operation":     isText,              // primitive/string
+	"resource":      resourceTargetTyped, // system/protocol/resource-target
+	"params":        paramsEntityTyped,   // core/entity, its content_hash binding
+	"bounds":        boundsTyped,         // system/bounds
+	"deliver_to":    deliverySpecTyped,   // system/delivery-spec
+	"deliver_token": hashDecodes,         // system/hash (meaning: EXTENSION-INBOX; -C Am. 9 row 66)
+	"author":        hashDecodes,         // system/hash
+	"capability":    hashDecodes,         // system/hash
+	"audience":      isText,              // system/peer-id
+	"expires_at":    isUint,              // primitive/uint
 	// (`once`, typed primitive/bool here until 0.8.3.40, is no longer a member: `once`
 	// left the core, so `once: 5` is an unknown member and is ignored, §2.10.)
 }
 
-func isText(v cbor.Value) bool  { return v.Kind == cbor.KindText }
+func isText(v cbor.Value) bool { return v.Kind == cbor.KindText }
 
 // hashDecodes is member types' test of a `system/hash` (-41-B G4, §5.2's first step):
 // a byte string that DECODES — a format varint that is not truncated and a non-empty
