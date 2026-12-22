@@ -912,16 +912,28 @@ public enum Capability {
     /// EXECUTE. An absent or non-capability `capability` is DENY (0.8.3.19). Same scope
     /// matching as `checkPermission`, with `target_peer = extract_peer(handler_path)` — so a
     /// `handler_path` `dispatch_path` refuses is NO_PEER, which no `peers` scope covers.
+    ///
+    /// `frame` is §5.2's `frame_of(capability, local_peer_id, ctx)` (0.8.3.32) — the frame the
+    /// capability's RESOURCES are read in — which the caller resolves (this function has no
+    /// request view); `nil` = the granter did not resolve, and §5.2 answers DENY, never the
+    /// local frame. `declaredConstraintKeys` is `constraints_declared`'s set (0.8.3.42) for the
+    /// handler `handler_path` names on this peer — `[]` on another peer or where it resolves to
+    /// no handler. `Peer.checkGrantCovers` supplies both from a handler context.
+    /// BEFORE (M1 alignment, 2026-12-07): the frame was always `localPeerID`, so a foreign
+    /// granter's bare resource patterns read as THIS peer's namespace, and constraint keys were
+    /// never looked up.
     public static func checkGrantCovers(
         handlerPath: String, operation: String, resourceTarget: ResourceTarget?,
-        capability: Entity?, localPeerID: String
+        capability: Entity?, localPeerID: String, frame: String?,
+        declaredConstraintKeys: Set<String> = []
     ) -> Bool {
         guard let cap = capability, cap.type == "system/capability/token" else { return false }
+        guard let frame else { return false }
         return checkPermission(
             operation: operation, handlerPattern: handlerPath,
             targetPeer: extractPeer(handlerPath, localPeerID: localPeerID),
             resourceTarget: resourceTarget, grants: grants(of: cap),
-            localPeerID: localPeerID, granterFrame: localPeerID)
+            localPeerID: localPeerID, granterFrame: frame, declaredConstraintKeys: declaredConstraintKeys)
     }
 
     // MARK: §3.6 multi-signature granter (K-of-N quorum root)

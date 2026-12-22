@@ -410,12 +410,17 @@ spec = describe "K-31-1: amendment DRAFT 2 (the fold corrected where it contradi
     it "(Ba) the grant scope is empty iff requested_scope and internal_scope are EACH absent or empty (no truthiness)" $
       [grantScopeEmpty [] Nothing, grantScopeEmpty [] (Just []), grantScopeEmpty [x] (Just []), grantScopeEmpty [] (Just [x]), grantScopeEmpty [x] Nothing]
         `shouldBe` [True, True, False, False, False]
-    it "(Bb) a compiled handler with a grant scope (system/tree) and its grant ABSENT -> 403 permission_denied" $ do
+    -- RE-POINTED (alignment round A3, 2026-12-07): system/tree declares max_scope
+    -- alone, and max_scope does not count, so its grant scope is EMPTY and its absent
+    -- grant is the no-scope exception (AlignM1Spec A3). The compiled built-in with a
+    -- grant scope is system/capability (internal_scope non-empty).
+    it "(Bb) a compiled handler with a grant scope (system/capability) and its grant ABSENT -> 403 permission_denied; the antecedent -> 200" $ do
       h <- newH False
-      let (cap, capSig) = capFor h [narrow]
-      Store.unbind (peerStore (hPeer h)) (grantPathFor (peerLocal (hPeer h)) "system/tree")
-      r <- reqTree h cap capSig
-      r `shouldBe` (403, Just "permission_denied")
+      let (cap, capSig) = capFor h [grantOf ["system/capability"] ["revoke"] ["*", "/*/*"]]
+      r0 <- reqRevoke h cap capSig
+      Store.unbind (peerStore (hPeer h)) (grantPathFor (peerLocal (hPeer h)) "system/capability")
+      r <- reqRevoke h cap capSig
+      (r0, r) `shouldBe` ((200, Nothing), (403, Just "permission_denied"))
     it "(Bc) its grant PRESENT and failing a check (not signed by the peer) -> 403 permission_denied; the antecedent -> 200" $ do
       h <- newH False
       let (cap, capSig) = capFor h [narrow]
@@ -451,6 +456,14 @@ spec = describe "K-31-1: amendment DRAFT 2 (the fold corrected where it contradi
       let cl = hClient h
           res = VMap [(VText "targets", VArray [VText "system/type/primitive/any"])]
           exec = makeExecute "pb" (relPath h "system/tree") "get" (makeEntity "primitive/any" (VMap [])) (Just res) (idIdentityHash cl) (Just (entHash cap))
+          sg = signEntity cl exec
+          inc = [(idIdentityHash cl, idPeerEntity cl), (entHash sg, sg), (entHash cap, cap), (entHash capSig, capSig), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))]
+      answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec inc)
+    reqRevoke h cap capSig = do
+      let cl = hClient h
+          dummy = makeEntity "primitive/any" (VMap [(VText "bb", VUInt 1)])
+          params = makeEntity "system/capability/revoke-request" (VMap [(VText "token", VBytes (entHash dummy))])
+          exec = makeExecute "pbr" (relPath h "system/capability") "revoke" params Nothing (idIdentityHash cl) (Just (entHash cap))
           sg = signEntity cl exec
           inc = [(idIdentityHash cl, idPeerEntity cl), (entHash sg, sg), (entHash cap, cap), (entHash capSig, capSig), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))]
       answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec inc)

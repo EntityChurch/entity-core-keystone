@@ -37,18 +37,23 @@ hit h grants rel op = do
   r <- call h grants rel op ping Nothing
   pure (rStatus r, rCode r)
 
--- | A tree @get@ of a path the bootstrap always binds, under @grants@. RE-POINTED
--- 2026-10-13 (close-out B, B-2): the grant-validation rows used to drive
--- @system/validate/echo@, which declares no scope and so no longer HAS a grant;
--- they now drive the tree, a native built-in that does (its own grant is empty,
--- its reach is its max_scope).
-hitTreeAs :: H -> [Value] -> IO (Int, Maybe Text)
-hitTreeAs h grants = do
-  r <- call h grants "system/tree" "get" (makeEntity "primitive/any" (VMap [])) (Just (treeGetResource ["system/handler/system/tree"] []))
+-- | A covered call to a native built-in that HAS a grant, under @grants@: a
+-- @revoke@ of a dummy hash at @system/capability@ (internal_scope non-empty; the
+-- marker is an idempotent bind-if-absent, so a repeat still answers 200).
+-- RE-POINTED 2026-12-07 (alignment round A3): these rows drove the tree, whose own
+-- grant was EMPTY — but its grant scope is empty (max_scope does not count, §6.2
+-- 0.8.3.27/0.8.3.29), so it now receives NO grant and its absence is the no-scope
+-- exception. Before that (until 2026-10-13, B-2) they drove @system/validate/echo@.
+scopedBuiltin :: Text
+scopedBuiltin = "system/capability"
+
+hitScopedAs :: H -> [Value] -> IO (Int, Maybe Text)
+hitScopedAs h grants = do
+  r <- call h grants scopedBuiltin "revoke" (makeEntity "system/capability/revoke-request" (VMap [(VText "token", VBytes (entHash ping))])) Nothing
   pure (rStatus r, rCode r)
 
-hitTree :: H -> IO (Int, Maybe Text)
-hitTree h = hitTreeAs h openGrants
+hitScoped :: H -> IO (Int, Maybe Text)
+hitScoped h = hitScopedAs h openGrants
 
 grantAt :: H -> Text -> IO Entity
 grantAt h rel = do
@@ -122,14 +127,14 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
   -- answers 403 permission_denied, and this row is what says so.
   it "(A) antecedent: valid grant, body present, caller covered -> 200" $ do
     h <- newH True
-    hitTree h `shouldReturn` (200, Nothing)
+    hitScoped h `shouldReturn` (200, Nothing)
 
   -- (1)/(5) a LANGUAGE-NATIVE handler whose grant is absent, caller covered.
   -- PLANT D1: skip validateOwnGrant. PLANT D5: exempt language-native handlers.
   it "(1)/(5) a native handler with NO own grant -> 403 permission_denied" $ do
     h <- newH True
-    unbindAt h "system/capability/grants/system/tree"
-    hitTree h `shouldReturn` (403, Just "permission_denied")
+    unbindAt h ("system/capability/grants/" <> scopedBuiltin)
+    hitScoped h `shouldReturn` (403, Just "permission_denied")
 
   -- (2) a valid grant and a caller check_permission refuses -> capability_denied.
   -- Pairs with (1): one code for both would pass either alone.
@@ -143,8 +148,8 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
   -- PLANT D3: validate the grant before check_permission.
   it "(3) caller NOT covered and grant missing -> 403 capability_denied (order)" $ do
     h <- newH True
-    unbindAt h "system/capability/grants/system/tree"
-    hitTreeAs h [grantOf ["system/validate/echo"] ["echo"] ["*"]]
+    unbindAt h ("system/capability/grants/" <> scopedBuiltin)
+    hitScopedAs h [grantOf ["system/validate/echo"] ["echo"] ["*"]]
       `shouldReturn` (403, Just "capability_denied")
 
   -- (4) covered caller, no grant AND no body -> permission_denied, never 501.
@@ -177,15 +182,15 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
   -- PLANT D6a: drop the signature lookup (treat a missing signature as valid).
   it "(6a) grant present, signature ABSENT -> 403 permission_denied" $ do
     h <- newH True
-    g <- grantAt h "system/tree"
+    g <- grantAt h scopedBuiltin
     unbindAt h (sigPathOf g)
-    hitTree h `shouldReturn` (403, Just "permission_denied")
+    hitScoped h `shouldReturn` (403, Just "permission_denied")
 
   -- (6b) a grant whose granter is NOT the local identity, signed by the LOCAL key
   -- so only the granter field is wrong. PLANT D6b: drop the granter == local check.
   it "(6b) granter is not the local identity -> 403 permission_denied" $ do
     h <- newH True
-    g <- grantAt h "system/tree"
+    g <- grantAt h scopedBuiltin
     let forged =
           makeEntity
             "system/capability/token"
@@ -196,25 +201,25 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
                 , (VText "created_at", VUInt 1)
                 ]
             )
-    rebindGrant h "system/tree" forged (hOwner h)
-    hitTree h `shouldReturn` (403, Just "permission_denied")
+    rebindGrant h scopedBuiltin forged (hOwner h)
+    hitScoped h `shouldReturn` (403, Just "permission_denied")
 
   -- (6c) an EXPIRED grant, correctly signed. PLANT D6c: drop the expires_at check.
   it "(6c) an expired grant -> 403 permission_denied" $ do
     h <- newH True
-    g <- grantAt h "system/tree"
+    g <- grantAt h scopedBuiltin
     let tok = tokenWith h [(VText "expires_at", VUInt 2)] (maybe (VArray []) id (field g "grants"))
-    rebindGrant h "system/tree" tok (hOwner h)
-    hitTree h `shouldReturn` (403, Just "permission_denied")
+    rebindGrant h scopedBuiltin tok (hOwner h)
+    hitScoped h `shouldReturn` (403, Just "permission_denied")
 
   -- (6c') the temporal arm's antecedent: the SAME re-minted grant with no expiry
   -- serves, so (6c) is about expires_at and not about the re-mint.
   it "(6c') the same re-minted grant WITHOUT expiry -> 200" $ do
     h <- newH True
-    g <- grantAt h "system/tree"
+    g <- grantAt h scopedBuiltin
     let tok = tokenWith h [] (maybe (VArray []) id (field g "grants"))
-    rebindGrant h "system/tree" tok (hOwner h)
-    hitTree h `shouldReturn` (200, Nothing)
+    rebindGrant h scopedBuiltin tok (hOwner h)
+    hitScoped h `shouldReturn` (200, Nothing)
 
   -- (6d) a signature entity that NAMES the grant and the local signer but whose
   -- bytes do not verify. Carried from the go vanguard, where plant D6 (drop only
@@ -231,7 +236,7 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
   -- validateOwnGrant's own read recipe ('signatureAtPointer') is the only check.
   it "(6d) a signature naming grant and local signer with BAD BYTES at the pointer: 403 permission_denied over the genuine and alone (C: it replaces, the handler fails closed)" $ do
     h <- newH True
-    g <- grantAt h "system/tree"
+    g <- grantAt h scopedBuiltin
     let other = signEntity (hOwner h) (makeEntity "primitive/any" (VMap [(VText "x", VUInt 7)]))
         forged =
           makeEntity
@@ -243,12 +248,12 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
                 , (VText "signature", maybe (VBytes "") VBytes (bytesField other "signature"))
                 ]
             )
-    pre <- hitTree h
+    pre <- hitScoped h
     bindAt h (sigPathOf g) forged
-    over <- hitTree h
+    over <- hitScoped h
     unbindAt h (sigPathOf g)
     bindAt h (sigPathOf g) forged
-    alone <- hitTree h
+    alone <- hitScoped h
     (pre, over, alone) `shouldBe` ((200, Nothing), (403, Just "permission_denied"), (403, Just "permission_denied"))
 
   -- (7) a valid grant whose expression_path names nothing -> 501, never 404.
@@ -300,9 +305,11 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
     -- PLANT B2a: mint the empty grant again in installBootstrapHandler.
     it "(B2a) no grant entity is written for an own no-scope handler; a scoped built-in keeps its grant" $ do
       h <- newH True
-      absent <- mapM (fmap isNothing . grantEnt h) noScope
-      present <- mapM (fmap isJust . grantEnt h) ["system/tree", "system/capability", "system/handler", "system/validate/dispatch-outbound"]
-      (absent, present) `shouldBe` (replicate 3 True, replicate 4 True)
+      -- A3 (2026-12-07): system/tree declares max_scope alone — an empty GRANT
+      -- scope — so it is among the absent; it was among the present until then.
+      absent <- mapM (fmap isNothing . grantEnt h) (noScope ++ ["system/tree"])
+      present <- mapM (fmap isJust . grantEnt h) ["system/capability", "system/handler", "system/validate/dispatch-outbound"]
+      (absent, present) `shouldBe` (replicate 4 True, replicate 3 True)
     -- The absence is accepted at dispatch, and reads as admitting NOTHING.
     it "(B2b) its absent grant is accepted at dispatch: echo answers 200" $ do
       h <- newH True
@@ -329,8 +336,10 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
       unbindAt h "system/capability/grants/app/b2-gone"
       (,) <$> hit h openGrants "app/b2-gone" "run" <*> ownGrantVerdict (hPeer h) 1 "app/b2-gone"
         >>= (`shouldBe` ((403, Just "permission_denied"), Left "permission_denied"))
+      -- A3 (2026-12-07): system/tree IS an own no-scope handler (max_scope does not
+      -- count); it read False until then.
       map (ownNoScopeHandler (hPeer h)) ["app/b2-gone", "system/tree", "system/validate/dispatch-outbound", "system/validate/echo"]
-        `shouldBe` [False, False, False, True]
+        `shouldBe` [False, True, False, True]
       -- the conformance handlers are compiled in only under --validate
       h0 <- newH False
       ownNoScopeHandler (hPeer h0) "system/validate/echo" `shouldBe` False

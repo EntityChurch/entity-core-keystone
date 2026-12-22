@@ -123,7 +123,8 @@ final class KDraft2Tests: XCTestCase {
         // mints for itself (§11 row 1): each bound root has its record.
         var roots: [String] = [lp + "system/capability/policy/" + Hex.encode(local.identityHash),
                                lp + "system/capability/policy/default"]
-        for pattern in ["system/capability", "system/handler", "system/tree"] {
+        // (`system/tree` holds no grant: it declares only `max_scope`, §6.2 0.8.3.29.)
+        for pattern in ["system/capability", "system/handler"] {
             roots.append(lp + "system/capability/grants/" + pattern)
         }
         for path in roots {

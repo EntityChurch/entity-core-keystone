@@ -699,18 +699,19 @@ func TestDraft2F135ZeroGranteeIs401(t *testing.T) {
 // grant failing any check is 403 permission_denied.
 func TestDraft2PartBCompiledHandlerGrant(t *testing.T) {
 	scope := func() cbor.Value { return grantsCbor(discoveryFloor()[0]) }
+	// A built-in carries ONE declared grant scope (ownGrants: requested_scope or
+	// internal_scope). These rows used to model "internal non-empty" with a non-empty
+	// max_scope argument, which conflated the serve bound with the grant scope; since
+	// 2026-12-07 declaresNoScope takes no max_scope at all (TestA3MaxScopeConfersNoGrant).
 	for _, row := range []struct {
 		what   string
 		grants cbor.Value
-		max    func() cbor.Value
 		empty  bool
 	}{
-		{"both absent", valList(), nil, true},
-		{"requested [] and internal []", valList(), func() cbor.Value { return valList() }, true},
-		{"requested [] and internal non-empty", valList(), scope, false},
-		{"requested non-empty and internal absent", scope(), nil, false},
+		{"grant scope absent / []", valList(), true},
+		{"grant scope non-empty", scope(), false},
 	} {
-		if got := declaresNoScope(row.grants, bootstrapSpec{maxScope: row.max}); got != row.empty {
+		if got := declaresNoScope(row.grants); got != row.empty {
 			t.Errorf("Part B grant scope empty? %s: %v, want %v", row.what, got, row.empty)
 		}
 	}

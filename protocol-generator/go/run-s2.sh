@@ -298,7 +298,12 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        the serve bound; G-1 through runChain; G-2/G-3 at the tree handler's entry) and + two
 #        in fold_f_test.go (F-10, F-9) — G1 and F9 each planted red. Inverted in place, not
 #        added: TestF3WidenedFailsClosedOnStoredEntries' unresolvable-chain tail (skip → error).
-FLOOR="${GO_TEST_FLOOR:-452}"
+#  457 = the M1 alignment round (2026-12-07): + five in align_m1_test.go — A1 (revoke and
+#        configure call check_grant_covers on P; + its one disagreeing input, a non-token
+#        presented as the capability), A2 (a non-bytes stored minted_under does not decode),
+#        A3 (max_scope confers no grant: system/tree now has none), A4 (the no-scope predicate
+#        sees only installed handlers) — each planted red.
+FLOOR="${GO_TEST_FLOOR:-457}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

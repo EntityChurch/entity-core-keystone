@@ -56,19 +56,21 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 
 - **WHERE THE TEXT NAMES THE FUNCTION TO CALL, A PEER CALLING ITS NEAR-TWIN IS CONFORMANT ONLY UNTIL
-  THE TWO DIVERGE — and nothing watches the day they do.** CANDIDATE 2026-12-07 (first occurrence).
-  Core §6.2 (0.8.3.42) authorizes `revoke`'s marker path and `configure`'s policy path with
-  **`check_grant_covers`** (§5.2), which matches `peers`. haskell, ocaml and swift implemented it with
-  `check_path_permission_in`, which until core `-G` G1 read three dimensions and not `peers`; go built
-  a probe EXECUTE and ran `check_permission` (equivalent to the named function). So at three of five,
-  a principal whose only covering grant was scoped to another peer could revoke and configure here —
-  with every census row green, because no row scopes a grant away and then revokes. **G1 closed it by
-  accident** (it made the twin read `peers` too); the builders found it only because the brief asked
-  for every site that calls the path check. **Mechanism:** two functions with the same inner loop are
-  interchangeable on every input a test author pictures, and the dimension one of them skips is by
-  construction the one nobody pictured. **Enforcement point owed:** alignment item A1 (2026-12-07
-  handoff) — every peer calls the function the text names, with a row whose input separates the two
-  (a grant the twin admits and the named function refuses). Until then this is prose.
+  THE TWO DIVERGE — and nothing watches the day they do.** CANDIDATE 2026-12-07, **two shapes seen the
+  same day; enforcement landed.** *Shape 1:* core §6.2 (0.8.3.42) authorizes `revoke`/`configure` with
+  `check_grant_covers` (§5.2); haskell, ocaml and swift called the path check, which read no `peers`
+  until `-G` G1, so a grant scoped to another peer could revoke and configure at three of five with
+  every census row green. G1 closed it by accident. *Shape 2 (the A1 round):* where a peer DID have the
+  named function, nothing called it but tests, and it had drifted — ocaml's and swift's
+  `check_grant_covers` read resources in the local frame and skipped `constraints_declared`; lean's and
+  go's call sites accepted a non-token entity as a capability. **Mechanism:** a transcription with no
+  live caller is checked by nothing, and a twin with a live caller is checked only on the inputs its
+  author pictured. **Enforcement (2026-12-07, peers at `e1aec507`):** all five call the named
+  function at both sites, with rows on every separating input any builder found (peers scoped away,
+  `system/capability`'s `constraint_keys`, `frame_of` a foreign granter, a non-token entity, a null
+  capability where built) and a plant per row. *(This entry said "enforcement owed" and named only
+  shape 1.)* After G1 no core input separates the two at these sites; the rows guard the named
+  function itself. Promotion waits on a third shape outside `check_grant_covers`.
 - **CURRENT STATE 2026-08-21 — the `c1b0708` re-pin IS landed; M1 is 5/5 at 0-FAIL.** Both anchors
   moved (oracle `de8f807 → c1b0708`, spec snapshot `v0.8.0 → v0.8.2`), `--tier M1` initially came
   back **0 of 5**, and all five were then fixed to **`755 · 0F — 312P/337W/0F/106S`**, identical

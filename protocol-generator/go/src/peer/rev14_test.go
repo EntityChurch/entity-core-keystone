@@ -156,7 +156,6 @@ func TestRev14BuiltinsDeclareTheirScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]cbor.Value{
-		"system/tree":                       valList(),
 		"system/handler":                    handlersHandlerScope(),
 		"system/capability":                 capabilityHandlerScope(),
 		"system/validate/dispatch-outbound": dispatchOutboundScope(),
@@ -174,8 +173,9 @@ func TestRev14BuiltinsDeclareTheirScope(t *testing.T) {
 			}
 		}
 	}
-	// B-2 (close-out B): the built-ins that declare no scope at all receive NO grant.
-	for _, pattern := range []string{"system/protocol/connect", "system/validate/echo"} {
+	// B-2 (close-out B): the built-ins with an empty grant scope receive NO grant —
+	// system/tree among them since 2026-12-07 (max_scope is not grant scope, §6.2).
+	for _, pattern := range []string{"system/protocol/connect", "system/validate/echo", "system/tree"} {
 		if _, ok := p.store.GetAt(grantPathFor(p.localPeer, pattern)); ok {
 			t.Errorf("%s: declares no scope and still holds a grant", pattern)
 		}

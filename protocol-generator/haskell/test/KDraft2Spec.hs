@@ -186,14 +186,16 @@ spec = describe "core post-0.8.3.33 -K DRAFT 2 (+ §11.1): issuance records, the
       case toks of
         [tok1] -> Store.getAt (peerStore (hPeer h)) (relPath h (issuedRel tok1)) >>= (`shouldBe` Just tok1)
         _ -> expectationFailure "expected exactly one token"
+    -- A3 (alignment round, 2026-12-07): system/tree has no grant (max_scope does not
+    -- count), so system/handler's stands in for it here. BEFORE: the tree's grant.
     it "(K3c) boot: the L0 owner capability and every built-in handler grant carry their record" $ do
       h <- newH False
       let p = hPeer h
       Just owner <- Store.getAt (peerStore p) (relPath h ("system/capability/policy/" <> hexOf (idIdentityHash (hOwner h))))
-      Just treeGrant <- Store.getAt (peerStore p) (relPath h "system/capability/grants/system/tree")
+      Just handlerGrant <- Store.getAt (peerStore p) (relPath h "system/capability/grants/system/handler")
       Just capGrant <- Store.getAt (peerStore p) (relPath h "system/capability/grants/system/capability")
-      mapM (\t -> Store.hashAt (peerStore p) (relPath h (issuedRel t))) [owner, treeGrant, capGrant]
-        `shouldReturn` map (Just . entHash) [owner, treeGrant, capGrant]
+      mapM (\t -> Store.hashAt (peerStore p) (relPath h (issuedRel t))) [owner, handlerGrant, capGrant]
+        `shouldReturn` map (Just . entHash) [owner, handlerGrant, capGrant]
 
   describe "K2 — root trust requires the issuer's record (the §8 rows)" $ do
     it "(K2a) a root presented with its record -> 200; its record dropped -> 403 capability_denied" $ do

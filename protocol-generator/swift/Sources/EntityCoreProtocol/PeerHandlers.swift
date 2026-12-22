@@ -363,8 +363,14 @@ extension Peer {
                   await store.signatureFoundAtPointer(signer: identity.peerEntity.entity, target: h) else { return false }
         }
         let now = nowMillis()
-        guard let ph = e.data.bytesAt("minted_under") else {  // B C-10
+        let ph: [UInt8]
+        switch Peer.mintedUnder(e) {  // B C-10
+        case .absent:
             return Capability.validity(start: nil, end: e.data.uintAt("expires_at"), f: now) == .valid
+        case .undecodable:
+            return false   // A2: present and not bytes — does not decode; matches, grants nothing
+        case .link(let h):
+            ph = h
         }
         // -F F6: the one stored-authority predicate `validateOwnGrant` also calls — every link's
         // validity and revocation, the chain still held, and NOT the root's issuance record.

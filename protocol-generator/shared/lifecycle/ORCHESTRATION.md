@@ -79,6 +79,15 @@ invisible unless the reports are compared. So every parallel brief carries, and 
    is evidence, not an assumption. The split also goes upstream as a finding: the alignment is M1's reading, not
    the text's.
 
+**A builder's side finding is reported, not built, and it does not open a round.** Builders reading the same
+functions will report drift next to what they were sent for. The overseer sorts each one: **ours** (the text is
+clear and we are wrong), or **the spec's** (unclear or silent, so it goes upstream as a finding). It then routes
+the spec's and lists ours. A second round goes to the operator first. *(2026-12-07: four items built clean, six side
+findings came back, and the overseer briefed five more builders on them unasked. The operator stopped it: the job was
+parity on the four.)* For the same reason, a brief's "choose the fail-closed reading" clause applies only to the
+items the brief names. A builder that applies it to adjacent code it was not sent to creates a split that did not
+exist before (2026-12-07: two of five did, on a null caller capability).
+
 Two more things every parallel brief states outright, because each was learned by a builder deviating
 from a brief that did not:
 

@@ -84,9 +84,13 @@ final class RevocationEveryLinkTests: XCTestCase {
 
     func revoke(_ c: Chain, by: Identity, _ target: BuiltEntity) async throws {
         let exec = try revokeExec(by: by, target)
+        // The root (local → X, every dimension, resources /{local}/*) is the presented capability:
+        // §6.2 runs `check_grant_covers` on the caller's capability before `revoke` writes, and an
+        // ABSENT one is DENY (§5.2, 0.8.3.19; M1 alignment A1, 2026-12-07). BEFORE: `nil` here,
+        // which skipped the path check.
         let ctx = HandlerContext(execute: exec.entity, included: c.inc, pattern: "system/capability", suffix: "",
                                  resourceTarget: nil, callerIdentityHash: by.identityHash,
-                                 callerCapability: nil, serveBound: nil, outbound: nil)
+                                 callerCapability: c.root.entity, serveBound: nil, outbound: nil)
         let r = try await c.peer.capabilityHandler(operation: "revoke", requestID: "s7", ctx: ctx).entity.data
         XCTAssertEqual(r.uintAt("status"), 200, "antecedent: revoke must answer 200")
     }

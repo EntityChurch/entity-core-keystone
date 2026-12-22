@@ -1165,6 +1165,22 @@ def constraintsDeclared (declared : List String) (g : Grant) : Bool :=
   | some kvs => kvs.all (fun kv =>
       declared.any (fun k => (EntityCore.Codec.encode (.text k)).data.toList == kv.1))
 
+/-- §5.2's scope-matching inner loop, ONE grant against ONE target tuple — shared by
+`checkPermission` (the tuple extracted from an EXECUTE) and `checkGrantCovers` (supplied
+directly), as the pseudocode permits. Order as written: `grant_readable`,
+`constraints_declared`, operations, handlers, `peers` (absent = `{include: [local_peer_id]}`,
+and a target that is not a canonical peer-id satisfies nothing), then resources when present. -/
+def grantCoversTuple (localPeer granterPeer operation handlerPattern targetPeer : String)
+    (resource : Option Value) (declaredKeys : List String) (g : Grant) : Bool :=
+  g.wellTyped
+  && constraintsDeclared declaredKeys g
+  && matchesScope localPeer operation g.operations .id
+  && matchesScope localPeer handlerPattern g.handlers .path
+  && peersMatch localPeer targetPeer (g.peers.getD { incl := [localPeer], excl := [] })
+  && (match resource with
+      | none => true
+      | some r => checkResourceScope localPeer granterPeer r g.resources)
+
 /-- §5.2 dispatch authorization gate. `granterPeer` is the §PR-8 frame for the
 cap's resource patterns; every other dimension stays local. `declaredKeys` is the
 target handler's `constraint_keys` (S-13 rev 4; none for a built-in). -/
@@ -1174,16 +1190,38 @@ def checkPermission (localPeer granterPeer : String)
   let uri := (textField exec "uri").getD ""
   let targetPeer := extractPeer localPeer uri
   let resource := field exec "resource"
-  let grantOk (g : Grant) : Bool :=
-    g.wellTyped
-    && constraintsDeclared declaredKeys g
-    && matchesScope localPeer operation g.operations .id
-    && matchesScope localPeer handlerPattern g.handlers .path
-    && peersMatch localPeer targetPeer (g.peers.getD { incl := [localPeer], excl := [] })
-    && (match resource with
-        | none => true
-        | some r => checkResourceScope localPeer granterPeer r g.resources)
-  if (grantsOfToken token).any grantOk then .allow else .deny
+  if (grantsOfToken token).any
+      (grantCoversTuple localPeer granterPeer operation handlerPattern targetPeer resource declaredKeys)
+  then .allow else .deny
+
+/-- §5.2 `check_grant_covers` (0.8.3.42 names it at `revoke` and `configure`, §6.2 *`revoke`
+and `configure` are authorized on the path they write*; §6.14 SHOULD expose it). The target
+tuple is supplied directly rather than extracted from an EXECUTE: `handlerPath` is the URI the
+dispatch would target, used both as the handler pattern and to extract the target peer;
+`resource` MAY be absent (the resource dimension is then unchecked). `frame` is
+`frame_of(capability, local_peer_id, ctx)` as the caller resolved it — `none` (did not
+resolve) DENIES, as the pseudocode's `if frame is null: return DENY`. `declaredKeys` is the
+`constraint_keys` of the handler `handlerPath` names on this peer (`[]` for a built-in, and
+for a handler this peer does not hold — a remote one included, §5.6).
+
+UNLIKE `checkPermission`, NOTHING UPSTREAM GUARANTEES THE CAPABILITY: an absent one, or one
+that is not a `system/capability/token`, DENIES (*"an absent capability has no grants — fail
+closed (0.8.3.19)"*). The scope loop is `checkPermission`'s own (`grantCoversTuple`), which
+the pseudocode permits (*"MAY share the scope-matching inner loop"*), so the two cannot drift.
+BEFORE (until 2026-12-07): `revoke` and `configure` called `checkPermission` on a synthetic
+EXECUTE probe — the same loop, but an absent capability ALLOWED (read as the peer's own call),
+a non-token entity carrying `grants` was read as one, and an unresolved frame fell back to the
+local peer. -/
+def checkGrantCovers (localPeer handlerPath operation : String) (resource : Option Value)
+    (capability : Option Entity) (frame : Option String) (declaredKeys : List String := []) : Verdict :=
+  match capability, frame with
+  | some cap, some granterPeer =>
+    if cap.typ != "system/capability/token" then .deny else
+    let targetPeer := extractPeer localPeer handlerPath
+    if (grantsOfToken cap).any
+        (grantCoversTuple localPeer granterPeer operation handlerPath targetPeer resource declaredKeys)
+    then .allow else .deny
+  | _, _ => .deny
 
 -- ── §5.2 effective targets and §6.3 check_path_permission ────────────────────
 

@@ -562,7 +562,21 @@
 #         one at a time (2026-12-07): (a) the G1 `peers` condition deleted -> 6 (G-1, G-2r, G-2p,
 #         G-3p, G-4, G-4 row 2; the named G-2/G-3 stay green: dispatch refuses them either way);
 #         (b) F9's skip put back (`storedAuthorityVerdict` in issuedRootsFor) -> 2 (F-10, F3-c).
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2635}"
+#   2693 = 2635 + 58 (2026-12-07, the M1 alignment round, `alignCases`): A1 20 (check_grant_covers
+#         at revoke/configure: wire G1-peers pair x2 ops, pure function, in-process disagreements)
+#         · A2 21 (minted_under present but not bytes: grant reader, policy reader, withdrawal
+#         naming, presented chain) · A3 9 (max_scope never counts; install and dispatch) · A4 8
+#         (conformance handlers consulted only when installed). RE-DERIVED in place, not counted:
+#         K31 Part B's ownDeclaresNoScope row (tree: no -> yes) and its absent-grant row (moved
+#         to system/capability), B1's tree row (EMPTY grant -> NO grant), B-2's scoped-held list
+#         (tree removed), B4's no-author revoke row (now under the owner capability). PLANTED red,
+#         one at a time: (a) `peers` dropped in grantCoversTuple -> 9 (5 A1 + R-u x2, X5d, D2x);
+#         (b) absent capability allows / unresolved frame = local -> 6 A1; (c) the capability
+#         type check dropped -> 1 (A1 non-capability); (d) non-bytes minted_under read as absent
+#         -> 10 A2; (e) the presented-chain test back to bytesField -> 1 (A2 presented);
+#         (f) maxScopeFor counted again -> 8 (6 A3, B1 tree, K31 Part B); (g) conformance
+#         handlers consulted unconditionally -> 4 A4.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2693}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

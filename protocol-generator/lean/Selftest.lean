@@ -4334,8 +4334,15 @@ def s7RevokeExec (by_ : EntityCore.Identity.Self) (token : Entity) : Entity :=
     (make "system/capability/revoke-request" (.map [(.text "token", .bytes token.hash)]))
     by_.identityHash none
 
+/-- The peer's §6.9a owner capability (`policy/{hex(identity)}`): what a fixture presents to
+call `revoke`/`configure` IN-PROCESS. Since 2026-12-07 (§6.2 0.8.3.42, `check_grant_covers`) an
+absent capability DENIES at those sites; until then a `none` capability was "the peer's own
+decision" and these fixtures passed `none`. -/
+def peerOwnerCap (peer : EntityCore.Peer.Peer) : IO (Option Entity) :=
+  EntityCore.Store.getAt peer.store (localAbs peer ("system/capability/policy/" ++ hex peer.identity.identityHash))
+
 def S7Chain.revoke (c : S7Chain) (by_ : EntityCore.Identity.Self) (token : Entity) : IO Unit := do
-  let _ ← EntityCore.Peer.capabilityHandler c.peer (s7RevokeExec by_ token) none c.inc
+  let _ ← EntityCore.Peer.capabilityHandler c.peer (s7RevokeExec by_ token) (← peerOwnerCap c.peer) c.inc
 
 def s7Cases : IO (List (String × Bool × Bool)) := do
   let mut rows : List (String × Bool × Bool) := []
@@ -5407,14 +5414,14 @@ def m11B4 : IO (List (String × Bool × Bool)) := do
   let execNA := make "system/protocol/execute" (.map
     [ (.text "request_id", .text "m11-na"), (.text "uri", .text "system/capability"), (.text "operation", .text "revoke"),
       (.text "params", toCbor (make "system/capability/revoke-request" (.map [(.text "token", .bytes c.l1.hash)]))) ])
-  let _ ← EntityCore.Peer.capabilityHandler c.peer execNA none c.inc
+  let _ ← EntityCore.Peer.capabilityHandler c.peer execNA (← peerOwnerCap c.peer) c.inc
   let mNA ← r4Marker c.peer c.l1.hash
   let orphanParent := (make "test/m11-nowhere" (.map [(.text "n", .uint 1)])).hash
   let tU := r56Tok xSelf.identityHash zSelf.identityHash [r56WideG] [("created_at", u 1), ("expires_at", u 99999)] (some orphanParent)
-  let _ ← EntityCore.Peer.capabilityHandler c.peer (s7RevokeExec c.peer.identity tU) none [(tU.hash, tU)]
+  let _ ← EntityCore.Peer.capabilityHandler c.peer (s7RevokeExec c.peer.identity tU) (← peerOwnerCap c.peer) [(tU.hash, tU)]
   let mU ← r4Marker c.peer tU.hash
   rows := rows ++ [
-    ("B4 a revoke this peer makes on its own decision (no author) binds a marker", mNA.isSome, true),
+    ("B4 a revoke with no author, under the peer's owner capability, binds a marker", mNA.isSome, true),
     ("B4 a target whose chain does not resolve here: the marker is bound", mU.isSome, true) ]
   -- (Rev 13 §0.4: the "no expires_at only when the chain does not resolve" row is DELETED with
   -- the marker's expires_at.)
@@ -5790,7 +5797,7 @@ def r14Call (peer : EntityCore.Peer.Peer) (pattern : String) : IO (Nat × String
   pure (m11Ans (← r14Send peer clientSelf t pattern "run" r56Ping))
 
 def r14Revoke (peer : EntityCore.Peer.Peer) (t : Entity) : IO Unit := do
-  let _ ← EntityCore.Peer.capabilityHandler peer (s7RevokeExec peer.identity t) none
+  let _ ← EntityCore.Peer.capabilityHandler peer (s7RevokeExec peer.identity t) (← peerOwnerCap peer)
   pure ()
 
 def r14ExpIs (e : Option Entity) (want : Option Nat) : Bool :=
@@ -5916,8 +5923,11 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
   let sIn ← registerDemo pg "app/r14-internal"
   let gIn ← ownGrantsAt pg "app/r14-internal"
   rows := rows ++ [
-    ("B1 system/tree's OWN grant is EMPTY (its /*/* reach is a serve bound, not an authority)",
-      eqG gTree [], true),
+    -- RE-DERIVED 2026-12-07 (§6.2 0.8.3.27/.29): the tree declares max_scope alone, which does
+    -- not count, so it has an empty grant scope and receives NO grant. BEFORE: "its OWN grant
+    -- is EMPTY" (an empty grant was written: writes 3 and 4 occurred).
+    ("B1 system/tree (max_scope only, empty grant scope) receives NO grant (no entity; its /*/* reach is its serve bound)",
+      gTree.isNone, true),
     -- C DRAFT 7 item 3c: no grant over any system/signature/ path, the peer's own handlers
     -- included; they keep through keep. BEFORE (DRAFT 5): both also held /*/system/signature/*.
     ("B1 system/capability declares get/put on policy/* and revocations/* (no /*/system/signature/*)",
@@ -5939,7 +5949,9 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
   EntityCore.Store.bind pw.store (grantPathFor pw.localPeer "system/handler") emptyTok
   let cfgExec := tExec "r14w" "system/capability" "configure" (m11Entry "default" [])
     pw.identity.identityHash none
-  let w1 ← EntityCore.Peer.capabilityHandler pw cfgExec none
+  -- Under the owner capability, which covers the entry (`check_grant_covers` passes), so the
+  -- refusal below is the OWN-grant check's and no other.
+  let w1 ← EntityCore.Peer.capabilityHandler pw cfgExec (← peerOwnerCap pw)
   let w1e ← r14Entry pw "default"
   let w2 ← registerDemo pw "app/r14-w"
   rows := rows ++ [
@@ -7358,7 +7370,8 @@ def b2Cases : IO (List (String × Bool × Bool)) := do
   let gEcho ← grantAt echo
   let gType ← grantAt "system/type"
   let mut scopedHeld := true
-  for pat in ["system/tree", "system/capability", "system/handler", "system/protocol/connect",
+  -- (system/tree left this list 2026-12-07: max_scope alone is no grant scope, §6.2.)
+  for pat in ["system/capability", "system/handler", "system/protocol/connect",
               "system/validate/dispatch-outbound"] do
     if (← grantAt pat).isNone then scopedHeld := false
   let rEcho ← rdSend p EntityCore.Peer.openGrantsScope echo "echo"
@@ -9362,13 +9375,16 @@ def k31Cases : IO (List (String × Bool × Bool)) := do
   let gse := EntityCore.Peer.grantScopeEmpty
   let bTT := [gse none none, gse (some []) none, gse none (some []), gse (some []) (some [])]
   let bFF := [gse (some []) (some [x]), gse (some [x]) none, gse (some [x]) (some []), gse none (some [x])]
-  let bType := EntityCore.Peer.ownDeclaresNoScope "system/type"
-  let bTree := EntityCore.Peer.ownDeclaresNoScope "system/tree"
-  let bCap := EntityCore.Peer.ownDeclaresNoScope "system/capability"
+  let bType := EntityCore.Peer.ownDeclaresNoScope true "system/type"
+  let bTree := EntityCore.Peer.ownDeclaresNoScope true "system/tree"
+  let bCap := EntityCore.Peer.ownDeclaresNoScope true "system/capability"
   let bp ← tCreate (openGrants := false) (conformance := true)
-  unbindOwnGrant bp "system/tree"
-  let bAbsent ← dAns bp (← establishedConn) (k29Req bp clientSelf [("resource", targetsV ["app/x"])]
-    (rel := "system/tree") (op := "get") (rid := "k31-b1"))
+  -- RE-DERIVED 2026-12-07 (§6.2 0.8.3.27/.29: `max_scope` does not count): this row unbound
+  -- system/tree's grant, but the tree (max_scope alone) declares NO grant scope and now has no
+  -- grant to unbind. The compiled handler WITH a grant scope is system/capability.
+  unbindOwnGrant bp "system/capability"
+  let bAbsent ← dAns bp (← establishedConn) (k29Req bp clientSelf
+    (rel := "system/capability") (op := "request") (rid := "k31-b1"))
   let bp2 ← tCreate (openGrants := false) (conformance := true)
   let (badTok, _) := EntityCore.Peer.mintTokenAt bp 1 bp2.identity.identityHash none none []  -- granter is NOT bp2
   plantRaw bp2 (grantPathFor bp2.localPeer "system/tree") badTok
@@ -9484,9 +9500,12 @@ def k31Cases : IO (List (String × Bool × Bool)) := do
       fUnsigned.1 == 401, true),
     (s!"K31 Part B grantScopeEmpty: absent/absent, []/absent, absent/[], []/[] are EMPTY ({bTT})", bTT.all id, true),
     (s!"K31 Part B grantScopeEmpty: []/[x] (the truthy-[] trap), [x]/absent, [x]/[], absent/[x] are NOT empty ({bFF})", bFF.all (!·), true),
-    (s!"K31 Part B ownDeclaresNoScope: system/type yes ({bType}); system/tree (max_scope) no ({bTree}); system/capability (internal scope) no ({bCap})",
-      bType && !bTree && !bCap, true),
-    (s!"K31 Part B a compiled handler WITH a grant scope and an ABSENT grant -> 403 permission_denied (got {bAbsent})",
+    -- RE-DERIVED 2026-12-07 from §6.2 (*"`max_scope` does not count, because it is the serve
+    -- bound and confers nothing"*): system/tree, max_scope alone, declares NO grant scope.
+    -- BEFORE: "system/tree (max_scope) no", the reading that counted max_scope.
+    (s!"K31 Part B ownDeclaresNoScope: system/type yes ({bType}); system/tree (max_scope only, no grant scope) yes ({bTree}); system/capability (internal scope) no ({bCap})",
+      bType && bTree && !bCap, true),
+    (s!"K31 Part B a compiled handler WITH a grant scope (system/capability) and an ABSENT grant -> 403 permission_denied (got {bAbsent})",
       bAbsent == (403, "permission_denied"), true),
     (s!"K31 Part B a PRESENT grant failing a check (wrong granter) -> 403 permission_denied (got {bInvalid})",
       bInvalid == (403, "permission_denied"), true),
@@ -13326,6 +13345,272 @@ def gCases : IO (List (String × Bool × Bool)) := do
   pure ((← gG13Cases) ++ (← gG4Cases) ++ (← gF10Cases) ++ (← gF9Cases))
 
 
+-- ══ Alignment round (2026-12-07): A1 check_grant_covers at revoke/configure · A2 a
+-- `minted_under` present but not a byte string does not decode · A3 `max_scope` never counts in
+-- the no-grant-scope test · A4 the no-scope test consults only installed handlers. Each plant
+-- (A1: drop `peers` in `grantCoversTuple`; A2: read non-bytes as absent in `mintedUnderOf`; A3:
+-- pass `maxScopeFor` as `requested_scope` again; A4: `++ conformanceHandlers` unconditionally)
+-- was run against these rows, one at a time.
+
+/-- A grant entry naming the capability handler, `revoke` and `configure`, over `res`, with an
+optional `peers` scope. -/
+def alCapG (res : List String) (peers : Option (List String)) : Value :=
+  .map ([(.text "handlers", scopeV ["system/capability"] []), (.text "resources", scopeV res []),
+         (.text "operations", scopeV ["revoke", "configure"] [])]
+        ++ (match peers with | some p => [(.text "peers", scopeV p [])] | none => []))
+
+def alTarget : Entity := make "test/align-a1" (.map [(.text "n", .uint 1)])
+
+def alRevokeParams : Entity :=
+  make "system/capability/revoke-request" (.map [(.text "token", .bytes alTarget.hash)])
+
+/-- A1 over the wire: a token this peer issued to clientSelf holding grant 1 (passes dispatch:
+handler `system/capability`, the op, `EXECUTE.resource` absent — but its `resources` do not
+cover P) and grant 2 (covers P, `peers` as given). Answers (revoke answer, marker bound,
+configure answer, `default` entry changed). -/
+def alA1Arm (peers : Option (List String)) : IO ((Nat × String) × Bool × (Nat × String) × Bool) := do
+  let grants := [alCapG ["app/nothing/*"] none, alCapG ["system/capability/*"] peers]
+  let p ← tCreate (openGrants := false) (conformance := false)
+  let rv ← rdSendParams p grants "system/capability" "revoke" alRevokeParams
+  let mk := (← r4Marker p alTarget.hash).isSome
+  let before := (← r14Entry p "default").map (·.hash)
+  let cf ← rdSendParams p grants "system/capability" "configure" (m11Entry "default" [])
+  let after := (← r14Entry p "default").map (·.hash)
+  let changed := match before, after with
+    | some b, some a => !baEq b a
+    | _, _ => true
+  pure (rv, mk, cf, changed)
+
+def alA1Cases : IO (List (String × Bool × Bool)) := do
+  let (rQ, mQ, cQ, chQ) ← alA1Arm (some [gQ])
+  let (rA, mA, cA, chA) ← alA1Arm none
+  -- the pure function, and grant 1's standing at dispatch (the antecedent)
+  let p ← tCreate (openGrants := false) (conformance := false)
+  let L := p.localPeer
+  let tok (gs : List Value) : Entity := make "system/capability/token" (.map
+    [(.text "granter", .bytes p.identity.identityHash), (.text "grantee", .bytes clientSelf.identityHash),
+     (.text "grants", .array gs), (.text "created_at", u 1)])
+  let P := "system/capability/revocations/" ++ hex alTarget.hash
+  let resP : Option Value := some (targetsV [P])
+  let cov (gs : List Value) : Bool :=
+    checkGrantCovers L "system/capability" "revoke" resP (some (tok gs)) (some L) == .allow
+  let g1 := alCapG ["app/nothing/*"] none
+  let probe := make "system/protocol/execute" (.map [(.text "operation", .text "revoke"), (.text "uri", .text "system/capability")])
+  let g1Dispatch := checkPermission L L probe (tok [g1]) "system/capability" == .allow
+  -- in-process: the inputs on which the function the sites called BEFORE (`checkPermission` on a
+  -- synthetic probe) and `check_grant_covers` disagree.
+  let exec := s7RevokeExec p.identity alTarget
+  let inProc (capOf : EntityCore.Peer.Peer → Option Entity) : IO ((Nat × String) × Bool) := do
+    let q ← tCreate (openGrants := false) (conformance := false)
+    let o ← EntityCore.Peer.capabilityHandler q exec (capOf q)
+    pure (outcomeAnswer o, (← r4Marker q alTarget.hash).isSome)
+  let covering := [alCapG ["system/capability/*"] none]
+  let (nNull, mNull) ← inProc (fun _ => none)
+  -- granted by the peer under test itself, so its frame resolves: only the TYPE is wrong
+  let notCap (q : EntityCore.Peer.Peer) : Entity := make "test/not-a-capability" (.map
+    [(.text "granter", .bytes q.identity.identityHash), (.text "grantee", .bytes clientSelf.identityHash),
+     (.text "grants", .array covering), (.text "created_at", u 1)])
+  let (nType, mType) ← inProc (fun q => some (notCap q))
+  let unresolved := make "system/capability/token" (.map
+    [(.text "granter", .bytes (make "test/nobody" (.map [(.text "n", .uint 2)])).hash),
+     (.text "grantee", .bytes clientSelf.identityHash), (.text "grants", .array covering), (.text "created_at", u 1)])
+  let (nFrame, mFrame) ← inProc (fun _ => some unresolved)
+  let qo ← tCreate (openGrants := false) (conformance := false)
+  let oo ← EntityCore.Peer.capabilityHandler qo exec (← peerOwnerCap qo)
+  let mOwner := (← r4Marker qo alTarget.hash).isSome
+  let qc ← tCreate (openGrants := false) (conformance := false)
+  let cfgNull ← EntityCore.Peer.capabilityHandler qc
+    (tExec "al-c" "system/capability" "configure" (m11Entry "default" []) qc.identity.identityHash none) none
+  pure [
+    (s!"A1 revoke: grant 1 passes dispatch, grant 2 covers P with peers \{include:[Q]} -> 403 capability_denied (got {rQ})",
+      r4Is rQ 403 "capability_denied", true),
+    ("A1 revoke ... and NO marker is written", mQ, false),
+    (s!"A1 configure: the same two grants -> 403 capability_denied (got {cQ})", r4Is cQ 403 "capability_denied", true),
+    ("A1 configure ... and the policy entry is NOT written", chQ, false),
+    (s!"A1 control: grant 2 with peers ABSENT -> revoke 200 (got {rA})", rA.1 == 200, true),
+    ("A1 control ... and the marker IS written", mA, true),
+    (s!"A1 control: grant 2 with peers ABSENT -> configure 200 (got {cA})", cA.1 == 200, true),
+    ("A1 control ... and the policy entry IS written", chA, true),
+    ("A1 antecedent: grant 1 alone passes the dispatch check (handler, op, EXECUTE.resource absent)", g1Dispatch, true),
+    ("A1 check_grant_covers: grant 1 alone does not cover P", cov [g1], false),
+    ("A1 check_grant_covers: grant 2 with peers {include:[Q]} does not cover P", cov [alCapG ["system/capability/*"] (some [gQ])], false),
+    ("A1 check_grant_covers control: grant 2 with peers absent covers P", cov [alCapG ["system/capability/*"] none], true),
+    ("A1 check_grant_covers control: grant 2 with peers {include:[local]} covers P", cov [alCapG ["system/capability/*"] (some [L])], true),
+    ("A1 check_grant_covers: an absent capability DENIES",
+      checkGrantCovers L "system/capability" "revoke" resP none (some L) == .allow, false),
+    ("A1 check_grant_covers: a frame that did not resolve DENIES",
+      checkGrantCovers L "system/capability" "revoke" resP (some (tok covering)) none == .allow, false),
+    (s!"A1 in-process revoke with NO capability -> 403 capability_denied, no marker (was: the peer's own decision, written) (got {nNull})",
+      r4Is nNull 403 "capability_denied" && !mNull, true),
+    (s!"A1 in-process revoke under a non-capability entity carrying a covering grants array -> 403 capability_denied, no marker (got {nType})",
+      r4Is nType 403 "capability_denied" && !mType, true),
+    (s!"A1 in-process revoke under a covering token whose granter does not resolve (no frame) -> 403 capability_denied, no marker (was: the local frame) (got {nFrame})",
+      r4Is nFrame 403 "capability_denied" && !mFrame, true),
+    (s!"A1 in-process control: the peer's owner capability -> 200 and the marker is written (got {outcomeAnswer oo})",
+      (outcomeAnswer oo).1 == 200 && mOwner, true),
+    (s!"A1 in-process configure with NO capability -> 403 capability_denied (got {outcomeAnswer cfgNull})",
+      r4Is (outcomeAnswer cfgNull) 403 "capability_denied", true) ]
+
+/-- A2's stored handler grant: the peer's own token at `system/capability`'s grant path, signed,
+with `minted_under` as given (or absent). -/
+def alPlantGrant (p : EntityCore.Peer.Peer) (pattern : String) (mu : Option Value) : IO Unit := do
+  let t := make "system/capability/token" (.map
+    ([(.text "granter", .bytes p.identity.identityHash), (.text "grantee", .bytes p.identity.identityHash),
+      (.text "grants", .array (EntityCore.Peer.ownGrantsFor pattern)), (.text "created_at", u 1)]
+     ++ (match mu with | some v => [(.text "minted_under", v)] | none => [])))
+  EntityCore.Store.bind p.store (grantPathFor p.localPeer pattern) t
+  EntityCore.Store.bind p.store (sigPathOf p t.hash) (EntityCore.Identity.signEntity p.identity t)
+
+def alEntry (mu : Option Value) : Entity :=
+  make "system/capability/policy-entry" (.map
+    ([(.text "peer_pattern", .text zSelf.peerId), (.text "grants", .array [r56WideG])]
+     ++ (match mu with | some v => [(.text "minted_under", v)] | none => [])))
+
+def alA2Cases : IO (List (String × Bool × Bool)) := do
+  let unresolvable : Value := .bytes (make "test/align-a2" (.map [(.text "n", .uint 3)])).hash
+  -- (1) handler-grant validation at dispatch
+  let grantArm (mu : Option Value) : IO (Bool × (Nat × String)) := do
+    let p ← tCreate (openGrants := false) (conformance := false)
+    alPlantGrant p "system/capability" mu
+    let v ← EntityCore.Peer.validateOwnGrant p (localAbs p "system/capability")
+    let ok := match v with | .ok (some _) => true | _ => false
+    pure (ok, ← rdSend p EntityCore.Peer.openGrantsScope "system/capability" "request")
+  let (gText, dText) ← grantArm (some (.text "x"))
+  let (gInt, _) ← grantArm (some (.uint 7))
+  let (gNull, _) ← grantArm (some .null)
+  let (gAbs, dAbs) ← grantArm none
+  let (gBytes, _) ← grantArm (some unresolvable)
+  -- (2) policy resolution (the same predicate, `policyEntryLive`, through `matchedPolicyEntryOf`)
+  let now ← EntityCore.Net.nowMs ()
+  let p ← tCreate (openGrants := false) (conformance := false)
+  let lText ← EntityCore.Peer.policyEntryLive p (alEntry (some (.text "x"))) now
+  let lInt ← EntityCore.Peer.policyEntryLive p (alEntry (some (.uint 7))) now
+  let lAbs ← EntityCore.Peer.policyEntryLive p (alEntry none) now
+  let matchArm (mu : Option Value) : IO Bool := do
+    let q ← tCreate (openGrants := false) (conformance := false)
+    EntityCore.Store.bind q.store (localAbs q ("system/capability/policy/" ++ zSelf.peerId)) (alEntry mu)
+    match ← EntityCore.Peer.matchedPolicyEntryOf q zSelf.identityHash (some zSelf.peerId) with
+    | some e => pure (match field e "grants" with | some (.array l) => !l.isEmpty | _ => false)
+    | none => pure false
+  let mText ← matchArm (some (.text "x"))
+  let mAbs ← matchArm none
+  -- (3) the withdrawal's naming (F3/F9) — a stored policy entry, and a stored handler grant
+  let nameArm (policy : Bool) (mu : Option Value) : IO Bool := do
+    let q ← tCreate (openGrants := false) (conformance := false)
+    if policy then
+      EntityCore.Store.bind q.store (localAbs q ("system/capability/policy/" ++ zSelf.peerId)) (alEntry mu)
+    else alPlantGrant q "app/align-a2" mu
+    match ← EntityCore.Peer.issuedRootsFor q clientSelf.identityHash (← EntityCore.Net.nowMs ()) with
+    | .error _ => pure true
+    | .ok _ => pure false
+  let wPText ← nameArm true (some (.text "x"))
+  let wPInt ← nameArm true (some (.uint 7))
+  let wPAbs ← nameArm true none
+  let wGText ← nameArm false (some (.text "x"))
+  let wGAbs ← nameArm false none
+  let wGBytes ← nameArm false (some unresolvable)
+  -- (4) a PRESENTED link carrying a non-bytes `minted_under` (B C-10's presence test)
+  let presArm (mu : Option Value) : IO (Nat × String) := do
+    let q ← tCreate (openGrants := false) (conformance := true)
+    let t := make "system/capability/token" (.map
+      ([(.text "granter", .bytes q.identity.identityHash), (.text "grantee", .bytes clientSelf.identityHash),
+        (.text "grants", .array EntityCore.Peer.openGrantsScope), (.text "created_at", u 1)]
+       ++ (match mu with | some v => [(.text "minted_under", v)] | none => [])))
+    pure (m11Ans (← r14Send q clientSelf (t, EntityCore.Identity.signEntity q.identity t) "system/validate/echo" "echo" r56Ping))
+  let pText ← presArm (some (.text "x"))
+  let pAbs ← presArm none
+  let pBytes ← presArm (some unresolvable)
+  pure [
+    ("A2 grant reader: a stored handler grant whose minted_under is TEXT is refused (not admitted as peer-own)", gText, false),
+    (s!"A2 grant reader ... at dispatch -> 403 permission_denied (got {dText})", r4Is dText 403 "permission_denied", true),
+    ("A2 grant reader: minted_under an INTEGER is refused", gInt, false),
+    ("A2 grant reader: minted_under NULL is refused", gNull, false),
+    ("A2 grant reader control: minted_under ABSENT -> admitted (the peer's own grant)", gAbs, true),
+    (s!"A2 grant reader control ... at dispatch, not 403 permission_denied (got {dAbs})", r4Is dAbs 403 "permission_denied", false),
+    ("A2 grant reader control: minted_under bytes that do not resolve -> refused (existing behaviour)", gBytes, false),
+    ("A2 policy reader: an entry whose minted_under is TEXT is not live", lText, false),
+    ("A2 policy reader: minted_under an INTEGER is not live", lInt, false),
+    ("A2 policy reader control: minted_under ABSENT -> live", lAbs, true),
+    ("A2 policy resolution: the TEXT entry still matches and grants nothing", mText, false),
+    ("A2 policy resolution control: minted_under ABSENT -> grants as written", mAbs, true),
+    ("A2 withdrawal naming: a stored policy entry with a TEXT minted_under -> ERROR (fails closed)", wPText, true),
+    ("A2 withdrawal naming: ... an INTEGER minted_under -> ERROR", wPInt, true),
+    ("A2 withdrawal naming control: the policy entry with minted_under ABSENT -> no error", wPAbs, false),
+    ("A2 withdrawal naming: a stored handler grant with a TEXT minted_under -> ERROR", wGText, true),
+    ("A2 withdrawal naming control: the handler grant with minted_under ABSENT -> no error", wGAbs, false),
+    ("A2 withdrawal naming control: minted_under bytes that do not resolve -> ERROR (existing behaviour)", wGBytes, true),
+    (s!"A2 presented: a link carrying a TEXT minted_under -> 403 capability_denied (got {pText})", r4Is pText 403 "capability_denied", true),
+    (s!"A2 presented control: the same token, minted_under ABSENT -> 200 (got {pAbs})", pAbs.1 == 200, true),
+    (s!"A2 presented control: minted_under bytes -> 403 capability_denied (existing behaviour) (got {pBytes})",
+      r4Is pBytes 403 "capability_denied", true) ]
+
+def alA3Cases : IO (List (String × Bool × Bool)) := do
+  let p ← tCreate (openGrants := false) (conformance := true)
+  let held (pat : String) : IO Bool := do
+    pure (← EntityCore.Store.getAt p.store (grantPathFor p.localPeer pat)).isSome
+  let gTree ← held "system/tree"
+  let mut noGrant : List String := []
+  let mut withGrant : List String := []
+  for (pat, _, _) in EntityCore.Peer.installedBuiltins true do
+    if ← held pat then withGrant := withGrant ++ [pat] else noGrant := noGrant ++ [pat]
+  -- "with its grant absent", stated rather than assumed: a no-op here, and the dispatch rows
+  -- below then bite on their own when an install wrongly writes one.
+  unbindOwnGrant p "system/tree"
+  let v ← EntityCore.Peer.validateOwnGrant p (localAbs p "system/tree")
+  let vNone := match v with | .ok none => true | _ => false
+  let bound ← EntityCore.Peer.serveBound p "system/tree"
+  let boundIsMax := match bound, EntityCore.Peer.maxScopeFor "system/tree" with
+    | some b, some m => !b.isEmpty && baEq (ecf (.array b)) (ecf (.array m))
+    | _, _ => false
+  let dTree ← rdSend p EntityCore.Peer.openGrantsScope "system/tree" "get"
+  let p2 ← tCreate (openGrants := false) (conformance := true)
+  unbindOwnGrant p2 "system/capability"
+  let dCap ← rdSend p2 EntityCore.Peer.openGrantsScope "system/capability" "request"
+  pure [
+    ("A3 install: system/tree (empty grant scope, non-empty max_scope) receives NO grant", gTree, false),
+    (s!"A3 install: the built-ins with no grant are exactly tree, type, signature, validate/echo (got {noGrant})",
+      noGrant == ["system/tree", "system/type", "system/signature", "system/validate/echo"], true),
+    (s!"A3 install control: capability, handler, connect, dispatch-outbound hold a grant (got {withGrant})",
+      withGrant == ["system/handler", "system/capability", "system/protocol/connect", "system/validate/dispatch-outbound"], true),
+    ("A3 predicate: system/tree declares no grant scope (max_scope does not count)", EntityCore.Peer.ownDeclaresNoScope true "system/tree", true),
+    ("A3 predicate control: system/capability (internal scope) declares one", EntityCore.Peer.ownDeclaresNoScope true "system/capability", false),
+    ("A3 dispatch: the tree's absent grant takes the exception (.ok none), never a refusal", vNone, true),
+    ("A3 dispatch: ... its serve bound is its declared max_scope", boundIsMax, true),
+    (s!"A3 dispatch: a tree get with the grant absent is DISPATCHED -> 200, not 403 permission_denied (got {dTree})", dTree.1 == 200, true),
+    (s!"A3 control: system/capability (internal scope) with its grant absent -> 403 permission_denied (got {dCap})",
+      r4Is dCap 403 "permission_denied", true) ]
+
+def alA4Cases : IO (List (String × Bool × Bool)) := do
+  let echo := "system/validate/echo"
+  let pOff ← tCreate (openGrants := false) (conformance := false)
+  let rMissing ← rdSend pOff EntityCore.Peer.openGrantsScope echo "echo"
+  -- a `system/handler` written at the conformance pattern on a peer that does not install it
+  EntityCore.Store.bind pOff.store (localAbs pOff echo)
+    (make "system/handler" (.map [(.text "interface", .text ("system/handler/" ++ echo))]))
+  let vOff ← EntityCore.Peer.validateOwnGrant pOff (localAbs pOff echo)
+  let bOff ← EntityCore.Peer.serveBound pOff echo
+  let rOff ← rdSend pOff EntityCore.Peer.openGrantsScope echo "echo"
+  let pOn ← tCreate (openGrants := false) (conformance := true)
+  let vOn ← EntityCore.Peer.validateOwnGrant pOn (localAbs pOn echo)
+  let rOn ← rdSend pOn EntityCore.Peer.openGrantsScope echo "echo"
+  pure [
+    ("A4 predicate: conformance OFF, system/validate/echo is not a peer-installed no-scope handler",
+      EntityCore.Peer.ownDeclaresNoScope false echo, false),
+    ("A4 predicate control: conformance ON, it is", EntityCore.Peer.ownDeclaresNoScope true echo, true),
+    (s!"A4 antecedent: conformance OFF, echo is not installed -> 404 handler_not_found (got {rMissing})",
+      r4Is rMissing 404 "handler_not_found", true),
+    ("A4 conformance OFF, a handler entity written at the echo pattern: its absent grant is a refusal",
+      (match vOff with | .error "permission_denied" => true | _ => false), true),
+    ("A4 ... and its serve bound is a refusal (none), not the empty no-scope bound", bOff.isNone, true),
+    (s!"A4 ... dispatch -> 403 permission_denied, the echo body never runs (got {rOff})", r4Is rOff 403 "permission_denied", true),
+    ("A4 control: conformance ON, echo's absent grant takes the exception (.ok none)",
+      (match vOn with | .ok none => true | _ => false), true),
+    (s!"A4 control: conformance ON, echo -> 200 (got {rOn})", rOn.1 == 200, true) ]
+
+def alignCases : IO (List (String × Bool × Bool)) := do
+  pure ((← alA1Cases) ++ (← alA2Cases) ++ (← alA3Cases) ++ (← alA4Cases))
+
+
 def main : IO Unit := do
   let peer ← tCreate (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -13346,7 +13631,7 @@ def main : IO Unit := do
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
     ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← p4Cases) ++ (← d5Cases) ++ (← d6Cases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases) ++ (← x2Cases) ++ (← x12Cases) ++ (← kdCases)
-    ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases) ++ (← fCases) ++ (← gCases)
+    ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases) ++ (← fCases) ++ (← gCases) ++ (← alignCases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

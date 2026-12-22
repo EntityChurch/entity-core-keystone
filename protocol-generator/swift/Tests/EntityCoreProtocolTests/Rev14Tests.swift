@@ -205,14 +205,16 @@ final class Rev14Tests: XCTestCase {
     /// B-2 (close-out B): a compiled built-in that declares NO scope at all (`system/type`,
     /// `system/protocol/connect`, `system/validate/echo`) now receives no grant; one that
     /// declares only `max_scope` (`system/tree`) and a registration keep an EMPTY grant.
+    /// M1 alignment A3 (2026-12-07): `max_scope` is not a grant scope (§6.2 0.8.3.29), so
+    /// `system/tree` joins the no-grant list; only the registration keeps an EMPTY grant.
     func testX3NoDeclaredScopeIsAnEmptyGrant() async throws {
         let peer = try await Peer(seed: localSeed, conformanceHandlers: true)
         try await peer.registerHandler(pattern: "app/own")
-        for p in ["system/type", "system/protocol/connect", "system/validate/echo"] {
+        for p in ["system/type", "system/protocol/connect", "system/validate/echo", "system/tree"] {
             let g = await ownGrant(peer, p)
             XCTAssertNil(g, "\(p): a compiled no-scope handler holds no grant (B-2)")
         }
-        for p in ["app/own", "system/tree"] {
+        for p in ["app/own"] {
             let g = await ownGrant(peer, p)
             XCTAssertNotNil(g, "\(p) has a grant")
             XCTAssertEqual(g?.data.arrayAt("grants")?.count, 0, "\(p): no declared scope is an EMPTY grant")
@@ -351,18 +353,22 @@ final class Rev14Tests: XCTestCase {
         let e = await peer.store.getAt(path: policyPath(w.peerID))
         XCTAssertEqual(e?.data.uintAt("expires_at"), exp, "the peer sets expires_at; the caller's is not read")
         XCTAssertEqual(e?.data.bytesAt("minted_under"), t.hash, "minted_under = the caller's token (B C-10)")
-        // The peer's own entry carries neither.
+        // A context with NO caller capability. M1 alignment A1 (2026-12-07): §6.2 runs
+        // `check_grant_covers(..., caller_capability, ...)` before `configure` writes, and §5.2
+        // answers DENY for an absent capability (0.8.3.19) — 403 capability_denied, no entry.
+        // BEFORE: the check was skipped and "the peer's own entry" was written, carrying neither
+        // field (the peer's own policy is its seed, written at bootstrap, not through here).
         let params = try Model.make(type: "system/capability/policy-entry", fields: [
             ("grants", .array([])), ("peer_pattern", .text(z.peerID))])
         let exec = try Wire.buildExecute(requestID: "own", uri: "system/capability", operation: "configure", params: params)
         let ctx = HandlerContext(execute: exec.entity, included: [:], pattern: "system/capability", suffix: "",
                                  resourceTarget: nil, callerIdentityHash: nil, callerCapability: nil,
                                  serveBound: nil, outbound: nil)
-        _ = try await peer.capabilityHandler(operation: "configure", requestID: "own", ctx: ctx)
+        let rr = try await peer.capabilityHandler(operation: "configure", requestID: "own", ctx: ctx).entity.data
+        XCTAssertEqual(rr.uintAt("status"), 403, "an absent caller capability is DENY at check_grant_covers")
+        XCTAssertEqual(rr.mapValue("result")?.mapValue("data")?.textAt("code"), "capability_denied")
         let own = await peer.store.getAt(path: policyPath(z.peerID))
-        XCTAssertNotNil(own, "antecedent: the peer's own entry is written")
-        XCTAssertNil(own?.data.mapValue("expires_at"))
-        XCTAssertNil(own?.data.mapValue("minted_under"))
+        XCTAssertNil(own, "nothing is written on the refusal")
     }
 
     // MARK: - B4 + K-38: the readers check `parent`

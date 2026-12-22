@@ -216,14 +216,20 @@ public actor Peer {
         // BEFORE (rev-12 tree): every built-in but dispatch-outbound took 0.8.2.3's default
         // self-grant `{*, *, /*/*}` — revision 14 S-15 deletes it.
         //
-        // B-2 (PROPOSAL-POST-0.8.3.25-B, close-out B): a handler the peer installs itself that
-        // declares NO scope (no `internal_scope`, no `max_scope`, or both empty) receives NO
-        // grant — nothing is minted or written. BEFORE: each such built-in got a
-        // byte-identical empty grant, so one revocation marker named all of them. Dispatch
-        // admits the absence for exactly these patterns (`isOwnNoScopeHandler`) and reads it
-        // as admitting nothing. A grant from a previous run (a restored store) is unbound.
-        let reach = Peer.builtinMaxScope(for: pattern) ?? []
-        if own.isEmpty && reach.isEmpty {
+        // §6.2 (0.8.3.27; the grant-scope condition 0.8.3.29): *"A compiled handler the peer
+        // installs itself with an empty grant scope receives no grant, so writes 3 and 4 do not
+        // occur for it"* — grant scope is `requested_scope` and `internal_scope`, each absent or
+        // empty; *"`max_scope` does not count, because it is the serve bound and confers
+        // nothing."* Decided by `compiledNoGrantScope` on the manifest just written — the SAME
+        // predicate dispatch asks (`isOwnNoScopeHandler`), so the two cannot read it apart.
+        // Dispatch admits the absence for exactly these patterns and reads it as admitting
+        // nothing; the serve bound is still `max_scope` where declared. A grant from a previous
+        // run (a restored store) is unbound.
+        // BEFORE (M1 alignment A3, 2026-12-07): install read `own.isEmpty && reach.isEmpty`
+        // (`reach` = `max_scope`) while dispatch read `requested_scope`/`internal_scope` only, so
+        // `system/tree` (`max_scope`, no `internal_scope`) was minted an EMPTY grant (writes 3
+        // and 4, plus an issuance record) that authorized nothing.
+        if Peer.compiledNoGrantScope(manifest.entity) {
             ownNoScopePatterns.insert(pattern)
             let gp = "/" + p + "/system/capability/grants/" + pattern
             // post-0.8.3.30 C DRAFT 5 item 3a: "A peer keeps the signatures over its own handler
@@ -457,7 +463,15 @@ public actor Peer {
         guard ownNoScopePatterns.contains(pattern) else { return false }
         guard await store.getAt(path: Capability.grantPath(localPeerID: localPeerID, pattern: pattern)) == nil,
               let h = await store.getAt(path: "/" + localPeerID + "/" + pattern), h.type == "system/handler" else { return false }
-        return Peer.grantScopeEmpty(h)
+        return Peer.compiledNoGrantScope(h)
+    }
+
+    /// §6.5 item 1's exception and §6.2's install rule, ONE predicate (M1 alignment A3): a
+    /// COMPILED handler (no `expression_path`) whose grant scope is empty (`grantScopeEmpty` —
+    /// `requested_scope` and `internal_scope` only; `max_scope` never counts). Install asks it of
+    /// the manifest it writes; dispatch asks it of the handler entity it resolved.
+    static func compiledNoGrantScope(_ handler: Entity) -> Bool {
+        handler.data.mapValue("expression_path") == nil && grantScopeEmpty(handler)
     }
 
     /// Part B (amendment DRAFT 2, F146): a handler's GRANT SCOPE is empty iff `requested_scope`
@@ -939,8 +953,13 @@ public actor Peer {
         // §6.3 serve_bound (0.8.3.2), carried in the context beside the caller's
         // capability: row 1's ceiling for every caller-serving path check the handler
         // makes. The own-grant fallback is the grant just VALIDATED.
+        // A grantless handler's serve bound is its `max_scope` when declared and otherwise admits
+        // nothing (§6.8 item 1, 0.8.3.27): `serveBound` with no grant answers exactly that (`nil`
+        // → the empty bound). BEFORE (M1 alignment A3): always `[]`, which was right only while
+        // no grantless handler declared `max_scope` — `system/tree` now is one.
         let bound: [Capability.GrantEntry]? = grantless
-            ? [] : await serveBound(pattern: resolved.pattern, handlerGrant: ownGrant)
+            ? (await serveBound(pattern: resolved.pattern, handlerGrant: nil) ?? [])
+            : await serveBound(pattern: resolved.pattern, handlerGrant: ownGrant)
 
         // OPERATION-EXISTENCE (§6.5, §6.2), the last refusal before the handler: the resolved
         // handler does not implement the operation, or has no runnable body → 501
@@ -994,14 +1013,37 @@ public actor Peer {
         guard await store.signatureFoundAtPointer(signer: identity.peerEntity.entity, target: gh) else { return nil }
         guard Capability.temporalFieldsRepresentable(g) else { return nil }
         let now = nowMillis()
-        if let parentHash = g.data.bytesAt("minted_under") {  // B C-10: S-15 rule 3's link
+        switch Peer.mintedUnder(g) {  // B C-10: S-15 rule 3's link
+        case .undecodable:
+            return nil   // A2: present and not bytes — does not decode, refused
+        case .link(let parentHash):
             // -F F6: the one stored-authority predicate `entryIsLive` also calls.
             guard await storedAuthorityHolds(g, mintedUnder: parentHash, now: now) else { return nil }
             return g
+        case .absent:
+            break
         }
         if let nb = g.data.uintAt("not_before"), now < nb { return nil }
         if let ea = g.data.uintAt("expires_at"), ea < now { return nil }
         return g
+    }
+
+    /// How a stored entry's `minted_under` reads — THE one reading every reader of it shares
+    /// (`validateOwnGrant`, `entryIsLive`, `issuedRootsFor`). M1 alignment A2 (2026-12-07):
+    /// `-F` §11.3 — *"An entry that does not decode, or whose chain does not resolve, still
+    /// fails the naming closed"* — with F6's one predicate: a `minted_under` that is PRESENT
+    /// and not a byte string (text, integer, map, `null`, …) is an entry that does not decode
+    /// — the handler-grant and policy readers REFUSE it and the withdrawal naming ERRORS. Only
+    /// the key's absence is absent. BEFORE: every reader asked `bytesAt("minted_under")`,
+    /// which answers `nil` for a non-bytes value, so such an entry read as the peer's OWN
+    /// (no link to check): a stored grant was admitted and a policy entry lived on its own
+    /// `expires_at`, and the naming skipped it.
+    enum MintedUnderRead { case absent, link([UInt8]), undecodable }
+
+    nonisolated static func mintedUnder(_ e: Entity) -> MintedUnderRead {
+        guard let v = e.data.mapValue("minted_under") else { return .absent }
+        if case let .bytes(b) = v { return .link(b) }
+        return .undecodable
     }
 
     /// -F F6 (core -F §10.1; §5.1 *A stored entry carrying `minted_under` does not read its
@@ -1116,8 +1158,15 @@ public actor Peer {
                 guard let e = await store.getAt(path: at) else {
                     throw IssuedRootsError(description: "issued roots: stored entry unreadable at \(at)")
                 }
-                guard let head = e.data.bytesAt("minted_under") else {
+                let head: [UInt8]
+                switch Peer.mintedUnder(e) {
+                case .absent:
                     continue   // not minted at a caller's request: rests on no remote's root
+                case .undecodable:
+                    // A2: an entry that does not decode fails the naming closed (-F §11.3).
+                    throw IssuedRootsError(description: "issued roots: the minted_under of \(at) does not decode")
+                case .link(let h):
+                    head = h
                 }
                 // -F F9: no `storedAuthorityHolds` gate here — see the doc comment.
                 var h = head

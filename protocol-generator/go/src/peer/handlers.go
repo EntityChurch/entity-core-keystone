@@ -1214,12 +1214,13 @@ func (h capabilityHandler) revoke(ctx *dispatchCtx) outcome {
 		return errOutcome(400, "unexpected_params", "revoke: zero token")
 	}
 	markerRel := "system/capability/revocations/" + hexOf(tokenH)
+	// §6.2 (0.8.3.42): `revoke` is authorized on the path it writes —
+	// check_grant_covers("system/capability", "revoke", {targets: [P]}, caller_capability,
+	// local_peer_id), whatever EXECUTE.resource carries; DENY is 403 capability_denied.
+	// BEFORE (until 2026-12-07): checkPermission on a synthetic probe EXECUTE (same tuple).
 	if ctx.hasCap {
-		frame, ok := linkGranterPeer(capResolve(ctx.included, p.store), p.localPeer, ctx.callerCap)
-		probe := MakeExecute("revoke", "/"+p.localPeer+"/system/capability", "revoke", EmptyParams(),
-			withResource(ResourceTarget(markerRel)))
-		if !ok || frame == "" ||
-			!checkPermission(p.localPeer, frame, probe, ctx.callerCap, "/"+p.localPeer+"/system/capability", nil) {
+		res := ResourceTarget(markerRel)
+		if !p.checkGrantCovers("system/capability", "revoke", &res, ctx.callerCap, true, capResolve(ctx.included, p.store)) {
 			return errOutcome(403, "capability_denied", "revoke: the capability does not cover "+markerRel)
 		}
 	}
@@ -1292,13 +1293,12 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 	// grant. A configure the peer makes itself (no caller capability) is its own act.
 	// BEFORE (until 2026-12-01): only the dispatcher's check on EXECUTE.resource ran, so
 	// a caller authorized for policy/{X} wrote the entry at any Y.
+	// BEFORE (2026-12-01 until 2026-12-07): checkPermission on a synthetic probe EXECUTE
+	// carrying the same tuple; now §5.2's check_grant_covers, the function §6.2 names.
 	policyRel := "system/capability/policy/" + pp
 	if ctx.hasCap {
-		frame, ok := linkGranterPeer(capResolve(ctx.included, p.store), p.localPeer, ctx.callerCap)
-		probe := MakeExecute("configure", "/"+p.localPeer+"/system/capability", "configure", EmptyParams(),
-			withResource(ResourceTarget(policyRel)))
-		if !ok || frame == "" ||
-			!checkPermission(p.localPeer, frame, probe, ctx.callerCap, "/"+p.localPeer+"/system/capability", nil) {
+		res := ResourceTarget(policyRel)
+		if !p.checkGrantCovers("system/capability", "configure", &res, ctx.callerCap, true, capResolve(ctx.included, p.store)) {
 			return errOutcome(403, "capability_denied", "configure: the capability does not cover "+policyRel)
 		}
 	}

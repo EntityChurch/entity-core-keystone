@@ -678,20 +678,44 @@ let check_permission ?(constraint_keys = []) ~local_peer ~granter_peer (exec : M
    source of the target peer -- so a [handler_path] dispatch_path refuses yields NO_PEER
    and DENIES under every grant (D DRAFT 2 item 1; §3.6 rule 2), the absent-`peers`
    default {include: [local]} included. An absent capability, or one that is not a
-   capability token, has no grants: DENY (0.8.3.19). The resource dimension is judged in
-   the local frame (the pseudocode's `local_peer_id`). Added 2026-11-01 (K-C-13): §5.2
-   says implementations SHOULD expose it, and this peer had none. *)
-let check_grant_covers ~local_peer ~(handler_path : string) ~(operation : string)
-    ~(resource_target : Cbor.t option) (capability : Model.entity option) : verdict =
+   capability token, has no grants: DENY (0.8.3.19). Added 2026-11-01 (K-C-13): §5.2 says implementations SHOULD expose it, and this peer had
+   none.
+   ALIGNED 2026-12-07 (M1 alignment A1) to §5.2's pseudocode line by line, because `revoke`
+   and `configure` now CALL it (§6.2 *`revoke` and `configure` are authorized on the path
+   they write*, 0.8.3.42) and it had drifted from the text in two places:
+     - FRAME. `frame = frame_of(capability, local_peer_id, ctx)` / `if frame is null: return
+       DENY` (0.8.3.32): the resources dimension is read in the capability's GRANTER's frame
+       ([granter_frame] through [resolve_fn], the request's view), and an unresolvable
+       granter DENIES. BEFORE: "The resource dimension is judged in the local frame (the
+       pseudocode's `local_peer_id`)" -- so a foreign-granted relative pattern
+       (`system/capability/revocations/*`, the GRANTER's tree) covered a LOCAL marker path.
+     - CONSTRAINTS. `if not constraints_declared(grant, handler_pattern, target_peer,
+       local_peer_id): continue` (0.8.3.42): [constraint_keys] is the declaration of the
+       handler [handler_path] names on THIS peer, supplied by the caller (default: none,
+       every built-in's); a handler on another peer declares none, so it is forced to []
+       when the target peer is not the local one. BEFORE: no constraints skip at all -- an
+       entry carrying an undeclared `constraints` key covered.
+   PLANT P-A1 (drop the `peers` match inside [grant_covers], which this and
+   [check_permission] share) -> m1_align5 "A1" rows red; P-A1F / P-A1C (the local frame /
+   no constraints skip back) -> m1_align5 "A1 frame" / "A1 constraints" rows red. *)
+let check_grant_covers ?(constraint_keys = []) ~local_peer ~(resolve_fn : string -> Model.entity option)
+    ~(handler_path : string) ~(operation : string) ~(resource_target : Cbor.t option)
+    (capability : Model.entity option) : verdict =
   match capability with
-  | Some token when String.equal token.Model.typ "system/capability/token" ->
+  | Some token when String.equal token.Model.typ "system/capability/token" -> (
       let target_peer = extract_peer ~local_peer handler_path in
-      if List.exists
-           (grant_covers ~local_peer ~granter_peer:local_peer ~operation ~handler_pattern:handler_path ~target_peer
-              ~resource:resource_target)
-           (grants_of_token token)
-      then Allow
-      else Deny
+      match granter_frame ~local_peer ~resolve_fn token with
+      | None -> Deny
+      | Some frame ->
+          let constraint_keys = if String.equal target_peer local_peer then constraint_keys else [] in
+          if List.exists
+               (fun g ->
+                 constraints_declared ~constraint_keys g
+                 && grant_covers ~local_peer ~granter_peer:frame ~operation ~handler_pattern:handler_path ~target_peer
+                      ~resource:resource_target g)
+               (grants_of_token token)
+          then Allow
+          else Deny)
   | _ -> Deny
 
 (* ── §5.2 effective targets and §6.3 check_path_permission ─────────────────── *)
@@ -783,8 +807,9 @@ let effective_targets ~local_peer (exec : Model.entity) : string list * bool =
    here. Every site that decides a path from a grant calls this function --
    [check_path_permission], [check_caller_path] (both of its calls), Peer.caller_path_allowed
    (tree get/put/listing filter, entries AND count, and signature keep's step g),
-   Peer.own_tree_access (row 2) and the capability handler's revoke / configure path tests --
-   so G1 reaches all of them through this one conjunct.
+   Peer.own_tree_access (row 2) -- so G1 reaches all of them through this one conjunct. The
+   capability handler's revoke / configure path tests called it too until 2026-12-07 (M1
+   alignment A1); they now call [check_grant_covers], as §6.2 names it.
    BEFORE (until 2026-12-07): "THREE DIMENSIONS, NOT FOUR. [peers] is not consulted here
    -- the path is local by construction ..." -- so a grant scoped to another peer Q,
    beside a sibling grant that passed dispatch, listed, served and wrote a local path when

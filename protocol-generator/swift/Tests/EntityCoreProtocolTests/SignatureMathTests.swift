@@ -338,19 +338,45 @@ final class SignatureMathTests: XCTestCase {
 
     // MARK: - §2 item 5a — the peer's own grant and seed signatures fail closed
 
+    /// `system/capability:revoke` of `token` as x, under a capability covering exactly that
+    /// (handler, operation, the marker subtree). No `resource` on the EXECUTE.
+    func revokeAsX(_ peer: Peer, _ token: [UInt8], rid: String) async throws -> Answer {
+        let c = try Model.make(type: "system/capability/token", fields: [
+            ("granter", .bytes(local.identityHash)), ("grantee", .bytes(x.identityHash)),
+            ("grants", .array([.textMap([
+                ("handlers", .textMap([("include", .array([.text("system/capability")]))])),
+                ("operations", .textMap([("include", .array([.text("revoke")]))])),
+                ("resources", .textMap([("include", .array([.text("system/capability/revocations/*")]))])),
+            ])])),
+            ("created_at", .uint(now - 10_000)),
+        ])
+        let params = try Model.make(type: "system/capability/revoke-request", fields: [("token", .bytes(token))])
+        let exec = try Wire.buildExecute(requestID: rid, uri: "/" + local.peerID + "/system/capability", operation: "revoke",
+                                         params: params, author: x.identityHash, capability: c.hash, audience: local.peerID)
+        let inc = [try x.signatureEntity(target: exec.hash), x.peerEntity, local.peerEntity, c,
+                   try local.signatureEntity(target: c.hash)]
+        let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: inc))
+        let resp = try await peer.dispatchEstablished(env, connID: 7, as: x).response
+        let r = resp.entity.data.mapValue("result")
+        return Answer(status: resp.entity.data.uintAt("status"), code: r?.mapValue("data")?.textAt("code"), result: r)
+    }
+
     /// A party granted a write over the local `system/signature/` replaces the signature over
-    /// `system/tree`'s own grant: the handler then fails closed (403 `permission_denied`). It
-    /// cannot make the grant verify: a relabel and junk both fail. Writing the genuine signature
-    /// back restores it.
+    /// `system/capability`'s own grant: the handler then fails closed (403 `permission_denied`).
+    /// It cannot make the grant verify: a relabel and junk both fail. Writing the genuine
+    /// signature back restores it.
+    /// (M1 alignment A3, 2026-12-07: re-pointed from `system/tree`, which declares only
+    /// `max_scope` and so holds no grant to tamper with — §6.2 0.8.3.27/0.8.3.29.)
     func testOwnGrantSignatureReplacedFailsClosed() async throws {
         let peer = try await Peer(seed: localSeed)
-        let grant = await peer.store.getAt(path: Capability.grantPath(localPeerID: local.peerID, pattern: "system/tree"))
+        let grant = await peer.store.getAt(path: Capability.grantPath(localPeerID: local.peerID, pattern: "system/capability"))
         let g = try XCTUnwrap(grant?.contentHash)
         let p = pointer(local, g)
         let genuine = try local.signatureEntity(target: g)
-        let data = "/" + local.peerID + "/c30/own"
-        var r = try await put(peer, try target("own"), at: data, rid: "c30-og0")
-        XCTAssertEqual(r.status, 200, "antecedent")
+        var n: UInt8 = 0
+        func token() -> [UInt8] { n += 1; return [0x01] + [UInt8](repeating: n, count: 32) }
+        var r = try await revokeAsX(peer, token(), rid: "c30-og0")
+        XCTAssertEqual(r.status, 200, "antecedent (got \(r.code ?? ""))")
         // Junk, and a genuine local signature over ANOTHER hash (its bytes do not verify over g).
         // BEFORE (DRAFT 2) the second was a relabel of the genuine one, which DRAFT 5 item 2 makes
         // the peer's signature — asserted admitted below.
@@ -359,21 +385,20 @@ final class SignatureMathTests: XCTestCase {
                          try sig(g, signer: local, bytes: try XCTUnwrap(elsewhere.entity.data.bytesAt("signature")))].enumerated() {
             r = try await put(peer, bad, at: p, rid: "c30-og\(i + 1)")
             XCTAssertEqual(r.status, 200, "the replacing write is an ordinary write")
-            r = try await call(peer, "get", at: data, rid: "c30-og-get\(i)")
+            r = try await revokeAsX(peer, token(), rid: "c30-og-rv\(i)")
             XCTAssertEqual(r.status, 403); XCTAssertEqual(r.code, "permission_denied", "the own grant fails closed")
-            // Restore it (in-process: the tree handler cannot serve the restoring put now).
             await peer.store.bind(path: p, genuine.entity)
-            r = try await call(peer, "get", at: data, rid: "c30-og-ok\(i)")
+            r = try await revokeAsX(peer, token(), rid: "c30-og-ok\(i)")
             XCTAssertEqual(r.status, 200, "control: the genuine signature back → served (got \(r.code ?? ""))")
         }
         // A leftover `algorithm` is ignored here too.
         await peer.store.bind(path: p, try sig(g, signer: local, algorithm: "ed448").entity)
-        r = try await call(peer, "get", at: data, rid: "c30-og-alg")
+        r = try await revokeAsX(peer, token(), rid: "c30-og-alg")
         XCTAssertEqual(r.status, 200, "the own-grant check does not read algorithm (got \(r.code ?? ""))")
         // DRAFT 5 item 2: a relabel of the genuine signature (signer rewritten to x) IS the peer's.
         await peer.store.bind(path: p, try sig(g, signer: local, names: x.identityHash,
                                                bytes: try XCTUnwrap(genuine.entity.data.bytesAt("signature"))).entity)
-        r = try await call(peer, "get", at: data, rid: "c30-og-relabel")
+        r = try await revokeAsX(peer, token(), rid: "c30-og-relabel")
         XCTAssertEqual(r.status, 200, "a relabel is the peer's signature over its grant (got \(r.code ?? ""))")
     }
 

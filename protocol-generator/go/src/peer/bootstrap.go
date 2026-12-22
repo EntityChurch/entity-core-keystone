@@ -143,11 +143,17 @@ func (p *Peer) bootstrapHandlerEntities(spec bootstrapSpec) error {
 	// `system/capability/grants/{pattern}` and a handler with no valid grant does
 	// not run — so this bind is not optional bookkeeping.
 	//
-	// EXCEPT (post-0.8.3.25 close-out B, B-2): a handler the peer installs itself that
-	// declares NO scope — no own grant scope and no max_scope, or all of them empty —
-	// receives NO grant. Dispatch admits that absence for this compiled handler only and
-	// reads it as admitting nothing (empty serve bound, sub-dispatch refused); see
-	// validateOwnGrantCode. The grant path is unbound so no earlier empty grant survives.
+	// EXCEPT (§6.2, 0.8.3.27; the grant-scope condition 0.8.3.29): a compiled handler the
+	// peer installs itself whose GRANT SCOPE is empty receives NO grant — writes 3 and 4
+	// do not occur. Its grant scope is requested_scope and internal_scope (here: ownGrants);
+	// `max_scope` does not count, "because it is the serve bound and confers nothing".
+	// Dispatch admits that absence for this compiled handler only (validateOwnGrantCode
+	// reads the noGrant this records — one predicate, install and dispatch) and reads it
+	// as admitting nothing of its own; its serve bound is its max_scope when declared,
+	// otherwise empty. The grant path is unbound so no earlier empty grant survives.
+	// BEFORE (until 2026-12-07): "no own grant scope AND no max_scope" — so system/tree,
+	// which declares max_scope alone, received an EMPTY grant (and its signature and
+	// issuance record) that §6.9 names as the one that must not exist.
 	// BEFORE (2026-10-12 until 2026-10-13): such a handler got an EMPTY grant, byte-
 	// identical across handlers, so one revocation marker named all of them. Before
 	// that (from 2026-10-01): §6.8's pinned default self-grant (the whole local store).
@@ -155,7 +161,7 @@ func (p *Peer) bootstrapHandlerEntities(spec bootstrapSpec) error {
 	if spec.ownGrants != nil {
 		grants = spec.ownGrants(p)
 	}
-	if declaresNoScope(grants, spec) {
+	if declaresNoScope(grants) {
 		if p.noGrant == nil {
 			p.noGrant = map[string]bool{}
 		}
@@ -181,13 +187,14 @@ func (p *Peer) bootstrapHandlerEntities(spec bootstrapSpec) error {
 	return nil
 }
 
-// declaresNoScope reports whether a compiled handler declares no scope at all (B-2): its
-// own grant scope is empty and it declares no max_scope, or an empty one.
-func declaresNoScope(grants cbor.Value, spec bootstrapSpec) bool {
-	if len(asList(grants)) != 0 {
-		return false
-	}
-	return spec.maxScope == nil || len(asList(spec.maxScope())) == 0
+// declaresNoScope is §6.2's no_grant_scope for a compiled handler the peer installs
+// itself: (requested_scope is absent or empty) and (internal_scope is absent or empty).
+// A built-in carries one declared grant scope (ownGrants), so the test is that value
+// alone. It takes no max_scope argument ON PURPOSE: the serve bound never enters it
+// (§6.2 0.8.3.27/0.8.3.29; §6.8 row 2 spends the grant, never the bound).
+// BEFORE (until 2026-12-07): it also required max_scope absent or empty.
+func declaresNoScope(grantScope cbor.Value) bool {
+	return len(asList(grantScope)) == 0
 }
 
 // NewPeer constructs + bootstraps a peer from a 32-byte Ed25519 seed.
@@ -269,7 +276,8 @@ func NewPeer(seed []byte, opts ...Option) (*Peer, error) {
 
 // treeMaxScope is system/tree's SERVE BOUND (§6.3 max_scope): the tree serves every
 // caller-directed path of the local store, and the caller's capability narrows it.
-// The tree writes nothing under its own grant, so its own grant is empty.
+// The tree writes nothing under its own grant, so its grant scope is empty and it
+// receives NO grant (§6.9: "system/tree, which declares max_scope alone, is one").
 func treeMaxScope() cbor.Value {
 	return valList(grantSpec{
 		handlers:   []string{"system/tree"},

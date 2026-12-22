@@ -408,15 +408,20 @@ spec = describe "post-0.8.3.30 C DRAFT 7: a signature means what its math says; 
           ]
       rs `shouldBe` [True, True, True, False, False, False]
     it "(RR4) the own-grant check (§6.8, item 5a): junk written at the peer's grant-signature pointer -> 403 permission_denied (fails closed); a relabel of the genuine -> 200 (no field compared); the genuine rebound -> 200; algorithm leftover -> 200" $ do
+      -- RE-POINTED 2026-12-07 (alignment round A3): system/tree's grant scope is
+      -- empty (max_scope does not count), so it has no grant; the row drives
+      -- system/capability's (a revoke of a dummy hash; the marker bind is
+      -- idempotent, so every call answers 200 when the grant validates).
       h <- newH True
-      mg <- Store.getAt (peerStore (hPeer h)) (relPath h "system/capability/grants/system/tree")
+      mg <- Store.getAt (peerStore (hPeer h)) (relPath h "system/capability/grants/system/capability")
       case mg of
-        Nothing -> expectationFailure "no own grant for system/tree"
+        Nothing -> expectationFailure "no own grant for system/capability"
         Just gr -> do
           let ptr = "system/signature/" <> hexOf (entHash gr)
               gs = signEntity (hOwner h) gr
+              dummy = makeEntity "primitive/any" (VMap [(VText "rr4", VUInt 1)])
               hit = do
-                r <- call h wide "system/tree" "get" (makeEntity "primitive/any" (VMap [])) (Just (treeGetResource ["system/handler/system/tree"] []))
+                r <- call h wide "system/capability" "revoke" (makeEntity "system/capability/revoke-request" (VMap [(VText "token", VBytes (entHash dummy))])) Nothing
                 pure (rStatus r, rCode r)
           bindAt h ptr (junkBy (hOwner h) gr)
           a <- hit

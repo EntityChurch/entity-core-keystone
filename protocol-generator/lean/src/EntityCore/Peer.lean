@@ -226,11 +226,12 @@ handler declaring none is pure-functional and its serve bound admits nothing. So
 built-in declares exactly what it touches, and `ownWriteOk` holds the capability and
 handlers handlers' tree WRITES to it:
 
-* `system/tree` — impure on nobody's behalf but its caller's: its OWN grant is `[]`
-  (rev 14 S-15 deletes whole-store authority in its own name). Its reach over the whole
-  local store, foreign-namespace regions included, is its `max_scope` (`maxScopeFor`) —
-  landed §6.8 row 1's SERVE BOUND, a ceiling on what a caller may direct, never an
-  authority.
+* `system/tree` — impure on nobody's behalf but its caller's: its OWN grant scope is `[]`
+  (rev 14 S-15 deletes whole-store authority in its own name), so it receives NO grant
+  (§6.2 0.8.3.27/.29: `max_scope` does not count; until 2026-12-07 it received an empty one).
+  Its reach over the whole local store, foreign-namespace regions included, is its
+  `max_scope` (`maxScopeFor`) — landed §6.8 row 1's SERVE BOUND, a ceiling on what a caller
+  may direct, never an authority.
 * `system/capability` — `configure` writes `system/capability/policy/…`, `revoke`
   `system/capability/revocations/…`; `request` reads policy and revocations. B5's link
   signatures go through `keep` (`keepCore`), never a path grant.
@@ -306,22 +307,36 @@ def conformanceHandlers : List (String × String × List (String × Option Strin
 `requested_scope` and `internal_scope` are each absent or empty** — stated WITHOUT §6.2's
 `requested_scope or internal_scope or []`, which is truthiness-dependent (a language whose
 `[]` is truthy reads `requested_scope: []` as the scope and drops a non-empty
-`internal_scope`). Here `requested_scope` is the built-in's declared `max_scope`
-(`maxScopeFor`) and `internal_scope` its own grant scope (`ownGrantsFor`). -/
+`internal_scope`). §6.2's `no_grant_scope`, and nothing else: **`max_scope` is not an
+argument**, because it *"does not count, because it is the serve bound and confers nothing"*
+(§6.2, 0.8.3.27/0.8.3.29). -/
 def grantScopeEmpty (requested internal : Option (List Value)) : Bool :=
   (requested.getD []).isEmpty && (internal.getD []).isEmpty
 
-/-- Close-out B B-2 (post-0.8.3.25 B, DRAFT 2): a handler THE PEER INSTALLS ITSELF that
-declares no scope — its own grant scope (`ownGrantsFor`, the built-in's `internal_scope`)
-empty AND no `max_scope` — "receives no grant": none is minted or written. The absence is
-accepted ONLY for such a compiled handler (its pattern is one this peer installs, and
-`system/*` is reserved from `register`), and is read as admitting NOTHING: an EMPTY serve
-bound (`serveBound`), no own write (`ownWriteOk`), no sub-dispatch. Every other missing
-grant — a `register`ed handler's above all, whose grant is ALWAYS written because its
-`parent` is the revocation link — is still 403 permission_denied (§6.8). -/
-def ownDeclaresNoScope (pattern : String) : Bool :=
-  (bootstrapHandlers ++ conformanceHandlers).any (·.1 == pattern)
-    && grantScopeEmpty (maxScopeFor pattern) (some (ownGrantsFor pattern))
+/-- The compiled handlers THIS PEER INSTALLS ITSELF, given whether conformance (`--validate`)
+is on: the bootstrap handlers always, the §7a conformance handlers only when they are
+installed (`create`). The no-scope test consults exactly this set. -/
+def installedBuiltins (conformance : Bool) : List (String × String × List (String × Option String × Option String)) :=
+  bootstrapHandlers ++ (if conformance then conformanceHandlers else [])
+
+/-- §6.2 (0.8.3.27; the grant-scope condition 0.8.3.29): a compiled handler THE PEER INSTALLS
+ITSELF whose grant scope is empty — `requested_scope` and `internal_scope` each absent or empty
+— "receives no grant": none is minted or written. ONE predicate, asked at install
+(`bootstrapHandler`) and at dispatch (`validateOwnGrantAt`, §6.5 item 2's exception; `serveBound`
+answers the EMPTY bound for it when it declares no `max_scope`). A built-in carries no
+`requested_scope` (it is a `register` request's field; the peer's own install is no request),
+and its `internal_scope` is `ownGrantsFor`. **`max_scope` does not count**: it is the serve
+bound and confers nothing (§6.2, §6.8). The pattern must be one this peer actually installs
+(`installedBuiltins`): with conformance off the `system/validate/*` handlers are not installed,
+so they are not consulted — an entity written at one of those patterns is not the peer's own
+compiled handler, and its missing grant is a refusal.
+BEFORE (until 2026-12-07): (a) `grantScopeEmpty (maxScopeFor pattern) (ownGrantsFor pattern)` —
+`max_scope` passed in the `requested_scope` slot, so it counted and `system/tree` received an
+EMPTY grant (writes 3 and 4) where §6.2 says none; (b) `bootstrapHandlers ++
+conformanceHandlers` whatever the configuration. -/
+def ownDeclaresNoScope (conformance : Bool) (pattern : String) : Bool :=
+  (installedBuiltins conformance).any (·.1 == pattern)
+    && grantScopeEmpty none (some (ownGrantsFor pattern))
 
 -- ── token minting (§6.9 / §6.2) ───────────────────────────────────────────────
 
@@ -716,6 +731,28 @@ def ownWriteOk (peer : Peer) (pattern path : String) : IO Bool := do
 def ownWriteRefusal (path : String) : Outcome :=
   err 403 "capability_denied" (some s!"the handler's own grant does not cover {path}")
 
+/-- What a stored entry's `minted_under` IS, read ONCE for every reader (-F F6's one predicate;
+§11.3 F9): absent, a byte string (the presented capability's content hash), or PRESENT BUT NOT A
+BYTE STRING — text, an integer, a map, null. The third is an entry that DOES NOT DECODE (*"An
+entry that does not decode, or whose chain does not resolve, still fails the naming closed"*,
+-F §11.3) and it is NEVER read as absent: absent means a grant the peer made for itself, so
+reading a malformed field as absent would admit the entry as peer-own authority with no chain
+to check. Every reader refuses it — handler-grant validation (`validateOwnGrantAt`: a missing
+grant, 403 `permission_denied`), policy resolution (`policyEntryLive`: matches and grants
+nothing) — and the withdrawal's naming (`issuedRootsFor`) ERRORS on it.
+BEFORE (until 2026-12-07): every reader called `bytesField`, which answers `none` for a
+non-bytes value, so such an entry was read as carrying no `minted_under`. -/
+inductive MintedUnder
+  | absent
+  | hash (ph : ByteArray)
+  | malformed
+
+def mintedUnderOf (e : Entity) : MintedUnder :=
+  match field e "minted_under" with
+  | none => .absent
+  | some (.bytes b) => .hash b
+  | some _ => .malformed
+
 /-- The ONE stored-authority predicate: what every reader of a stored entry carrying
 `minted_under` asks (§6.2 0.8.3.26 *Mints at a caller's request* rule 3) — a handler grant at
 dispatch (`validateOwnGrantAt`) and a policy entry wherever it is resolved (`policyEntryLive`:
@@ -839,7 +876,12 @@ def issuedRootsFor (peer : Peer) (identityHash : ByteArray) (now : UInt64) :
         -- The hop the readers follow, and only it: `validateOwnGrantAt` and `policyEntryLive`
         -- read `minted_under` alone, so a root reached through a legacy `parent` is one a
         -- `revoke` would not end there, and naming it would claim a withdrawal that is not.
-        let some ph := bytesField e "minted_under" | continue
+        let mu := mintedUnderOf e
+        -- A `minted_under` present but not a byte string does not decode: an ERROR, as an
+        -- unreadable entry is — never a skip, which would read it as a peer-own entry.
+        if let .malformed := mu then
+          return .error s!"issued roots: the minted_under under {path} is not a byte string"
+        let .hash ph := mu | continue
         -- -F Amendment 2 F9 (§11.3): the naming reads NO reader's verdict. The chain is walked
         -- to its root WHATEVER THE STATE OF ITS OTHER LINKS — an interior link expired, not yet
         -- valid or revoked still names the root — and the only filter is the root's own
@@ -1010,9 +1052,10 @@ def policyEntryLive (peer : Peer) (e : Entity) (now : UInt64) : IO Bool := do
                   EntityCore.Capability.DISCARD_RECORD_R_MS EntityCore.Capability.SKEW_S_MS == .valid
     | none => true
   if !expOk then return false
-  match bytesField e "minted_under" with
-  | none => pure true
-  | some ph => parentValid peer ph now
+  match mintedUnderOf e with
+  | .absent => pure true
+  | .hash ph => parentValid peer ph now
+  | .malformed => pure false   -- does not decode: refused, never read as absent
 
 /-- §6.2 0.8.3.26 `configure`: "An entry that is expired, or whose `parent` is expired or
 revoked, still matches and grants nothing: it suppresses the fallback exactly as an entry with
@@ -1248,7 +1291,10 @@ def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
         -- link of the presented chain — is refused 403 capability_denied. S-15's
         -- `minted_under` marks a grant minted at a caller's request (the handler's own
         -- dispatch authority, grantee = this peer); it is never a bearer credential.
-        if chain.any (fun l => (bytesField l "minted_under").isSome) then return .authzDeny
+        -- PRESENCE, whatever the value's type: a link carrying a `minted_under` that is not a
+        -- byte string carries `minted_under` (BEFORE until 2026-12-07: `bytesField`, so a text
+        -- one was read as absent and the link presented).
+        if chain.any (fun l => (field l "minted_under").isSome) then return .authzDeny
         -- 6. G4: every address inside the collection.
         if chainHasUnrunAddress chain then return .unsupportedFormat
         -- 7. The issuance record is NOT read here (0.8.3.34 §5.2 step 4b): it is its own step
@@ -1863,7 +1909,7 @@ def serveBound (peer : Peer) (pattern : String) : IO (Option (List Value)) := do
                 | _ => pure none
     -- B-2: a compiled no-scope handler's absent grant is the EMPTY bound — admits nothing.
     -- Any other absence stays `none` (a refusal). Neither is ever "no ceiling".
-    | none => pure (if ownDeclaresNoScope rel then some [] else none)
+    | none => pure (if ownDeclaresNoScope peer.conformance rel then some [] else none)
 
 /-- §6.8 ROW 1 at a tree access: `check_caller_path` (§6.3, 0.8.3.1/.2) against the
 verified caller capability AND this handler's serve bound (R-a of
@@ -2493,6 +2539,20 @@ def peerPatternRefusal (pp : String) : Option Outcome :=
     some (err 400 "unsupported_key_type" (some s!"peer_pattern: {pp}"))
   else refuse                                                               -- (5)
 
+/-- §6.2 *`revoke` and `configure` are authorized on the path they write* `[MUST]` (0.8.3.42):
+`check_grant_covers("system/capability", operation, {targets: [P]}, caller_capability,
+local_peer_id)` — §5.2's function (`checkGrantCovers`), not the dispatch check on a probe. The
+frame is the presented capability's granter's (§5.5a), the one dispatch resolved when it is
+carried, else resolved here through the request's view; one that does not resolve DENIES. The
+target handler is the built-in `system/capability`, which declares no `constraint_keys`. -/
+def authorizedOnWrittenPath (peer : Peer) (exec : Entity) (included : List (ByteArray × Entity))
+    (callerCap : Option Entity) (granterPeer : Option String) (operation P : String) : IO Bool := do
+  let frame ← match granterPeer with
+    | some g => pure (some g)
+    | none => presentedFrame peer exec included callerCap
+  pure (EntityCore.Capability.checkGrantCovers peer.localPeer "system/capability" operation
+          (some (.map [(.text "targets", .array [.text P])])) callerCap frame == .allow)
+
 /-- `included` is the request's bundle: `revoke` resolves the revoked token through it
 (then the store) to copy its chain's earliest `expires_at` into the marker (S-7). Every
 `revoke` reaching here was authorized by the ordinary check — a token covering
@@ -2560,20 +2620,15 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
        if isZeroHash tokenH then pure (err 400 "unexpected_params" (some "revoke: zero token"))
        else do
          let markerPath := revocationMarkerPath peer.localPeer tokenH
-         -- B7 (post-0.8.3.25 rev 13/14 S-7): "`revoke`'s resource is the marker it writes",
-         -- `system/capability/revocations/{hex(target)}`, so the caller's grant must cover
-         -- `system/capability:revoke` AND that resource — the dispatch check, with the
-         -- grant's resource patterns in its granter's frame; else 403 capability_denied.
-         -- An internal call (no capability) is the peer's own decision.
-         let covered := match callerCap with
-           | none => true
-           | some cap =>
-             let probe := make "system/protocol/execute" (.map
-               [ (.text "operation", .text "revoke"), (.text "uri", .text "system/capability"),
-                 (.text "resource", .map [(.text "targets", .array [.text ("system/capability/revocations/" ++ hex tokenH)])]) ])
-             EntityCore.Capability.checkPermission peer.localPeer (granterPeer.getD peer.localPeer)
-               probe cap "system/capability" == .allow
-         if !covered then
+         -- §6.2 *`revoke` and `configure` are authorized on the path they write* [MUST]
+         -- (0.8.3.42): `check_grant_covers("system/capability", "revoke", {targets: [P]},
+         -- caller_capability, local_peer_id)` with P = `system/capability/revocations/
+         -- {hex(params.token)}`, whatever `EXECUTE.resource` carries; DENY is 403
+         -- capability_denied, nothing written. An absent capability DENIES (§5.2).
+         -- BEFORE (until 2026-12-07): `checkPermission` on a synthetic probe, and an absent
+         -- capability was "the peer's own decision" and allowed (`authorizedOnWrittenPath`).
+         if !(← authorizedOnWrittenPath peer exec included callerCap granterPeer "revoke"
+                 ("system/capability/revocations/" ++ hex tokenH)) then
            return err 403 "capability_denied" (some "revoke: the capability does not cover the marker path")
          if !(← ownWriteOk peer "system/capability" markerPath) then return ownWriteRefusal markerPath
          -- S-7: a marker already bound is never overwritten — a repeat revoke is
@@ -2622,15 +2677,11 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
                 -- the peer's own configuration. BEFORE (until 2026-12-01): only the operation
                 -- was checked, so a grant meant for one entry wrote any peer's, `default`
                 -- included.
-                let coversEntry := match callerCap with
-                  | none => true
-                  | some cap =>
-                    let probe := make "system/protocol/execute" (.map
-                      [ (.text "operation", .text "configure"), (.text "uri", .text "system/capability"),
-                        (.text "resource", .map [(.text "targets", .array [.text ("system/capability/policy/" ++ pp)])]) ])
-                    EntityCore.Capability.checkPermission peer.localPeer (granterPeer.getD peer.localPeer)
-                      probe cap "system/capability" == .allow
-                if !coversEntry then
+                -- 0.8.3.42: `check_grant_covers` (`authorizedOnWrittenPath`); an absent
+                -- capability DENIES. BEFORE (until 2026-12-07): `checkPermission` on a probe,
+                -- and an absent capability was the peer's own configuration and allowed.
+                if !(← authorizedOnWrittenPath peer exec included callerCap granterPeer "configure"
+                        ("system/capability/policy/" ++ pp)) then
                   return err 403 "capability_denied" (some "configure: the capability does not cover the policy entry it writes")
                 if callerCap.isSome
                     && !withinCaller peer callerCap (← presentedFrame peer exec included callerCap) (reqGrantsOf params) then
@@ -3284,7 +3335,7 @@ def validateOwnGrantAt (peer : Peer) (pattern : String) (now : UInt64) : IO (Exc
   match ← EntityCore.Store.getAt peer.store (EntityCore.Capability.grantPathFor peer.localPeer pattern) with
   -- B-2: absence is accepted ONLY for a compiled no-scope handler (`.ok none`: no grant, it
   -- admits nothing); every other missing grant is 403 permission_denied (§6.8).
-  | none => pure (if ownDeclaresNoScope (stripLocal peer pattern) then .ok none else .error "permission_denied")
+  | none => pure (if ownDeclaresNoScope peer.conformance (stripLocal peer pattern) then .ok none else .error "permission_denied")
   | some g =>
     let localId := peer.identity.identityHash
     let granterOk := g.typ == "system/capability/token"
@@ -3299,9 +3350,10 @@ def validateOwnGrantAt (peer : Peer) (pattern : String) (now : UInt64) : IO (Exc
         -- validity and revocation through DURABLE state (`parentValid`, no linkage). A failure
         -- is a missing grant (§6.8): 403 permission_denied. A grant the peer made itself
         -- carries no `parent`.
-        let pOk ← match bytesField g "minted_under" with
-          | some ph => parentValid peer ph now
-          | none => pure true
+        let pOk ← match mintedUnderOf g with
+          | .hash ph => parentValid peer ph now
+          | .absent => pure true
+          | .malformed => pure false   -- does not decode: a missing grant (§6.8)
         if !pOk then pure (.error "permission_denied")
         else if EntityCore.Capability.temporalOk g now then pure (.ok (some g)) else pure (.error "permission_denied")
 
@@ -3637,7 +3689,7 @@ def bootstrapHandler (peer : Peer)
   -- every bootstrap handler would answer 403 permission_denied.
   -- B-2: a built-in that declares no scope receives NO grant — nothing minted, nothing written.
   -- (The store is in-memory, so no pre-B-2 empty grant from an earlier run can be at boot.)
-  if ownDeclaresNoScope pattern then return
+  if ownDeclaresNoScope peer.conformance pattern then return
   -- -K K3: the handler grant is a root the local key signs — recorded (distinct per pattern),
   -- before it is bound. K5: re-issued by this act on every start, under a new record.
   let (token, sgn) ← mintDistinctRootAt peer (← EntityCore.Net.nowMs ()) peer.identity.identityHash

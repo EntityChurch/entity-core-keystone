@@ -272,16 +272,21 @@ final class Rev12Tests: XCTestCase {
         XCTAssertNil(m?.data.mapValue("expires_at"), "rev 13: the marker carries no expires_at")
         XCTAssertEqual(m?.data.bytesAt("token"), c.l2.hash)
         XCTAssertNotNil(m?.data.uintAt("revoked_at"))
-        // This peer's own decision (no author).
+        // A context with NO caller capability (no author). M1 alignment A1 (2026-12-07): §6.2
+        // runs `check_grant_covers(..., caller_capability, ...)` before `revoke` writes, and §5.2
+        // answers DENY for an absent capability (0.8.3.19) — 403 capability_denied, no marker.
+        // BEFORE: an absent capability skipped the check (read as §6.8's peer-root row) and the
+        // marker was bound.
         let params = try Model.make(type: "system/capability/revoke-request", fields: [("token", .bytes(c.l1.hash))])
         let exec = try Wire.buildExecute(requestID: "own", uri: "system/capability", operation: "revoke", params: params)
         let ctx = HandlerContext(execute: exec.entity, included: [:], pattern: "system/capability", suffix: "",
                                  resourceTarget: nil, callerIdentityHash: nil, callerCapability: nil,
                                  serveBound: nil, outbound: nil)
-        _ = try await peer.capabilityHandler(operation: "revoke", requestID: "own", ctx: ctx)
+        let rr = try await peer.capabilityHandler(operation: "revoke", requestID: "own", ctx: ctx).entity.data
+        XCTAssertEqual(rr.uintAt("status"), 403, "an absent caller capability is DENY at check_grant_covers")
+        XCTAssertEqual(rr.mapValue("result")?.mapValue("data")?.textAt("code"), "capability_denied")
         let own = await peer.store.getAt(path: markerPath(c.l1.hash))
-        XCTAssertNotNil(own, "antecedent: the marker is bound")
-        XCTAssertNil(own?.data.mapValue("revoked_by"), "no revoked_by on this peer's own revocation either")
+        XCTAssertNil(own, "nothing is written on the refusal")
     }
 
     // MARK: - X3: the landed multi-granter, landed M6

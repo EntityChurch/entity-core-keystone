@@ -431,14 +431,17 @@ func TestCReadRecipeFieldsLocateMathJudges(t *testing.T) {
 		}
 	}
 
-	// §6.8: the peer's own grant signature at its pointer.
-	g, ok := p.store.GetAt(grantPathFor(p.localPeer, "system/tree"))
+	// §6.8: the peer's own grant signature at its pointer. (The subject is
+	// system/capability: since 2026-12-07 system/tree, whose grant scope is empty and
+	// which declares max_scope alone, receives no grant — §6.2 0.8.3.27.)
+	const own = "system/capability"
+	g, ok := p.store.GetAt(grantPathFor(p.localPeer, own))
 	if !ok {
-		t.Fatal("antecedent: system/tree has a grant")
+		t.Fatal("antecedent: system/capability has a grant")
 	}
 	gptr := s10Slot(L.PeerID(), g)
 	genuineG, _ := p.store.GetAt(gptr)
-	if _, code := p.validateOwnGrantCode("system/tree"); code != "" {
+	if _, code := p.validateOwnGrantCode(own); code != "" {
 		t.Fatalf("antecedent: the bootstrap grant validates (%q)", code)
 	}
 	for _, r := range []struct {
@@ -452,12 +455,12 @@ func TestCReadRecipeFieldsLocateMathJudges(t *testing.T) {
 		{"a relabel (L's bytes, signer rewritten)", cRelabel(L, X.PeerEntity(), g), ""},
 	} {
 		p.store.Bind(gptr, r.e)
-		if _, code := p.validateOwnGrantCode("system/tree"); code != r.want {
+		if _, code := p.validateOwnGrantCode(own); code != r.want {
 			t.Errorf("§6.8 own grant with %s at its pointer: %q, want %q", r.why, code, r.want)
 		}
 	}
 	p.store.Bind(gptr, genuineG)
-	if _, code := p.validateOwnGrantCode("system/tree"); code != "" {
+	if _, code := p.validateOwnGrantCode(own); code != "" {
 		t.Errorf("§6.8 own grant, genuine signature restored: %q, want valid", code)
 	}
 

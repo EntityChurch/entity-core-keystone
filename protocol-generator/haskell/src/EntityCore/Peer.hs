@@ -71,6 +71,8 @@ module EntityCore.Peer
   , ownGrantVerdict
   , builtinScope
   , grantScopeEmpty
+  , builtinNoGrantScope
+  , declaresNoScope
   , admitsNothing
   , ownNoScopeHandler
     -- * X-2: the peer's own keep road (the remote road is the wire's)
@@ -524,12 +526,33 @@ storedWalk resolve = go (0 :: Int) []
       | entHash current `elem` map entHash acc = Nothing
       | otherwise =
           let acc' = current : acc
-           in case linkOf current of
-                Nothing -> Just (reverse acc')
-                Just ph -> resolve ph >>= go (depth + 1) acc'
-    linkOf c = case bytesField c "minted_under" of
-      Just h -> Just h
-      Nothing -> bytesField c "parent"
+           in case mintedUnderLink current of
+                -- a minted_under present and not a byte string does not decode:
+                -- the walk fails, so every reader refuses the entry
+                Left () -> Nothing
+                Right (Just ph) -> resolve ph >>= go (depth + 1) acc'
+                Right Nothing -> case bytesField current "parent" of
+                  Nothing -> Just (reverse acc')
+                  Just ph -> resolve ph >>= go (depth + 1) acc'
+
+-- | A stored entry's @minted_under@, READ ONCE for every reader (F6's one predicate,
+-- 'storedWalk', and F3/F9's naming, 'issuedRootsFor'): absent → @Right Nothing@; a
+-- byte string → @Right (Just h)@; present and anything else → @Left ()@, an entry
+-- that DOES NOT DECODE (-F §11.3: "An entry that does not decode … still fails the
+-- naming closed"; the readers refuse it). A CBOR @null@ is absent (§1: "MUST treat
+-- it as equivalent to absent for application logic").
+--
+-- BEFORE (until 2026-12-07, alignment round A2): both readers asked
+-- @bytesField e "minted_under"@, which answers 'Nothing' for a text string or an
+-- integer as it does for an absent field — so such an entry walked as a PEER-OWN
+-- grant (no link: validity only, no revocation walk) and was admitted at dispatch
+-- and at policy resolution, and the naming SKIPPED it as carrying no link.
+mintedUnderLink :: Entity -> Either () (Maybe ByteString)
+mintedUnderLink e = case field e "minted_under" of
+  Nothing -> Right Nothing
+  Just VNull -> Right Nothing
+  Just (VBytes h) -> Right (Just h)
+  Just _ -> Left ()
 
 -- | S-15 rule 3's reader check over stored authority — THE ONE PREDICATE both readers
 -- of a stored @minted_under@ call: handler-grant dispatch ('validateOwnGrant', §6.8)
@@ -706,8 +729,12 @@ issuedRootsFor p identityHash now = do
       fromStored legacyParent (path, _, me) = case me of
         Nothing -> Left ("issued roots: the stored entry at " <> path <> " is unreadable")
         Just e
-          | isNothing (bytesField e "minted_under")
-              && not (legacyParent && isJust (bytesField e "parent")) ->
+          -- A2: a minted_under present and not a byte string does not decode — an
+          -- error (fail closed), as an entry whose chain does not resolve is.
+          | Left () <- mintedUnderLink e ->
+              Left ("issued roots: the stored entry at " <> path <> " carries a minted_under that does not decode")
+          | Right Nothing <- mintedUnderLink e
+          , not (legacyParent && isJust (bytesField e "parent")) ->
               Right Nothing
           -- -F F9 (Amendment 2 §11.3): the walk to the root, "whatever the state of
           -- that chain's other links"; only the ROOT is judged ('judge': grantee,
@@ -2177,6 +2204,21 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
   let op = fromMaybe "" (textField exec "operation")
       params = entityField exec "params"
       author = bytesField exec "author"
+  -- §6.2 (0.8.3.42) "`revoke` and `configure` are authorized on the path they write":
+  -- @check_grant_covers("system/capability", operation, {targets: [P]},
+  -- caller_capability, local_peer_id)@ — 'Cap.checkGrantCovers', §5.2 transcribed —
+  -- whatever @EXECUTE.resource@ carries; DENY is 403 capability_denied. P is
+  -- RELATIVE, as the text writes it (check_resource_scope canonicalizes it locally).
+  -- The target handler's @constraint_keys@ are read as check_permission reads them;
+  -- @frame@ is the presented capability's @frame_of@, which dispatch resolved.
+  -- BEFORE (until 2026-12-07, alignment round A1): both sites called
+  -- 'Cap.checkPathPermissionIn' with handler pattern @system/capability@ — the
+  -- near-twin §6.3 function, which read no @peers@ until -G G1.
+  capDeclared <- handlerConstraintKeys p "system/capability"
+  let coversWritten operation pathP =
+        Cap.checkGrantCovers capDeclared (peerLocal p) (Just frame) "system/capability" operation
+          (Just (VMap [(VText "targets", VArray [VText pathP])])) callerCap
+          == Cap.Allow
   case op of
     "request" -> case author of
       Nothing -> pure (errOc 403 "capability_denied")
@@ -2238,7 +2280,7 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
       Just tokenH | isZeroHash tokenH -> pure (errMsg 400 "unexpected_params" "revoke: zero token")
       Just tokenH -> do
         let markerPath = Cap.revocationMarkerPath (peerLocal p) tokenH
-            coversMarker = maybe False (\c -> Cap.checkPathPermissionIn (peerLocal p) frame "revoke" markerPath c "system/capability") callerCap
+            coversMarker = coversWritten "revoke" ("system/capability/revocations/" <> hexOf tokenH)
         if not coversMarker
           then pure (errMsg 403 "capability_denied" "revoke: the capability does not cover the marker path")
           else
@@ -2270,7 +2312,7 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
                   Left Store.FaultFull -> pure (errMsg 507 "storage_full" "revoke: the marker could not be written")
                   Left Store.FaultError -> pure (errMsg 500 "storage_error" "revoke: the marker could not be written")
                   Right _ -> pure (ok emptyParams)
-    "configure" -> let coversPolicyEntry pp = maybe False (\c -> Cap.checkPathPermissionIn (peerLocal p) frame "configure" ("/" <> peerLocal p <> "/system/capability/policy/" <> pp) c "system/capability") callerCap
+    "configure" -> let coversPolicyEntry pp = coversWritten "configure" ("system/capability/policy/" <> pp)
      in case params >>= (`textField` "peer_pattern") of
       Nothing -> pure (errMsg 400 "unexpected_params" "configure: missing peer_pattern")
       Just pp -> case policyPatternRefusal pp of
@@ -3741,10 +3783,10 @@ installBootstrapHandler p (pattern, name, ops) = do
   -- verifies the grant against the local key.
   --
   -- Close-out B, B-2: "a handler that declares no scope receives no grant" — a
-  -- built-in declaring neither internal_scope nor max_scope gets NO token and no
-  -- signature ('declaresNoScope'); dispatch reads the absence as admitting
-  -- nothing ('validateOwnGrant'). Superseded: until B-2 every such built-in got a
-  -- byte-identical empty grant.
+  -- built-in with an empty GRANT scope (no internal_scope; max_scope does not count,
+  -- A3) gets NO token and no signature ('declaresNoScope'); dispatch reads the
+  -- absence as admitting nothing ('validateOwnGrant'). Superseded: until B-2 every
+  -- such built-in got a byte-identical empty grant.
   when (not (declaresNoScope pattern)) $ do
     (token, sgn) <- mintToken p (idIdentityHash (peerIdentity p)) Nothing internal
     -- -K K3: a handler grant the peer mints for itself is a presentable root (its
@@ -3764,11 +3806,25 @@ bootRecord p token =
     Right () -> pure ()
     Left _ -> ioError (userError "boot: issuance record write failed (storage_error)")
 
--- | B-2: a built-in that declares no scope — no internal_scope and no (or an
--- empty) max_scope. Such a handler receives no grant.
+-- | B-2: a built-in that declares no GRANT scope ('builtinNoGrantScope' over its
+-- declaration). Such a handler receives no grant. THE ONE PREDICATE: install
+-- ('installBootstrapHandler', writes 3 and 4) and dispatch ('ownNoScopeHandler', §6.8
+-- item 1's exception) both call it.
 declaresNoScope :: Text -> Bool
-declaresNoScope pattern = case builtinScope pattern of
-  (internal, ms) -> grantScopeEmpty internal ms
+declaresNoScope = builtinNoGrantScope . builtinScope
+
+-- | §6.2 (0.8.3.27/0.8.3.29) on a built-in's @(internal_scope, max_scope)@
+-- declaration: "Its grant scope is @requested_scope@ and @internal_scope@ … and it is
+-- empty when each is absent or empty; @max_scope@ does not count, because it is the
+-- serve bound and confers nothing (§6.8)." A built-in is installed by the peer's own
+-- act, so it has no @requested_scope@ (§6.2 step 3: that is a member of a
+-- register-request); @max_scope@ is read by nothing here.
+-- BEFORE (until 2026-12-07, alignment round A3): the declaration's @max_scope@ was
+-- passed as 'grantScopeEmpty''s @requested_scope@, so @system/tree@ (@max_scope@
+-- alone) was minted an EMPTY grant, with its signature and issuance record, and its
+-- absent grant was 403 permission_denied at dispatch.
+builtinNoGrantScope :: ([Value], Maybe [Value]) -> Bool
+builtinNoGrantScope (internal, _maxScope) = grantScopeEmpty internal Nothing
 
 -- | Amendment DRAFT 2, Part B (F146): a handler's grant scope is EMPTY when its
 -- @requested_scope@ and its @internal_scope@ are EACH absent or empty — stated

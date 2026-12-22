@@ -42,9 +42,12 @@ spec = describe "R-c: serve_bound (§6.3, 0.8.3.2); no default self-grant (revis
   -- "the default's shape") were deleted with it; the built-ins' declarations are
   -- pinned in Rev14Spec B1. The tree's serve bound is now its declared max_scope.
   -- PLANT: give system/tree an own grant again, or drop its max_scope.
-  it "system/tree's own grant is EMPTY and its serve bound is its declared max_scope" $ do
+  -- A3 (alignment round, 2026-12-07): system/tree declares max_scope alone, which
+  -- confers nothing and is not a grant scope (§6.2, 0.8.3.27/0.8.3.29), so it has NO
+  -- own grant. BEFORE: "system/tree's own grant is EMPTY" (Just (VArray [])).
+  it "system/tree has NO own grant and its serve bound is its declared max_scope" $ do
     h <- newH False
-    ownGrants h "system/tree" `shouldReturn` Just (VArray [])
+    ownGrants h "system/tree" `shouldReturn` Nothing
     boundGrants <$> serveBound (hPeer h) "system/tree" `shouldReturn` Just (VArray [grantOf ["system/tree"] ["get", "put"] ["/*/*"]])
 
   -- Revision 14 S-15: a handler declaring no scope gets an EMPTY grant (there is
@@ -107,7 +110,9 @@ spec = describe "R-c: serve_bound (§6.3, 0.8.3.2); no default self-grant (revis
     bindAt h "app/s0/x" (makeEntity "primitive/any" (VMap [(VText "v", VText "x")]))
     bindAt h "system/tree" $
       makeEntity "system/handler" (VMap [(VText "interface", VText "system/handler/system/tree")])
-    ownGrants h "system/tree" `shouldReturn` Just (VArray [])
+    -- A3: the tree has no own grant (was: an empty one), so with max_scope removed
+    -- its serve bound is the absent grant, which admits nothing either way.
+    ownGrants h "system/tree" `shouldReturn` Nothing
     r <-
       call h [grantOf ["system/tree"] ["get"] ["app/s0/*"]] "system/tree" "get" (makeEntity "primitive/any" (VMap []))
         (Just (treeGetResource ["app/s0/x"] []))

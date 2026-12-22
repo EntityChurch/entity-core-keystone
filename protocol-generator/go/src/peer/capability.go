@@ -758,7 +758,17 @@ func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, h
 	uri, _ := exec.Text("uri")
 	targetPeer := extractPeer(localPeer, uri)
 	resource, hasResource := exec.Field("resource")
+	return grantsCover(localPeer, granterPeer, operation, handlerPattern, targetPeer,
+		resource, hasResource && resource.Kind == cbor.KindMap, token, declaredKeys)
+}
 
+// grantsCover is the scope-matching inner loop §5.2 lets check_permission and
+// check_grant_covers share ("Implementations MAY share the scope-matching inner loop
+// between check_grant_covers and check_permission"): ONE grant of token must pass all
+// four dimensions — handler, operation, peer, and (when a resource is present) resource,
+// its patterns read in granterPeer's frame. Shared so the two cannot drift: the only
+// difference between them is where the target tuple comes from.
+func grantsCover(localPeer, granterPeer, operation, handlerPattern, targetPeer string, resource cbor.Value, hasResource bool, token Entity, declaredKeys []string) bool {
 	for _, g := range grantsOfToken(token) {
 		// §3.6 rule 2 as the post-0.8.3.23 proposal widens it (P-1): "a grant whose
 		// scope in ANY dimension is unreadable satisfies no dispatch" — including a
@@ -792,7 +802,7 @@ func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, h
 		if !peersMatch(localPeer, targetPeer, peers) {
 			continue
 		}
-		if hasResource && resource.Kind == cbor.KindMap {
+		if hasResource {
 			if !checkResourceScope(localPeer, granterPeer, resource, g.resources) {
 				continue
 			}
@@ -800,6 +810,48 @@ func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, h
 		return true
 	}
 	return false
+}
+
+// checkGrantCovers is §5.2's check_grant_covers(handler_path, operation,
+// resource_target, capability, local_peer_id) — exposed as §9's SHOULD asks, and the
+// check §6.2 names for `revoke` and `configure` ("authorized on the path they write",
+// 0.8.3.42). The target tuple is supplied directly rather than extracted from an
+// EXECUTE: handlerPath is both the handler pattern matched against grant.handlers and
+// the URI the target peer is extracted from. resource is nil for "unchecked".
+//
+//   - capability absent or not a capability → DENY (0.8.3.19): nothing upstream
+//     guarantees one is present (hasCap carries the three-valued state's absence).
+//   - frame_of(capability) through the request's view; null → DENY (0.8.3.32).
+//   - constraints_declared against the handler handlerPath resolves to on THIS peer;
+//     on another peer, or at no handler here, none is declared (§5.6, 0.8.3.42).
+//
+// BEFORE (until 2026-12-07): this peer had no check_grant_covers; revoke and configure
+// built a synthetic probe EXECUTE and ran checkPermission on it. Byte-for-byte the same
+// tuple, so no input separated the two — but the text names this function, and the
+// synthetic EXECUTE is the shape §5.2 says the helper exists to avoid.
+func (p *Peer) checkGrantCovers(handlerPath, operation string, resource *cbor.Value, capability Entity, hasCap bool, resolve resolveFn) bool {
+	if !hasCap || capability.Type != "system/capability/token" {
+		return false
+	}
+	targetPeer := extractPeer(p.localPeer, handlerPath)
+	frame, ok := linkGranterPeer(resolve, p.localPeer, capability)
+	if !ok || frame == "" {
+		return false
+	}
+	var declared []string
+	if targetPeer == p.localPeer {
+		if path, ok := dispatchPath(p.localPeer, handlerPath); ok {
+			if pattern, ok := p.resolveHandler(path); ok {
+				declared = p.declaredConstraintKeys(pattern)
+			}
+		}
+	}
+	var rv cbor.Value
+	if resource != nil {
+		rv = *resource
+	}
+	return grantsCover(p.localPeer, frame, operation, handlerPath, targetPeer,
+		rv, resource != nil && rv.Kind == cbor.KindMap, capability, declared)
 }
 
 // ── §5.5 / §5.6 chain verification + attenuation ────────────────────────────

@@ -234,13 +234,15 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
 
   -- ── B1 ────────────────────────────────────────────────────────────────────
   describe "B1 every built-in declares its scope; there is no default self-grant" $ do
-    -- Close-out B, B-2: a built-in declaring NO scope (no internal_scope, no
-    -- max_scope) has NO grant — not an empty one. The tree declares max_scope, so
-    -- it keeps its (empty) grant.
-    it "[RED] each built-in's stored own grant is exactly its declaration (the tree's is EMPTY, its reach is max_scope; a no-scope built-in has none)" $ do
+    -- Close-out B, B-2: a built-in with an empty GRANT scope has NO grant — not an
+    -- empty one. A3 (alignment round, 2026-12-07): the grant scope is internal_scope
+    -- alone for a built-in; max_scope does not count (§6.2, 0.8.3.27/0.8.3.29), so
+    -- the tree, which declares max_scope alone, has none. BEFORE: "the tree declares
+    -- max_scope, so it keeps its (empty) grant" (@null g && null ms@ below).
+    it "[RED] each built-in's stored own grant is exactly its declaration (the tree has NONE, its reach is max_scope; a no-scope built-in has none)" $ do
       h <- newH True
       got <- mapM (\(pat, _, _) -> (,) pat . grantsOf <$> grantAt h pat) (declared h)
-      got `shouldBe` [(pat, if null g && null ms then Nothing else Just (VArray g)) | (pat, g, ms) <- declared h]
+      got `shouldBe` [(pat, if null g then Nothing else Just (VArray g)) | (pat, g, _) <- declared h]
       maxScopes <- mapM (\(pat, _, _) -> (,) pat . (>>= (`field` "max_scope")) <$> getAt h (relPath h pat)) (declared h)
       maxScopes `shouldBe` [(pat, VArray <$> ms) | (pat, _, ms) <- declared h]
 
@@ -302,9 +304,10 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
     it "the peer's own registrations (the built-ins) carry no parent and no expires_at" $ do
       h <- newH True
       gs <- mapM (\(pat, _, _) -> grantAt h pat) (declared h)
-      -- B-2: the three no-scope built-ins have no grant at all; the four others
-      -- are the peer's own registrations.
-      [(bytesField g "minted_under", uintField g "expires_at") | Just g <- gs] `shouldBe` replicate 4 (Nothing, Nothing)
+      -- B-2: the four no-scope built-ins (A3, 2026-12-07: system/tree among them;
+      -- it was three) have no grant at all; the three others are the peer's own
+      -- registrations.
+      [(bytesField g "minted_under", uintField g "expires_at") | Just g <- gs] `shouldBe` replicate 3 (Nothing, Nothing)
 
   -- ── B3 ────────────────────────────────────────────────────────────────────
   describe "B3 S-15 at configure: the entry carries the token's expires_at and parent" $ do
@@ -339,11 +342,14 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
     -- expired -> capability_expired) are superseded by landed 0.8.3.26 §6.8 (every
     -- failing check is 403 permission_denied) and moved to Rev15Spec R2.
     -- RE-POINTED (close-out B, B-2): echo declares no scope and has no grant to
-    -- unbind; the tree is a peer-registered built-in that has one.
+    -- unbind. RE-POINTED again (alignment round A3, 2026-12-07): the tree's grant
+    -- scope is empty too (max_scope does not count), so it has none; the capability
+    -- handler is a peer-registered built-in that has one.
     it "a peer-registered grant failing presence / signature stays permission_denied (landed section 6.8)" $ do
       h <- newH True
-      unbindAt h "system/capability/grants/system/tree"
-      sc <$> call h [grantOf ["system/tree"] ["get"] ["*", "/*/*"]] "system/tree" "get" (makeEntity "primitive/any" (VMap [])) (Just (treeGetResource ["system/handler/system/tree"] []))
+      unbindAt h "system/capability/grants/system/capability"
+      let dummy = makeEntity "primitive/any" (VMap [(VText "b4", VUInt 1)])
+      sc <$> call h [grantOf ["system/capability"] ["revoke"] ["*", "/*/*"]] "system/capability" "revoke" (makeEntity "system/capability/revoke-request" (VMap [(VText "token", VBytes (entHash dummy))])) Nothing
         `shouldReturn` (403, Just "permission_denied")
 
     it "[RED] configure an entry under a token, revoke the token: request under that entry mints nothing from it" $ do

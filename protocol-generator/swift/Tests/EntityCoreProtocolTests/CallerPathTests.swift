@@ -110,10 +110,14 @@ final class CallerPathTests: XCTestCase {
             ("interface", .text("system/handler/system/tree")),
         ])
         await f.peer.store.bind(path: "/" + f.local.peerID + "/system/tree", h.entity)
+        // M1 alignment A3 (2026-12-07): the tree declares no grant scope (only `max_scope`), so it
+        // holds NO grant (§6.2 0.8.3.29); with `max_scope` gone too, its bound is §6.8 item 1's
+        // "otherwise admits nothing" — `nil` here, which dispatch reads as the empty bound.
+        // BEFORE: an EMPTY own grant, `grants: []`, was the bound.
         let grant = await f.peer.store.getAt(path: Capability.grantPath(localPeerID: f.local.peerID, pattern: "system/tree"))
-        XCTAssertEqual(grant?.data.arrayAt("grants")?.count, 0, "precondition: the tree's own grant is empty")
+        XCTAssertNil(grant, "precondition: the tree holds no own grant")
         let bound = await f.peer.serveBound(pattern: "system/tree", handlerGrant: grant)
-        XCTAssertEqual(bound?.count, 0, "the bound of a handler declaring nothing is its EMPTY own grant, never absent")
+        XCTAssertNil(bound, "no max_scope and no grant: no bound, which admits nothing")
         let (status, data) = try await send(f, op: "get", target: "app/a/x")
         XCTAssertEqual(status, 403, "a handler declaring nothing served a covered caller")
         XCTAssertEqual(data?.textAt("code"), "capability_denied")

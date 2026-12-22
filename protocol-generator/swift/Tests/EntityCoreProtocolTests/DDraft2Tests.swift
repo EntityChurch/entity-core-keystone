@@ -69,13 +69,13 @@ final class DDraft2Tests: XCTestCase {
             ("created_at", .uint(now - 10_000)),
         ])
         XCTAssertTrue(Capability.checkGrantCovers(handlerPath: "entity://\(l)/system/tree", operation: "get",
-                                                  resourceTarget: nil, capability: cap.entity, localPeerID: l),
+                                                  resourceTarget: nil, capability: cap.entity, localPeerID: l, frame: l),
                       "E5 control: the local uri is covered")
         XCTAssertFalse(Capability.checkGrantCovers(handlerPath: "entity://notapeer/system/tree", operation: "get",
-                                                   resourceTarget: nil, capability: cap.entity, localPeerID: l),
+                                                   resourceTarget: nil, capability: cap.entity, localPeerID: l, frame: l),
                        "E5: a uri dispatch_path refuses is NO_PEER, which the local default does not cover")
         XCTAssertFalse(Capability.checkGrantCovers(handlerPath: "entity://\(l)/system/tree", operation: "get",
-                                                   resourceTarget: nil, capability: nil, localPeerID: l),
+                                                   resourceTarget: nil, capability: nil, localPeerID: l, frame: l),
                        "an absent capability is DENY")
     }
 

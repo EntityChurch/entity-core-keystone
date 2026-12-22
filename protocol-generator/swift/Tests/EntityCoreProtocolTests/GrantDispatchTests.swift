@@ -102,15 +102,18 @@ final class GrantDispatchTests: XCTestCase {
         XCTAssertEqual(r.0, 200, "antecedent: \(r.1 ?? "")")
     }
 
-    // (1)/(5) a LANGUAGE-NATIVE handler that DECLARES a scope (`system/tree`: `max_scope`)
-    // whose grant is absent, caller covered. B-2 re-pointed this row off `system/validate/echo`,
-    // which declares none and now legitimately holds no grant.
+    // (1)/(5) a LANGUAGE-NATIVE handler that DECLARES a grant scope (`system/capability`:
+    // `internal_scope`) whose grant is absent, caller covered. B-2 re-pointed this row off
+    // `system/validate/echo`, which declares none and now legitimately holds no grant; M1
+    // alignment A3 (2026-12-07) re-pointed it off `system/tree`, whose only declaration is
+    // `max_scope` — not a grant scope (§6.2 0.8.3.29) — so it too holds none.
     // PLANTS: skip the validation; or exempt language-native (`system/*`) handlers; or widen
     // B-2's admission to every built-in.
     func testMissingGrantOnNativeHandlerIsPermissionDenied() async throws {
         let p = try await peer()
-        await unbindGrant(p, "system/tree")
-        assertAnswer(try await send(p, "system/tree", "get", try cap(["system/tree"], ["get"])), 403, "permission_denied", "row 1/5")
+        await unbindGrant(p, "system/capability")
+        assertAnswer(try await send(p, "system/capability", "configure", try cap(["system/capability"], ["configure"])),
+                     403, "permission_denied", "row 1/5")
     }
 
     // MARK: - B-2 (PROPOSAL-POST-0.8.3.25-B, close-out B): no scope, no grant
@@ -120,14 +123,16 @@ final class GrantDispatchTests: XCTestCase {
     // PLANT: mint the empty grant again; or refuse the absence for compiled no-scope handlers.
     func testB2OwnNoScopeHandlerHoldsNoGrantAndServes() async throws {
         let p = try await peer()
-        for rel in ["system/validate/echo", "system/type", "system/protocol/connect"] {
+        // `system/tree` declares only `max_scope`, which is not a grant scope (§6.2 0.8.3.29;
+        // M1 alignment A3) — BEFORE 2026-12-07 it was in the list below.
+        for rel in ["system/validate/echo", "system/type", "system/protocol/connect", "system/tree"] {
             let bound = await p.store.isBound(path: grantPath(rel))
             XCTAssertFalse(bound, "\(rel): a no-scope built-in was given a grant")
             let admitted = await p.isOwnNoScopeHandler(pattern: rel)
             XCTAssertTrue(admitted, "\(rel)")
         }
-        // Built-ins that declare a scope (internal or max) are never admitted grantless.
-        for rel in ["system/tree", "system/handler", "system/capability", granted] {
+        // Built-ins that declare a grant scope (`internal_scope`) are never admitted grantless.
+        for rel in ["system/handler", "system/capability", granted] {
             let bound = await p.store.isBound(path: grantPath(rel))
             XCTAssertTrue(bound, "\(rel) declares a scope and holds a grant")
             let admitted = await p.isOwnNoScopeHandler(pattern: rel)

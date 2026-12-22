@@ -12,7 +12,8 @@ import (
 )
 
 // stripMaxScope rebinds the tree handler's entity without `max_scope`, so the tree
-// declares nothing: its serve bound falls to its own grant, which bootstrap mints `[]`.
+// declares nothing: its serve bound falls to its own grant, and since 2026-12-07 it has
+// none (an empty grant scope receives no grant, §6.2 0.8.3.27), so the bound admits nothing.
 func stripMaxScope(t *testing.T, p *Peer) {
 	t.Helper()
 	path := "/" + p.localPeer + "/system/tree"
@@ -30,15 +31,23 @@ func stripMaxScope(t *testing.T, p *Peer) {
 	p.store.Bind(path, mustEntity(h.Type, cbor.NewMap(kept...)))
 }
 
-// The serve bound of a handler declaring nothing is present and empty.
+// The serve bound of a handler with an EMPTY own grant and no max_scope is present and
+// empty. (The subject was system/tree with its max_scope stripped until 2026-12-07; the
+// tree now receives no grant at all — §6.2 0.8.3.27, max_scope is not grant scope — so
+// the subject is a handler holding an empty grant: one registered with internal_scope [].)
 // PLANT: decode an empty `grants` as absent, or treat ok==false as "no ceiling".
 func TestS0EmptyOwnGrantIsAnEmptyBound(t *testing.T) {
 	p, err := NewPeer(fixedSeed(0x80))
 	if err != nil {
 		t.Fatal(err)
 	}
-	stripMaxScope(t, p)
-	b, ok := p.serveBound("system/tree")
+	registerDemo(t, p, "app/s0-empty", cbor.Entry("internal_scope", cbor.Value{Kind: cbor.KindArray}))
+	if g, ok := p.store.GetAt(grantPathFor(p.localPeer, "app/s0-empty")); !ok {
+		t.Fatal("antecedent: app/s0-empty holds a grant")
+	} else if v, _ := g.Field("grants"); len(asList(v)) != 0 {
+		t.Fatal("antecedent: app/s0-empty's grant is empty")
+	}
+	b, ok := p.serveBound("app/s0-empty")
 	if !ok || b.Kind != cbor.KindArray || len(b.Array) != 0 {
 		t.Fatalf("serve bound of a handler declaring nothing: ok=%v kind=%v len=%d, want an empty array", ok, b.Kind, len(b.Array))
 	}

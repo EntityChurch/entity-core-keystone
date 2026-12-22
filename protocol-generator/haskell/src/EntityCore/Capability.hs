@@ -43,6 +43,8 @@ module EntityCore.Capability
   , afterPeer
   , checkPathPermission
   , checkPathPermissionIn
+    -- * §5.2 check_grant_covers (the grant probe; §6.2 revoke / configure, 0.8.3.42)
+  , checkGrantCovers
     -- * §6.3 serve bound (0.8.3.2); there is no default self-grant (S-15, rev 14)
   , serveBoundOf
     -- * §6.3 check_caller_path — §6.8 row 1 (0.8.3.1 / 0.8.3.2)
@@ -863,8 +865,10 @@ effectiveTargets localPeer exec =
 -- peer's tree) and @resources@, every one from the same grant entry. Every path
 -- decision in this peer — 'checkCallerPath' (both halves), the listing filter and its
 -- @count@ ('EntityCore.Peer.entryVisible'), the serve bound, a built-in's own-grant
--- writes ('EntityCore.Peer.ownCovers', row 2), @revoke@'s marker and @configure@'s
--- policy path — CALLS this function; none re-implements the loop.
+-- writes ('EntityCore.Peer.ownCovers', row 2) — CALLS this function; none
+-- re-implements the loop. @revoke@'s marker and @configure@'s policy path are NOT
+-- path checks: §6.2 names 'checkGrantCovers' there (alignment round A1, 2026-12-07;
+-- they called this function until then).
 -- BEFORE (until 2026-12-07): THREE DIMENSIONS. @peers@ was not consulted ("the path
 -- is local by construction"), so a grant scoped to another peer, beside a sibling
 -- grant that passed dispatch, authorized this peer's paths when @resource@ was
@@ -926,6 +930,55 @@ checkPathPermissionIn localPeer frame operation path token handlerPattern =
       -- capability token DENIES even if it carries a `grants` array (until
       -- 2026-10-01 'grantsOfToken' read any entity's `grants`, type unchecked).
       entType token == "system/capability/token" && any grantOk (grantsOfToken token)
+
+-- | §5.2's @check_grant_covers@ (the spec says implementations SHOULD expose it),
+-- transcribed. The grant probe: 'checkPermissionDeclaring''s loop with the target
+-- tuple supplied directly rather than read from an EXECUTE.
+--
+-- @
+-- check_grant_covers(handler_path, operation, resource_target, capability, local_peer_id):
+--   if capability is null or not decodable as a capability: return DENY
+--   target_peer = extract_peer(handler_path, local_peer_id)
+--   handler_pattern = handler_path
+--   frame = frame_of(capability, local_peer_id, ctx)
+--   if frame is null: return DENY
+--   for grant in capability.data.grants:
+--     grant_readable; constraints_declared(grant, handler_pattern, target_peer, ...);
+--     operations; handlers; peers (grant.peers or {include:[local_peer_id]})
+--       against target_peer, which must be a canonical peer-id;
+--     resources only when resource_target is not null: check_resource_scope(…, frame)
+--     return ALLOW
+--   return DENY
+-- @
+--
+-- @declared@ is the @constraint_keys@ of the handler @handler_path@ resolves to on
+-- this peer; a target peer other than this one declares none, whatever is passed
+-- (§5.6, 0.8.3.42). @mframe@ is @frame_of@'s answer ('Nothing': the granter does not
+-- resolve — DENY, never the local frame).
+--
+-- WHY IT EXISTS (alignment round, 2026-12-07): §6.2 names THIS function at @revoke@'s
+-- marker and @configure@'s policy entry ("@check_grant_covers(\"system/capability\",
+-- operation, {targets: [P]}, caller_capability, local_peer_id)@"). BEFORE, both sites
+-- called the near-twin 'checkPathPermissionIn' with handler pattern
+-- @system/capability@ — which matched @peers@ against nothing until -G G1 and reads
+-- @resources@ through 'matchesScope', not 'checkResourceScope'.
+checkGrantCovers :: [Text] -> Text -> Maybe Text -> Text -> Text -> Maybe Value -> Maybe Entity -> Verdict
+checkGrantCovers declared localPeer mframe handlerPath operation resourceTarget mcap =
+  case (mcap, mframe) of
+    (Just cap, Just frame)
+      | entType cap == "system/capability/token" ->
+          let targetPeer = extractPeer localPeer handlerPath
+              handlerPattern = handlerPath
+              declaredHere = if targetPeer /= localPeer then [] else declared
+              grantOk g =
+                grWellTyped g
+                  && constraintsDeclared declaredHere g
+                  && matchesScope localPeer operation (grOperations g) IdScope
+                  && matchesScope localPeer handlerPattern (grHandlers g) PathScope
+                  && peersMatch localPeer targetPeer (fromMaybe (Scope [localPeer] []) (grPeers g))
+                  && maybe True (\r -> checkResourceScope localPeer frame r (grResources g)) resourceTarget
+           in if any grantOk (grantsOfToken cap) then Allow else Deny
+    _ -> Deny
 
 -- ── §6.3 serve bound ──────────────────────────────────────────────────────────
 --

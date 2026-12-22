@@ -91,15 +91,27 @@ let ep ~check =
      not be the peers dimension's at all (measured: under plant P-K13-EP the "no peers
      scope" row stayed green with handlers "*"). With "/*/*" every dimension but `peers`
      covers the refused uri, so the row isolates NO_PEER. *)
-  let unscoped = token_of [ grant ~handlers:[ "/*/*" ] ~operations:[ "*" ] ~resources:[ "/*/*" ] ] in
+  (* RE-POINTED 2026-12-07 (M1 alignment A1, count unchanged): check_grant_covers now runs
+     §5.2's `frame = frame_of(capability, ...)` / `if frame is null: return DENY`, so a
+     fixture with no `granter` denies before any dimension and the controls below would go
+     red for the wrong reason (and the DENY rows pass vacuously). The tokens carry the local
+     peer as granter, resolved through [lres]. *)
+  let me = p.Peer.identity in
+  let lres hh = if String.equal hh me.Identity.identity_hash then Some me.Identity.peer_entity else None in
+  let with_granter grants =
+    Model.make ~typ:"system/capability/token"
+      (Cbor.Map [ (Cbor.Text "granter", Cbor.Bytes me.Identity.identity_hash); (Cbor.Text "grants", Cbor.Array grants) ])
+  in
+  let unscoped = with_granter [ grant ~handlers:[ "/*/*" ] ~operations:[ "*" ] ~resources:[ "/*/*" ] ] in
   let star_peers =
-    token_of
+    with_granter
       [ Cbor.Map
           [ (Cbor.Text "handlers", scope [ "/*/*" ]); (Cbor.Text "operations", scope [ "*" ]);
             (Cbor.Text "resources", scope [ "/*/*" ]); (Cbor.Text "peers", scope [ "*" ]) ] ]
   in
   let covers tok u =
-    Capability.check_grant_covers ~local_peer:local ~handler_path:u ~operation:"get" ~resource_target:None (Some tok)
+    Capability.check_grant_covers ~local_peer:local ~resolve_fn:lres ~handler_path:u ~operation:"get" ~resource_target:None
+      (Some tok)
   in
   check "EP (v) check_grant_covers entity://X/system/tree, no peers scope -> DENY" (covers unscoped refused = Capability.Deny);
   check "EP (v) control: check_grant_covers entity://{local}/system/tree, same grant -> ALLOW"
@@ -109,7 +121,7 @@ let ep ~check =
   check "EP (v) control: peers [\"*\"] covers entity://{other}/system/tree -> ALLOW"
     (covers star_peers ("entity://" ^ other ^ "/system/tree") = Capability.Allow);
   check "EP (v) check_grant_covers with no capability -> DENY"
-    (Capability.check_grant_covers ~local_peer:local ~handler_path:("entity://" ^ local ^ "/system/tree")
+    (Capability.check_grant_covers ~local_peer:local ~resolve_fn:lres ~handler_path:("entity://" ^ local ^ "/system/tree")
        ~operation:"get" ~resource_target:None None = Capability.Deny);
   (* check_permission reads the same extract_peer: an in-process EXECUTE at the refused uri. *)
   let exec_at u =

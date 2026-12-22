@@ -101,16 +101,16 @@ func (p *Peer) validateOwnGrant(pattern string) (Entity, bool) {
 // `parent` ("not a §5.5 chain link") — the grant's granter is the local peer and its
 // parent's grantee is the registrant.
 //
-// The ONE admitted absence (close-out B, B-2): a compiled handler the peer installed
-// itself declaring no scope has no grant by design. Its absence answers the ZERO
-// entity, which is no capability — check_path_permission and the outbound sub-dispatch
-// gate deny on it and serveBound finds no ceiling, so it admits nothing. Any other
-// missing grant is 403 permission_denied.
+// The ONE admitted absence (§6.8 item 1, 0.8.3.27/0.8.3.29): a compiled handler the peer
+// installed itself with an empty grant scope has no grant by design (ownNoScope). Its
+// absence answers the ZERO entity, which is no capability — check_path_permission and
+// the outbound sub-dispatch gate deny on it, so it admits nothing of its own; its serve
+// bound is its max_scope when declared (system/tree), else none. Any other missing grant
+// is 403 permission_denied.
 func (p *Peer) validateOwnGrantCode(pattern string) (Entity, string) {
 	g, ok := p.store.GetAt(grantPathFor(p.localPeer, pattern))
 	if !ok {
-		rel := p.stripLocal(pattern)
-		if _, compiled := p.handlers[rel]; compiled && p.noGrant[rel] {
+		if p.ownNoScope(p.stripLocal(pattern)) {
 			return Entity{}, ""
 		}
 		return Entity{}, "permission_denied"
@@ -137,14 +137,46 @@ func (p *Peer) validateOwnGrantCode(pattern string) (Entity, string) {
 	return g, ""
 }
 
+// ownNoScope is the dispatch side of §6.2's no_grant_scope: rel names a compiled handler
+// this peer INSTALLED (a language-native body bound in p.handlers) whose grant scope
+// bootstrap found empty (noGrant, recorded by declaresNoScope at install — the one
+// predicate). It consults only handlers actually installed: with conformance off the
+// §7a system/validate/* handlers are never bound into p.handlers nor recorded in
+// noGrant, so a path there answers as an uninstalled one (permission_denied here, 404
+// at dispatch, which resolves no handler first). It never reads a static table of
+// every spec the peer COULD install (lean's bootstrapHandlers ++ conformanceHandlers).
+func (p *Peer) ownNoScope(rel string) bool {
+	_, compiled := p.handlers[rel]
+	return compiled && p.noGrant[rel]
+}
+
 // storedHop is the next link up a stored entry's persisted chain: `minted_under` (S-15's
 // link, B C-10), else `parent` (a grant stored before the 2026-10-15 rename, and every hop
 // after the first, which is a §5.5 token's own `parent`). ok == false: a root.
-func storedHop(e Entity) ([]byte, bool) {
-	if h, ok := e.Bytes("minted_under"); ok {
-		return h, true
+//
+// THREE STATES, NOT TWO (keystone's fail-closed reading of -F §11.3, "An entry that does
+// not decode, or whose chain does not resolve, still fails the naming closed", with F6's
+// one predicate): a hop field that is PRESENT but not a byte string — a text, an integer,
+// a map — names no entity and is not absence. It does not decode, so bad == true and
+// every reader refuses it: storedAuthorityVerdict (dispatch's validateOwnGrantCode and
+// policy resolution's policyEntryLive) and the withdrawal naming (storedChainRoot →
+// IssuedRootsFor, an error). A present null is absent (§1.3). The same holds for the
+// legacy `parent` hop, read by the same predicate.
+// BEFORE (until 2026-12-07): e.Bytes() answered false for a non-bytes value, so a stored
+// grant or policy entry whose `minted_under` was `"x"` or `7` read as minted by the peer's
+// own act — a ROOT — and was admitted at dispatch and resolution and skipped by naming.
+func storedHop(e Entity) (h []byte, ok bool, bad bool) {
+	for _, k := range []string{"minted_under", "parent"} {
+		v, present := e.Field(k)
+		if !present || v.Kind == cbor.KindNull {
+			continue
+		}
+		if v.Kind != cbor.KindBytes {
+			return nil, false, true
+		}
+		return v.Bytes, true, false
 	}
-	return e.Bytes("parent")
+	return nil, false, false
 }
 
 // storedAuthorityVerdict is S-15 rule 3's reader check over a piece of stored authority
@@ -173,7 +205,10 @@ func (p *Peer) storedAuthorityVerdict(e Entity) Verdict {
 		// The first hop is S-15's `minted_under` (B C-10; `parent` until 2026-10-15,
 		// still read for a grant stored before the rename); every hop after it is the
 		// presented token's own §5.5 `parent` (storedHop — shared with IssuedRootsFor).
-		ph, ok := storedHop(current)
+		ph, ok, bad := storedHop(current)
+		if bad {
+			return VerdictAuthzDeny // a hop that does not decode: refused, as unresolvable is
+		}
 		if !ok {
 			break
 		}

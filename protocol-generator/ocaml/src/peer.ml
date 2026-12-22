@@ -2125,6 +2125,37 @@ let req_grants_of params : (Cbor.t list, outcome) result =
 let req_ttl_of (params : Model.entity option) : int64 option =
   Option.bind params (fun p -> Model.uint_field p "ttl_ms")
 
+(* The constraint keys the handler at [path] (absolute) declares: its stored system/handler's
+   `constraint_keys`, text members only; absent or no handler -- none (every built-in's).
+   S-13 rev 4 / §5.6 (0.8.3.42): the dispatcher's [check_permission] and the capability
+   handler's [check_grant_covers] read the target handler's declaration through this ONE
+   function. *)
+let handler_constraint_keys (t : t) (path : string) : string list =
+  match Option.bind (Store.get_at t.store ~path) (fun he -> Model.field he "constraint_keys") with
+  | Some (Cbor.Array l) -> List.filter_map (function Cbor.Text k -> Some k | _ -> None) l
+  | _ -> []
+
+(* §6.2 *`revoke` and `configure` are authorized on the path they write* [MUST] (0.8.3.42):
+   "the capability handler runs check_grant_covers (§5.2) for the operation on P --
+   check_grant_covers("system/capability", operation, {targets: [P]}, caller_capability,
+   local_peer_id) -- ... whatever EXECUTE.resource carries; DENY is 403 capability_denied".
+   [rel] is P as the text writes it (peer-relative). The granter of the presented
+   capability resolves through the request's view ([included], then durable state), as it
+   did at these sites before.
+   BEFORE (until 2026-12-07, M1 alignment A1): both sites called the near-twin
+   [Capability.check_path_permission_in] in the granter's frame, which read no `peers`
+   until G1 (core -G, 2026-12-07). After G1 the two agree on every input these concrete
+   paths can take (m1_align5's header); the text names this function, so this is it.
+   PLANT P-A1: drop the `peers` match in [Capability.grant_covers] -> m1_align5 "A1" rows
+   red. *)
+let covers_capability_path (t : t) ~included ~(operation : string) ~(rel : string) (cap : Model.entity) : bool =
+  Capability.check_grant_covers ~local_peer:t.local_peer ~resolve_fn:(Capability.resolve included t.store)
+    ~constraint_keys:(handler_constraint_keys t ("/" ^ t.local_peer ^ "/system/capability"))
+    ~handler_path:"system/capability" ~operation
+    ~resource_target:(Some (Cbor.Map [ (Cbor.Text "targets", Cbor.Array [ Cbor.Text rel ]) ]))
+    (Some cap)
+  = Capability.Allow
+
 let capability_handler (t : t) ?(included = []) (exec : Model.entity)
     ~(caller_cap : Model.entity option) : outcome =
   let op = Option.value ~default:"" (Model.text_field exec "operation") in
@@ -2176,7 +2207,8 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
          system/capability/revocations/{hex(target)}, so a grant's resources bound what it
          may revoke as they bound every other write" -- the caller's grant entry covering
          system/capability:revoke must also cover that path, read in its granter's frame
-         (section 5.5a); else 403 capability_denied. No caller (the peer's own act) is not
+         (section 5.5a); else 403 capability_denied. 0.8.3.42 names the function:
+         check_grant_covers ([covers_capability_path]). No caller (the peer's own act) is not
          bounded. The marker is the landed {token, reason?, revoked_at}: revision 13
          section 0.4 withdrew its expires_at ("a marker is a write revoke's authority
          caused, and it is kept, as landed"), so nothing discards one by age. *)
@@ -2185,12 +2217,9 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
           let covered =
             match caller_cap with
             | None -> true
-            | Some cap -> (
-                match Capability.granter_frame ~local_peer:t.local_peer ~resolve_fn:(Capability.resolve included t.store) cap with
-                | None -> false
-                | Some frame ->
-                    Capability.check_path_permission_in ~local_peer:t.local_peer ~frame ~operation:"revoke" ~path:mpath
-                      ~token:cap ~handler_pattern:"system/capability")
+            | Some cap ->
+                covers_capability_path t ~included ~operation:"revoke"
+                  ~rel:("system/capability/revocations/" ^ Model.hex token_h) cap
           in
           if not covered then err 403 "capability_denied" ~message:"revoke: the grant does not cover the marker path"
           else
@@ -2210,13 +2239,7 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
       let configure_covers pp =
         match caller_cap with
         | None -> true
-        | Some cap -> (
-            match Capability.granter_frame ~local_peer:t.local_peer ~resolve_fn:(Capability.resolve included t.store) cap with
-            | None -> false
-            | Some frame ->
-                Capability.check_path_permission_in ~local_peer:t.local_peer ~frame ~operation:"configure"
-                  ~path:("/" ^ t.local_peer ^ "/system/capability/policy/" ^ pp)
-                  ~token:cap ~handler_pattern:"system/capability")
+        | Some cap -> covers_capability_path t ~included ~operation:"configure" ~rel:("system/capability/policy/" ^ pp) cap
       in
       let configure_entry pp =
         match params with
@@ -2236,7 +2259,7 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
                        it writes, policy/{peer_pattern} AS WRITTEN once classification
                        (below, the caller) has decided its form, whatever `resource` names --
                        by the same predicate `revoke` applies to its marker path
-                       (check_path_permission in the presented capability's granter frame).
+                       ([covers_capability_path]: §5.2 check_grant_covers, as §6.2 names it).
                        After classification's 400s, before scope_exceeds_authority. No caller
                        (the peer's own act) is not bounded. BEFORE (until 2026-12-01): only
                        the operation was checked (by the dispatcher, on `resource`), so a
@@ -3350,11 +3373,7 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                       in
                       (* S-13 rev 4: the target handler's declared constraint keys, read
                          from its stored system/handler; absent = none (every built-in). *)
-                      let constraint_keys =
-                        match Option.bind (Store.get_at t.store ~path:pattern) (fun he -> Model.field he "constraint_keys") with
-                        | Some (Cbor.Array l) -> List.filter_map (function Cbor.Text k -> Some k | _ -> None) l
-                        | _ -> []
-                      in
+                      let constraint_keys = handler_constraint_keys t pattern in
                       let permitted =
                         match granter_peer with
                         | None -> false

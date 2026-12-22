@@ -258,7 +258,9 @@ func TestRlPrimeUncoveredCallerAtBodilessHandlerIsCapabilityDenied(t *testing.T)
 func TestB2OwnNoScopeHandlerHasNoGrant(t *testing.T) {
 	f := newRD(t, WithOpenGrants())
 	defer f.done()
-	for _, rel := range []string{"system/validate/echo", "system/protocol/connect"} {
+	// system/tree declares max_scope alone, and max_scope is not grant scope (§6.2
+	// 0.8.3.27/0.8.3.29; §6.9 names it): it is one of these since 2026-12-07.
+	for _, rel := range []string{"system/validate/echo", "system/protocol/connect", "system/tree"} {
 		if g, ok := f.p.store.GetAt(grantPathFor(f.p.localPeer, rel)); ok {
 			t.Errorf("%s: an own no-scope handler holds a grant entity %s", rel, hexOf(g.Hash))
 		}
@@ -266,8 +268,8 @@ func TestB2OwnNoScopeHandlerHasNoGrant(t *testing.T) {
 			t.Errorf("%s: not recorded as a no-scope handler", rel)
 		}
 	}
-	// Declared-scope handlers keep theirs (system/tree declares max_scope).
-	for _, rel := range []string{"system/tree", "system/handler", "system/capability", rdGranted} {
+	// Declared-grant-scope handlers keep theirs.
+	for _, rel := range []string{"system/handler", "system/capability", rdGranted} {
 		if _, ok := f.p.store.GetAt(grantPathFor(f.p.localPeer, rel)); !ok {
 			t.Errorf("%s: a handler that declares a scope lost its grant", rel)
 		}

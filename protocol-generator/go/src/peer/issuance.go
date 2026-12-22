@@ -184,7 +184,7 @@ func (p *Peer) IssuedRootsFor(identityHash []byte, now uint64) ([]Entity, error)
 			if base == "system/capability/policy/" && se.e.Type != "system/capability/policy-entry" {
 				continue // a token-shaped seed entry: read by its signature, minted under nothing
 			}
-			if _, ok := storedHop(se.e); !ok {
+			if _, ok, bad := storedHop(se.e); !ok && !bad {
 				continue // minted by the peer's own act: a root, recorded (branch a) if presentable
 			}
 			// -F Am. 2 F9: NO reader's verdict is read here. An entry storedAuthorityVerdict
@@ -251,7 +251,10 @@ func (p *Peer) storedChainRoot(e Entity, where string) (Entity, error) {
 			return Entity{}, errors.New("issued roots: the chain of " + where + " cycles")
 		}
 		visited[hexOf(current.Hash)] = true
-		h, ok := storedHop(current)
+		h, ok, bad := storedHop(current)
+		if bad {
+			return Entity{}, errors.New("issued roots: the chain of " + where + " does not decode (a hop that is not a byte string)")
+		}
 		if !ok {
 			return current, nil
 		}

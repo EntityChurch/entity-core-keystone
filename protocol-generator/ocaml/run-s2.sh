@@ -349,6 +349,10 @@ kat() {
 #         m1_d41 +2 (F9's record row inverted to F6)). Re-pointed: m1_fix11 F1 ttl 0, m1_k2 SWEEP.
 #  3043 = 3000 + 43 (2026-12-07, core -G G1 + -F Amendment 2 F9; test/m1_roundg.ml 42, m1_v24
 #         +1 (V3a's foreign-X row re-pointed by G1)). Inverted: m1_roundf F3W unresolvable link.
+#  3135 = 3043 + 92 (2026-12-07, the M1 alignment round A1-A4; test/m1_align5.ml 92: A1 59
+#         (wire 12, frame 4, a 21-input x 2-path agreement table + its antecedent), A2 20, A3 6,
+#         A4 7). Re-pointed, count unchanged: m1_k13 EP (v)'s fixtures carry a granter (§5.2
+#         check_grant_covers' frame step). Plants P-A1/A1F/A1C/A2/A3/A4 in m1_align5's header.
 #  2918 = 2857 + 61 (2026-12-02, PROPOSAL-POST-0.8.3.42-A DRAFT 6: K-02c-1's count by the unit
 #         a binding reads whole, (f) met at the decision, the drain's closed list of ends,
 #         P7-a, at ecs, tls13 and plain; test/m1_d6.ml). 6 red before (F4 x3 bindings x2);
@@ -370,7 +374,7 @@ kat() {
 #         Re-pointed, count unchanged: fixtures that leaned on the store for a chain's
 #         identities (G7), a granter-less caller cap at configure (F2), an unrun-format
 #         "non-matching" expected_hash (Z2), and ZT (Z-h: 200).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3043}"
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3135}"
 
 core() {
   local out

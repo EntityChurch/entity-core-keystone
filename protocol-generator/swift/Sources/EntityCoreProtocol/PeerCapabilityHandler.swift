@@ -350,6 +350,41 @@ extension Peer {
         return granterFrame(of: cap, view: view)
     }
 
+    /// §5.2 `check_grant_covers(handler_path, operation, resource_target, capability,
+    /// local_peer_id)` with the two inputs the static transcription cannot resolve for itself:
+    /// `frame_of(capability, local_peer_id, ctx)` — the capability's granter through the
+    /// request's view (`ctx.callerFrame` when it is the capability dispatch resolved, else
+    /// `included` and the store; a multi-sig root reads local; `nil` → DENY, no local
+    /// fallback) — and `constraints_declared`'s set: the `constraint_keys` of the handler
+    /// `handler_path` resolves to on this peer (§6.6), `[]` for another peer or no handler.
+    func checkGrantCovers(handlerPath: String, operation: String,
+                          resourceTarget: Capability.ResourceTarget?, capability: Entity?,
+                          ctx: HandlerContext) async -> Bool {
+        guard let cap = capability, cap.type == "system/capability/token" else { return false }
+        var frame: String?
+        if let f = ctx.callerFrame, let cc = ctx.callerCapability, cc.contentHash == cap.contentHash {
+            frame = f
+        } else if Capability.isMultiSig(cap) {
+            frame = localPeerID
+        } else {
+            var view = ctx.included
+            if let gh = cap.data.bytesAt("granter"), view[HashKey(gh)] == nil, let gp = await store.getByHash(gh) {
+                view[HashKey(gh)] = gp
+            }
+            frame = granterFrame(of: cap, view: view)
+        }
+        var declared: Set<String> = []
+        if Capability.extractPeer(handlerPath, localPeerID: localPeerID) == localPeerID,
+           let canon = Capability.dispatchPath(handlerPath, localPeerID: localPeerID),
+           let resolved = await resolveHandler(canon),
+           let h = await store.getAt(path: resolved.pattern) {
+            declared = Set(h.data.arrayAt("constraint_keys")?.compactMap { $0.textValue } ?? [])
+        }
+        return Capability.checkGrantCovers(
+            handlerPath: handlerPath, operation: operation, resourceTarget: resourceTarget,
+            capability: cap, localPeerID: localPeerID, frame: frame, declaredConstraintKeys: declared)
+    }
+
     enum HandlerPatternDerivation { case pattern(String), refused(UInt64, String) }
 
     /// The install pattern `register` and `unregister` act on: §6.2 "read as
@@ -541,12 +576,20 @@ extension Peer {
             return try errorResponse(requestID: requestID, status: 400, code: "unexpected_params")
         }
         let path = revocationMarkerPath(token)
-        if let cap = ctx.callerCapability {
-            guard Capability.checkPathPermission(operation: "revoke", path: path, handlerPattern: "system/capability",
-                                                 grants: Capability.authorityGrants(cap), localPeerID: localPeerID,
-                                                 resourceFrame: ctx.callerFrame ?? localPeerID) else {
-                return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
-            }
+        // §6.2 *`revoke` and `configure` are authorized on the path they write* (0.8.3.42):
+        // `check_grant_covers("system/capability", "revoke", {targets: [P]}, caller_capability,
+        // local_peer_id)`, P = `system/capability/revocations/{hex(params.token)}`, whatever
+        // `EXECUTE.resource` carries; DENY → 403 capability_denied, nothing written.
+        // BEFORE (M1 alignment A1, 2026-12-07): the near-twin `check_path_permission` on the
+        // caller's grants, run only `if let` a caller capability — an ABSENT one (an in-process
+        // context; dispatch always carries one) skipped the check and wrote the marker, where
+        // §5.2 answers DENY (0.8.3.19) — and in `callerFrame ?? localPeerID`, a local fallback
+        // `frame_of` never takes.
+        guard await checkGrantCovers(
+            handlerPath: "system/capability", operation: "revoke",
+            resourceTarget: Capability.ResourceTarget(targets: ["system/capability/revocations/" + Hex.encode(token)], exclude: []),
+            capability: ctx.callerCapability, ctx: ctx) else {
+            return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
         }
         guard await ownGrantPermits(ctx, paths: [path]) else {
             return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
@@ -689,13 +732,18 @@ extension Peer {
         // dispatcher's check still ran; this one is not replaced by it, and the write stays under
         // the handler's own grant. BEFORE (until 2026-12-01): only the dispatcher's check, on
         // `resource`, so a caller authorized for one entry could write any peer's.
+        //
+        // M1 alignment A1 (2026-12-07): the check is §5.2's `check_grant_covers` as §6.2 names
+        // it — `check_grant_covers("system/capability", "configure", {targets: [P]},
+        // caller_capability, local_peer_id)`. BEFORE: `check_path_permission` on the caller's
+        // grants, skipped when no caller capability was present (§5.2: DENY) and read in
+        // `callerFrame ?? localPeerID` (§5.2 `frame_of`: no local fallback).
         let path = "/" + localPeerID + "/system/capability/policy/" + peerPattern
-        if let cap = ctx.callerCapability {
-            guard Capability.checkPathPermission(operation: "configure", path: path, handlerPattern: "system/capability",
-                                                 grants: Capability.authorityGrants(cap), localPeerID: localPeerID,
-                                                 resourceFrame: ctx.callerFrame ?? localPeerID) else {
-                return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
-            }
+        guard await checkGrantCovers(
+            handlerPath: "system/capability", operation: "configure",
+            resourceTarget: Capability.ResourceTarget(targets: ["system/capability/policy/" + peerPattern], exclude: []),
+            capability: ctx.callerCapability, ctx: ctx) else {
+            return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
         }
         let callerGrants = ctx.callerCapability.map(Capability.grants(of:)) ?? []
         if !scopeWithinCaller(g, callerGrants, presentedFrame: await presentedFrame(ctx)) {
@@ -708,8 +756,9 @@ extension Peer {
         }
         // S-15 rules 2–3 (rev-14 M1 round, B3): the entry carries the presented capability's
         // `expires_at` (none if it has none) and its content hash as `minted_under` (B C-10;
-        // was `parent`), both set HERE — a caller-supplied value of either is dropped. An entry the
-        // peer writes itself (no caller capability) carries neither.
+        // was `parent`), both set HERE — a caller-supplied value of either is dropped. (The
+        // no-caller-capability arms below are unreachable since M1 alignment A1: `check_grant_covers`
+        // above refuses an absent capability, so every entry written here carries `minted_under`.)
         var fields: [(String, CBORValue)] = []
         if case let .map(pairs) = p {
             for (k, v) in pairs {

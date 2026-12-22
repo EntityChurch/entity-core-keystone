@@ -830,6 +830,10 @@ let () =
   (* 2026-12-07: core -G G1 (rows G-1..G-4) and core -F Amendment 2 (F9; rows F-9 and F-10)
      (test/m1_roundg.ml). *)
   M1_roundg.roundg ~check;
+  (* 2026-12-07: the M1 alignment round -- A1 revoke/configure call check_grant_covers, A2 a
+     non-bytes minted_under does not decode, A3 the no-grant-scope test, A4 the conformance
+     handlers off (test/m1_align5.ml). *)
+  M1_align5.align5 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1066,6 +1070,13 @@ let () =
        two red). Re-derived from §2.10, count unchanged (`once` left the core at .40): 17 rows
        that asserted withdrawn `once` behaviour, in m1_draft7 O1/O6/O10, m1_align AL2a/AL2b/AL7,
        m1_fold D1/D2, m1_amend2 D1/D7. See run-s2.sh.
+     3135 = 3043 + 92 (2026-12-07, the M1 alignment round: test/m1_align5.ml 92 -- A1 59 (revoke /
+       configure call check_grant_covers: wire 12, frame 4, a 21-input x 2-path agreement table
+       with its antecedent 43), A2 20 (a non-bytes minted_under does not decode, at both readers
+       and the naming), A3 6 (the no-grant-scope test: max_scope does not count), A4 7 (the
+       conformance handlers are not consulted with --validate off)). Re-pointed, count unchanged:
+       m1_k13 EP (v)'s check_grant_covers fixtures carry a granter (§5.2's frame step). Plants in
+       m1_align5's header.
      3043 = 3000 + 43 (2026-12-07, core -G G1 and -F Amendment 2 F9: test/m1_roundg.ml 42 --
        G-4 7, G-1 6, G-2/G-3 7, F-10 10, F-9 12 -- and m1_v24 +1 (V3a's foreign-X row
        re-pointed to DENY by G1, its readability antecedent moved to the local id)). Inverted
@@ -1099,7 +1110,7 @@ let () =
        "non-matching" expected_hash that is an unrun format (Z2: C6, PUT, PUT-H, KC15), and
        ZT re-derived to Z-h (200). Plants in m1_d41's header. See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 3043 in
+  let floor = 3135 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1
