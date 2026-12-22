@@ -210,6 +210,9 @@ lint:
 	@# A who-moves split in a sent packet names all five M1 seats; a fifth left to be inferred was read as the
 	@# other half (our -02-c K-02c-2: swift). Regression suite: `python3 tools/who-moves-gate.py --self-test`.
 	@python3 tools/who-moves-gate.py
+	@# The generator's phase files carry process, never protocol text (REVIEW-2026-12-06-a §3).
+	@# Regression suite: `python3 tools/generator-spec-free-gate.py --self-test`.
+	@python3 tools/generator-spec-free-gate.py
 	@echo "lint: gating PUBLISHED conformance anchors (read-only)…"
 	@# Third root-level invariant. A published number must be anchored by a digest of
 	@# the oracle's content, not by a commit: [ADR-0027] authors published commits fresh
@@ -356,6 +359,7 @@ lint:
 	@python3 tools/kprobe-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: kprobe-gate — re-run: python3 tools/kprobe-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/s3-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: s3-gate — re-run: python3 tools/s3-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/who-moves-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: who-moves-gate — re-run: python3 tools/who-moves-gate.py --self-test" >&2; exit 1; }
+	@python3 tools/generator-spec-free-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: generator-spec-free-gate — re-run: python3 tools/generator-spec-free-gate.py --self-test" >&2; exit 1; }
 	@echo "lint: 15 gate self-tests OK (harness, zlabel, coherence, review-authority, verdict, kind-c, skip-provenance, keystone-spec, ascii-wire, spec-pin, doc-standard, watermark-scan, kprobe, s3, who-moves)"
 	@echo "lint: gating the Kind C publication boundary (read-only)…"
 	@# The tenth gate, and the newest kind of thing in the tree. Kind C is a check

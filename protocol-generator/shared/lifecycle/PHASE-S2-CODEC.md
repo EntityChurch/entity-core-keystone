@@ -4,7 +4,7 @@
 
 ## Objective
 
-Build the codec layer of `entity-core-protocol-<lang>`: ECF encode/decode, content_hash, peer-id parse/format, Ed25519 sign/verify, signature/envelope verify. Per the profile's `codec_strategy`:
+Build the codec layer of `entity-core-protocol-<lang>`: canonical encode/decode, content hash, peer-id parse/format, signature sign/verify, signature/envelope verify, **and the secure channel's cryptographic core** (whatever the pinned spec's mandatory channel requires — handshake, key agreement, record seal/open). Per the profile's `codec_strategy`:
 - `native`: implement using the language's CBOR + Ed25519 libraries
 - `ffi`: implement as a thin shim around the codec C-ABI (`libentitycore_codec`, from either `entity-core-codec-ffi-{rust,c}`) via the language's FFI primitive; declarations from `ffi-generator/c-abi/spec/entitycore_codec.h`
 - `interop`: implement as a thin wrapper around a sibling-runtime native codec (e.g. Clojure → Java codec)
@@ -13,8 +13,8 @@ If a `native` strategy proves non-viable here — the canonical layer can't be m
 
 ## Inputs
 
-- `protocol-generator/shared/spec-data/<version>/` — entity shapes, hash construction, varint encoding, peer-id grammar
-- `protocol-generator/shared/test-vectors/<version>/` — round-trip fixtures (canonical CBOR bytes; decoded form; expected hash)
+- `protocol-generator/shared/spec-data/<version>/` — entity shapes, hash construction, varint encoding, peer-id grammar, the secure channel
+- `protocol-generator/shared/test-vectors/<corpus>/` — corpora identified by name, each with its own `CHANGELOG.md`: `ecf-conformance/` (round-trip fixtures: canonical bytes, decoded form, expected hash), `session/` (seeded known-answer vectors for the secure channel), and the signature-strictness and agility corpora beside them. Use every corpus whose subject your codec covers
 - `ffi-generator/c-abi/entity-core-codec-ffi-rust/output/libentitycore_codec.{so,dll,dylib}` — a conforming codec C-ABI impl for byte-identity cross-check (any conforming impl works; spec at `ffi-generator/c-abi/spec/`)
 - `protocol-generator/<lang>/profile.toml` — what to use, how to package
 - `protocol-generator/<lang>/templates/` — language scaffolds
@@ -26,8 +26,8 @@ Your codec output MUST be byte-identical to the test-vector corpus (and to any c
 - Integer minimal encoding (don't use 2-byte encoding for values that fit in 1)
 - Negative integer encoding (major type 1, value = -1 - n)
 - Float canonicalization (shortest preserving value)
-- Optional field absent vs null vs zero (V7 §1.3 — absent ≠ null ≠ zero on the wire)
-- Varint format codes (V7 §1.5 / §7.3; multikey leb128)
+- Optional field absent vs null vs zero (absent ≠ null ≠ zero on the wire)
+- Varint format codes: decode them as varints, never as a fixed first byte, even where every code in today's table fits in one
 
 ## Pinned conformance invariants (read before building)
 
@@ -46,7 +46,7 @@ podman run $PODMAN_RUN_CAPS --rm -v $PWD:/work entity-core-keystone/<lang-toolch
     --vectors /work/protocol-generator/shared/test-vectors/ecf-conformance/
 ```
 
-Output must report all vectors as `PASS` (encode + decode + hash). Any `FAIL` blocks phase exit.
+Output must report all vectors as `PASS` (encode + decode + hash). Any `FAIL` blocks phase exit. If the codec implements the secure channel natively, it also replays every `session/` known-answer vector byte-for-byte from both sides; if it consumes the C-ABI session, it passes the same vectors through the binding.
 
 ## What you write
 

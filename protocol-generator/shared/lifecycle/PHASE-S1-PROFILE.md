@@ -11,9 +11,9 @@ Survey the target language's ecosystem and author a complete `protocol-generator
 | Surface | What to find |
 |---|---|
 | **CBOR library** | Canonical CBOR support (RFC 8949 §4.2 deterministic encoding). Maturity, audit history, last release date, GitHub stars (rough proxy). Multiple candidates → pick one with reasoning |
-| **Ed25519 library** | Signature + key generation + verification. Audited if possible. Native crypto preferred over libsodium binding where mature |
-| **SHA-256** | Universal; just note which standard library provides it |
-| **Varint / leb128** | Some languages need a small impl for the multikey varint format codes (V7 §1.5, §7.3). Check |
+| **Signature + hash primitives** | Every signature and hash algorithm the pinned spec requires of a core peer (read them from the spec; do not assume a list). Key generation, signing, verification. Audited if possible. Native crypto preferred over a libsodium binding where mature |
+| **Secure-channel primitives** | The spec makes a secure channel mandatory under every connection. List every primitive it requires (key exchange, KEM, AEAD, …) from the pinned spec, and for each: native? audited? **can it be driven deterministically from a seed**, so the session known-answer vectors (`shared/test-vectors/session/`) can be replayed? A language that cannot do all of them natively consumes the codec C-ABI's session surface instead — decide here, not at S4 |
+| **Varint / leb128** | Format codes are varints in the spec's encoding. Some languages need a small impl. Check |
 | **Build system** | What an idiomatic project uses (`dotnet` / `cargo` / `gradle` / `npm` / `mvn` / `mix` / …) |
 | **Test framework** | What the ecosystem standard is |
 | **Async story** | Native async (e.g. .NET `Task`, JS `Promise`, Rust `async fn`)? Or callback-based? Or thread-based? |
@@ -41,7 +41,7 @@ If the target language doesn't have an existing `containers/<toolchain>/Containe
 
 Per the matrix in `research/LANDSCAPE.md` tier assignment + your library survey, pick:
 
-- `codec_strategy = "native"` if the ecosystem has mature canonical CBOR + audited Ed25519 → use native libraries
+- `codec_strategy = "native"` if the ecosystem has mature canonical CBOR + audited versions of the spec's signature, hash and secure-channel primitives → use native libraries (a native codec with a C-ABI session is a valid split; record it)
 - `codec_strategy = "ffi"` if either is immature → consume the codec C-ABI (`libentitycore_codec`, from `entity-core-codec-ffi-{rust,c}`; spec at `ffi-generator/c-abi/spec/`) via the language's FFI primitive
 - `codec_strategy = "interop"` if the language shares a runtime with a sibling that already has a native codec (e.g. Clojure on JVM can interop with the Java codec)
 

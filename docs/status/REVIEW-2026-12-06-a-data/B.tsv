@@ -1,0 +1,393 @@
+start_line	end_line	words	class	flags	note
+1855	1858	12	NAV		§4 / §4.0 headings
+1859	1860	100	WIRE	+PROV	channel contract; signatures carry guarantees not binding; no negotiation; inline version stamp
+1861	1865	131	WIRE		C-0 fresh binding value, C-5 whole messages; CLOSE message ends direction
+1866	1872	115	MODEL		secure binding properties C-1..C-4
+1873	1874	119	MODEL		what a binding declares; binding authenticates no identity
+1875	1876	124	RAT	+PROV	spec-authoring meta-rule: core reads secure-ness in exactly three places; invariants keeping list closed
+1877	1878	85	WIRE		transport is ordered reliable stream; WS boundaries meaningless; text-mode WS MUST NOT
+1879	1886	27	WIRE		transport message grammar DATA/CLOSE
+1887	1888	142	WIRE	EDGE-NECESSARY	malformed/unprotected message ends session with no byte; empty DATA ok; define 'no byte'; rekey RECOMMENDED
+1889	1890	240	WIRE	EDGE-SMELL,+PROV	half-close/drain; CLOSE meaning forked by binding security. Simpler: CLOSE never proves non-admission; rely on signed 503 only
+1891	1892	68	RESTATE	DUP(1889-1890)	summary of what caller learns from close/503/connection_broken
+1893	1894	29	MODEL		scope: hash-verified fetch without EXECUTE is not a connection
+1895	1898	106	MODEL	+PROV	§4.0a: binding = separate versioned doc; table is registry
+1899	1904	140	WIRE		binding registry table: ecs/tls13/plain, secure flag, max DATA bodies
+1905	1906	159	WIRE	+PROV	binding named by address (system/transport.channel); absent=ecs; no in-band choice; downgrade rationale
+1907	1908	122	WIRE	EDGE-SMELL,+PROV,+CONF	misdirected opening; same-port multi-binding demux by first 3 bytes. Simpler: one binding per address/port, no demux rule
+1909	1910	85	CONF	+PROV	ecs floor per peer; plain-only peer 'not floor-conformant, no class'; no fallback to insecure (WIRE)
+1911	1912	65	CONF	+PROV	listening peer accepts ecs over TCP; browser peers conformant but not floor-conformant as listener
+1913	1914	50	RAT	+PROV	SHOULD accept ecs over WebSocket; browser wss/certificate deployment note
+1915	1915	36	WIRE	EDGE-NECESSARY	TCP listener closes HTTP request line with no byte; WS listener distinct
+1916	1916	42	RESTATE		where WS address is published; EXTENSION-NETWORK's SHOULD restated
+1917	1918	22	MODEL		published address never unspecified host
+1919	1920	51	RAT		what plain costs: P-2/P-3/P-5 lost
+1921	1922	3	NAV		§4.1 heading
+1923	1937	73	EX		flow sequence diagram
+1938	1939	95	WIRE	+PROV	responder sends first frame (hello+peer+session-proof) immediately; initiator authenticates then authenticate+pipeline
+1940	1941	59	WIRE	+PROV	session symmetric; either end EXECUTEs; demux by root type
+1942	1943	4	NAV		§4.2 heading
+1944	1944	365	WIRE	EDGE-SMELL,+INTERNAL,+PROV	pre-auth: only authenticate answered; refused-authenticate drain enumerates which §4.10 bounds end it; buffering rule. Simpler: refuse, CLOSE, close transport
+1945	1945	65	RESTATE		connect path pre-authorized; quotes §3.2 exemption
+1946	1959	201	PROV	EDGE-SMELL,+RESTATE(§6.2)	'ping is an EXAMPLE, not core'; rules 501 not 400; history of misreading. Simpler: drop the ping example; §6.2 already covers 501
+1960	1960	13	RESTATE	DUP(1945,1969)	connect-path EXECUTE accepted without author/capability
+1961	1961	50	RESTATE	+PROV	401 vs 403 per §5.2a; 'previously said blanket 403' history
+1962	1962	33	WIRE	EDGE-NECESSARY	second authenticate 409 connection_already_established; keepalive served
+1963	1963	183	MODEL	EDGE-SMELL,+INTERNAL,+PROV	authenticate delivers current grant; token reuse conditions; revoke-on-remint; record-before-send. Simpler: handshake token bound to session lifetime
+1964	1966	23	MODEL		session state per-session; multiple sessions independent
+1967	1968	6	NAV		§4.2a heading
+1969	1970	73	WIRE	EDGE-NECESSARY,+PROV	connect EXECUTE carries none of author/capability/audience/expires_at; refused if any
+1971	1971	39	WIRE		own-peer request over secure binding needs no expires_at
+1972	1972	67	WIRE	EDGE-SMELL	unprotected (carried or insecure-binding) request MUST carry expires_at, else 400. Simpler: every authored request carries expires_at
+1973	1973	89	MODEL		carried request runs under own capability only; confused-deputy rationale
+1974	1974	50	WIRE	+PROV	repeat within expires_at allowed; MUST NOT refuse a repeat; at-most-once is EXTENSION-ONCE
+1975	1977	76	WIRE	+RESTATE(§3.3)	response to carried request returns on arrival session; bad response discarded
+1978	1979	124	WIRE	+RAT,+PROV	resend uses new request_id; rationale about kept answers
+1980	1981	41	RAT		core keeps no record of requests; replay bounded by channel/expires_at
+1982	1985	68	WIRE		URIs peer-relative during setup, either form after
+1986	1987	5	NAV		§4.4 heading
+1988	1989	33	WIRE	+PROV	responder first frame: hello root under ECFv1-SHA-256, included peer/proof/signature
+1990	2014	78	EX		CBOR responder first frame
+2015	2016	23	WIRE		first frame answers nothing; negotiation failure = authenticate refusal
+2017	2021	45	WIRE		authenticate response result = system/capability/grant with token + included
+2022	2023	3	NAV		'Normative wire example' label
+2024	2083	173	EX		CBOR authenticate response envelope
+2084	2085	39	RAT	+PROV	two signatures; only one is the response's
+2086	2087	134	PROV	+RESTATE(§3.5)	system/peer has two fields; why example matters; pre-v7.65 shape history
+2088	2100	46	MODEL		SHOULD initial grant floor (code block)
+2101	2102	57	MODEL	+PROV	MAY grant more; read-only SHOULD; signature:keep not in floor; constrains other specs' defaults
+2103	2104	103	RAT		explanation of grant dimensions and floor grants
+2105	2106	84	MODEL	+PROV,?INTERNAL	handshake grant = floor ∪ policy-table entry (exact-or-default); 'v7.63 F8'
+2107	2108	93	RAT	EDGE-SMELL	no-op when capability handler absent; admits it only applies to non-conformant peers. Simpler: delete
+2109	2110	34	RAT		two-trigger-point story
+2111	2112	76	RAT		why union vs subset-validation
+2113	2122	115	EX		worked example handshake vs request
+2123	2124	86	MODEL	+PROV	both ends grant floor ∪ policy entry; authenticate MAY carry grant
+2125	2126	147	MODEL	EDGE-SMELL,+PROV	handshake mint TTL from policy entry; dead entry matches, grants nothing, still sets ttl. Simpler: dead entry = absent
+2127	2128	34	WIRE	+PROV	connect:renew on established session returns current grant; counts against §4.10(h)
+2129	2130	6	NAV		§4.5 heading
+2131	2132	14	WIRE		hello defaults for hash_formats/key_types
+2133	2134	84	RAT	+PROV	protocols = §8.4 identifiers, no absent arm (normative ~20 words); rest rationale about undetectable misvalue
+2135	2136	104	WIRE	EDGE-NECESSARY,+RAT	protocols absent/empty -> 400 invalid_request; incompatible_protocol only for non-empty disjoint set; remedy rationale
+2137	2138	51	WIRE	+PROV	negotiation from hello and authenticate declarations, evaluated at authenticate step 0
+2139	2143	209	WIRE		single-active-value (hash_formats, initiator order) vs accept-set (key_types, mutual verifiability); codes
+2144	2145	53	MODEL		definition of the two negotiation classes; future fields must be classified (spec-authoring rule)
+2146	2147	62	RESTATE	+PROV	session binds negotiation via proofs and C-4 (homes §4.6, §4.0)
+2148	2149	73	RESTATE	DUP(2142,2212)	unsupported key_type reject point; MAY also reject later as defense in depth
+2150	2155	88	RESTATE	DUP(2131-2143),+PROV	summary table of hello fields/defaults/negotiation
+2156	2157	8	NAV		§4.5a heading
+2158	2160	81	WIRE		item 1: wire/identity-surface entities authored under active format
+2161	2162	182	WIRE	EDGE-SMELL,+RAT,+PROV	1a: system/peer pinned to ECFv1-SHA-256 everywhere. Simpler: identity hash defined format-independently; no multi-format identity surface
+2163	2164	23	WIRE	EDGE-NECESSARY,+PROV	1b: first frame and authenticate encoded under floor
+2165	2166	88	WIRE	EDGE-SMELL,+PROV	1a exemption from transmission prohibition (patch over patch). Simpler: same as 1a
+2167	2168	141	PROV	+RAT	'derives is a property not a prohibition on fetching'; ruling on a misreading with history parenthetical
+2169	2169	92	MODEL		item 2: wire-surface authoring rule; content entities keep home format
+2170	2170	59	MODEL	EDGE-SMELL	item 3: relay carve-out; cross-format relay out of v1 scope. Simpler: single hash format in v1
+2171	2171	153	MODEL	+INTERNAL	item 4: one format per connection; no re-derivation of received identity hash; 'one function not two' is code organization
+2172	2172	86	MODEL	EDGE-SMELL,+INTERNAL	item 5: cap chains do not cross formats; mint fresh chains; persistent-cap cache. Simpler: single v1 hash format
+2173	2175	61	RAT		disjoint sets cannot connect; SHOULD advertise all; format is connection property
+2176	2177	6	NAV		§4.6 heading
+2178	2179	23	WIRE	+PROV	session proof definition intro
+2180	2206	128	WIRE		pseudocode: proof, peer_entity, signature entity, included placement
+2207	2209	129	WIRE	+RAT,+PROV	proof non-reflection/replay properties; declarations covered; valid only on its binding value
+2210	2211	51	WIRE		authenticate EXECUTE shape; ordered checks
+2212	2212	42	WIRE		step 0 declarations codes
+2213	2213	86	WIRE	EDGE-NECESSARY,+PROV	step 1 exactly one session-proof, field checks, 401
+2214	2214	57	WIRE	EDGE-NECESSARY,+PROV	step 2 proof of possession; any verifying signature satisfies
+2215	2216	61	WIRE	+RAT	step 3 identity binding, 401 identity_mismatch
+2217	2218	56	WIRE	EDGE-NECESSARY,+PROV	peer_id in non-admitted form refused earlier as unsupported_key_type
+2219	2220	9	WIRE		success returns grant
+2221	2222	51	WIRE	+PROV	numbering is emitted-code order; internal order free
+2223	2224	77	WIRE	+RESTATE(§5.2a),+PROV	401 auth vs 403 authz boundary; emit coded 401 before close
+2225	2226	80	WIRE	DUP(1962),+RAT	hardening SHOULDs; timestamp informational MUST NOT refuse; second authenticate 409
+2227	2228	5	NAV		§4.7 heading
+2229	2230	288	WIRE	EDGE-SMELL,+PROV	initiator's checks on responder first frame; multiple system/peer candidates must satisfy all on one. Simpler: first frame carries exactly one system/peer
+2231	2232	52	INTERNAL		discovery dial / TOFU: caller acceptance is local API; wire only sees silence
+2233	2234	52	WIRE	+RAT	table is a normative MUST-emit contract; collapsing codes non-conformant
+2235	2236	40	NAV	+PROV	precedence among this table, §4.6, §4.2, §5.2a, §6.12 (editorial meta)
+2237	2238	44	WIRE	EDGE-SMELL,+PROV	refusal order across rows by 'when responder can know'. Simpler: fewer distinct handshake codes, or any applicable code accepted
+2239	2239	24	WIRE		order 1 pre-admission incl. unsupported_content_hash_format
+2240	2240	91	WIRE	EDGE-NECESSARY,+PROV	order 1a member types; authenticate members judged here
+2241	2241	24	WIRE		order 2 unimplemented connect op 501
+2242	2242	43	WIRE	EDGE-NECESSARY,+PROV	order 3 session state 409; params not evaluated
+2243	2243	227	WIRE	EDGE-SMELL,+RAT,+PROV,DUP(1969)	order 4 structure: illustrative members, decode-vs-admit split, non-floor authenticate, no author/capability/audience/expires_at. Simpler: fewer codes
+2244	2246	81	WIRE	+PROV	order 5-7 protocols, hash_formats, key types
+2247	2249	59	WIRE	+CONF,+PROV	steps 4-7 = §4.6 step 0; 6/7 ordered for determinism; rule on how conformance checks must present inputs
+2250	2261	171	WIRE	+PROV	connection error code table
+2262	2263	62	WIRE	+PROV	coded refusal emitted before any close; obliges no close
+2264	2265	32	PROV		retired codes invalid_nonce, connection_sequence_error; MUST NOT emit
+2266	2267	45	PROV	+RESTATE(§5.2a)	retired not_session_author; no-author EXECUTE is 401
+2268	2269	129	WIRE	DUP(2272),+RAT,+PROV	non_canonical_ecf names a class; member enumeration
+2270	2271	223	RESTATE	+PROV	tag member at any depth; ENTITY-CBOR-ENCODING §6.3 sole authority; long history parenthetical
+2272	2273	174	WIRE	EDGE-NECESSARY,+PROV	three-code partition invalid_request/non_canonical_ecf/hash_mismatch by RFC 8949 well-formedness; 'not reopened'
+2274	2275	140	PROV		history of missing row; invalid_signature migration note
+2276	2277	29	WIRE	+PROV	invalid_request generic malformed code; scope widened
+2278	2278	39	WIRE		population 1: well-formed content not actionable
+2279	2279	120	WIRE	DUP(2272),+PROV	population 2: never becomes envelope; not non-canonical
+2280	2282	46	RAT		complement of coded failures; extension specs must not mint synonyms
+2283	2284	73	PROV		0.8.2.25 history of wording and how widening was found
+2285	2286	65	RESTATE	DUP(2241-2242,1946-1959),+PROV	409 vs 501
+2287	2288	101	CONF	+RESTATE	unsupported_content_hash_format is ingest; conformance check must not treat as handshake; authenticate format step1/step4
+2289	2290	66	PROV		retired incompatible_key_type; MUST NOT emit
+2291	2292	24	PROV		MUST NOT emit minted codes connection_required/handshake_failed
+2293	2294	43	WIRE	+PROV	address evaluated before authentication on established session -> 400 not 401/403
+2295	2303	127	WIRE	+PROV	table: established-session EXECUTE refusal order (types, path, namespace/audience, structure, auth)
+2304	2305	53	RAT		why 401 would name an impossible remedy
+2306	2307	6	NAV		§4.8 heading
+2308	2309	81	RAT	+PROV	motivation: synchronous inline dispatch deadlocks; 'the fix is'
+2310	2311	65	WIRE	+INTERNAL	MUST process inbound concurrently with handler-initiated outbound; outcome (no reentrant deadlock) observable, phrasing architectural
+2312	2313	44	RAT		correctness not performance; no architecture mandated
+2314	2315	51	RAT		MAY bound concurrency
+2316	2317	183	INTERNAL	+PROV	store/tree-index/refcount thread safety; data races; use-after-free; mechanisms listed
+2318	2319	63	PROV	+RAT	composition note citing EXTENSION-REVISION v3.2, §5.8 v7.46 fix shapes
+2320	2321	7	NAV	+PROV	§4.9 heading with version stamp
+2322	2323	82	RAT		motivation: substrate must stay up
+2324	2326	36	WIRE		(a) stay responsive under load
+2327	2327	34	INTERNAL		(b) bound memory/fds/threads; resource growth not wire-observable except via (a)/(e)
+2328	2328	89	WIRE	+RAT	(c) deliver or signal; never silently drop admitted work
+2329	2329	32	WIRE	+INTERNAL	(d) not crash; handler thread panicked-and-unrecovered
+2330	2330	26	WIRE		(e) recover after load subsides
+2331	2333	65	RAT		mechanism impl-defined
+2334	2334	119	CONF	+RAT	outcome contract; ratio probes; GUIDE-CONFORMANCE T2.1/T2.2 concurrency category
+2335	2337	8	NAV	+PROV	§4.10 heading with version stamp
+2338	2339	87	RAT	+CONF	motivation for bounds; which items are MUST; 'gated by validate-peer resource_bounds category'
+2340	2340	201	WIRE	+PROV	(a) max envelope size 413, finite default, pre-admission emission; long history parenthetical
+2341	2341	121	WIRE	+RAT,+PROV	(b) chain depth 400 chain_depth_exceeded; why 400; distinct from continuation 429 ('§4a Ruling 3')
+2342	2342	174	WIRE	+INTERNAL,+PROV	(d) nesting depth bound 400; enforced 'at or before every walk' (internal parse staging)
+2343	2343	170	WIRE	EDGE-SMELL,+INTERNAL,+PROV	(e)-(h) pre-auth bounds; byte-exact counting of (g) incl. binding exchange/protection unit. Simpler: bounds are local values; counting precision has no interop effect
+2344	2344	87	INTERNAL	+PROV	(i) dialer establishment timeout; coalesced dispatches fail together (local, not visible to the counterpart)
+2345	2346	83	WIRE	+CONF	(c) SHOULD bound connections 503 too_many_connections; external-layer carve-out; gate scores WARN
+2347	2348	59	RAT	+CONF	values informative; defaults serve generator consistency and give the gate an input
+2349	2357	69	RAT		table of non-normative recommended defaults
+2358	2359	49	WIRE	+RESTATE(§4.9)	rejection is clean; MUST NOT degrade in-flight
+2360	2368	91	WIRE	DUP(2340-2345)	admission error code table (component home)
+2369	2370	18	RESTATE	DUP(2342)	nesting-depth refusal uses invalid_request
+2371	2372	5	NAV	+PROV	§4.11 heading with version stamp
+2373	2374	44	MODEL	+RAT	definition of pre-admission refusal; why not inherited from §4.9(c)
+2375	2376	102	WIRE	+RESTATE(§3.3),+PROV	scope; refusals signed; receive-boundary refusals carry no request
+2377	2378	46	WIRE	DUP(1976),+PROV	refusals answer requests never responses; bad responses discarded
+2379	2380	86	WIRE	EDGE-NECESSARY,+PROV	MUST emit coded signed response; request_id fallback empty string; close is peer's choice
+2381	2382	128	WIRE	EDGE-NECESSARY,+PROV	close forced on desynchronized stream, choice when synchronized; history parenthetical
+2383	2384	216	WIRE	EDGE-SMELL,+PROV	choice to close bounded: MUST NOT close with admitted in flight. Simpler: never close after refusal on a synchronized stream
+2385	2386	197	WIRE	EDGE-SMELL,+CONF,+PROV	MAY bound consecutive refusals; SHOULD NOT below 8; check sets must not assert. Simpler: general MAY-close-when-idle covers it
+2387	2391	129	RAT	+RESTATE	two non-conformant behaviours (silent drop, bare close) and why
+2392	2393	36	RAT		frame obligation belongs to class, code to cause
+2394	2407	443	RESTATE	+PROV	pre-admission cause/code table; most rows homed elsewhere ('Stated at'); framing/root-type rows homed here
+2408	2409	199	WIRE	EDGE-SMELL,+PROV	cause-major order of 9 boundary causes; malformed-wins within hash format. Simpler: one boundary code, or fewer causes
+2410	2411	51	RESTATE	+PROV	which boundary refusals carry request is §3.3's test
+2412	2413	157	RAT	+PROV	table assigns codes, not class membership; history parenthetical
+2414	2415	291	PROV	DUP(2272-2273)	non_canonical_ecf not on framing arm; two long history parentheticals
+2416	2417	114	PROV		'why this section exists': history of four members specified independently
+2418	2419	48	CONF		every member drivable; §9 declares; multiplexed arm
+2420	2421	1	NAV		rule
+2422	2425	7	NAV		§5, §5.1 headings
+2426	2427	125	WIRE	DUP(1961),+PROV	author/capability required; 401 vs 403; unrun format -> 400 named; 'previously said blanket 403'
+2428	2429	151	MODEL	+INTERNAL,+PROV	revocation markers sole authority; marker written before index removed (internal write ordering)
+2430	2431	210	MODEL	EDGE-SMELL,+INTERNAL,+PROV	issuance records allowlist of own roots; write-before-leave; not under handler grant. Simpler: stateless roots + markers, no allowlist
+2432	2433	117	MODEL	+INTERNAL	MAY/SHOULD drop records; eviction preference; same fields one record
+2434	2435	182	MODEL	EDGE-SMELL,+INTERNAL,+PROV	restart: markers durable or all authority dropped; 16-byte nonce. Simpler: durable revocation store required, no two-branch rule
+2436	2437	74	MODEL	+RESTATE(§5.8,§6.5),+PROV	chain read only from request included; store admits nothing
+2438	2464	146	MODEL		is_revoked / marker_exists / holds_issuance_record pseudocode
+2465	2466	22	RESTATE	DUP(2455-2456)	store failure on marker read is 500
+2467	2468	111	MODEL	+INTERNAL,+PROV	is_revoked walks given chain; resolve reads request view; negative cache only with synchronous invalidation
+2469	2470	37	MODEL	EDGE-NECESSARY	K-of-N root: each signer peer reads own markers
+2471	2472	82	INTERNAL	+PROV	contexts MUST expose ctx.entity_tree.get(path) (internal API); names illustrative
+2473	2474	37	RESTATE	+RAT	revocation MUST at every reader of stored capability
+2475	2476	32	RAT	+INTERNAL	verification = chain AND NOT revoked; MAY single pass
+2477	2478	4	NAV		§5.2 heading
+2479	2480	543	WIRE	EDGE-SMELL,+RAT,+PROV	15-step emitted-code order plus chain-step sub-order. Simpler: collapse chain/scope/validity/revocation denials into fewer codes
+2481	2481	165	WIRE	EDGE-SMELL,+PROV	every address format-tested where it sits; every signer tested. Simpler: one hash format in v1
+2482	2482	90	WIRE	+RESTATE(§4.11,§4.0)	what precedes the order: receive boundary, 503 session_closing
+2483	2483	130	WIRE	EDGE-NECESSARY,+PROV	member-type depth through declared types; stops at params.data
+2484	2484	115	WIRE	EDGE-NECESSARY,+PROV	presence/cardinality: targets:[] and request_id '' -> 400; targets=exclude -> path_required
+2485	2485	94	WIRE	EDGE-NECESSARY,+PROV	member types judges only §3.2 members; extension members never refused at core step
+2486	2486	32	WIRE		structure step covers connect operations too
+2487	2487	96	RAT	+RESTATE	why deadline after signature and before chain
+2488	2488	134	MODEL	EDGE-NECESSARY,+PROV	signature_verifies: any candidate with target+signer that verifies; selection-then-judge non-conformant
+2489	2489	75	MODEL	EDGE-SMELL,+INTERNAL,+PROV	downstream readers use the candidate that verified. Simpler: signatures bound by fixed key/position, not a free included map
+2490	2490	48	INTERNAL		order is of checks not functions; ordering inside a routine
+2491	2505	116	RESTATE	+PROV	verify_request header + precondition comments restating receive boundary
+2506	2606	738	MODEL	+PROV,+RAT	verify_request pseudocode steps 1-4b with inline rationale and version stamps
+2607	2623	125	MODEL	DUP(2488)	signature_verifies pseudocode with rationale comments
+2624	2633	94	MODEL	DUP(2481)	unsupported_format pseudocode
+2634	2643	77	MODEL	+PROV	matches_scope signature; pattern_frame definition
+2644	2661	178	PROV	EDGE-SMELL,+RAT	comment: dimension type from call site not received scope.type; 0.8.2.24 withdraws 0.8.2.22. Simpler: no type field on wire scopes
+2662	2669	31	MODEL		matches_scope include/exclude loop
+2670	2688	194	PROV	EDGE-SMELL	comment: unmatchable exclude excludes everything; scoped to path-scope; history of id-scope bug. Simpler: invalid patterns refused at mint, no sentinel
+2689	2694	21	MODEL	EDGE-SMELL	NEVER_MATCH exclude arm and exclude match
+2695	2712	129	MODEL		scope_value_matches: id-scope literal vs path-scope canonicalize
+2713	2727	149	MODEL	+PROV	is_canonical_peer_id
+2728	2747	143	MODEL	+PROV	in_declared_form / declared_digest_length / has_declared_form
+2748	2760	111	MODEL	+PROV	scope_readable
+2761	2781	186	MODEL	EDGE-NECESSARY,+PROV	grant_readable: unreadable grant grants nothing
+2782	2789	69	MODEL		check_permission header: four dimensions
+2790	2802	121	INTERNAL	+PROV	'condition is the field not the door': in-process sub-dispatch must not synthesize execute without resource
+2803	2818	165	INTERNAL	+PROV	three-valued dispatch authority; Option<Capability> representation warning
+2819	2826	98	INTERNAL	+PROV	in-process sub-dispatch must not inherit parent resource targets
+2827	2837	71	MODEL	+PROV	check_permission setup; frame_of granter frame
+2838	2865	171	MODEL	+PROV	check_permission grant loop
+2866	2886	167	MODEL	DUP(2782-2865),+INTERNAL	check_grant_covers: extension pre-flight helper; MAY share loop
+2887	2923	231	MODEL	DUP(2827-2865),+PROV	check_grant_covers body, near-copy of check_permission loop
+2924	2942	148	MODEL	EDGE-NECESSARY,+PROV	constraints_declared: unknown constraint keys fail closed
+2943	2947	32	INTERNAL	+PROV	authorizer and handler MUST both derive subject from this one function (code organization)
+2948	2958	105	PROV	+RAT	defect history: 'every handler in the corpus indexed targets[0]'; why a function
+2959	2963	45	MODEL		absent resource -> empty list
+2964	2976	153	PROV	EDGE-SMELL	raw survivors vs canonical; 0.8.2.20 contradicted §6.13. Simpler: one canonical form returned and used everywhere
+2977	2983	72	MODEL	EDGE-SMELL,+PROV	unmatchable caller exclude covers every target; only in-process sub-dispatch can hit. Simpler: no sentinel
+2984	3001	124	MODEL	+PROV	effective_targets loop; 'defect was never the skip' comment
+3002	3014	123	MODEL	+PROV	check_resource_scope header; 'unchanged from 0.8.2.19'
+3015	3037	134	MODEL	+PROV	check_resource_scope setup, validate_absolute_path consumed, include coverage
+3038	3068	205	MODEL	EDGE-SMELL,+PROV	pattern/concrete arms with NEVER_MATCH-first guards. Simpler: patterns validated at mint, no sentinel arms
+3069	3078	53	MODEL	+PROV	is_covered_by
+3079	3086	43	MODEL		strip_wildcard
+3087	3116	244	MODEL	EDGE-NECESSARY,+PROV	patterns_overlap with error-direction contract; concrete operand and peer wildcard arms
+3117	3127	79	MODEL		after_peer
+3128	3130	5	MODEL		is_pattern
+3131	3141	89	MODEL	+PROV	extract_peer: one parser
+3142	3144	56	INTERNAL		verify_ctx is a peer-level context built by dispatch chain; distinct from handler context
+3145	3157	62	INTERNAL		verify_ctx struct contents
+3158	3160	94	INTERNAL		handler context superset; MAY share one struct; 'distinction is conceptual'
+3161	3162	27	RESTATE	DUP(2473),+PROV	revocation checked every request; negative cache per §5.1
+3163	3169	63	RAT		cross-extension coverage benefits list
+3170	3175	160	RAT	+RESTATE	three identity slots (root, grantee, in-chain granters); 'adds no mechanism'
+3176	3177	143	PROV	+RAT	local collapse; guides repeatedly needed correction; extension section citations incl. 'there is no §1.3'
+3178	3183	135	WIRE	+PROV	verdict-to-status mapping INVALID/AUTH_DENY/AUTHZ_DENY
+3184	3185	62	PROV	+RESTATE	unresolvable_grantee 401 'by spec choice (PR-3 carve-out)'; §3.3 single source
+3186	3189	111	PROV	+NAV	§5.2a heading; preamble on which table is authoritative; 'previously said request-time'
+3190	3191	61	RESTATE	DUP(2223,2426)	auth-class vs authz-class discriminator
+3192	3224	724	RESTATE	DUP(2479),+PROV	surface/failure/status/code table (restates §5.2 order, §4.6/§4.7)
+3225	3226	139	WIRE	+PROV	pre-dispatch row not authz; MUST NOT substitute 404/403; history of misreport
+3227	3228	96	RESTATE	+CONF	resolution integrity at receive boundary (homes §1.8, §4.11); 'a check set asserts'
+3229	3230	150	PROV	DUP(2272)	non_canonical_ecf not here; history parenthetical
+3231	3234	240	PROV	DUP(2379),+RESTATE	blockquote restating §4.11 emission; hash_mismatch only this arm; history
+3235	3236	34	CONF		validate-peer categories and named vectors
+3237	3245	29	MODEL		§5.3 hash_equals byte-wise
+3246	3247	4	NAV		§5.4 heading
+3248	3257	88	MODEL	EDGE-SMELL,+PROV	NEVER_MATCH sentinel definition. Simpler: canonicalize errors; patterns validated at mint/admission
+3258	3278	158	MODEL	EDGE-SMELL,+PROV	canonicalize total, returns sentinel (R11)
+3279	3287	47	MODEL	+PROV	path_rules_hold
+3288	3315	232	MODEL	EDGE-NECESSARY,+PROV	validate_absolute_path incl. non-canonical peer_id segment; consume-return comment
+3316	3327	96	MODEL		is_peer_id Base58 >=46
+3328	3357	190	MODEL	+PROV	matches_pattern
+3358	3364	72	PROV	EDGE-SMELL	canonicalize total; 'replaces two error returns no call site could consume'
+3365	3376	268	MODEL	EDGE-SMELL,+PROV	six consumers of NEVER_MATCH each ruled. Simpler: no sentinel; invalid pattern refused at mint/admission
+3377	3381	54	INTERNAL	+PROV	sentinel guard is a control-flow obligation on every code path
+3382	3389	99	PROV	+INTERNAL	every validate_absolute_path call site must consume return; history of doc's own call sites; fail closed 400 invalid_path
+3390	3394	56	PROV	+WIRE	supersedes */ rejection; */ request path -> 400 invalid_path at admission
+3395	3402	99	PROV	+RAT	blockquote: sentinel safety directional, 'corrected 0.8.2.21'
+3403	3409	75	WIRE	EDGE-NECESSARY,+PROV	capability with unmatchable path-scope pattern invalid: 400 invalid_path at mint, 403 at verification
+3410	3420	166	PROV	EDGE-SMELL,+RAT	not reaching operations/peers; history; id-scope hazard deliberately left open
+3421	3433	162	RAT		why refuse at authoring; MUST because peers diverge; two layers
+3434	3435	15	NAV	+PROV	heading 'path validation is a property of the boundary [MUST] (0.8.2.21)'
+3436	3443	97	INTERNAL		every path validated at location index/content store/tree boundary; boundary must not assume upstream validation, must not assert
+3444	3445	25	WIRE		fail closed: invalid read absent, write error, 400 invalid_path
+3446	3447	13	INTERNAL		'a comment asserting pre-validation is not an enforcement point'
+3448	3458	150	PROV	+RAT	why property not channel list; tree:extract/merge history; 'G6 class'
+3459	3460	121	MODEL	+PROV	canonicalize both sides; grant resource patterns in granter frame; compared caps each in own frame
+3461	3462	92	INTERNAL		no reverse canonicalization; handlers trim known prefix (trie binding construction)
+3463	3470	49	MODEL		pattern types list
+3471	3481	134	MODEL	+RESTATE(§3.6)	structured grants six-field table
+3482	3483	87	MODEL	+RESTATE(§3.6)	field semantics; absence meanings; scope types
+3484	3485	64	MODEL	+RESTATE(§3.6),+PROV	pattern matching per dimension; exclude same rule as include
+3486	3487	79	MODEL	+RAT	empty resources include = handler access only
+3488	3495	197	MODEL	+INTERNAL	two-level authorization: dispatch scope + handler path scope; both MUST pass
+3496	3507	164	PROV	+MODEL	handler-level path check not secondary; earlier characterization withdrawn at five sites
+3508	3512	43	MODEL	EDGE-SMELL,+PROV	subject rule: subject ⊆ effective_targets. Simpler: request resource has no caller-side exclude
+3513	3517	71	MODEL	EDGE-SMELL,+INTERNAL	single-resource ops use effective[0]; indexing targets[0] non-conformant. Simpler: no request-side exclude
+3518	3521	64	PROV		set-valued subject stated for no existing operation ('none in the corpus at 0.8.2.20')
+3522	3530	110	MODEL	EDGE-SMELL,+PROV	expansion paths covered by caller exclude MUST NOT be acted on. Simpler: no request-side exclude
+3531	3535	58	RAT	+INTERNAL	one site or two; effective_targets derivation suffices
+3536	3537	36	RESTATE		leading slashes / canonical form (§1.4)
+3538	3547	32	EX	DUP(2088-2100)	initial grants repeated
+3548	3549	20	RESTATE	DUP(2103)	self-describing grants
+3550	3569	84	EX		delegation and attenuation example
+3570	3579	64	EX		cross-handler data access example
+3580	3581	5	NAV		§5.5 heading
+3582	3583	157	MODEL	EDGE-SMELL,+PROV,DUP(2172)	cap-chain format-code freeze; self-described 'structurally inert'. Simpler: omit until a second format exists
+3584	3585	249	WIRE	EDGE-SMELL,+PROV	validity predicate with skew S<=300s; separate created_at>now+S rule; emitted at validity step; minted-by-target exception. Simpler: start=max(created_at,not_before)
+3586	3587	36	INTERNAL		single shared walker; 'ONLY place' parent resolution happens (code organization)
+3588	3616	155	MODEL	+PROV	collect_authority_chain pseudocode
+3617	3618	27	MODEL	DUP(2341)	MUST enforce 64 unless cost bounded (conflicts with 'values informative' at 2347)
+3619	3620	12	NAV		dispatch-time chain verification intro
+3621	3644	190	MODEL	+PROV,+INTERNAL	verify_capability_chain preamble: PD-2 caller, t sampled once (v7.76), callers MAY pass t
+3645	3666	177	MODEL	EDGE-SMELL,+PROV	M3 multi-sig structural checks; NEVER_MATCH pattern denial. Simpler (sentinel part): no sentinel
+3667	3680	100	MODEL	EDGE-SMELL,DUP(2481)	every chain address format-tested. Simpler: single v1 hash format
+3681	3704	156	MODEL	+PROV	root check incl multi-sig local signer
+3705	3735	172	MODEL	+PROV	per-link signature single/multi-sig threshold
+3736	3747	119	MODEL	+PROV	per-link grantee resolution (v7.39 PR-3) -> 401 unresolvable_grantee
+3748	3757	106	MODEL	DUP(3584)	temporal validity per link
+3758	3764	41	MODEL		delegation linkage, attenuation, caveats
+3765	3773	61	PROV		comment: former root-signature tail block removed with M4 amendment
+3774	3775	107	RESTATE	+PROV	error precedence; 'implementations with negative tests will need updating'
+3776	3777	283	MODEL	+RESTATE,+RAT	root trust: local granter, issuance record, multi-sig root; joint-account aside
+3778	3779	54	MODEL		creator-authorization helper intro (extension-facing)
+3780	3821	234	MODEL	+PROV	check_creator_authority pseudocode
+3822	3823	28	INTERNAL		callers MUST NOT persist collected chain on not-found (local state)
+3824	3825	29	INTERNAL	+NAV	SHOULD share one collect_authority_chain implementation; extension users list
+3826	3827	5	NAV		§5.5a heading
+3828	3832	117	MODEL		cap resource patterns canonicalize in granter frame; leading-/ form
+3833	3839	36	EX		canonicalization examples
+3840	3841	43	MODEL	+CONF	open-access caps need /*/* and peers *; bare * never universal; test vector name
+3842	3843	62	RESTATE	DUP(3828-3832)	granter-frame restated
+3844	3845	64	RESTATE	+WIRE	cross-peer cap needs explicit form; bare -> 403 (consequence)
+3846	3847	66	RAT	+CONF	'not a new rule'; latent-bug explanation; vector name
+3848	3849	103	INTERNAL	+CONF	test fixtures/helpers MUST use explicit form; continuation helpers aside; vector V2(a)
+3850	3851	26	NAV	+PROV	four surfaces intro
+3852	3852	21	CONF	+RESTATE	surface 1 dispatch boundary; gate name
+3853	3853	79	MODEL	+CONF	surface 2 per-link granter frames; three gate vector names
+3854	3854	99	INTERNAL	+CONF	surface 3: iterate-all-grants vs grant-indexed re-check architectures
+3855	3855	164	MODEL	EDGE-NECESSARY,+PROV	surface 4: mint subset check new(local) ⊆ presented(granter frame)
+3856	3863	89	PROV	+INTERNAL	informative dual-bug-shape footnote: two implementation architectures exhibiting a bug
+3864	3865	4	NAV		§5.6 heading
+3866	3867	51	MODEL		child <= parent; per-scope exclude inheritance
+3868	3869	126	MODEL	+RESTATE,+INTERNAL	nil-vs-finite expires_at rule; instructs extension implementations building synthetic caps (role)
+3870	3871	68	RAT	+PROV	why MIN_DEFINED rules are wire-observable ('0.8.1, CAP-6')
+3872	3873	150	MODEL	EDGE-NECESSARY	MIN_DEFINED rule 1 term shapes (timestamp vs duration)
+3874	3874	128	MODEL	EDGE-NECESSARY	rule 2 ttl_ms==0 means expire immediately
+3875	3875	0	MODEL	EDGE-SMELL	rule 3 overflow drops term, never saturate. Simpler: bound ttl_ms range so overflow cannot occur
+3876	3877	139	WIRE	EDGE-NECESSARY,+PROV	unrepresentable temporal field makes token malformed; refuse capability_denied
+3878	3879	57	RESTATE	DUP(3584)	expiry exclusive upper bound; ttl 0 empty interval
+3880	3903	133	MODEL	+PROV	is_attenuated pseudocode with per-side frames
+3904	3928	187	MODEL	+PROV	granter_peer_id / frame_of / absolute
+3929	3936	34	MODEL		grant_covered_by
+3937	3981	249	MODEL	+PROV	grant_subset incl. constraints/allowances byte equality
+3982	3994	111	PROV	DUP(2644-2661),+RAT	scope_subset comment: type dispatch history, call-site supplied type
+3995	4011	72	MODEL		scope_subset include/exclude inheritance
+4012	4023	61	MODEL		pattern_covers
+4024	4025	221	MODEL	EDGE-NECESSARY,+PROV,DUP(2924-2942)	constraints restriction-bearing; undeclared key makes entry unreadable at every reader
+4026	4029	89	MODEL		constraints vs allowances semantics
+4030	4031	55	MODEL	+RAT	bytes_equal canonical CBOR comparison
+4032	4033	70	MODEL	EDGE-SMELL	MAY relax byte equality via implementation-defined handler mediation. Simpler: byte equality only (determinism, §5.10)
+4034	4035	51	MODEL		key naming SHOULD prefix with handler pattern
+4036	4037	40	MODEL		split grants allowed
+4038	4039	48	RESTATE	DUP(3866)	child carries parent excludes
+4040	4043	26	NAV	+MODEL	§5.7 heading; caveats vs constraints
+4044	4045	97	MODEL	EDGE-NECESSARY,+PROV	delegation_caveats restriction-bearing; unknown key/mistyped value denies
+4046	4051	35	MODEL		caveat fields table
+4052	4083	178	MODEL	EDGE-SMELL,+PROV	check_delegation_caveats pseudocode; child_ttl from min(created_at, now+S); target-minted credential exception. Simpler: start=max(created_at,not_before)
+4084	4085	119	RESTATE	DUP(3584,3868),+PROV	delegate cannot choose own lifetime: restates validity/nil-vs-finite rules
+4086	4098	67	EX		delegation depth example
+4099	4100	49	RAT	+EX	depth 0 vs no_delegation
+4101	4102	59	RAT		per-link enforcement; negotiation ensures field set
+4103	4104	9	NAV		§5.8 heading
+4105	4106	84	WIRE	DUP(2436),+PROV	entire chain in included; receiver reads nowhere else
+4107	4108	49	PROV		cross-peer chain-construction registry definition (spec-governance)
+4109	4116	112	PROV		registry table of extension sites; 'wire deferred' note
+4117	4118	139	PROV		explicit non-sites; deferred confused-deputy question
+4119	4120	79	PROV	+RESTATE	sites MUST satisfy §5.2/§3.5; extensions MUST register in same change (spec-authoring)
+4121	4122	95	CONF		conformance topology: verified by non-issuing third party
+4123	4126	11	NAV	+MODEL	§5.9 heading; bounds travel
+4127	4135	69	MODEL	+PROV	bounds defaults table (ttl 512 'Ruling 2')
+4136	4137	120	MODEL	EDGE-SMELL,+PROV	ttl vs chain_depth distinct magnitudes; ratio; '9-vs-64 divergence'. Simpler: one depth/resource brake
+4138	4144	165	MODEL	EDGE-SMELL,+PROV,+INTERNAL	propagation: TTL once per dispatch incl. internal sub-dispatch; chain_depth; budget; visited
+4145	4152	33	WIRE		bounds error codes
+4153	4156	22	MODEL	+INTERNAL	§5.10: two architecturally separate layers implementations MUST preserve
+4157	4158	102	MODEL	+PROV	Layer 1 verdict inputs; cross-peer determinism MUST
+4159	4160	93	INTERNAL	+PROV,DUP(3635-3639)	t sampled once per verdict; per-link re-sampling non-conformant (unobservable)
+4161	4162	123	RAT	+PROV	revocation as convergent Layer-1 input
+4163	4164	190	INTERNAL	+PROV	MUST declare revocation_propagation_bound honored via sync cadence; no wire field (MAY expose)
+4165	4166	47	MODEL		Layer 2 local policy free to diverge
+4167	4168	72	MODEL	+INTERNAL	extension contract: no Layer-1 hooks; IdentityBindingChecker implementation example
+4169	4170	76	INTERNAL		SHOULD expose Layer 1 as distinct entry point/function
+4171	4172	109	RAT	+PROV	rationale; v3.8/v3.9 history
+4173	4174	1	NAV		rule

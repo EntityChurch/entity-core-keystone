@@ -4,87 +4,84 @@
 
 ## Objective
 
-Stand up the S3 peer; point `validate-peer --profile core` at it; iterate until it reports a clean `Result: PASS` (0 fail) under the V7 v7.72 §9.0 core-profile.
+Stand up the S3 peer; point `validate-peer --profile core` at it; iterate until it reports a clean
+`Result: PASS` with 0 FAIL.
 
-## The gate: `validate-peer --profile core` (V7 v7.72 §9.0)
+## The gate: `validate-peer --profile core`
 
-> **Updated (F23).** The hand-listed category set this section used to
-> carry is superseded by the V7 v7.72 §9.0 **core-profile** the oracle now ships
-> (`validate-peer --profile core`, finding F18). The profile *is* the gate: it scopes
-> to the core-profile categories, applies the 53-type §9.5 floor, and **auto-allowlists
-> the §9.0 extension carve-out skips** (exempt from the FAIL gate). A spec-compliant
-> core peer reports a clean **`Result: PASS`** under it. Do not hand-maintain a category
-> list — and note repeated `-category` flags do NOT accumulate in Go's flag parser
-> (last wins); `--profile core` is the correct single-flag gate.
+**The profile is the gate, and the oracle owns it.** `--profile core` scopes the run to the spec's core
+conformance profile: it selects the core categories, applies the core type floor, and auto-allowlists the checks
+that belong to extensions. Do not hand-maintain a category list (and note repeated `-category` flags do not
+accumulate — last wins). The oracle binary is the one built at the commit in `tools/oracle-pin.env`
+(`tools/oracle-bootstrap.sh`); the run is identified by the report's `check_set_digest`.
 
-**The gate (binary):** `validate-peer --profile core` → **`Result: PASS`** with
-**0 fail**. Warns (non-§9.5-floor type vocabulary, matched-if-present) and
-auto-allowlisted §9.0 skips do not block.
+**The gate (binary):** `Result: PASS` with **0 FAIL**.
 
-What the profile contains (informative — the oracle owns the authoritative list):
+**Read the result, not only its last line:**
+- **Skips:** a skip whose reason is *outside the core profile* (an extension category or an extension carve-out)
+  is scope. **Any other skip counts as a failure** until it is bisected and honestly explained in the report.
+- **Warnings:** a warning that a type outside the core type floor is absent is scope. Any other warning is read
+  and explained.
+- **Budget:** `-timeout` is a global budget. **Never raise it to turn a red run green.** If the human output says
+  whole categories never ran, or the JSON carries `budget_exhausted`, the run is incomplete and its numbers are a
+  floor — find the hung check with `-category <name>`.
+- **Report it as** `P/W/F/S @ <check_set_digest>`, never as a bare count or percentage.
 
-| Category | Core-profile? | Notes |
-|---|---|---|
-| `connectivity` `encoding` `type_system` | ✅ core | type_system = 53-type §9.5 floor; non-floor types WARN (matched-if-present) |
-| `capability` `authz` `security` `multisig` | ✅ core | authz/security route some checks through ROLE/SUBSCRIPTION ext → those skip (F18/F19) |
-| `negotiation` `crypto_agility` `format_agility` `peer_canonicalization` `universal_address_space` | ✅ core | the v7.65/§4.5/§4.7/§1.4 surfaces |
-| `handlers` `tree_operations` | ✅ core (subset) | core get/put/list/connect/capability checks; EXTENSION-TREE §9 ops + extension handlers auto-skip |
-| **`concurrency` `resource_bounds`** | ✅ core (v7.75 §9.0) | the non-functional substrate floor (§4.8/§4.9/§4.10) — folded into `coreProfileCategories` in v7.75. `concurrency` = §7b store-safety + resilience (T2.1/T2.2); `resource_bounds` = r1 payload→`413` (MUST) / r2 chain-depth→`400 chain_depth_exceeded` (MUST) / r3 conn-flood→WARN (SHOULD). Build them in at S3 (see PHASE-S3 "v7.75 non-functional substrate floor"). |
-| **`origination`** | ❌ **extension-only** (v7.72 §9.0) | **was wrongly listed "required for v0.1" here.** The oracle auto-allowlists it under `--profile core`. Its outbound-dispatch core legs (`reference_connect`/`reference_ready`) pass with a `-reference-peer`; the deeper checks are ASYNC/NETWORK extension. Not a v0.1 gate. |
-| `tree_operations`(ext ops), `subscriptions`, `continuations`, `role`, `local_files`, … | ❌ extension | whole extension categories — auto-skipped under core |
+## The channel, while it is being built
+
+The oracle dials the spec's mandatory channel by default, so until your channel works **every** check reads red.
+If the spec defines an unencrypted binding a peer may opt into, start the peer with it and run the oracle with
+`-channel plain` to make progress on the layers above; the gate is always the default channel. Record how many
+iterations the channel took — it is the single largest cost of a new peer.
 
 ## How to invoke
 
-The Go `validate-peer` is a fedora:43 ELF binary — it runs **inside the language
-toolchain container** alongside the peer, so oracle + peer share one loopback and the
-run stays sealed-offline (no `--network host`, no second container). Pattern (see the
-TS reference harness `protocol-generator/typescript/run-s4.sh`):
+The Go `validate-peer` is a fedora:43 ELF binary — it runs **inside the language toolchain container** alongside
+the peer, so oracle + peer share one loopback and the run stays sealed-offline (no `--network host`, no second
+container). Copy the pattern from an existing peer's `run-s4.sh` (e.g. `protocol-generator/typescript/run-s4.sh`)
+— the launch flags and readiness line are keystone conventions and every harness carries them.
 
-**Resource caps are mandatory (RESOURCE-CAPS standard).** The conformance host is a
-long-running TCP server; a frame-handling bug can spin or balloon memory and take the
-host machine down. Every `podman run` in a run-script MUST source `tools/podman-caps.sh`
-and pass `$PODMAN_RUN_CAPS` (memory + zero-swap + pids + cpus). Never launch a peer
-container uncapped.
+**Resource caps are mandatory (RESOURCE-CAPS standard).** The conformance host is a long-running TCP server; a
+frame-handling bug can spin or balloon memory and take the host machine down. Every `podman run` in a run-script
+MUST source `tools/podman-caps.sh` and pass `$PODMAN_RUN_CAPS`. Never launch a peer container uncapped.
 
 ```bash
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z [-v <cache>:...] \
     entity-core-keystone/<lang-toolchain>:latest sh -c '
-      # 1. build the peer (offline), then launch the host with --debug-open-grants
-      #    (grant-gated categories need it); wait for its LISTENING readiness line.
-      <build> && <peer-host> --port 7777 --debug-open-grants & 
+      # 1. build the peer (offline), launch the host, wait for its LISTENING readiness line.
+      <build> && <peer-host> --port 7777 --validate [<other harness flags>] &
       # 2. point the oracle at it — the profile IS the gate.
       /work/output/s4-oracles/validate-peer -addr 127.0.0.1:7777 -profile core \
           -json-out /work/protocol-generator/<lang>/status/CONFORMANCE-REPORT.json'
 ```
 
-(Exact build/host commands are profile-driven — see the per-language `run-s4.sh`.)
-`origination`'s outbound legs, if you want to exercise them, run under the *full*
-profile with a Go `entity-peer` as `-reference-peer` — but they are not part of the
-core gate.
+**Only one census at a time on a host:** concurrent runs share ports and scratch, and the loser's failures read as
+peer defects.
 
 ## Iteration loop
 
 1. Run validate-peer; capture JSON output
-2. For each `FAIL`: read the failure detail; locate the surface in your peer; fix; recompile
-3. If a failure points to spec-data ambiguity (not your code bug), log it and consult research stewards
-4. Repeat until all required categories report `PASS`
+2. For each `FAIL`: read the failure detail; **find the § it cites in the spec and read it there**; locate the
+   surface in your peer; fix; recompile
+3. If the spec does not decide what the oracle expects, log it (spec finding) — do not build from the message alone
+4. Repeat until the gate is clean
 5. If your peer hits an `validate-peer` test the agent didn't anticipate, surface to research stewards (could be a test-suite gap)
 
 ## What you do NOT do
 
 - Patch validate-peer to accept your wrong output
-- Mark a category "skipped" without justification in the report
-- Exit the phase with any required category red
+- Mark a check "skipped" without justification in the report
+- Exit the phase with any FAIL, or with an unexplained skip
 
 ## Phase output
 
-- `protocol-generator/<lang>/status/CONFORMANCE-REPORT.md` — green summary; per-category status; any deferred categories explained
+- `protocol-generator/<lang>/status/CONFORMANCE-REPORT.md` — green summary; per-category status; P/W/F/S @ digest
 - `protocol-generator/<lang>/status/CONFORMANCE-REPORT.json` — raw validate-peer output (for tooling)
-- `protocol-generator/<lang>/status/PHASE-S4.md` — phase summary, iteration count
+- `protocol-generator/<lang>/status/PHASE-S4.md` — phase summary, iteration count, channel iterations
 - `protocol-generator/<lang>/status/SPEC-AMBIGUITY-LOG.md` — updated
 
 ## Phase exit criteria
 
-All required categories `PASS`; conformance report finalized; ambiguity log items either resolved or escalated with named owner.
+Gate clean; conformance report finalized; ambiguity log items either resolved or escalated with named owner.

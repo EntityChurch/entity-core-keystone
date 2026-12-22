@@ -14,7 +14,7 @@ description: Generate a full core protocol peer (entity-core-protocol-<lang>) fo
 
 ## What it does
 
-Generates **`entity-core-protocol-<lang>`** — a full core protocol peer in the target language. V8 Layers 0–4 (substrate, identity, interaction, capability, bootstrap). No standard-extension bundle (community installs those). Either native codec (using the target language's CBOR + Ed25519 libraries) or FFI codec (consuming `entity-core-codec-ffi`) per the per-language profile.
+Generates **`entity-core-protocol-<lang>`** — a full core protocol peer in the target language: everything the spec's core conformance profile requires, including its mandatory secure channel. No standard-extension bundle (community installs those). Either native codec (using the target language's CBOR + Ed25519 libraries) or FFI codec (consuming `entity-core-codec-ffi`) per the per-language profile.
 
 ## Invocation
 
@@ -41,6 +41,9 @@ Each phase loads its prompt-script from `protocol-generator/shared/lifecycle/PHA
 
 ## Three-layer prompt
 
+The phase files carry **process**, never protocol behaviour; the spec snapshot carries behaviour. That is
+what lets one generator target every spec revision without being rewritten for each.
+
 The agent's system prompt assembles from three layers:
 
 1. **`PROMPT-CONSTANTS.md`** — invariants every invocation honors (spec-data authority, ambiguity-log discipline, no doctoring failures, container-bound execution, etc.)
@@ -52,7 +55,7 @@ Layers 1 and 2 live in `protocol-generator/shared/lifecycle/`. Layer 3 is per-la
 ## Inputs at invocation
 
 ```
-spec-version:        v0.8.4 (the vendored snapshot; or as passed)
+spec-version:        the newest snapshot under spec-data/ (or as passed); read its MANIFEST.md
 spec-data:           protocol-generator/shared/spec-data/<version>/
 test-vectors:        protocol-generator/shared/test-vectors/<corpus-name>/
 reference-encoder:   built libentitycore_codec.{so,dll,dylib} from either

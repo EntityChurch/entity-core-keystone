@@ -83,7 +83,11 @@ def activity(s: str) -> str:
         return "packets"
     if re.search(r"validate-peer|run-s4|census|oracle-bootstrap|k-probe|s4-oracles|CONFORMANCE-REPORT", s):
         return "oracle"
-    if re.search(r"protocol-generator/[a-z0-9_+-]+/(src|lib|app|cbits|ffi|test|tests|templates|run-s|Makefile)", s):
+    # Every code root a peer keeps, not only `src/`: swift `Sources/` `Tests/`, prolog `prolog/` `c/`,
+    # ruby `exe/`, dart `bin/` `tool/`, the contract hosts, odin `host/`, lean `proofs/`. Missing
+    # one files that peer's code writes under `other` (swift's whole 0.8.4 catch-up did).
+    if re.search(r"protocol-generator/[a-z0-9_+-]+/(src|lib|app|cbits|ffi|test|tests|Sources|Tests|prolog|c|exe"
+                 r"|bin|tool|include|contract|host|proofs|templates|run-s|Makefile|Package\.swift)\b", s):
         return "peer_src"
     if re.search(r"spec-data|MANIFEST|spec-pin", s):
         return "spec"
@@ -355,6 +359,13 @@ def self_test() -> int:
                 errs.append("oracle pin not read at the commit")
             if by["go"]["subagents"] != 1:
                 errs.append("subagent count wrong")
+        # every peer code root is peer work, and a status file under a peer is not
+        for path in ["protocol-generator/swift/Sources/Peer/x.swift", "protocol-generator/prolog/prolog/a.pl",
+                     "protocol-generator/ruby/exe/peer", "protocol-generator/rust/contract/host.rs"]:
+            if activity(f"vi {path}") != "peer_src":
+                errs.append(f"{path} not classed as peer_src")
+        if activity("vi protocol-generator/swift/status/PHASE-S4.md") == "peer_src":
+            errs.append("a peer's status file was classed as peer_src")
         # no prompt/response text may reach the ledger
         led = td / "L.csv"
         write_ledger(led, rows)

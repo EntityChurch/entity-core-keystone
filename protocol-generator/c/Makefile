@@ -11,10 +11,16 @@
 #   make clean
 #
 # Idiom: -std=c11 -pedantic -Wall -Wextra -Werror (widest embedding reach).
-# libsodium is the one runtime dep (Ed25519 + SHA-256); statically linked.
+# libsodium is the one runtime dep (Ed25519 + SHA-256); statically linked where a
+# libsodium.a is found (see "libsodium linkage" below).
 # SPDX-License-Identifier: Apache-2.0
 
-CC       ?= gcc
+# `CC ?= gcc` would be a no-op: make's built-in default is `CC = cc`, so `?=` never
+# assigns, and a toolchain with only `gcc` (Guix) stopped at `cc: not found`.
+# gcc replaces only make's default; a CC from the environment or command line wins.
+ifeq ($(origin CC),default)
+CC        = gcc
+endif
 # -std=c11 with POSIX.1-2008 exposed: the peer needs strdup/strndup/strtok_r,
 # pthread_rwlock_t, clock_gettime, shutdown/MSG_NOSIGNAL. _DEFAULT_SOURCE keeps the
 # BSD extras (TCP_NODELAY visibility) while staying strict-c11 elsewhere.
@@ -60,14 +66,20 @@ OBJ       = $(SRC:.c=.o)
 PTHREAD   = -pthread
 
 # libsodium linkage.
-#  - Static archive for the conformance harness + the .a consumer path (fully
-#    self-contained artifact). The distro libsodium.a is NOT built -fPIC.
+#  - Static archive for the conformance harness + the .a consumer path: a
+#    self-contained artifact WHERE A libsodium.a IS FOUND. That is guaranteed in
+#    our containers (libsodium-static), not promised elsewhere: the promise is
+#    conformance, not linkage. The archive is looked up at the FHS paths; a
+#    non-FHS toolchain passes its own (`make SODIUM_A=/nix/store/…/libsodium.a`).
+#    Without one the build links -lsodium dynamically and SAYS so.
+#    The distro libsodium.a is NOT built -fPIC.
 #  - The shared .so links the shared libsodium (-lsodium): the distro static .a
 #    cannot be linked into a PIC shared object (R_X86_64_PC32 relocation error),
 #    so the .so depends on the system libsodium.so. A -fPIC libsodium.a would let
-#    the .so be self-contained too; the .a path already is.
-SODIUM_A  = $(shell ls /usr/lib64/libsodium.a 2>/dev/null || ls /usr/lib/libsodium.a 2>/dev/null)
+#    the .so be self-contained too.
+SODIUM_A ?= $(shell ls /usr/lib64/libsodium.a 2>/dev/null || ls /usr/lib/libsodium.a 2>/dev/null)
 ifeq ($(SODIUM_A),)
+  $(warning libsodium.a not found at /usr/lib64 or /usr/lib and SODIUM_A unset: linking libsodium DYNAMICALLY)
   SODIUM_LINK = -lsodium
 else
   SODIUM_LINK = $(SODIUM_A)

@@ -118,8 +118,30 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - **A CATCH-UP COSTS WHAT A FRESH BUILD COSTS WHEN IT FOLLOWS A SETTLED TEXT, AND 6-7x WHEN IT BUILDS AHEAD OF ONE — MEASURE IT WITH `make cost`, NEVER FROM MEMORY.** 2026-12-05, measured from every
   Claude Code transcript this repo has (2026-07-11 on; the internal cost ledger `make cost` writes), output tokens
   per peer: **from-scratch second-wave builds ~0.3M** (median; assembly and wasm 1.2-1.7M), **the
-  September `.25 → .31` recipe sweep ~0.22M**, **M1's `.31 → 0.8.4` ~1.7-2.2M**. The spec doubled in
-  that time (core text 49k → 109k words, 682 → 1028 checks), which explains ~2x. The rest: M1 built
+  September `.25 → .31` recipe sweep ~0.22M**, **M1's `.31 → 0.8.4` ~1.7-2.2M** — ⚠ *corrected
+  2026-12-06: that figure spreads the window's cohort-wide 5.92M evenly over five peers. Attributed
+  directly, M1 cost go 1.60M · swift 1.12M · haskell 0.80M · ocaml 0.77M · lean 0.53M (window
+  09-22 → 12-03), so ~1.2M of each "per-peer" figure is shared overhead, not peer work.*
+  **What the patch WAS (git, `archive/dev-0.8.4`, base `548f703b` → tip, source only, tests apart):**
+  each peer grew 2.3-2.5x (haskell 4.9k → 11.3k lines); **69-85% of the `.31` lines survived**; net
+  new code 6.5-9.8k lines = **65-72% of the final peer**; gross written 10-14k, of which **3.4-4.3k
+  (~30%) was written and deleted again inside the window** — the leading tax; and the change sat in
+  three hotspot files per peer (peer/handlers, capability, transport, each 3-5x) with ≤20% of their
+  old lines deleted: **additive, not a rewrite.** Go and swift also wrote ~20k lines of per-revision
+  tests each. So in lines, a follow-mode patch writes ~2/3 of what a rebuild writes; the ceiling on
+  patching's saving is ~1/3, because most of a 0.8.4 peer is new code either way. The spec doubled in
+  that time (core text 49k → 109k words, 682 → 1028 checks; hard MUSTs 365 → 838, words per MUST flat
+  at ~158, so it is 2.2x the obligations, not wordier rules; ~50-55% of the growth is clarification of
+  behaviour 0.8.0 already had, ~20% new mechanism — mostly the mandatory session — ~15% the §9
+  conformance rows, ~10% inline provenance; of 64 folded proposals ~56 name an implementer seat,
+  **keystone 26**), which explains ~2x. ⚠ *Corrected the same day: "keystone named on 26" says who
+  FOUND the holes, not that each fix belonged in core. A line-by-line audit (`docs/status/REVIEW-2026-12-06-a`)
+  puts protocol proper at 58.6% of the text; the rest is restatement, rationale, internal-implementation
+  rulings (7.3%, some self-declared "not observable on the wire"), conformance apparatus and provenance (948
+  version stamps; arch's own B-60 to remove them is open). A clean rewrite is ~52% of today, ~40% with the
+  SMELL designs simplified. **Before costing a catch-up, ask what share of the target text is protocol.**
+  And "1028" is not the core's size: go's 1028 is 564P/336W/128S, the skips and 332 warns being extension
+  scope; core is ~564 hard checks (July: 292).* The rest: M1 built
   ~17 revisions ahead of any reference and ~27% of what it wrote was later deleted, and **every
   revision carries a floor of ~0.25M per peer** whatever it adds (a 1-check revision cost more than a
   64-check one). **And since August half or more of all output (50-63% a month) is cohort-wide work —
@@ -206,6 +228,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   answer did not change — both items really are 0 — which is exactly why this is worth an entry: a
   sweep can be wrong about its population and right about its result, and nothing in the output
   distinguishes that from having asked all 46.**
+  ⚠ **FOURTH OCCURRENCE, 2026-12-06, and the first in a DURABLE tool — so "the greps are one-off"
+  below no longer holds.** `tools/cost/harvest.py` classed a write as peer work only under
+  `src|lib|app|…`, so swift's whole 0.8.4 catch-up read **0.04M of source writes; it was 0.76M** —
+  a plausible number again. Fixed and gated in its `--self-test` (four idiomatic roots asserted,
+  planted against the old pattern). **Still owed:** one shared definition of a peer's code roots,
+  derived from the tree, that every cohort tool reads — four hand-written lists is how this recurs.
   **Enforcement, and it is a habit rather than a gate because the greps are one-off: a cohort grep
   publishes its EXCLUSION SET and carries a POSITIVE CONTROL, or its zero is unpublishable.** The
   re-run walked each peer's whole tree minus `status/`, `arch/`, `reference/` and `*.md` (prose that

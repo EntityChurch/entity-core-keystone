@@ -52,6 +52,8 @@ The overseer (primary session):
 A fresh sub-agent has none of the overseer's context, so brief it explicitly:
 
 - The phase contract: `lifecycle/PROMPT-CONSTANTS.md` + `lifecycle/PHASE-S<N>-*.md`.
+- The spec: the newest snapshot under `spec-data/` (or the one named) and its `MANIFEST.md`.
+  The phase files carry process only; behaviour comes from the spec.
 - The profile: `protocol-generator/<lang>/profile.toml` (once S1 authors it) — the
   authority on every library/idiom/packaging choice. *Profile decides; the agent
   doesn't.*
@@ -59,6 +61,8 @@ A fresh sub-agent has none of the overseer's context, so brief it explicitly:
   and the ambiguity log, so it picks up where the last stage left off.
 - Cohort precedents to study (not copy): the nearest already-shipped peers. For
   an FFI-hybrid alien substrate, that's COBOL / Tcl / Rexx (`status/` + `profile.toml`).
+  **Withhold them on a control build** — one that measures whether a peer can be
+  built from the spec — and say in the handoff that they were withheld.
 - The boundaries: spec-data is immutable, oracles are never doctored, no writes
   outside the working tree, container-bound execution with the resource caps.
 
@@ -80,9 +84,9 @@ invisible unless the reports are compared. So every parallel brief carries, and 
 | Stage | Sub-agent produces | Gate the overseer checks before advancing |
 |---|---|---|
 | **S1** profile | `profile.toml`, `arch/PROFILE-RATIONALE.md`, `containers/<lang>-toolchain/`, `status/PHASE-S1.md`, ambiguity log | Every profile field populated (no `TBD` blocking S2); container authored; no blocking-severity ambiguity |
-| **S2** codec | codec `src/`, `status/PHASE-S2.md` | **`wire-conformance` byte-identical — 69/69, 0 fail** (or the FFI differential) |
-| **S3** peer | peer `src/`, smoke runner, `status/PHASE-S3.md` | **Smoke runner green** (handshake both ways + 404 + `request_id` demux); peer compiles; reads as native `<lang>` |
-| **S4** conformance | `CONFORMANCE-REPORT.{md,json}`, `status/PHASE-S4.md` | **`validate-peer --profile core` Result: PASS — 0 FAIL**; skips honestly allow-listed; report is `N·0F @ <oracle-commit>` |
+| **S2** codec | codec `src/`, `status/CHECKLIST.md`, `status/PHASE-S2.md` | **`wire-conformance` byte-identical on every vector, 0 fail** (or the FFI differential); every `session/` known-answer vector replayed |
+| **S3** peer | peer `src/`, smoke runner, `status/PHASE-S3.md` | **Smoke runner green** (the spec's connection establishment both ways over the mandatory channel, an unserved path, out-of-order replies); peer compiles; reads as native `<lang>` |
+| **S4** conformance | `CONFORMANCE-REPORT.{md,json}`, `status/PHASE-S4.md` | **`validate-peer --profile core` Result: PASS — 0 FAIL**; every skip outside core scope explained; report is `P/W/F/S @ <check_set_digest>` |
 | **S5** publish | README, license, CI, packaging, `status/PHASE-S5.md`, matrix row | Publishable artifact; **no green report → no publish**; `CONFORMANCE-MATRIX.md` row added |
 
 A failed gate **bounces to the same stage** (re-spawn or `SendMessage` the stage

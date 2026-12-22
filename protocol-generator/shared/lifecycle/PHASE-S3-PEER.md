@@ -4,22 +4,28 @@
 
 ## Objective
 
-Build the peer machinery of `entity-core-protocol-<lang>` on top of the S2 codec. Core Layers 1–4 plus foundation.
+Build the peer machinery of `entity-core-protocol-<lang>` on top of the S2 codec: everything the pinned spec
+requires of a core peer, as listed in your `status/CHECKLIST.md` (see `PROMPT-CONSTANTS.md` — the checklist is
+derived from the spec, not from this file).
 
-## Surfaces
+## Build order — structural, and it does not change with a revision
 
-| Core layer | What you implement |
-|---|---|
-| **L1 Identity** | Identity bundle + keystore primitive; peer-id resolution; signature target rules; `system/peer` and `system/signature` entity types fully integrated with the codec |
-| **L2 Interaction** | **Only two wire message types: `EXECUTE` and `EXECUTE_RESPONSE`** (V7 §3.3) — typed builders + parsers + dispatchers; any other root type → close connection. `hello`/`authenticate` are *operations* on the `system/protocol/connect` handler (§4.1), **not** message types. `request_id` demux for out-of-order replies (V7 §6.11); per-request transport error codes (§6.12: `recv_timeout`/`connection_broken`/`protocol_error`) |
-| **L3 Capability** | `system/capability/token` shape; chain-walk + signature verification (Layer 1 verdict per §5.10); attenuation enforcement; TTL; §5.8 cross-peer chain-construction registry shape; two-layer enforcement boundary |
-| **L4 Bootstrap** | TCP listener + dialer; connection management; inbound concurrent with outbound dispatch (§4.8); reentrant transport (§7.55 / §6.11) |
-| **Foundation** | Content-addressed store interface (in-memory minimal impl); processor loop + queue; **handler interface contract** (`HandlerContext` shape, registration, dispatch — actual handlers are community-installed) |
-| **Observability** | Inspect taps + content streams + dump primitives per `GUIDE-INSPECTABILITY` |
+The spec's layers, bottom up. Read each layer's sections in the pinned snapshot as you reach it.
+
+| Layer | What it is | Why it is built in this order |
+|---|---|---|
+| **Transport** | Listener + dialer, framing, connection lifecycle | everything rides on it |
+| **Secure channel** | The mandatory channel binding every connection runs over (the S2 crypto core, plus its handshake, record framing, and refusal/close behaviour) | **every message the oracle sends arrives through it** — until it works, every other check reads red. If the spec defines an unencrypted binding a peer may opt into for testing, implement it too and use it to make progress on the layers above while the channel is unfinished; never make it a fallback |
+| **Messages** | The protocol's message types, request correlation, out-of-order replies, per-request transport errors | the dispatcher's input |
+| **Connection establishment** | Whatever the spec defines after the channel is up (identification, authentication, admission) | gates every request |
+| **Capabilities** | Token shape, chain walk, signature verification, attenuation, expiry, revocation, the authority boundary | every request is judged here |
+| **Handlers + dispatch** | The handler interface contract, registration, resolution, the core handlers the spec requires | actual domain handlers are community-installed |
+| **Store + processor** | Content-addressed store (in-memory is enough), processor loop | under the handlers |
 
 ## What you do NOT implement
 
-- Any standard extension (TREE, CONTENT, IDENTITY-as-extension, ATTESTATION, QUORUM, REGISTRY, RELAY, GROUP, ROLE, ENCRYPTION, GC, BRIDGE-HTTP, COMPUTE, SUBSCRIPTION, CONTINUATION, REVISION, INBOX, DURABILITY, DISCOVERY)
+- Any standard extension (TREE, CONTENT, IDENTITY-as-extension, ATTESTATION, QUORUM, REGISTRY, RELAY, GROUP, ROLE,
+  ENCRYPTION, GC, BRIDGE-HTTP, COMPUTE, SUBSCRIPTION, CONTINUATION, REVISION, INBOX, DURABILITY, DISCOVERY)
 - Concrete domain handlers (`local/files`, `local/processes`, …)
 - The standard-peer composition (which extensions are bundled — community decision)
 
@@ -33,38 +39,54 @@ The peer surface is where idiom matters most. Per the profile:
 
 If the profile's idiom guidance is silent on a question, log it in the ambiguity log and pick a reasonable default — flag it as a profile-gap candidate.
 
+## Host flags (keystone convention, not protocol)
+
+The peer host takes `--port`, `--name NAME` (identity from `~/.entity/peers/NAME/keypair`), and `--validate`
+(enables the spec's conformance handlers; **off by default**). Match an existing peer's `run-s4.sh` for the exact
+launch line.
+
 ## Smoke runner
 
 Write a smoke runner that:
 1. Boots a `entity-core-protocol-<lang>` peer on a localhost port
-2. Boots a reference peer (e.g. `entity-core-go entity-peer` binary, pulled into the container)
-3. Completes the connection handshake both directions — EXECUTE `system/protocol/connect` `hello` then `authenticate` (V7 §4.1: 3 EXECUTE + 3 EXECUTE_RESPONSE)
-4. Sends an EXECUTE targeting an unregistered path → expects an EXECUTE_RESPONSE with status 404 (no handler resolved)
-5. Confirms reply correlation by `request_id` for out-of-order replies (V7 §6.11)
+2. Boots the reference peer (`output/s4-oracles/entity-peer`, pulled into the container)
+3. Completes the spec's connection establishment **in both directions**, over the mandatory channel
+4. Sends a request to a path no handler serves and checks the answer the spec prescribes for that case
+5. Confirms reply correlation for out-of-order replies
 6. Tears down cleanly
 
 Smoke runner passing means the peer can talk to the network at the wire level. Conformance details come in S4.
 
-## Pinned conformance invariants (read before building)
+## Lessons that hold across revisions (read before building)
 
-The peer-side bug classes that bit all three reference impls (Go, Rust, Python) — `research/diagnostics/conformance-invariants.md` **N5–N8**: envelope `included` preservation request+result side (N5, V7 §3.1/§3.3), inbound-concurrent-with-outbound dispatch (N6, §4.8), reentrant transport + `request_id` demux (N7, §6.11/§6.12), capability verdict determinism (N8, §5.10 — tested by `validate-peer` convergence mode). Enforce at design time, not at S4.
+These are about **runtimes and failure classes**, not protocol text — every cohort peer hit them. Where one
+mentions a protocol rule, the spec states the rule; this only says where peers went wrong.
 
-## v7.75 non-functional substrate floor (build it in — don't rediscover it at S4)
-
-These are §9.1 floor MUSTs under **both** profiles as of v7.75, gated by the `concurrency` (§7b) and `resource_bounds` validate-peer categories. They are language-runtime axes — the 9-peer cohort each hit them and fixed them; bake them in so this peer doesn't:
-
-- **§4.8 store data-race safety under concurrent dispatch.** The store MUST stay consistent under simultaneous inbound dispatches (a data race = crash is a FAIL). Pick the idiom that makes it structural, not bolted-on: actor/mailbox (Swift, Elixir), STM transactions (Haskell), RW-lock / sharded / single-writer (Zig, Common-Lisp, Go raw-thread). The actor and STM runtimes get it *by construction*; raw-thread/image runtimes enforce it by hand — that choice belongs in the profile.
-- **§4.9 resilience under sustained load.** Stay responsive; bound resources; **deliver-or-signal, never silently drop**; don't crash; recover. Gated by `concurrency` T2.1/T2.2.
-- **§4.10 resource bounds.** Enforce a **finite max inbound payload** → reject over-limit with **`413 payload_too_large`** before buffering the body (check the length prefix). Enforce a **finite max capability-chain depth** → reject an over-deep chain with **`400 chain_depth_exceeded`** (NOT 403 — structural excess ≠ authz denial), and crucially do the depth check **BEFORE the per-link authz walk** (a structural pre-check that walks parents counting depth; an *unreachable* parent is not a depth problem and stays 403). Recommended (informative, non-normative) defaults: **16 MiB / 64**. Connection admission (§4.10(c)) is a SHOULD with an external-layer carve-out (`503 too_many_connections` / close, or honest WARN). Keep serving after every rejection.
-- **§7b transport menu.** Set **TCP_NODELAY** on raw-socket peers. **Never run blocking syscalls (`read`/`accept`/etc.) on a bounded cooperative/structured-concurrency pool** — it starves the pool (Swift's structured-concurrency bounded pool stalled on `read()` → 60s; fixed by moving the blocking I/O to dedicated OS threads). If the runtime's default executor is a small cooperative pool, the profile MUST say where blocking I/O runs.
-
-The chain-depth pre-check is the only one that was net-new peer code across the whole v7.75 cohort (all nine returned 403 before the ruling) — implement it as one structural `chainExceedsDepth(cap, resolve)` helper at the dispatch site, mapping over-depth → `400 chain_depth_exceeded`.
+- **Bug classes from the reference implementations:** `research/diagnostics/conformance-invariants.md` **N5–N8**
+  — preserve an envelope's included material on both request and result side (N5); dispatch inbound requests
+  concurrently with your own outbound ones (N6); reentrant transport with request-id demux (N7); a capability
+  verdict is deterministic (N8). Enforce at design time, not at S4.
+- **Store safety under concurrent dispatch.** A data race that crashes is a failure. Pick the idiom that makes
+  safety structural: actor/mailbox (Swift, Elixir), STM (Haskell), RW-lock / sharded / single-writer (Zig,
+  Common Lisp, Go). That choice belongs in the profile.
+- **Under load: stay responsive, bound resources, deliver-or-signal, never silently drop, never crash.**
+- **Resource bounds are finite and declared.** Enforce the spec's payload and chain-depth bounds, refuse with the
+  codes the spec names, and keep serving after every refusal. **Check a structural limit before any per-link
+  authorization walk** (a chain too deep is a structural refusal, not an authorization one; the spec says which
+  code) — the one bound every peer in the cohort got wrong the first time.
+- **Never run blocking syscalls (`read`/`accept`/…) on a bounded cooperative pool** — it starves the pool (Swift's
+  structured-concurrency pool stalled on `read()` for 60 s; fixed by moving blocking I/O to dedicated OS threads).
+  If the runtime's default executor is a small cooperative pool, the profile MUST say where blocking I/O runs.
+- **Set `TCP_NODELAY`** on raw-socket peers.
+- **Refusal order is observable.** Where the spec states the order in which a request's problems are judged,
+  the code that answers depends on it; build the order as one function, not as checks scattered across layers.
 
 ## Phase output
 
 - `protocol-generator/<lang>/src/` filled in with peer modules per the profile's layout
 - `protocol-generator/<lang>/src/<smoke-runner>` — runs the smoke scenario
 - `protocol-generator/<lang>/status/PHASE-S3.md` — phase summary
+- `protocol-generator/<lang>/status/CHECKLIST.md` — every item marked built / not yet / not applicable
 - `protocol-generator/<lang>/status/SPEC-AMBIGUITY-LOG.md` — updated
 
 ## Phase exit criteria

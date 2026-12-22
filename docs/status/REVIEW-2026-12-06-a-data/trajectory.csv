@@ -1,0 +1,111 @@
+date,commit,seg,version,words,must,must_not,must_tag,should,stamps_strict,stamps_any,v7_stamps,prov_notes,finding_refs,status_table,status_any,add,dele,subject
+2026-06-21,cf3c436,A,0.8.0,48986,310,55,0,86,0,1,136,0,0,11,14,0,0,Entity Church Foundation - entity-core-protocol v0.8.0 initial public release
+2026-07-24,7558cc4,A,0.8.0,49757,323,60,0,83,0,1,146,0,8,11,14,823,52,fold(keystone): apply cross-substrate hardening bundle v7.76 (before-freeze)
+2026-07-24,ad90919,A,0.8.0,50266,326,61,0,83,0,1,149,0,8,11,14,509,0,fold(freshness): apply W7 non-interactive freshness knobs 2+3 (v7.76)
+2026-07-24,1fcda2b,A,0.8.0,50680,330,63,0,83,0,1,155,0,8,11,14,418,4,fold(continuation): cross-peer chain_depth + TTL pin (v7.76)
+2026-07-24,f944c16,A,0.8.0,50680,330,63,0,83,0,1,155,0,8,11,14,19,19,fix(versioning): renumber the fold off the taken v7.76 → v7.77/v7.78/v7.79
+2026-07-24,43484b0,A,0.8.0,50680,330,63,0,83,2,20,136,0,8,11,14,19,19,"fix(versioning): amendments are 0.8.1, not v7.x — the 0.8 release sequence"
+2026-07-24,011055f,A,0.8.0,50619,330,63,0,83,2,20,136,0,8,11,14,27,88,clean(spec): strip internal keystone/peer-ID residue my fold introduced
+2026-07-27,c4b78d3,A,0.8.0,50650,330,63,0,83,2,20,136,0,8,11,14,38,7,spec(0.8.1): ratify continuation TTL seed ratio at 8× (512) — §5.9
+2026-07-27,85e8738,A,0.8.0,50689,330,63,0,83,2,20,136,0,8,11,14,77,38,"spec(0.8.1): absorb keystone ratify-preconditions — F37→system/peer-id, §5.9 reword, CHANG"
+2026-07-27,6285c94,A,0.8.0,50874,332,64,0,83,2,21,136,0,11,11,14,187,2,spec(0.8.1): pin the F40 id-scope pattern grammar — unblocks the vector set
+2026-07-27,c32d2c5,A,0.8.0,50934,334,64,0,83,2,21,136,0,11,11,14,61,1,spec(0.8.1): pin RT-6 replayed-authenticate status to 401 — bucket-B sweep
+2026-08-10,120491f,A,0.8.0,50948,334,64,0,83,2,21,136,0,11,11,14,17,3,"spec: qualify fourteen illustrative hash widths, so the new gate is honest"
+2026-08-10,fc54930,A,0.8.0,51275,334,64,0,83,2,21,137,0,11,11,14,355,28,spec(v7.77): the identity entity is pinned to the floor — one hash per identity
+2026-08-13,9829c6f,A,0.8.0,51699,337,65,0,83,2,23,137,0,11,11,14,424,0,"spec(§3.13): declare reason, last_error, failing_since on system/peer/status"
+2026-08-17,30ca731,A,0.8.0,53117,348,70,0,87,2,32,137,0,20,11,14,1481,63,"fold: the capability §6.2 cluster — CAP-1..CAP-7, the ruled half of three arch proposals"
+2026-08-17,d382d2c,A,0.8.0,53334,352,71,0,88,2,33,137,0,21,11,14,226,9,"fold: CAP-6a — the ingest half, where the fail-open actually lives"
+2026-08-18,980ddf1,A,0.8.2,53615,354,73,0,88,2,35,137,0,21,11,14,283,2,fold: the dispatch resource check binds every dispatch that carries one
+2026-08-18,16e23f0,A,0.8.2,53780,356,73,0,88,2,36,137,0,21,11,14,165,0,"fix: the dispatch authority is three-valued, not optional"
+2026-08-18,234b119,A,0.8.0,53780,356,73,0,88,2,36,137,0,21,11,14,1,1,revert: the 0.8.2 version cut was unauthorized — back to 0.8.0
+2026-08-18,89e4525,A,0.8.0.1,53780,356,73,0,88,2,36,137,0,21,11,14,1,1,version: 0.8.0.1 — the arch-managed fourth component
+2026-08-21,106834c,A,0.8.2,53780,356,73,0,88,2,36,137,0,21,11,14,1,1,"release: cut 0.8.2 — the fourth component is stripped, and the inline tags were ahead of i"
+2026-08-22,75c0452,A,0.8.2,53776,356,73,0,88,2,36,137,0,21,11,14,1,5,"docs,spec: cite cross-repo work by content, not by SHA"
+2026-08-31,76dbd87,B,0.8.2.1,54115,358,74,0,88,2,40,137,0,25,11,14,347,8,"fold: FM-1 — a pre-hello authenticate is 401 invalid_nonce, and it had nine homes not eigh"
+2026-08-31,a85fc4d,B,0.8.2.1,54014,358,74,0,88,2,40,137,0,24,11,14,5,106,"retire: the machine spec is gone, the ECF corpus is de-versioned, and every gate is green"
+2026-08-31,fddac78,B,0.8.2.1,54016,358,74,0,88,2,40,137,0,24,11,14,6,4,"rule: the peers dimension is not dead, it is ungated — and the two authoring standards sto"
+2026-08-31,ba2f5a3,B,0.8.2.2,55081,366,81,0,88,5,47,137,1,26,11,14,1070,5,"fold: PD-1 as 0.8.2.2 — the foreign-namespace MUST gets a code, and the wire says all thre"
+2026-08-31,a544743,B,0.8.2.3,55249,366,81,0,88,5,47,137,1,26,11,14,316,148,"correct: Edit E's resources half is withdrawn — 0.8.2.3. go refuted it by building it, and"
+2026-09-02,e482d5a,B,0.8.2.4,56054,373,85,0,88,8,52,136,1,26,11,14,832,27,"fold: FM-2 at 0.8.2.4 — the connect surface reconciled, and the absent arm goes the other "
+2026-09-02,d43d66d,B,0.8.2.5,56232,375,86,0,88,9,54,136,1,27,11,14,179,1,0.8.2.5: the pre-establishment EXECUTE was answered at 0.8.1 and no seat found it
+2026-09-03,ca7cbf8,B,0.8.2.6,56720,380,89,0,88,13,60,136,1,27,11,14,493,5,0.8.2.6: §3.3 named a default code for three statuses and left three bare
+2026-09-03,221d8c3,B,0.8.2.7,57265,383,91,0,88,17,65,136,1,27,11,14,569,24,"0.8.2.7: the default-code column had no stated force, and the sweep that closed one synony"
+2026-09-04,7ac75fd,B,0.8.2.8,57584,385,92,0,88,21,69,136,1,27,11,14,326,7,"0.8.2.8: unsupported_mode is not a synonym, the half-open state gets named, and the 500 ro"
+2026-09-05,87e1218,B,0.8.2.9,57690,385,92,0,88,22,70,136,1,27,11,14,109,3,0.8.2.9: the slot rule stated a permission and a prohibition and never the consequence
+2026-09-06,e4a9426,B,0.8.2.10,57818,387,92,0,88,23,72,136,2,27,11,14,137,9,"0.8.2.10: one rule, thirteen homes, two strengths — and the canonical home carried the wea"
+2026-09-06,6c6c11d,B,0.8.2.11,58351,391,94,0,88,24,74,136,2,27,11,14,534,1,"0.8.2.11: the predicate was a type we already had, and one table said the hash was optiona"
+2026-09-07,a657e91,B,0.8.2.12,58620,395,95,0,88,24,77,136,3,27,11,14,277,8,0.8.2.12: the system path reservation names the axis it was always about
+2026-09-07,02ad9a6,B,0.8.2.13,58693,391,94,0,88,25,77,136,4,27,11,14,308,235,0.8.2.13: the system/* reservation is withdrawn — it was never authorized and it was never
+2026-09-08,52237bf,B,0.8.2.14,58768,391,94,0,88,26,78,136,4,27,11,14,77,2,"0.8.2.14: §3.3's 400 row enumerates `path_required`, because the condition is core's"
+2026-09-09,3a79054,B,0.8.2.15,58827,391,94,0,88,26,78,136,4,27,11,14,64,5,0.8.2.15: two sections computed a different system/peer hash than the type system defines
+2026-09-09,dcc04bd,B,0.8.2.16,59148,393,95,0,88,26,81,136,4,28,11,14,349,28,"0.8.2.16: the id-scope pin never reached the pseudocode, and the sweep that found it was b"
+2026-09-09,afaad3a,B,0.8.2.17,59957,397,95,0,88,26,84,136,5,30,11,14,836,27,"0.8.2.17: PD-2 lands on gamma, and path_required is retracted from dispatch"
+2026-09-10,a528d2e,B,0.8.2.18,60985,403,95,4,88,33,93,136,5,30,11,14,1046,18,"0.8.2.18: PD-2 binds a handler frame, and four values it needed were undefined"
+2026-09-10,4242b18,B,0.8.2.19,61844,406,95,7,88,32,101,137,5,30,11,14,1255,396,"0.8.2.19: the handler grant is the dispatch gate, and only Dimension 4 is exempt"
+2026-09-10,1334e55,B,0.8.2.19,61844,406,95,7,88,32,101,137,5,30,11,14,4,4,cite EXTENSION-CONTINUATION by qualified DOC.md form
+2026-09-10,3ddbbf0,B,0.8.2.19,62044,408,96,7,88,32,101,137,5,30,11,14,328,128,"0.8.2.19 follow-through: the stale two-arm opener, and autonomous delivery"
+2026-09-10,05b7f74,B,0.8.2.19,62219,408,96,7,88,32,102,137,5,30,11,14,217,42,0.8.2.19: a multi-signature root never relaxes Dimension 4
+2026-09-10,dd5f785,B,0.8.2.19,62362,408,96,7,88,32,103,137,5,32,11,14,153,10,"F68 + C-4: the fix landed in the rule and missed the floor, twice"
+2026-09-11,6987e87,B,0.8.2.20,64649,434,103,14,88,47,133,137,8,40,11,14,2510,223,"0.8.2.20 folded: the subject is the effective set, and R11 was a class not a function"
+2026-09-11,5e259e8,B,0.8.2.21,66622,449,107,18,88,56,159,137,8,40,11,14,1996,23,0.8.2.21: the sentinel is safe in one direction and the exclude is the other
+2026-09-13,f126126,B,0.8.2.23,68953,480,116,29,88,69,181,137,12,40,11,14,2448,117,"0.8.2.22 and 0.8.2.23: the authority table, the unreachable sentinel, and a capability for"
+2026-09-14,cca7139,B,0.8.2.24,70011,497,120,37,88,75,198,137,16,40,11,14,1103,45,"0.8.2.24: the refusal is what puts the mechanism back, and the ceiling we named is not the"
+2026-09-14,1a8e0c1,B,0.8.2.25,72131,522,126,46,88,83,219,137,21,40,11,14,2280,160,"0.8.2.24 → 0.8.2.25: the pre-admission refusal is one invariant, not five patches"
+2026-09-16,232a9ed,B,0.8.2.26,74487,546,136,54,91,97,253,137,31,41,11,14,2435,79,"0.8.2.26: the signature message had five homes and the executable one disagreed, and nine "
+2026-09-16,32fa975,B,0.8.2.26,74487,546,136,54,91,97,253,137,31,41,11,14,9,9,"the tag-policy rule is ECF §6.3, and eight citations sent the reader to the section that s"
+2026-09-16,89ded4e,B,0.8.2.27,75659,554,136,58,91,100,271,139,36,44,11,14,1243,71,"0.8.2.27: three fossils in one encoding spec, and the refusal code was missing because we "
+2026-09-16,8da0462,B,0.8.2.27,75731,554,136,58,91,100,271,139,36,44,11,14,84,12,"the library warning was a generalization, and cbor2 refutes it: entity-core-py is correct "
+2026-09-16,3684c0b,B,0.8.2.28,76192,565,138,60,95,104,276,139,37,44,11,14,467,6,0.8.2.28: CQ-16 — the root-hash refusal had a code in the pseudocode and no row in the tab
+2026-09-16,5a64678,B,0.8.2.29,79042,591,146,71,99,116,311,142,51,47,11,14,2910,60,0.8.2.29: the identity entity had eight homes and the last sweep took the two its proposal
+2026-09-16,91c0d4e,B,0.8.2.30,79909,597,147,74,99,119,322,142,55,47,11,14,885,18,"0.8.2.30: the 501 ordering is a confidentiality property, and ping is an example somebody "
+2026-09-16,8958aab,B,0.8.2.31,80935,607,151,76,99,121,339,142,57,48,11,14,1046,20,"0.8.2.31: the floor did not follow, and one row still published the rule 0.8.2.22 correcte"
+2026-09-17,70634c6,B,0.8.2.32,81532,607,151,76,99,147,369,142,57,48,11,14,607,10,"0.8.2.32: the rule landed at .31 named two homes and governs twenty-five more, and two of "
+2026-09-17,103d6d7,B,0.8.2.32,81532,607,151,76,99,147,369,142,57,48,11,14,3,3,§3.1 enumerated four homes for the included-keying MUST and three of them pointed somewher
+2026-09-22,55a9c4c,C,0.8.3,81532,607,151,76,99,147,369,142,57,48,11,14,1,1,"release: cut 0.8.3 — the heading, and the fourth component stripped from the spec header"
+2026-09-30,2c1b29d,C,0.8.3.1,82479,613,152,79,99,158,388,144,57,48,11,14,1000,53,"fold: row 1 is two authorities and the algorithm took one, and three sites read a field th"
+2026-09-30,7d80b69,C,0.8.3.2,82986,617,152,80,98,158,407,144,59,48,11,14,751,244,"fold: the ceiling is the handler's declared reach, and its own grant is the default"
+2026-09-30,3d4cc57,C,0.8.3.3,83016,617,152,80,98,158,408,144,59,48,11,14,31,1,fold: the serve bound gets its execution-context name
+2026-09-30,ad76282,C,0.8.3.4,83037,617,152,80,98,158,408,144,59,48,11,14,34,13,hygiene: five restatements now agree with the rules they restate
+2026-09-30,4e45782,C,0.8.3.5,83359,619,152,81,98,160,411,144,59,48,11,14,324,2,fold: a connect input that fails two rows is refused by the first it can know
+2026-09-30,dffb587,C,0.8.3.6,83544,620,152,82,98,162,416,144,59,48,11,14,193,8,"fold: the handler's own grant has a code, and a handler with no body is not implemented"
+2026-09-30,55b8a60,C,0.8.3.7,83585,620,152,82,98,163,417,144,59,48,11,14,42,1,hygiene: the authorization-path code set says permission_denied is not a member
+2026-09-30,aed8a23,C,0.8.3.8,83858,624,153,83,98,165,419,144,59,48,11,14,278,5,"fold: a reserved code is held, not allocated"
+2026-09-30,60cbcbd,C,0.8.3.9,84024,626,154,84,98,168,422,144,59,48,11,14,169,3,fold: a negotiated value that bears on security is signed before it is specified
+2026-10-01,0ec253a,C,0.8.3.10,84392,627,154,85,98,172,433,144,59,48,11,14,473,105,"fold: the connect refusal order is total, and an unimplemented connect operation is 501"
+2026-10-01,a874829,C,0.8.3.11,84508,627,154,85,98,173,434,144,59,48,11,14,122,6,"fold: the downgrade guard binds what was offered, not what was selected"
+2026-10-01,0e22e10,C,0.8.3.12,84650,628,155,85,98,174,437,144,59,48,11,14,147,5,"fold: a reserved code is refused in an address, not in an offer list"
+2026-10-01,61e37a3,C,0.8.3.13,84887,630,156,86,98,176,443,144,59,48,11,14,282,45,"fold: the handler-grant refusal follows the caller check, and the 403 row says what it is"
+2026-10-01,aff53c3,C,0.8.3.14,85392,631,156,88,98,186,460,144,59,48,11,14,559,54,"fold: the connect refusal order is total, and connect is pre-authorized in every state"
+2026-10-01,48ea472,C,0.8.3.15,85513,632,156,88,98,185,461,144,59,48,11,14,157,36,"fold: the downgrade guard needs both peers' signatures, and the transcript is the two hell"
+2026-10-01,b3bf5f2,C,0.8.3.16,85743,632,156,88,98,187,464,144,59,48,11,14,233,3,"fold: an address is what the protocol dispatches on, and a peer_id's hash_type has one cod"
+2026-10-01,06b1170,C,0.8.3.17,85973,634,157,89,98,189,470,144,59,48,11,14,237,7,"fold: what a caller observes at Level 2, the homes 0.8.3.13 left stale, and a null authori"
+2026-10-01,ab9c854,C,0.8.3.18,86090,635,157,90,98,191,473,144,59,48,11,14,119,2,fold: an envelope's own signature is not ingested
+2026-10-01,ad5690b,C,0.8.3.19,86153,635,157,90,98,192,474,144,59,48,11,14,64,1,"fold: check_grant_covers denies on a null capability, as check_path_permission already did"
+2026-10-01,68e206c,C,0.8.3.20,86660,637,157,92,98,195,481,144,61,48,11,14,539,32,"fold: the peers match canonicalizes the target, not only the grant"
+2026-10-02,22c1aff,C,0.8.3.21,85184,620,151,90,93,193,474,139,56,47,11,14,909,2369,"fold: one key, one peer-id — the second spelling is not a peer-id"
+2026-10-02,9856465,C,0.8.3.22,85269,621,152,90,93,196,477,139,56,47,11,14,117,32,"fold: the hello declares what it requires, and a ping nobody implements is not 409"
+2026-10-02,d815a31,C,0.8.3.23,85323,621,152,90,93,198,481,139,56,47,11,14,77,23,"fold: a tag is not ECF at any position, and the admission side was already a MUST"
+2026-10-03,2df3768,C,0.8.3.24,87213,633,154,94,93,217,515,139,56,47,11,14,1981,91,"fold: a grant the verifier cannot read grants nothing, and the path guard reads the declar"
+2026-10-06,edab26a,C,0.8.3.25,87884,638,153,98,93,226,529,139,56,47,11,14,871,200,"fold: the address is read before the signature in every state, and an identity key is alwa"
+2026-10-13,e1afffe,C,0.8.3.26,87674,606,147,115,89,245,541,129,54,42,16,18,7431,7641,"fold: a connection is one mutually authenticated, encrypted session, and every status is d"
+2026-10-16,6d89b8e,C,0.8.3.27,95973,609,139,131,88,314,659,129,53,42,16,18,11222,2923,"fold: a request carried by another is verified on its own, every response is signed, and t"
+2026-10-16,537480f,C,0.8.3.28,96130,609,139,131,88,318,666,129,53,42,16,18,167,10,fix: every restatement the last two folds moved is re-read against its authority (0.8.3.28
+2026-10-18,070dbe1,C,0.8.3.29,98031,623,141,140,88,351,717,129,54,42,16,18,2226,325,"fold: the fold is corrected where it contradicts itself (0.8.3.29, NTS 4.9, ECF 1.16, chan"
+2026-10-21,4148989,C,0.8.3.30,98786,626,141,143,88,361,729,129,54,42,16,18,921,166,"fold: a signature check accepts any candidate that verifies, and a scheme is not a segment"
+2026-11-06,d1744eb,C,0.8.3.31,101892,647,142,153,92,394,772,125,54,42,16,18,3655,549,"fold: one floor peer reaches every other, a signature means what its math says, and an add"
+2026-11-09,6309fc7,C,0.8.3.32,103088,651,143,156,92,414,795,125,54,42,16,18,1265,69,"fold, the text: 0.8.3.32 — the core edits, the CHANGELOG, and both proposals' fold records"
+2026-11-10,328bd81,C,0.8.3.33,103317,651,143,156,92,414,801,125,54,42,16,18,230,1,0.8.3.33: §9 carries the three rules 0.8.3.32 added; 16 pointers re-read and re-pinned
+2026-11-25,6dba959,C,0.8.3.34,104691,658,143,162,94,426,826,124,54,43,16,18,1601,227,"fold: losing state never widens authority, a root is honored only while its issuer holds i"
+2026-11-25,d8b1e2d,C,0.8.3.35,105635,663,143,167,94,429,830,124,54,43,16,18,948,4,fold: a hash the caller names is authority to nothing (0.8.3.35)
+2026-11-25,f42738e,C,0.8.3.36,106116,665,145,167,94,430,832,124,54,43,16,18,507,26,fold: a peer wildcard overlaps the peer it stands for (0.8.3.36)
+2026-11-25,43d8d05,C,0.8.3.37,106215,669,148,168,94,432,836,124,54,43,16,18,273,174,"fold: the sender checks that the target minted a presented credential, and the target deci"
+2026-11-25,4c87f26,C,0.8.3.38,106372,670,148,169,94,435,841,124,54,43,16,18,160,3,"fold: a token a new mint replaces is revoked, so withdrawal can name what is outstanding ("
+2026-11-27,4f42ae8,C,0.8.3.39,106582,672,149,170,94,439,846,124,54,43,16,18,213,3,"fold, the content: -37-A's text at 0.8.3.39 (22ca10d carried only the move)"
+2026-11-28,aa52741,C,0.8.3.40,104796,669,147,169,94,432,833,124,54,43,16,18,68,1854,fold: once leaves the core; at-most-once is EXTENSION-ONCE's (0.8.3.40)
+2026-11-29,3f1389a,C,0.8.3.41,104781,669,147,169,94,433,834,124,54,43,16,18,37,52,fold: one live handshake token is keyed on the record (0.8.3.41)
+2026-12-01,5669c31,C,0.8.3.42,105205,675,148,173,93,440,845,124,54,43,16,18,542,118,fold: the zero hash has one spelling and a present expected_hash never writes unconditiona
+2026-12-01,fdff393,C,0.8.3.42,106615,682,149,178,92,468,912,123,54,17,16,18,2678,1268,"fold: the rows follow their homes and six inputs get one answer (0.8.3.42, -41-B)"
+2026-12-01,bfb4a61,C,0.8.3.42,108927,688,149,183,93,494,964,123,55,17,16,18,2540,228,fold: a restriction no reading drops and the second review's rows follow their homes (0.8.
+2026-12-02,edc7a9c,C,0.8.4,108927,688,149,183,93,494,964,123,55,17,16,18,1,1,release: cut 0.8.4 — the fourth component stripped from the spec header
+2026-12-02,102c9a3,C,0.8.4.1,109014,689,149,183,93,489,948,123,55,17,16,18,664,577,"fold: before establishment, only an authenticate the responder can read is answered (0.8.4"
+2026-12-02,02475ab,C,0.8.4,109014,689,149,183,93,489,948,123,55,17,16,18,1,1,"fold: -42-A is in 0.8.4, not a 0.8.4.1 [operator]"

@@ -264,7 +264,7 @@ their whole conformance scaffolding from it), `lifecycle/` (S1–S5 phase prompt
 to per-language sibling repos waits for a stable pipeline, package-manager friction, or a community ask. (FFI impls are named as future repos.)
 
 The generator's phases are **loose LLM guidance, not a deterministic pipeline** — document
-process as plain prose (a README), never as state machines / DAGs / rigid gates. Live status lives in each peer's `status/` + `research/stewardship/` session notes;
+process as plain prose (a README), never as state machines / DAGs / rigid gates. `PHASE-S*.md` carry process, never spec text; behaviour comes from the newest snapshot (`generator-spec-free-gate`). Live status lives in each peer's `status/` + `research/stewardship/` session notes;
 `CONFORMANCE-MATRIX.md` (repo root) is the adopter-facing per-peer/tier transparency
 contract — check it (not the dated STATUS narrative) first.
 
