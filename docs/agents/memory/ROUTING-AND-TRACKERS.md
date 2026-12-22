@@ -385,6 +385,6 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   **Rule: before sending, take every sentence a counterpart quoted back to us since our last packet (`Re:` lines
   quote in `*"…"*`) and re-derive it, or drop it.** The precise form here was *"no check in the core profile"*. That
   qualifier was the whole fact: the checks exist, sit in the extension-only `entity_native` category, and answer
-  `501` at all nine (compute expressions not evaluated, measured at go `559a94e`). **Enforcement point, not yet
+  `501` at all nine (compute expressions not evaluated, measured at a later go build). **Enforcement point, not yet
   built:** `watermark-scan --sending` could collect the `*"…"*` quotations from every received `Re:` that names one
   of our stems and fail when a new packet of ours contains one verbatim.

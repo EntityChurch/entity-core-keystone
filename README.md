@@ -218,7 +218,7 @@ subdirectory, never an in-place edit.
 
 | Input | Path |
 |---|---|
-| **The spec** — 3 normative files, the conformance-suite document, plus the channel bindings | `protocol-generator/shared/spec-data/v0.8.4.15/` (the one current text; `v0.8.4.11` is kept while the lower tiers catch up to it, `v0.8.0` only because the codec C-ABI contract cites into it, and `v0.8.2.11` because one conformance tool is derived from it) |
+| **The spec** — 3 normative files, the conformance-suite document, plus the channel bindings | `protocol-generator/shared/spec-data/v0.8.5/` (the one current text; `v0.8.0` is kept only because the codec C-ABI contract cites into it, and `v0.8.2.11` because one conformance tool is derived from it) |
 | **Conformance / diagnostic vectors** — ECF codec, crypto-agility, type-registry corpora | `protocol-generator/shared/test-vectors/{ecf-conformance,crypto-agility,type-registry}/` |
 
 The spec snapshot is a verbatim, byte-for-byte, SHA-256-pinned copy with provenance in its own
@@ -233,33 +233,28 @@ target, not a normative pin, and says so in its own changelog.
 
 ## Conformance state, honestly
 
-The cohort is measured at **three** pins, by the tier policy: tier M1 (5 peers) at the current
-1095-check set `80f570c5…`, against the spec snapshot `v0.8.4.15`, 0-FAIL outside thirteen checks (fourteen at `go`) for proposals that text does not yet contain, each declared by name (measured 2026-12-21). Ten of them are the delegated-mint rule the specification has since folded at `0.8.4.18`, which is built next. At this set two rulings on the `0.8.4.15` text are built: a malformed `deliver_token` is refused with the other declared members, and an identity naming no key type answers `401` or `403` rather than `400 unsupported_key_type`. Earlier, from 2026-12-10, the 1083-check set `b35e97eb…` against `v0.8.4.15`, 0-FAIL outside ten declared checks; `java`, `python`, `rust` and `c` are still measured there. `v0.8.4.15` is `v0.8.4.13` with an unsupported key type refused at the author and the granter, and the open-connection-only dispatch rule removed. Earlier, from 2026-12-09, the then-current 1059-check set `c9e73748…` against `v0.8.4.13`, which folds into the `0.8.4` release the amendments on what a withdrawal
-reaches, what a fresh token revokes, which peer a path grant is scoped to, that every link of a capability chain is a capability token, the order of a request's authorization tests, one definition per type, the type handler's `validate` types, a dispatch that may only travel over an open connection, the handler type's `expression`, and the order of a capability chain's passes (measured 2026-12-09; the three opt-in checks for the open-connection rule are not in the set, because the harness cannot yet drive them at a core-only peer; earlier, from 2026-12-08, the 1044-check set `d69f55d0…` against `v0.8.4.11`, re-measured 2026-12-08 at an oracle corrected so that five checks can fail what they name, two checks added: a pattern that matches nothing refused in any grant entry, bare listing entries, each core type exactly as defined, and a cut frame answered by how it was cut; earlier that day at the then-current 1042-check set `1e33e6ce…`, at an oracle that required those types where the handler is registered, the same 1042 checks; earlier that day against `v0.8.4.10`, after two fixes, no check moving; first measured 2026-12-07, with the session in the core profile; the
-then-current 1040-check set `bfafe19e…` earlier that day, without the last; the then-current 1033-check set `65b94fde…` earlier that day, without the last; the then-current 1028-check set
-`920cb19d…`, against `v0.8.4` plus the final draft of one proposed amendment on what a peer answers before a connection is
-authenticated, held from 2026-12-02; that amendment's previous draft held at the then-current 1027-check set `55ee5835…` earlier that day; the then-current
-1015-check set `3b589ba1…` against `v0.8.4` held earlier that day, and the same set measured `v0.8.3.41` plus the three proposed amendments `0.8.4` folds on 2026-12-01,
-at the same breakdown; the then-current 967-check set `2682128b…`
-against `v0.8.3.39` held from 2026-11-27, the 952-check set `b1f8607f…` against `v0.8.3.33` plus two proposed amendments held from 2026-11-19, the 956-check set `9ef5f46b…` held from 2026-11-12, the 942-check set `1634746f…` held from 2026-11-03, of which four passes measured nothing, the 939-check set `1d8f974a…` held from 2026-11-01, the 928-check set `3eba062a…` held from 2026-10-26, the 912-check set `23552437…` held from 2026-10-21, the 911-check set `96437c8d…` held from 2026-10-20, the 905-check set `cfc73bc1…` held from 2026-10-18, the 900-check set `eb9585af…` held earlier that day, the 889-check set `c8214dbe…` held from 2026-10-17, the 881-check set `d2237b05…` held from 2026-10-16, the 862-check set `f216c639…` held from 2026-10-15, the 856-check set `efd636b8…` held from 2026-10-13, the 828-check set `95578d3d…` held earlier that day, and the 798-check set `8c590c56…` against `v0.8.3.23` held from 2026-10-05), and the other
-37 at the retired 778-check set `7aa6f3de…`, against `v0.8.2.11` (2026-09-08). Every row is a fresh
-measurement at the pin it names, and no row is compared across pins:
+The cohort is measured at **two** pins, by the tier policy. Nine peers — tier M1's five and `java`, `python`,
+`c` and `rust` — are built to the spec snapshot `v0.8.5` and measured at the current 1095-check set `80f570c5…`,
+0-FAIL with no check declared as a draft (measured 2026-12-22; the four outside M1 execute 1077 of the 1095, the
+signature-keep checks not applicable to them). The other 37 are measured at the retired 778-check set `7aa6f3de…`,
+against `v0.8.2.11` (2026-09-08). Every row is a fresh measurement at the pin it names, and no row is compared
+across pins; the earlier pins and what each measured are in `CONFORMANCE-MATRIX.md`:
 
 > **Two pins move independently here, and a reader outside this repo cannot tell them apart from a
-> version string alone.** `v0.8.3.29` (M1) and `v0.8.2.11` (the rest) are what the *conformance oracle* measures against;
-> `tools/peer-tiers.tsv`'s `spec_pin` column is the revision each peer's *source* has been swept to,
-> currently `0.8.3.29` on tier M1, `0.8.2.31` on the 41 others. A peer can implement a rule the pinned oracle has no vector for — that is
-> most of what the `0.8.2.x` arc has been — so the source pin runs ahead of the measurement pin by
-> design, and a conformance number is only ever a claim about the second one.
+> version string alone.** The *conformance oracle* is pinned by the content digest of its check set (`80f570c5…`
+> for the nine, `7aa6f3de…` for the rest); `tools/peer-tiers.tsv`'s `spec_pin` column is the revision each peer's
+> *source* has been swept to, currently `0.8.5` on nine and `0.8.2.31` on the other 37. A peer can implement a rule
+> the pinned oracle has no check for, so the source pin can run ahead of the measurement pin by design, and a
+> conformance number is only ever a claim about the second one.
 
-- **46 of 46 peers pass `--profile core` 0-FAIL, at two pins.** Tier M1 is built to spec 0.8.3.29,
-  where every connection is an encrypted session over one of three channel bindings (`ecs`, `tls13`,
-  `plain`; all five serve all three, and every ordered pair interoperates on each), and is measured in
-  session mode at the 912-check set (2026-10-21): **0F on all five**. M2 (8/8), M3 (13/13), probes 18/18 and exploratory 2/2 are
-  0-FAIL at the retired 778-check set (2026-09-08) and still speak the pre-session protocol, so they
-  cannot connect to a 0.8.3.26-or-later peer (`CONFORMANCE-MATRIX.md` footnote ¹⁵). Every peer in
-  the tree is measured, with no exclusions, and every committed per-peer report is at the same pin the
-  matrix publishes for it.
+- **46 of 46 peers pass `--profile core` 0-FAIL, at two pins.** The nine at `0.8.5` speak the encrypted
+  session over one of three channel bindings (`ecs`, `tls13`, `plain`) and are measured in session mode at the
+  1095-check set: **0F on all nine**. The other 37 — M2 (5), M3 (12), probes 18/18 and exploratory 2/2 — are 0-FAIL
+  at the retired 778-check set (2026-09-08) and still speak the pre-session protocol, so they cannot connect to a
+  0.8.3.26-or-later peer (`CONFORMANCE-MATRIX.md`, the 2026-10-13 note). Every peer in the tree is measured, with no
+  exclusions, and every committed per-peer report is at the same pin the matrix publishes for it. The nine share one
+  generation process and one oracle, so their agreement is consistency across the cohort, not independent
+  confirmation.
 - **The 756th check — added at the pin two flips before this one — was a privilege escalation, and
   five peers were live to it.** An inbound EXECUTE
   naming *another* peer's namespace must be refused on the address, before any handler is resolved

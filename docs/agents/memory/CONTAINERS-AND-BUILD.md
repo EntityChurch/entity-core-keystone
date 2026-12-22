@@ -151,7 +151,9 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - **`make images-cold` IS NOT A 35-MINUTE JOB, AND THAT NUMBER WAS A PROPERTY OF ONE HOST.**
   `AGENTS.md` carried *"all 46, ~35 min"*. Measured 2026-09-27 on a 12-core / 15 GiB host carrying
   unrelated load: **28 images took ~6.5 h, and `nim-toolchain` alone took 20,401 s — 5 h 40 m.**
-  Nothing was wrong; the estimate was never a property of the gate.
+  Nothing was wrong; the estimate was never a property of the gate. **The same image cold-built in 184 s on
+  2026-12-22** (`--no-cache`, every step run), so a cold build's time is a property of the host's
+  load, and neither figure is a forecast. Plan a batch by what else the host is running.
   **Enforcement is procedural and it is two flags: run NAMED BATCHES** — `tools/cold-build-gate.sh
   <img> …` — **and pass `KEEP=1`, because the default PRUNES every image it just built.** A
   monolithic run on a constrained host also competes with the census for the same cores, and the

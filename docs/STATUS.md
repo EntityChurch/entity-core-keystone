@@ -18,10 +18,17 @@ signature-keep handler). No check is declared as a draft. The `0.8.4.18` and `0.
 the hash it bound; it used to answer `{removed: true}`. A response to a request another identity authored carries the
 responder's identity entity, so its caller can verify it under the key the request was addressed to. `lean`, `ocaml` and
 `swift` built both today, the last three; the checks for both failed at each before and pass now. Four rules on handler
-authority have no oracle check, and were checked by reading each peer: only `rust` and `python` have a handler that
+authority have no check in the core profile, and were checked by reading each peer: only `rust` and `python` have a handler that
 dispatches to another in process, and both were changed on 2026-12-21; every peer matches a handler's serve bound on its
 grants in the local frame. The nine share one generation process: this is consistency across the cohort, not independent
 confirmation.
+
+**Correction, the same day.** This entry first said those four rules have *no oracle check*. Three of them do, in the
+oracle's `entity_native` category, which sits outside the core profile; two of the three arrive together, in one check,
+with a later build of the oracle. None of them can measure these peers: each drives the rule through a compute-extension expression such as
+`compute/apply`, which none of the nine evaluates, and every one answers `501 unsupported_operation` before the rule is
+reached (tried against that later build). Our published matrix said the same and is corrected, and its headline, which
+was a day out of date, is now checked against the per-peer rows on every lint.
 
 **The keystone peer contract** is re-measured at `rust` and `python`, whose hosts changed with the new authority rules: both are certified, 23/23 required and 56/56 driver cases, and every planted defect is caught (19/19, 35/35).
 

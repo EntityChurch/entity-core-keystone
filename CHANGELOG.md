@@ -7,27 +7,26 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+## [0.8.5] — 2026-12-22
+
+This repository's release number follows the core protocol version its conformance oracle measures against, so
+this release is `0.8.5`. The generated peers carry their own version numbers, on their own line, and those do
+not move with this one.
+
 ### Changed in ways that can break an existing caller
 
 - **The vendored specification text moves from `protocol-generator/shared/spec-data/v0.8.4/` to
-  `protocol-generator/shared/spec-data/v0.8.4.15/`, and `v0.8.4/` is removed.** `0.8.4.15` is the `0.8.4` text with its
+  `protocol-generator/shared/spec-data/v0.8.5/`, and `v0.8.4/` is removed.** `0.8.5` is the `0.8.4` text with its
   history removed and the later core amendments folded. Among them: a fresh token revokes nothing, a withdrawal can
   name every root of an identity, a path grant is checked against the peer it is scoped to, the order of a request's
   authorization tests decides its answer, each type has one definition, `validate` has one request and one result type,
-  a key type the peer does not support is refused, and when a host dials a peer is the host's decision (the rule that a
-  dispatch travels only over an already-open connection is removed). Anything that pinned a file under `v0.8.4/` must
-  read `v0.8.4.15/` instead, or take the `0.8.4` text from the specification's own repository. The new snapshot also
-  carries `ENTITY-CORE-CONFORMANCE-SUITE.md`, where the core's §9 oracle mechanics now live. Each file's digest is in
-  the snapshot's `MANIFEST.md`. (Intermediate snapshots between `0.8.4` and `0.8.4.15` existed on the development
-  branch only, and are removed with it.)
-- **`protocol-generator/shared/spec-data/v0.8.4.15/` is removed; the vendored text is `v0.8.4.18/`.** Anything that
-  pinned a file under `v0.8.4.15/` must read `v0.8.4.18/` instead (only `ENTITY-CORE-PROTOCOL.md` differs), or take the
-  `0.8.4.15` text from the specification's own repository. `.release-removals` records its digest.
-- **`protocol-generator/shared/spec-data/v0.8.4.18/` is removed; the vendored text is `v0.8.5/`.** Anything that
-  pinned a file under `v0.8.4.18/` must read `v0.8.5/` instead (only `ENTITY-CORE-PROTOCOL.md` and
-  `ENTITY-NATIVE-TYPE-SYSTEM.md` differ), or take the `0.8.4.18` text from the specification's own repository.
-  `.release-removals` records its digest. (`v0.8.4.20/`, the same text as `0.8.5` under its development number, existed
-  on the development branch only, and is removed with it.)
+  a key type the peer does not support is refused, a capability's delegation limits bind every authority a peer mints
+  because its holder asked, and when a host dials a peer is the host's decision (the rule that a dispatch travels only
+  over an already-open connection is removed). Anything that pinned a file under `v0.8.4/` must read `v0.8.5/`
+  instead, or take the `0.8.4` text from the specification's own repository. The new snapshot also carries
+  `ENTITY-CORE-CONFORMANCE-SUITE.md`, where the core's §9 oracle mechanics now live. Each file's digest is in the
+  snapshot's `MANIFEST.md`. (Intermediate snapshots between `0.8.4` and `0.8.5` existed on the development branch
+  only, and are removed with it.)
 - **Nine peers are built to `0.8.5`: tier M1's five (`go`, `haskell`, `lean`, `ocaml`, `swift`) and `python`, `c`,
   `rust` and `java`.** Each refuses a mint its caller's capability forbids, and the tokens it mints carry the delegation
   depth that remains. The other 37 remain at `0.8.2.31`, and `CONFORMANCE-MATRIX.md` says so for each.
@@ -53,8 +52,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
   before, it was ignored. A request whose author, or a capability whose single-signer granter, names no `key_type`
   string answers `401 authentication_failed` or `403 capability_denied`; before, it answered
   `400 unsupported_key_type`, which is kept for a `key_type` string naming an algorithm the peer does not verify.
-  Both are rulings on the `0.8.4.15` text. `python`, `c`, `rust` and `java` follow when they are brought to the
-  current check set.
+  Both are rulings on the `0.8.4.15` text, and `python`, `c`, `rust` and `java` answer both the same way at this
+  release.
 - **A seed-policy file's `constraints` and `allowances` now have a value shape**
   (`protocol-generator/shared/seed-policy/`). Each value is a string, an array of strings, or a boolean, and maps one
   to one onto the CBOR map a grant entry carries. A file with any other value (`null`, a number, a nested object) is
@@ -72,12 +71,6 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - **`protocol-generator/shared/spec-data/v0.8.5/`: the released specification text.** Core `0.8.5` and
   `ENTITY-NATIVE-TYPE-SYSTEM` `4.17`, which fold the response-identity, `put`-answer, `validate` and `renew` rules and
   fourteen corrections to the dispatch-authority rules. Its `MANIFEST.md` lists what each obliges a peer to change.
-- **`protocol-generator/shared/spec-data/v0.8.4.18/`: the specification text with the delegated-mint rule folded.**
-  `0.8.4.18` is `0.8.4.15` with three core amendments: which grant entry authorizes an access (no change a core-only
-  peer can observe), wording on key pairs (no change), and the rule that a capability's delegation limits bind every
-  authority a peer mints because its holder asked. Only `ENTITY-CORE-PROTOCOL.md` differs from `v0.8.4.15/`; each
-  file's digest and what the text obliges a peer to change are in the snapshot's `MANIFEST.md`. `v0.8.4.15/` stays
-  while peers are still built to it.
 - **The codec C-ABI frames the `ecs` channel (DRAFT, `ENTITY-CODEC-C-ABI-V1.md` §4.8).** Fifteen `ec_ecs_*` symbols,
   declared in `entitycore_session_draft.h` and exported by both implementations, carry the channel's bytes above the
   DRAFT session of §4.7: the initiator's offer of the one suite and its `M1`, the responder's answer, retry and `0xFF`,
