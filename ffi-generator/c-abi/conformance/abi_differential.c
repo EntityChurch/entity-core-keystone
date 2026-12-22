@@ -59,6 +59,22 @@ typedef int32_t (*fn_chashfmt)(const uint8_t *, size_t, const uint8_t *, size_t,
 typedef int32_t (*fn_bare)(const uint8_t *, size_t, uint8_t *, size_t, size_t *);
 typedef int32_t (*fn_envver)(const uint8_t *, size_t);
 typedef int32_t (*fn_seed2pub)(const uint8_t *, uint8_t *);   /* ed448 seed→pubkey */
+/* §4.7 / §4.8 DRAFT (entitycore_session_draft.h): the session and the ecs framing */
+typedef int32_t  (*fn_ecs_new)(int32_t, void **);
+typedef void     (*fn_ecs_free)(void *);
+typedef int32_t  (*fn_ecs_feed)(void *, const uint8_t *, size_t, size_t *);
+typedef size_t   (*fn_ecs_size)(const void *);
+typedef int32_t  (*fn_ecs_move)(void *, uint8_t *, size_t, size_t *);
+typedef int32_t  (*fn_ecs_state)(const void *);
+typedef int32_t  (*fn_ecs_binding)(const void *, uint8_t *);
+typedef uint64_t (*fn_ecs_u64)(const void *);
+typedef int32_t  (*fn_ecs_write)(void *, const uint8_t *, size_t);
+typedef int32_t  (*fn_ecs_close)(void *);
+typedef int32_t  (*fn_sess_new)(int32_t, const uint8_t *, size_t, void **);
+typedef int32_t  (*fn_sess_whs)(void *, uint8_t *, size_t, size_t *);
+typedef int32_t  (*fn_sess_rhs)(void *, const uint8_t *, size_t);
+typedef int32_t  (*fn_sess_hh)(const void *, uint8_t *);
+typedef void     (*fn_sess_free)(void *);
 
 typedef struct {
     void *h;
@@ -84,6 +100,22 @@ typedef struct {
     fn_seed2pub ed25519_seed2pub;
     fn_sign     ed448_sign;
     fn_verify   ed448_verify;
+    /* §4.8 DRAFT ecs framing, and the §4.7 calls its retry probe needs */
+    fn_ecs_new     ecs_new;
+    fn_ecs_free    ecs_free;
+    fn_ecs_feed    ecs_feed;
+    fn_ecs_size    ecs_want, ecs_pending, ecs_readable;
+    fn_ecs_move    ecs_take, ecs_read;
+    fn_ecs_state   ecs_state;
+    fn_ecs_binding ecs_binding;
+    fn_ecs_u64     ecs_fed, ecs_mark, ecs_fed_whole;
+    fn_ecs_write   ecs_write;
+    fn_ecs_close   ecs_close;
+    fn_sess_new    sess_new;
+    fn_sess_whs    sess_whs;
+    fn_sess_rhs    sess_rhs;
+    fn_sess_hh     sess_hh;
+    fn_sess_free   sess_free;
 } lib;
 
 static int load(lib *L, const char *path) {
@@ -114,6 +146,26 @@ static int load(lib *L, const char *path) {
     SYM(ed25519_seed2pub, "ec_ed25519_seed_to_pubkey");
     SYM(ed448_sign,     "ec_ed448_sign");
     SYM(ed448_verify,   "ec_ed448_verify");
+    SYM(ecs_new,      "ec_ecs_new");
+    SYM(ecs_free,     "ec_ecs_free");
+    SYM(ecs_feed,     "ec_ecs_feed");
+    SYM(ecs_want,     "ec_ecs_want");
+    SYM(ecs_pending,  "ec_ecs_pending");
+    SYM(ecs_readable, "ec_ecs_readable");
+    SYM(ecs_take,     "ec_ecs_take_output");
+    SYM(ecs_read,     "ec_ecs_read");
+    SYM(ecs_state,    "ec_ecs_state");
+    SYM(ecs_binding,  "ec_ecs_binding");
+    SYM(ecs_fed,      "ec_ecs_fed");
+    SYM(ecs_mark,     "ec_ecs_read_mark");
+    SYM(ecs_fed_whole,"ec_ecs_fed_whole");
+    SYM(ecs_write,    "ec_ecs_write");
+    SYM(ecs_close,    "ec_ecs_close");
+    SYM(sess_new,     "ec_session_new");
+    SYM(sess_whs,     "ec_session_write_handshake");
+    SYM(sess_rhs,     "ec_session_read_handshake");
+    SYM(sess_hh,      "ec_session_handshake_hash");
+    SYM(sess_free,    "ec_session_free");
 #undef SYM
     return 1;
 }
@@ -168,6 +220,36 @@ static const struct { const char *name; int driven; } SPEC_SYMBOLS[] = {
     { "ec_arena_new",                   0 },
     { "ec_arena_reset",                 0 },
     { "ec_arena_free",                  0 },
+    /* §4.8 DRAFT (entitycore_session_draft.h): the ecs framing, driven by
+     * ecs_differential() below, C and Rust against each other end to end. */
+    { "ec_ecs_new",                     1 },
+    { "ec_ecs_free",                    1 },
+    { "ec_ecs_feed",                    1 },
+    { "ec_ecs_want",                    1 },
+    { "ec_ecs_pending",                 1 },
+    { "ec_ecs_take_output",             1 },
+    { "ec_ecs_state",                   1 },
+    { "ec_ecs_binding",                 1 },
+    { "ec_ecs_fed",                     1 },
+    { "ec_ecs_read_mark",               1 },
+    { "ec_ecs_fed_whole",               1 },
+    { "ec_ecs_readable",                1 },
+    { "ec_ecs_read",                    1 },
+    { "ec_ecs_write",                   1 },
+    { "ec_ecs_close",                   1 },
+    /* §4.7 DRAFT: reached here only through ec_ecs_* (and the retry probe's raw
+     * initiator); stage [6] of run-ffi-gate.sh is their known-answer check. */
+    { "ec_session_new",                 0 },
+    { "ec_session_free",                0 },
+    { "ec_session_write_handshake",     0 },
+    { "ec_session_read_handshake",      0 },
+    { "ec_session_is_established",      0 },
+    { "ec_session_handshake_hash",      0 },
+    { "ec_session_seal",                0 },
+    { "ec_session_open",                0 },
+    { "ec_session_counter",             0 },
+    { "ec_offer_encode",                0 },
+    { "ec_offer_parse",                 0 },
 };
 #define N_SPEC_SYMBOLS (sizeof SPEC_SYMBOLS / sizeof SPEC_SYMBOLS[0])
 
@@ -302,6 +384,282 @@ static void refusal_differential(const lib *A, const lib *B) {
     }
     printf("  refusal cases in agreement: %d/%zu   divergences: %d\n",
            agree, sizeof cases / sizeof cases[0], g_diverge);
+}
+
+/* ── ecs channel framing (spec §4.8 DRAFT), C <-> Rust ───────────────────────
+ *
+ * Two kinds of probe. INTEROP: one impl's initiator against the other's responder,
+ * both ways, whole-chunk and byte-at-a-time — the exchange, one binding, frames
+ * that span messages, CLOSE each way. Random ephemerals, so nothing is compared
+ * byte for byte here; each impl's own test replays the session corpus for that.
+ * AGREEMENT: the same input to both impls' handles must give the same rc, the
+ * same `consumed`, the same output and the same state — every malformed-flight-1
+ * rule, the retry, 0xFF, flight-2 refusals, the read mark and want, caller errors.
+ * ─────────────────────────────────────────────────────────────────────────── */
+#define ECS_SUITE "Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256"
+#define ECS_I 1
+#define ECS_R 2
+
+static size_t ecs_take_all(const lib *L, void *e, uint8_t *dst, size_t cap) {
+    size_t got = 0;
+    L->ecs_take(e, dst, cap, &got);
+    return got;
+}
+
+/* feed `n` bytes, `chunk` per call (0 = one call); returns rc, writes total consumed */
+static int32_t ecs_feed_chunks(const lib *L, void *e, const uint8_t *in, size_t n, size_t chunk, size_t *total) {
+    size_t off = 0;
+    int32_t rc = 0;
+    if (!chunk) chunk = n ? n : 1;
+    while (off < n) {
+        size_t k = n - off < chunk ? n - off : chunk, used = 0;
+        rc = L->ecs_feed(e, in + off, k, &used);
+        off += used;
+        if (rc != 0) break;
+    }
+    if (total) *total = off;
+    return rc;
+}
+
+static uint8_t g_ecsbuf[300000], g_ecsback[300000];
+
+/* move all of a's output into b */
+static int32_t ecs_pump(const lib *LA, void *a, const lib *LB, void *b, size_t chunk) {
+    size_t n = ecs_take_all(LA, a, g_ecsbuf, sizeof g_ecsbuf);
+    return ecs_feed_chunks(LB, b, g_ecsbuf, n, chunk, NULL);
+}
+
+static void ecs_interop(const lib *LI, const lib *LR, const char *dir, size_t chunk) {
+    char w[160];
+    void *i = NULL, *r = NULL;
+    LI->ecs_new(ECS_I, &i);
+    LR->ecs_new(ECS_R, &r);
+    uint8_t hi[32], hr[32];
+    int ok1 = i && r && ecs_pump(LI, i, LR, r, chunk) == 0 && ecs_pump(LR, r, LI, i, chunk) == 0 &&
+              (LI->ecs_state(i) & 1) && (LR->ecs_state(r) & 1) &&
+              LI->ecs_binding(i, hi) == 0 && LR->ecs_binding(r, hr) == 0 && memcmp(hi, hr, 32) == 0;
+    snprintf(w, sizeof w, "ecs interop %s (%s): the exchange completes, one binding", dir, chunk ? "byte at a time" : "one feed");
+    if (ok1) ok(w); else { bad(w, "exchange"); goto out; }
+    /* a 200,004-byte frame each way */
+    for (int way = 0; way < 2; way++) {
+        const lib *LS = way ? LR : LI, *LD = way ? LI : LR;
+        void *s = way ? r : i, *d = way ? i : r;
+        static uint8_t fr[200004];
+        fr[0] = 0; fr[1] = 0x03; fr[2] = 0x0D; fr[3] = 0x40; /* 200,000 */
+        for (size_t k = 4; k < sizeof fr; k++) fr[k] = (uint8_t)(k * 13 + way);
+        size_t got = 0, total = 0;
+        int okw = LS->ecs_write(s, fr, sizeof fr) == 0 && ecs_pump(LS, s, LD, d, chunk ? 4093 : 0) == 0;
+        while (okw && LD->ecs_read(d, g_ecsback + total, sizeof g_ecsback - total, &got) == 0 && got) total += got;
+        snprintf(w, sizeof w, "ecs interop %s: a 200,004-byte frame %s spans messages and arrives whole", dir,
+                 way ? "responder->initiator" : "initiator->responder");
+        if (okw && total == sizeof fr && memcmp(g_ecsback, fr, sizeof fr) == 0) ok(w); else bad(w, "stream differs");
+    }
+    /* CLOSE each way, then anything after it */
+    int okc = LI->ecs_close(i) == 0 && ecs_pump(LI, i, LR, r, chunk) == 0 &&
+              LR->ecs_close(r) == 0 && ecs_pump(LR, r, LI, i, chunk) == 0 &&
+              LI->ecs_state(i) == 0x0D && LR->ecs_state(r) == 0x0D;
+    snprintf(w, sizeof w, "ecs interop %s: CLOSE each way, both report sent and received", dir);
+    if (okc) ok(w); else bad(w, "close states");
+    uint8_t z = 0;
+    size_t used = 9;
+    int32_t rc = LR->ecs_feed(r, &z, 1, &used);
+    snprintf(w, sizeof w, "ecs interop %s: a byte after a received CLOSE fails the handle at it", dir);
+    if (rc == -10 && used == 1) ok(w); else bad(w, "after close");
+out:
+    LI->ecs_free(i);
+    LR->ecs_free(r);
+}
+
+/* Feed `in` to a fresh handle of `role` on each impl; both must answer alike. */
+static void ecs_agree(const lib *A, const lib *B, const char *what, int role, const uint8_t *in, size_t n,
+                      size_t chunk, int32_t want_rc, size_t want_used) {
+    void *a = NULL, *b = NULL;
+    A->ecs_new(role, &a);
+    B->ecs_new(role, &b);
+    if (role == ECS_I) { ecs_take_all(A, a, g_ecsbuf, sizeof g_ecsbuf); ecs_take_all(B, b, g_ecsbuf, sizeof g_ecsbuf); }
+    size_t ua = 0, ub = 0;
+    int32_t ra = ecs_feed_chunks(A, a, in, n, chunk, &ua), rb = ecs_feed_chunks(B, b, in, n, chunk, &ub);
+    uint8_t oa[64], ob[64];
+    size_t la = ecs_take_all(A, a, oa, sizeof oa), lb = ecs_take_all(B, b, ob, sizeof ob);
+    int32_t sa = A->ecs_state(a), sb = B->ecs_state(b);
+    char w[200], d[200];
+    snprintf(w, sizeof w, "ecs agree: %s%s -> rc %d at byte %zu", what, chunk ? " (byte at a time)" : "", want_rc, want_used);
+    snprintf(d, sizeof d, "A rc=%d used=%zu out=%zu st=%d | B rc=%d used=%zu out=%zu st=%d",
+             ra, ua, la, sa, rb, ub, lb, sb);
+    if (ra == rb && ua == ub && la == lb && memcmp(oa, ob, la) == 0 && sa == sb && ra == want_rc && ua == want_used)
+        ok(w);
+    else
+        bad(w, d);
+    A->ecs_free(a);
+    B->ecs_free(b);
+}
+
+static size_t ecs_offer(uint8_t *dst, const char *const *names, size_t n) {
+    size_t o = 0;
+    memcpy(dst, "ECS\x01", 4); o = 4;
+    dst[o++] = (uint8_t)n;
+    for (size_t k = 0; k < n; k++) {
+        size_t l = strlen(names[k]);
+        dst[o++] = (uint8_t)l;
+        memcpy(dst + o, names[k], l);
+        o += l;
+    }
+    return o;
+}
+
+static void ecs_differential(const lib *A, const lib *B) {
+    printf("\n## ecs channel framing (spec 4.8 DRAFT) — interop both ways, and agreement on every refusal\n");
+    ecs_interop(A, B, "A-initiator/B-responder", 0);
+    ecs_interop(B, A, "B-initiator/A-responder", 0);
+    ecs_interop(A, B, "A-initiator/B-responder", 1);
+    ecs_interop(B, A, "B-initiator/A-responder", 1);
+
+    /* malformed flight 1 */
+    static const struct { const char *what; uint8_t in[16]; size_t n, at; } M[] = {
+        { "an HTTP request line", { 'G', 'E', 'T', ' ', '/' }, 5, 1 },
+        { "EC then X", { 'E', 'C', 'X', 1, 1 }, 5, 3 },
+        { "version 0x02", { 'E', 'C', 'S', 2, 1 }, 5, 4 },
+        { "n = 0", { 'E', 'C', 'S', 1, 0, 1, 'a' }, 7, 5 },
+        { "n = 17", { 'E', 'C', 'S', 1, 17, 1, 'a' }, 7, 5 },
+        { "a name of length 0", { 'E', 'C', 'S', 1, 1, 0, 'a' }, 7, 6 },
+        { "a name of length 65", { 'E', 'C', 'S', 1, 1, 65, 'a' }, 7, 6 },
+        { "a space in a name", { 'E', 'C', 'S', 1, 1, 3, 'a', ' ', 'b' }, 9, 8 },
+        { "0x7F in a name", { 'E', 'C', 'S', 1, 1, 3, 0x7F, 'a', 'b' }, 9, 7 },
+        { "a duplicate name", { 'E', 'C', 'S', 1, 2, 2, 'x', 'y', 2, 'x', 'y', 0 }, 12, 11 },
+    };
+    for (size_t k = 0; k < sizeof M / sizeof M[0]; k++) {
+        ecs_agree(A, B, M[k].what, ECS_R, M[k].in, M[k].n, 0, -10, M[k].at);
+        ecs_agree(A, B, M[k].what, ECS_R, M[k].in, M[k].n, 1, -10, M[k].at);
+    }
+    uint8_t f[600];
+    const char *one[1] = { ECS_SUITE };
+    size_t o = ecs_offer(f, one, 1);
+    f[o] = 0x04; f[o + 1] = 0xBF; f[o + 2] = 0xAA;
+    ecs_agree(A, B, "an M1 len16 of 1,215 under a supported offer[0]", ECS_R, f, o + 3, 0, -10, o + 2);
+    ecs_agree(A, B, "a truncated offer", ECS_R, f, 20, 0, 0, 20);
+    /* 0xFF, and the retry's k */
+    const char *bogus[1] = { "Noise_XX_bogus" };
+    o = ecs_offer(f, bogus, 1);
+    f[o] = 0; f[o + 1] = 3; f[o + 2] = 9; f[o + 3] = 9; f[o + 4] = 9; f[o + 5] = 0x77;
+    ecs_agree(A, B, "no offered suite supported: 0xFF, the handle failed", ECS_R, f, o + 6, 0, -10, o + 5);
+    const char *two[2] = { "Noise_XX_bogus", ECS_SUITE };
+    size_t o2 = ecs_offer(f, two, 2);
+    f[o2] = 0; f[o2 + 1] = 10;
+    memset(f + o2 + 2, 0xAB, 10);
+    ecs_agree(A, B, "unsupported offer[0], the suite at 1: M1 skipped, k = 0x01", ECS_R, f, o2 + 12, 0, 0, o2 + 12);
+    /* the retried exchange completes on both, under P || k, with a raw §4.7 initiator */
+    {
+        const lib *L[2] = { A, B };
+        int good = 0;
+        for (int s = 0; s < 2; s++) {
+            void *r = NULL, *ini = NULL;
+            L[s]->ecs_new(ECS_R, &r);
+            ecs_feed_chunks(L[s], r, f, o2 + 12, 0, NULL);
+            uint8_t k = 0, pro[200], m1[2 + 1216], h1[32], h2[32];
+            ecs_take_all(L[s], r, &k, 1);
+            memcpy(pro, "entity-core-session/1", 21);
+            memcpy(pro + 21, f, o2);
+            pro[21 + o2] = k;
+            size_t l1 = 0;
+            L[1 - s]->sess_new(ECS_I, pro, 21 + o2 + 1, &ini);
+            L[1 - s]->sess_whs(ini, m1 + 2, 1216, &l1);
+            m1[0] = 0x04; m1[1] = 0xC0;
+            ecs_feed_chunks(L[s], r, m1, sizeof m1, 0, NULL);
+            size_t n2 = ecs_take_all(L[s], r, g_ecsbuf, sizeof g_ecsbuf);
+            if (k == 1 && n2 == 1155 && L[1 - s]->sess_rhs(ini, g_ecsbuf + 3, 1152) == 0 &&
+                L[1 - s]->sess_hh(ini, h1) == 0 && L[s]->ecs_binding(r, h2) == 0 && memcmp(h1, h2, 32) == 0)
+                good++;
+            L[1 - s]->sess_free(ini);
+            L[s]->ecs_free(r);
+        }
+        if (good == 2) ok("ecs agree: the retried exchange completes under P || k on both (the other impl's raw initiator)");
+        else bad("ecs agree: the retried exchange under P || k", "did not complete on both");
+    }
+    /* flight 2 at the initiator */
+    const uint8_t st1[3] = { 0x01, 0x04, 0x80 }, stff[3] = { 0xFF, 0x04, 0x80 }, m2l[4] = { 0x00, 0x04, 0x7F, 0x00 };
+    ecs_agree(A, B, "initiator: flight 2 opening with k = 0x01", ECS_I, st1, 3, 0, -10, 1);
+    ecs_agree(A, B, "initiator: flight 2 opening with 0xFF", ECS_I, stff, 3, 0, -10, 1);
+    ecs_agree(A, B, "initiator: an M2 len16 of 1,151", ECS_I, m2l, 4, 0, -10, 3);
+
+    /* the read mark and want, along one scripted exchange per impl */
+    {
+        const lib *L[2] = { A, B };
+        uint64_t marks[2][4] = { { 0 } }, whole[2][2] = { { 0 } };
+        size_t wants[2][5] = { { 0 } };
+        for (int s = 0; s < 2; s++) {
+            void *i = NULL, *r = NULL;
+            L[s]->ecs_new(ECS_I, &i);
+            L[s]->ecs_new(ECS_R, &r);
+            size_t n1 = ecs_take_all(L[s], i, g_ecsbuf, sizeof g_ecsbuf), used = 0;
+            wants[s][0] = L[s]->ecs_want(r);
+            L[s]->ecs_feed(r, g_ecsbuf, 6, &used);
+            wants[s][1] = L[s]->ecs_want(r);
+            L[s]->ecs_feed(r, g_ecsbuf + 6, 46, &used);
+            wants[s][2] = L[s]->ecs_want(r);
+            L[s]->ecs_feed(r, g_ecsbuf + 52, 1000, &used);
+            wants[s][3] = L[s]->ecs_want(r);
+            L[s]->ecs_feed(r, g_ecsbuf + 1052, n1 - 1052, &used);
+            wants[s][4] = L[s]->ecs_want(r);
+            ecs_pump(L[s], r, L[s], i, 0);
+            uint8_t fa[104] = { 0, 0, 0, 100 }, fb[54] = { 0, 0, 0, 50 }, got[200];
+            size_t g = 0;
+            L[s]->ecs_write(i, fa, sizeof fa);
+            L[s]->ecs_write(i, fb, sizeof fb);
+            ecs_pump(L[s], i, L[s], r, 0);
+            marks[s][0] = L[s]->ecs_mark(r);
+            L[s]->ecs_read(r, got, 50, &g);
+            marks[s][1] = L[s]->ecs_mark(r);
+            L[s]->ecs_read(r, got, 64, &g);
+            marks[s][2] = L[s]->ecs_mark(r);
+            L[s]->ecs_read(r, got, 200, &g);
+            marks[s][3] = L[s]->ecs_mark(r) - L[s]->ecs_fed(r);
+            /* fed_whole holds while a message arrives: feed all but its last byte */
+            L[s]->ecs_write(i, fa, sizeof fa);
+            size_t nm = ecs_take_all(L[s], i, g_ecsbuf, sizeof g_ecsbuf);
+            uint64_t f0 = L[s]->ecs_fed(r);
+            L[s]->ecs_feed(r, g_ecsbuf, nm - 1, &used);
+            whole[s][0] = L[s]->ecs_fed_whole(r) - f0;
+            L[s]->ecs_feed(r, g_ecsbuf + nm - 1, 1, &used);
+            whole[s][1] = L[s]->ecs_fed_whole(r) - f0;
+            L[s]->ecs_free(i);
+            L[s]->ecs_free(r);
+        }
+        const uint64_t want_marks[4] = { 1268, 1268 + 123 - 54, 1268 + 123 + 73 - 44, 0 };
+        const size_t want_wants[5] = { 1, 44, 1216, 216, 2 };
+        if (memcmp(marks[0], marks[1], sizeof marks[0]) == 0 && memcmp(marks[0], want_marks, sizeof want_marks) == 0)
+            ok("ecs agree: §4.10(g) read mark along one scripted exchange (1268, 1337, 1420, fed)");
+        else bad("ecs agree: read mark", "marks differ");
+        if (whole[0][0] == 0 && whole[1][0] == 0 && whole[0][1] == 123 && whole[1][1] == 123)
+            ok("ecs agree: fed_whole holds through a message still arriving, moves by 123 at its last byte");
+        else bad("ecs agree: fed_whole", "differs");
+        if (memcmp(wants[0], wants[1], sizeof wants[0]) == 0 && memcmp(wants[0], want_wants, sizeof want_wants) == 0)
+            ok("ecs agree: want through flight 1 (1, 44, 1216, 216, 2)");
+        else bad("ecs agree: want", "wants differ");
+    }
+    /* caller errors */
+    {
+        const lib *L[2] = { A, B };
+        int32_t codes[2][8];
+        for (int s = 0; s < 2; s++) {
+            void *e = NULL, *x = NULL;
+            size_t used = 0;
+            uint8_t b32[32];
+            L[s]->ecs_new(ECS_I, &e);
+            codes[s][0] = L[s]->ecs_new(0, &x);
+            codes[s][1] = L[s]->ecs_feed(NULL, b32, 1, &used);
+            codes[s][2] = L[s]->ecs_feed(e, NULL, 1, &used);
+            codes[s][3] = L[s]->ecs_write(e, b32, 1);
+            codes[s][4] = L[s]->ecs_close(e);
+            codes[s][5] = L[s]->ecs_binding(e, b32);
+            codes[s][6] = L[s]->ecs_read(e, b32, 32, &used);
+            codes[s][7] = L[s]->ecs_state(NULL);
+            L[s]->ecs_free(e);
+        }
+        int all = 1;
+        for (int k = 0; k < 8; k++) all &= codes[0][k] == -1 && codes[1][k] == -1;
+        if (all) ok("ecs agree: eight caller errors are EC_INVALID_ARGUMENT on both");
+        else bad("ecs agree: caller errors", "codes differ");
+    }
 }
 
 int main(int argc, char **argv) {
@@ -935,6 +1293,8 @@ int main(int argc, char **argv) {
             }
         }
     }
+
+    ecs_differential(&A, &B);
 
     refusal_differential(&A, &B);
 

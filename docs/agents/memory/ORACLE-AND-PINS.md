@@ -19,6 +19,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   a report lists what ran, not what exists. **Enforcement point (a habit until scripted):** a "no check" claim searches
   three sets — reported names (+ `spec_ref`, `message`), declared names from `strings`, every identifier in the strings —
   and says which. Reading names and declared spec refs from the binary is not reading the oracle's source.
+  **Second occurrence, different shape — RATIFIED as a discipline 2026-12-09 (arch `-08-v` on our F353):** we told arch the
+  envelope-name known answer had *"no shared corpus"* and was never exchanged. It has been in the spec repo's
+  `specs/test-vectors/ecf-conformance/` since `0.8.3.29`, and go and keystone exchanged it on 2026-10-16. We searched our
+  VENDORED `ecf-conformance/`, which predates the file. **The rule, both shapes:** a negative about a counterpart's
+  artifact (oracle checks, corpus, text) ranges over THEIR current tree, not our copy or our report of it — search
+  `git -C ../entity-core-protocol grep` / the oracle binary's declared names at the tip, and say which surface was
+  searched. **Enforcement points:** for the corpus shape, `tools/vendor-gate.py` in `make lint` (our vendored copies equal
+  the source at the snapshot's recorded ref, name for name — it reproduces all four defects of 2026-12-08 against the
+  pre-refresh tree); for every shape, the routing review — each *"no X exists"* row in an outbound packet names the
+  surface and the commit it searched (reviewed at send; no script).
 
 - **ONE RELEASED TEXT IS VENDORED, PINNED BY DIGEST — MOVING THE PIN DELETES THE OLD COPY IN THE SAME COMMIT.**
   2026-12-03. *This entry used to say the opposite:* when `0.8.4` was re-folded under its own number (`-42-A` folded
@@ -637,9 +647,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   **The second occurrence, 2026-12-01:** a drafted A-01b-1 packet named the JSON field `675233b1…` as the executed
   set, and the session's report the day before cited the same field for `934d066e`. Caught only because the pin edit
   needed the gate's value and the two did not match. **Mechanism:** one name for four measures, and the JSON field is
-  the one in front of you when you read a report. **Enforcement point:** none yet. Owed: `check-set-gate.py` prints
-  the executed digest per report, and a packet cites the executed set only from that output, never from a report
-  field.
+  the one in front of you when you read a report. **Third occurrence, 2026-12-09:** the catch-up pilot log carried
+  *"`PROVENANCE.txt` gives `1990eeab…` while every report carries `89a72376…` — not reconciled"* as an open loose end
+  for a day. Nothing was wrong: (1) is `1990eeab…` and equals `oracle-pin.env`; (2) is `89a72376…`; python's and c's
+  executed sets are the pinned `d69f55d0…`. **Enforcement point (exists):** `python3 tools/check-set-gate.py --tracked`
+  prints each committed report's EXECUTED digest beside the pinned one; cite the executed set only from that output,
+  never from a report field, and reconcile a "mismatch" by running it before logging one.
 
 - **One peer can be built ahead of a repo-wide oracle pin, but only if it is measured on BOTH sides of the step.**
   ⬜ candidate (2026-11-29, lean to `.41` alone). The pin is one value for the whole cohort, and every gate assumes

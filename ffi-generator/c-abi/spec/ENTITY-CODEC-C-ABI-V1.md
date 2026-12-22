@@ -32,7 +32,7 @@ This document specifies a stable C ABI exposing the small, performance-critical,
 - Ed25519 keygen/sign/verify, SHA-256
 - Envelope root-hash verification + signature lookup
 
-Everything above this layer — wire framing, connection management, dispatch, capability chains — is **out of scope** and implemented natively by each peer (§11). This is the hybrid split: the codec is the small surface where every language must agree to the byte; the peer machinery is the large surface where native idiom wins.
+Everything above this layer — connection management, dispatch, capability chains — is **out of scope** and implemented natively by each peer (§11). The one exception is the DRAFT session (§4.7) and the bytes of the `ecs` channel around it (§4.8): byte-exact, and the same reading everywhere. This is the hybrid split: the codec is the small surface where every language must agree to the byte; the peer machinery is the large surface where native idiom wins.
 
 ### 1.2 Why this layer exists
 
@@ -49,11 +49,12 @@ Across the language landscape, CBOR libraries are **not** reliably canonical. Ev
 
 | In scope | Out of scope (peer machinery / v2) |
 |---|---|
-| ECF encode/decode, content_hash | Wire framing, length-prefixing |
-| Peer-id parse/format | Connection / transport management |
+| ECF encode/decode, content_hash | §1.6 frame parsing, the frame-size bound |
+| Peer-id parse/format | Connection / transport management: sockets, timeouts, deadlines, the transport's own close |
 | Ed25519 (keygen/sign/verify), SHA-256 | Dispatch, capability-chain validation |
-| Envelope root-hash verify, signature lookup | Async / streaming / callbacks |
+| Envelope root-hash verify, signature lookup | Async / callbacks |
 | Original-byte fidelity on decode | `included`-preservation policy (peer, N5) |
+| DRAFT: the session (§4.7) and the `ecs` channel's bytes — the two flights and the transport messages (§4.8) | When a session starts, closes or is replaced; every bound's value |
 
 ### 1.4 Terminology
 
@@ -304,7 +305,8 @@ A standalone `ec_entity_original_bytes(bytes_ptr,len, out_ptr,out_len_ptr)` MAY 
 > marked ⚑.
 
 **Why the session is in the codec ABI at all.** §1.3 puts connection management out of scope, and that stays true:
-transport, framing of flights, timeouts and the close protocol remain peer machinery. What moves in is the
+transport, timeouts and when to close remain peer machinery (the framing of the flights and of the transport messages
+moved in later, as §4.8, above this section's symbols and changing none of them). What moves in is the
 **cryptographic state machine** — the hybrid handshake and the transport record cipher — because it is the
 same kind of surface as the codec: small, byte-exact, and the place every language must agree to the byte. The
 alternative is 18 C-ABI-consuming languages (COBOL, Forth, two assemblers among them) each writing a Noise state
@@ -397,6 +399,119 @@ in each direction through a `CLOSE` each way), the FIPS 203 ML-KEM-768 KATs and 
 they cover; and they agree with the Go reference's independently produced vectors (they do, at revision 14). Implementations: C over libsodium ≥ 1.0.21
 (`crypto_kem_mlkem768_*`, already statically linked), Rust over RustCrypto `ml-kem`.
 
+### 4.8 Channel framing (`ecs`) — DRAFT, not yet in `entitycore_codec.h` (targets ABI 1.3)
+
+> **Status: DRAFT (2026-12-09).** Frames the `ecs` channel binding (`ENTITY-CHANNEL-ECS.md` 1.3 §2–§3) and the core's
+> transport messages (`ENTITY-CORE-PROTOCOL.md` 0.8.4.11 §4.0) over §4.7's session; both are cited from
+> `protocol-generator/shared/spec-data/v0.8.4.11/`. **Both implementations carry it**, each written from this section.
+> Declared only in `entitycore_session_draft.h`, and it leaves DRAFT with §4.7. Open points are marked ⚑.
+
+**Why.** §4.7 moved the cryptographic state machine in and left the bytes around it to every peer: the offer, the
+status byte, the retry, `0xFF`, the `len16`s, the malformed-flight rules, and the byte stream over `DATA` bodies. That is
+the same kind of surface as the session — byte-exact, one reading — and every consumer of this ABI wrote it by hand. It
+moves in **sans-IO**: the library never touches a socket, a clock or a thread. The caller feeds whatever bytes arrive,
+writes whatever the library has queued, and owns every deadline, every bound's value and the transport's own close. A
+language that cannot hand a C library a file descriptor can bind that. It also runs unchanged over a WebSocket, because
+`feed` never sees message boundaries (`ENTITY-CHANNEL-ECS.md` §6: a receiver reassembles by `len16`).
+
+| The library | The caller |
+|---|---|
+| Builds flight 1: the offer of exactly the one suite, never narrowed (ECS §2), `len16`, `M1` | Reads and writes the transport; blocking, non-blocking or event-driven, as it likes |
+| Parses flight 1 byte by byte and refuses it at the first byte that cannot begin a well-formed one | Every deadline (§4.10 (f), (i)) and every drain deadline (§4.0 *Close*, §4.2) |
+| Skips an `M1` under an unsupported `offer[0]` by its `len16`, then answers `k` or `0xFF` | The value of §4.10 (g)'s bound, and closing when it passes (the library supplies the count) |
+| Answers `0x00 ‖ len16 ‖ M2`; parses the responder's answer; refuses a wrong `M1`/`M2` length at its `len16` | §1.6 frame parsing and §4.10 (a) |
+| Delimits, seals and opens every transport message; enforces the whole of §4.0's *malformed* list | When to send `CLOSE`, and closing the transport after both have passed |
+| The byte stream of `DATA` bodies in each direction, split at 65,518 bytes | Serializing calls on one handle (below) |
+
+| Symbol | Behavior |
+|---|---|
+| `ec_ecs_new(role, out)` | A channel handle for `EC_SESSION_INITIATOR` or `EC_SESSION_RESPONDER`, CSPRNG ephemerals. The initiator queues flight 1 at once: `"ECS" 0x01 ‖ 0x01 ‖ 0x2C ‖ suite ‖ 0x04C0 ‖ M1`, 1,268 bytes, under the prologue `"entity-core-session/1" ‖ offer`. The responder queues nothing. |
+| `ec_ecs_free(ecs)` | Zeroize and free, the §4.7 session with it. Accepts `NULL`. |
+| `ec_ecs_feed(ecs, in, in_len, consumed)` | Process received bytes, in order and in any chunking down to one at a time: the flights, then every transport message they complete, in the same call. Writes the bytes it took to `consumed`: all of them on `EC_OK`. |
+| `ec_ecs_want(ecs)` | `size_t`: input bytes that complete the element being parsed (one byte of the offer prefix, a `len16`'s remaining bytes, the rest of a name, `M1`, `M2`, a skipped `M1`, a transport message's ciphertext); `0` when the handle takes no more input. Feeding more is allowed. |
+| `ec_ecs_pending(ecs)` | `size_t`: bytes queued for the caller to write. |
+| `ec_ecs_take_output(ecs, out, out_cap, out_len)` | Moves up to `out_cap` queued bytes into `out`, oldest first, and writes the count. A partial take is normal, never `EC_OUT_OF_SPACE`. |
+| `ec_ecs_state(ecs)` | A bitmask, `0` while the exchange runs: `EC_ECS_ESTABLISHED` 0x01, `EC_ECS_FAILED` 0x02, `EC_ECS_CLOSE_RECEIVED` 0x04, `EC_ECS_CLOSE_SENT` 0x08, `EC_ECS_RX_MID_FRAME` 0x10 (the received stream ends inside a §1.6 frame). `EC_INVALID_ARGUMENT` for `NULL`. |
+| `ec_ecs_binding(ecs, out32)` | The binding value: the final handshake hash `h` (ECS §2 *Keys*, §5). `EC_INVALID_ARGUMENT` before establishment. |
+| `ec_ecs_fed(ecs)` | `uint64_t`: every byte `feed` has taken, from the first. |
+| `ec_ecs_fed_whole(ecs)` | `uint64_t`: `ec_ecs_fed` less the bytes of a transport message not yet whole. Equal to it before establishment. |
+| `ec_ecs_read_mark(ecs)` | `uint64_t`: §4.10 (g)'s count at the read position (below). |
+| `ec_ecs_readable(ecs)` | `size_t`: received `DATA` bytes not yet read. |
+| `ec_ecs_read(ecs, dst, cap, got)` | Moves up to `cap` received `DATA` bytes into `dst`, across message boundaries, and writes the count. `0` with nothing buffered: the state says whether more can come. |
+| `ec_ecs_write(ecs, data, n)` | Seals `n` bytes as consecutive `DATA` messages of at most `EC_ECS_MAX_DATA_BODY` (65,518) bytes each, in nonce order, and queues them; `n = 0` queues one empty `DATA` (17-byte ciphertext, well-formed under §4.0), so every legal message is producible. All or nothing. |
+| `ec_ecs_close(ecs)` | Seals and queues `CLOSE`, which ends the send direction (§4.0 *Close*). |
+
+**Test-only.** `ec_ecs_new_seeded(role, x25519_ephemeral32, mlkem_seed64, encaps_coins32, out)` mirrors
+`ec_session_new_seeded`, under `EC_TEST_SEEDS` and with the same fence: a release artifact MUST NOT export it. The
+responder applies its seeds to the session it creates when it has read the offer, after a retry included.
+
+**The exchange, as the library runs it** (ECS §2):
+- **Responder.** It takes the offer one byte at a time, and fails at the first byte that cannot continue a well-formed
+  one: the first that differs from `"ECS" 0x01`; an `n` outside 1–16; a name length of 0 or over 64; a name byte outside
+  `0x21`–`0x7E`; a name's last byte, when it completes a duplicate. If `offer[0]` is the suite, it reads `len16` and fails
+  at its second byte unless it is 1,216; reads `M1`; queues `0x00 ‖ len16 ‖ M2` and is established. If `offer[0]` is
+  not, it reads `len16`, skips that many bytes, and then queues `k`, the index of the first offered name that is the
+  suite, and continues under the prologue `P ‖ k` (`len16` = 1,216 or fail, `M1′`, `0x00 ‖ len16 ‖ M2′`); or, when no
+  name is, queues `0xFF` and fails. ⚑ *Skip first, then answer* is the text's order (*"skips `M1` by its `len16` and
+  answers"*), and the robust one: a responder that answered `0xFF` on the offer's last byte and closed with `M1`
+  unread would, over TCP, reset the connection, which can destroy the `0xFF` in flight.
+- **Initiator.** Any first byte of flight 2 but `0x00` fails it: its offer has one name, so every `k` is one it did not
+  offer, and `0xFF` and every other byte abort (ECS §2). Then `len16`, which fails at its second byte unless it is
+  1,152, then `M2`, which §4.7 verifies whole. It is then established.
+- **A truncated flight** is the transport ending before the flight does. The library has no notion of the transport's
+  end: the caller sees it, and closes having sent nothing, which is all the text asks.
+
+**Transport messages** (ECS §3, core §4.0). A `len16` below 17 fails at its second byte. Every whole message is opened
+by §4.7 under the next nonce; a tag failure, an unknown type or a `CLOSE` with a body fails the handle. A `DATA` body is
+appended to the readable stream, an empty one included (which adds nothing). **A `CLOSE` not on a frame boundary** fails
+the handle: the library follows §1.6's `length (4) ‖ payload` through the `DATA` bytes of each direction for this check
+alone and parses nothing else, so a `CLOSE` received mid-frame is malformed (§4.0) and `ec_ecs_close` mid-frame is a
+caller error. **Anything after `CLOSE`** — the first byte fed after the one that completed the received `CLOSE` — fails
+the handle at that byte, before any message is whole. ⚑ The text says *"anything after `CLOSE` in that direction"*; a
+first byte is read as anything.
+
+**Errors**, as §4.7 sets them:
+- **A failing wire input** answers `EC_SESSION_FAILED` and is terminal: every later call answers it, except `free`,
+  `take_output`, `pending` and the counters and state. `consumed` counts through the byte that failed. **A failure
+  discards everything queued and buffered**, so a caller that drains output after a failure writes nothing: no byte
+  (§4.0). The one exception is the responder's `0xFF`, which is queued after the discard and is the only thing a
+  failed handle holds; the caller writes it, then closes.
+- **A caller error** — a `NULL` where a pointer is required, a call in the wrong phase (`read`, `write` or `close`
+  before establishment), a write or a second close after `CLOSE` was sent, a close mid-frame — answers
+  `EC_INVALID_ARGUMENT` and changes nothing. `consumed` is then `0`.
+- `ec_ecs_binding` before establishment and `ec_ecs_read` with nothing buffered are not failures: the first is
+  `EC_INVALID_ARGUMENT`, the second `EC_OK` with `got` = 0.
+- `size_t` and `uint64_t` queries have no error channel: `NULL` answers `0` for `want`, `pending` and `readable`, and
+  `UINT64_MAX` for the counters, as `ec_session_counter` does.
+- A failure to allocate answers `EC_INTERNAL_ERROR` and fails the handle, since a message may already have been opened.
+
+**The §4.10 (g) count.** The bound counts *"every byte of the session's input from its first, the channel binding's own
+exchange included, … through the last byte of the session's first `authenticate` and the protection that follows it in
+the unit its binding reads whole, … and none of the bytes that unit carries after it."* For `ecs` the unit is the
+transport message, so which of a message's bytes count is known only once it is whole and open. Two counters give the
+count exactly, whatever the chunking:
+- `ec_ecs_read_mark` is the count **at the read position**: every byte fed through the end of the transport message
+  that the last byte `ec_ecs_read` returned came from, less that message's body bytes not yet read. Before the first
+  read it is the bytes through the end of the exchange, and before establishment it equals `ec_ecs_fed`. A responder
+  that has just read the first `authenticate`'s last byte compares it with its bound.
+- `ec_ecs_fed_whole` is the count's **floor while that byte has not arrived**: every byte fed through the last whole
+  transport message (all of the exchange before establishment), empty `DATA` messages included, since all of it
+  precedes the byte still awaited. A responder still waiting compares it with its bound before it reads more, and
+  never compares `ec_ecs_fed`: the bytes of a message still arriving may carry the `authenticate`'s last byte and
+  then bytes that do not count, and the caller cannot tell until the message is whole. It always reads the rest of
+  the message being received, whatever the bound.
+
+A caller that fed past the message never pays for the bytes after it, and a stream of empty `DATA` messages cannot
+hold the count still.
+
+**One handle, not locked.** The library holds no lock: the caller serializes the calls on one handle. Two locks serve a
+reader thread beside writer threads without deadlock: a **state lock** around each call, never held across a blocking
+socket operation; and a **send lock** held from `ec_ecs_write` until its output is written, so that encrypt-and-write is
+one step and the wire carries the messages in nonce order (ECS §3). After establishment `feed` queues nothing, so
+everything queued is a writer's.
+
+**Unchanged:** every §4.7 symbol and its semantics. This section calls them and adds none of its state to theirs.
+
 ---
 
 ## 5. Lifetime + memory rules (the FFI ergonomic discipline)
@@ -405,7 +520,7 @@ they cover; and they agree with the Go reference's independently produced vector
 2. **All output buffers are caller-allocated.** On `EC_OUT_OF_SPACE` the callee writes the required size to `out_len_ptr` so the caller can grow and retry. No callee-side `malloc` for outputs.
 3. **Decoded entity bodies live in an `ec_arena_t`** — the only deviation from rule 2, because CBOR decode produces variable-size nested structures needing a stable region. Caller creates, decode writes, caller resets/frees.
 4. **Strings are not null-terminated.** Always `(ptr, len)`. (Exception: the `const char*` introspection strings in §4.6, which are static and null-terminated.)
-5. **No callbacks in v1.** No async, no state held across calls beyond the caller-managed arena. Callbacks, if ever needed, are v2 with copy-before-return semantics.
+5. **No callbacks in v1.** No async, no state held across calls beyond the caller-managed arena and the DRAFT opaque handles of §4.7 and §4.8. Callbacks, if ever needed, are v2 with copy-before-return semantics.
 6. **Panics/aborts MUST NOT cross the boundary.** Any internal fault is caught and returned as `EC_INTERNAL_ERROR`; the process is left in a defined state.
 
 ---
@@ -493,8 +608,8 @@ Conformance is measured by a shared harness (`ffi-generator/c-abi/conformance/`)
 
 - Async + streaming (needs callbacks)
 - Capability-chain validation (peer machinery, N8)
-- Wire framing / length-prefixing (peer machinery)
-- Connection management (peer machinery)
+- §1.6 frame parsing and the frame-size bound (peer machinery; the `ecs` channel's own bytes are §4.8, DRAFT)
+- Connection management: sockets, deadlines, the transport's close (peer machinery)
 - `included`-preservation policy across dispatch surfaces (peer machinery, N5)
 - Inspect taps across FFI
 

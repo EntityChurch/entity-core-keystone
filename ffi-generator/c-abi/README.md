@@ -7,6 +7,7 @@ c-abi/
   spec/                          THE canonical contract
     ENTITY-CODEC-C-ABI-V1.md     normative spec (symbols, semantics, conformance)
     entitycore_codec.h           machine-readable header (shipped by every impl)
+    entitycore_session_draft.h   DRAFT: the session (§4.7) and the sans-IO `ecs` channel framing (§4.8)
     MANIFEST.md                  ABI version + spec-data binding + impl registry
   entity-core-codec-ffi-rust/    conforming impl (Rust) — named for eventual repo extraction (S10)
   entity-core-codec-ffi-c/       conforming impl (C)    — named for eventual repo extraction (S10)
@@ -55,7 +56,10 @@ standing gaps.
 - ✅ `spec/` — canonical ABI spec + header + manifest
 - ✅ `entity-core-codec-ffi-c/` — full v1.1, 27/27 symbols, corpus 71/71, regression 12/12
 - ✅ `entity-core-codec-ffi-rust/` — full v1.1, 26/27 symbols (the 27th is spec-OPTIONAL)
-- ✅ `conformance/` — `abi_differential.c` (101 probes, C↔Rust, + export parity) ·
+- ✅ DRAFT `ecs` channel framing (§4.8, `ec_ecs_*`) in both impls — sans-IO: the caller feeds received
+  bytes and writes what is queued; the library owns every byte rule of the two flights and the transport
+  messages. Suites: C `ecs_test`, Rust `tests/ecs.rs`; the `c` peer runs on it.
+- ✅ `conformance/` — `abi_differential.c` (195 probes, C↔Rust, + export parity) ·
   `abi_leak_probe.c` (ASan over the exported ABI) · `ed448_kat.c`
 - ✅ `run-ffi-gate.sh` — the arm's gate: build both · regression · corpus · differential · leak
 

@@ -31,6 +31,10 @@ OUT="${OUT:-output/scratch/peer-contract/typescript}"
 DRIVER="${DRIVER:-output/peer-contract/kpc-driver}"
 mkdir -p "$REPO_ROOT/$OUT"
 [ -x "$REPO_ROOT/$DRIVER" ] || { echo "run-contract: driver missing at $DRIVER — tools/peer-contract/run.sh builds it" >&2; exit 3; }
+# The wire the driver speaks is the one this peer declares, KPC_WIRE in contract/artifacts.env
+# (tools/peer-contract/run.sh says why it is declared and never tried).
+# shellcheck disable=SC1091
+. "$REPO_ROOT/$PEER_REL/contract/artifacts.env"
 
 podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
   -v "$REPO_ROOT":/work:Z -w "/work/$PEER_REL" \
@@ -61,6 +65,7 @@ podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
 
     rm -rf /tmp/kpc && mkdir -p /tmp/kpc
     /work/'"$DRIVER"' \
+      -wire '"$KPC_WIRE"' \
       -host "node $PKG/dist/main.js" \
       -bare-host "node $PEER/dist/test/host.js" \
       -peer-package entity-core-protocol-typescript \

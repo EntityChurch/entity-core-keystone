@@ -837,7 +837,7 @@ static void *serve_thread(void *arg)
     }
     /* §4.10 (g): count through the transport message carrying the frame's last byte,
      * less the bytes of later frames that message carries. */
-    if (ecs_in_bytes(ch) - ecs_buffered(ch) > PRE_ESTABLISHMENT_BYTES) {
+    if (ecs_pre_bytes(ch) > PRE_ESTABLISHMENT_BYTES) {
         goto end;
     }
     ec_status st = ec_env_of_wire(payload, plen, &env);
@@ -907,13 +907,7 @@ static void *serve_thread(void *arg)
         if (write_response(io, resp, have_name ? req_name : NULL) != EC_OK) { goto end; }
         ecs_set_in_limit(ch, 0);
         ecs_send_close(ch);
-        for (;;) {
-            uint8_t ty = 0, *body = NULL;
-            size_t bl = 0;
-            int rc = ecs_read_message(ch, &ty, &body, &bl);
-            free(body);
-            if (rc <= 0 || ty == ECS_CLOSE) { break; }
-        }
+        (void)ecs_drain(ch);
     }
 end:
     free(payload);

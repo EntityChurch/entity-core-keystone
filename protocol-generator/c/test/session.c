@@ -237,7 +237,9 @@ typedef struct sender_args { ecs_chan *ch; const uint8_t *data; size_t n; int rc
 static void *sender_thread(void *arg)
 {
     sender_args *a = arg;
-    const uint8_t pre[4] = { 1, 2, 3, 4 };
+    /* the §1.6 length prefix of the frame the data is: a CLOSE may only follow a whole
+     * frame (§4.0), and the channel refuses to send one mid-frame */
+    const uint8_t pre[4] = { (uint8_t)(a->n >> 24), (uint8_t)(a->n >> 16), (uint8_t)(a->n >> 8), (uint8_t)a->n };
     a->rc = ecs_send(a->ch, pre, 4, a->data, a->n);
     return NULL;
 }
@@ -261,6 +263,7 @@ static void channel_roundtrip(void)
     if (r.rc != 0 || i.rc != 0) { ecs_free(r.ch); ecs_free(i.ch); pair_close(); return; }
     check("both ends compute one binding value (C-0)", memcmp(ecs_binding(r.ch), ecs_binding(i.ch), 32) == 0);
     check("§4.10(g): the exchange is counted (offer + M1 = 1,268 bytes)", ecs_in_bytes(r.ch) == 50 + 2 + 1216);
+    check("§4.10(g): before any read the count is the exchange", ecs_pre_bytes(r.ch) == 50 + 2 + 1216);
     /* a 200,000-byte write spans four DATA messages; the reader sees one byte stream */
     size_t n = 200000;
     uint8_t *big = malloc(n), *got = malloc(n);
@@ -269,7 +272,7 @@ static void channel_roundtrip(void)
     sender_args sa = { i.ch, big, n, -1 };
     pthread_t ts;
     pthread_create(&ts, NULL, sender_thread, &sa);
-    const uint8_t pre[4] = { 1, 2, 3, 4 };
+    const uint8_t pre[4] = { (uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n };
     uint8_t h[4];
     size_t g = 0;
     bool rd = true;

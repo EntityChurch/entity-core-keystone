@@ -1,6 +1,6 @@
 {
   "corpus": "session",
-  "spec": "ENTITY-CORE-PROTOCOL 0.8.3.26 \u00a74.0",
+  "spec": "ENTITY-CHANNEL-ECS 1.3 \u00a72\u2013\u00a73 (ENTITY-CORE-PROTOCOL 0.8.4.11 \u00a74.0); first pinned against 0.8.3.26",
   "inputs": {
     "suite": "Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256",
     "offer": "45435301012c4e6f6973655f4e4e6866735f32353531392b4d4c4b454d3736385f436861436861506f6c795f534841323536",

@@ -4,18 +4,18 @@
   "contract_digest": "b5162f20d1e378381006ceefccb037d7b3548acbb6928021a7efdb2c35fe5306",
   "peer": "python",
   "generated_by": "tools/peer-contract/report.py",
-  "measured_at": "2026-09-13T22:03:48Z",
+  "measured_at": "2026-12-09T12:04:24Z",
   "verdict": "certified",
   "core_conformance": {
     "report": "protocol-generator/python/status/CONFORMANCE-REPORT.json",
-    "report_sha256": "357a5f2cae17eb953f4268e2f9e0a2012f423dd39b3c9343d6f3585698910b83",
-    "executed_check_set_digest": "7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
-    "pinned_check_set_digest": "7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
-    "total": 778,
-    "passed": 335,
+    "report_sha256": "a9714fe8b163541c5aacb2c979de6bc509107a4698d10f50a212fb6928d71f6c",
+    "executed_check_set_digest": "d69f55d06882ca82452c1d12307fe39e234d023042ea1c732fb180abf6efa4b9",
+    "pinned_check_set_digest": "d69f55d06882ca82452c1d12307fe39e234d023042ea1c732fb180abf6efa4b9",
+    "total": 1044,
+    "passed": 582,
     "warned": 336,
     "failed": 0,
-    "skipped": 107,
+    "skipped": 126,
     "skips_note": "core-profile carve-out skips; every one is explained by tools/skip-provenance-gate.py",
     "starved_categories": [],
     "ok": true
@@ -97,7 +97,7 @@
           "id": "run.serve/bind-flag-honored",
           "pass": true,
           "control": true,
-          "observed": "addr=0.0.0.0:38111"
+          "observed": "addr=0.0.0.0:36303"
         }
       ],
       "verdict": "pass",
@@ -159,7 +159,7 @@
           "id": "run.limits/over-budget-refused",
           "pass": true,
           "control": true,
-          "observed": "0 error: no response header: read tcp 127.0.0.1:56798->127.0.0.1:38111: read: connection reset by peer"
+          "observed": "0 error: write: write tcp 127.0.0.1:56590->127.0.0.1:36303: write: connection reset by peer"
         }
       ],
       "verdict": "pass",
@@ -245,13 +245,13 @@
           "id": "embed.data/put-hash-is-content-hash",
           "pass": true,
           "control": false,
-          "observed": "200  hash=00402d0e24f7d17c37c7465a498038110ef4cd371cf97ee42d2e9f5537eb66a622 accepted=true"
+          "observed": "200  hash=00835502b40b72400c719a955cce0a011484777b784432f49b1fa686fa53028203 accepted=true"
         },
         {
           "id": "embed.data/get-by-hash",
           "pass": true,
           "control": false,
-          "observed": "200  found=true type=contract/data-item marker=put-n0b8ada2f20b7"
+          "observed": "200  found=true type=contract/data-item marker=put-n496f6c8905ce"
         },
         {
           "id": "embed.data/get-absent-not-found",
@@ -263,13 +263,13 @@
           "id": "embed.data/bind-visible-on-wire",
           "pass": true,
           "control": false,
-          "observed": "bind 200  accepted=true; wire get 200  type=contract/data-item marker=bind-n0b8ada2f20b7"
+          "observed": "bind 200  accepted=true; wire get 200  type=contract/data-item marker=bind-n496f6c8905ce"
         },
         {
           "id": "embed.data/wire-write-visible-in-process",
           "pass": true,
           "control": false,
-          "observed": "put err=<nil>; get_at 200  found=true hash=00b06912ac2f6c0bf9d7fb15ac3b6ac0889653bd19327cec04ee4607dc458cbaf2 marker=wire-n0b8ada2f20b7"
+          "observed": "put err=<nil>; get_at 200  found=true hash=0050d07ea6eed75a8ce6279573645b7c7e1e9d378741bde3119bc90ad012c2d2fb marker=wire-n496f6c8905ce"
         },
         {
           "id": "embed.data/bind-carries-context",
@@ -312,7 +312,7 @@
           "id": "install.handler/witness",
           "pass": true,
           "control": false,
-          "observed": "200  witness=n0b8ada2f20b7:app/contract/witness:e-n0b8ada2f20b7"
+          "observed": "200  witness=n496f6c8905ce:app/contract/witness:e-n496f6c8905ce"
         },
         {
           "id": "install.handler/uninstalled-404",
@@ -468,7 +468,7 @@
           "id": "install.evaluator/fallback-answers",
           "pass": true,
           "control": false,
-          "observed": "200  evaluated_by=\"contract-evaluator\" value=\"v-n0b8ada2f20b7\""
+          "observed": "200  evaluated_by=\"contract-evaluator\" value=\"v-n496f6c8905ce\""
         },
         {
           "id": "install.evaluator/literal-floor-first",
@@ -636,10 +636,15 @@
     "driver_cases_pass": 56
   },
   "driver": {
-    "version": "kpc-driver/1",
+    "version": "kpc-driver/2",
+    "wire": {
+      "mode": "session-0.8.4.11",
+      "channel": "ecs",
+      "channel_impl": "entity-core-go/core/session@227ca862a37a865df1c3bf910a2a4a0d6e01522f"
+    },
     "setup_error": null,
     "ready_record": {
-      "addr": "0.0.0.0:38111",
+      "addr": "0.0.0.0:36303",
       "contract_host": {
         "depends_on": "entity-core-protocol-python",
         "package": "entity-core-protocol-python-contract-host"
@@ -657,12 +662,12 @@
     }
   },
   "delivery": {
-    "commit": "fd31d9cacc90ce66f52edee21fe19a453df075a7",
+    "commit": "937087cfa2ba262e8113ba822bc9f47298b43ca9",
     "tree_dirty": false,
     "artifacts": {
       "peer_wheel": {
         "path": "protocol-generator/python/output/contract/entity_core_protocol_python-0.1.0-py3-none-any.whl",
-        "sha256": "a9ca43a4dcc1a1b7791e95fe49180b4a0da70a98b654ba5a8aaab02c5da41e0d"
+        "sha256": "50f09d65173d159b4683b61d96b48b195209428d7b2cc742505b6f8469d19043"
       },
       "contract_host_wheel": {
         "path": "protocol-generator/python/output/contract/entity_core_protocol_python_contract_host-0.1.0-py3-none-any.whl",
@@ -671,9 +676,9 @@
     },
     "toolchain_image": {
       "name": "entity-core-keystone/python-toolchain:latest",
-      "id": "283ab3d64f4426c195235a2b8924fe495591643c15877f142cd28470ab87f3e9"
+      "id": "7f863b4a5b62b56e34e616b9de74d381f062569040f83ef68e24411755e1b958"
     },
-    "oracle_provenance_sha256": "6a80bbf58dafe0990227dfa879af76a1b93be4e536e886724f5bcb57b33e2ba3"
+    "oracle_provenance_sha256": "bc713991aa0eb7ad444e830438814250c4fc552d2fa9a52009e2c2a990cca430"
   },
   "plants": {
     "generated_by": "tools/peer-contract/plant.py",
@@ -1001,6 +1006,7 @@
         ],
         "expect_local_fail": [],
         "red_cases": [
+          "context.dispatch/caller-authority-allowed",
           "embed.data/bind-visible-on-wire",
           "embed.data/forged-hash-not-filed",
           "embed.data/unbind-removes",
@@ -1013,12 +1019,14 @@
           "install.consumer/unregister-stops-delivery",
           "install.evaluator/fallback-answers",
           "install.evaluator/literal-floor-first",
+          "install.grant/inside-scope-allowed",
           "install.handler/builtin-collision-409",
           "install.handler/collision-409",
           "install.handler/interface-bound",
           "install.handler/witness",
           "install.remove/artifacts-gone",
-          "install.types/bound"
+          "install.types/bound",
+          "run.limits/under-budget-accepted"
         ],
         "red_local_tests": [],
         "run_exit": 0

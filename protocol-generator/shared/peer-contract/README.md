@@ -43,10 +43,12 @@ A peer that already passes `--profile core` needs four things. Nothing in the su
 3. **Local tests** for the three requirements the wire cannot observe, named with the requirement
    prefix: `embed_create__*`, `context_unforgeable__*` (the refusal and its positive control),
    `context_authority_chain__*`.
-4. **`run-contract.sh`** (build both hosts, run the driver, run the local tests into `local.txt`),
-   **`contract/artifacts.env`**, **`contract/bindings.toml`** (the language's spelling of each
-   requirement) and **`contract/plants.json`** (a defect per requirement family, each naming the
-   cases it must turn red).
+4. **`run-contract.sh`** (build both hosts, run the driver with `-wire "$KPC_WIRE"`, run the local
+   tests into `local.txt`), **`contract/artifacts.env`** (which also declares `KPC_WIRE`, the wire
+   the peer's source speaks: `legacy-0.8.2.31` or `session-0.8.4.11` — the driver never picks one by
+   trying), **`contract/bindings.toml`** (the language's spelling of each requirement) and
+   **`contract/plants.json`** (a defect per requirement family, each naming the cases it must turn
+   red).
 
 Then:
 

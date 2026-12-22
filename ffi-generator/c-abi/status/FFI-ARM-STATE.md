@@ -10,7 +10,8 @@ current numbers; this file records what the numbers mean and what they do not co
 | Spec-declared symbols exported | **27 / 27** | **26 / 27** — `ec_entity_original_bytes` absent, which spec §4.1 declares OPTIONAL |
 | Graded against architecture's ECF corpus | **71 / 71** | **no in-tree harness** |
 | Encoder regression suite | **12 / 12** | — |
-| Cross-impl differential (real `dlopen` boundary) | **101 / 101 probes**, over 19 of 27 symbols | same run |
+| Cross-impl differential (real `dlopen` boundary) | **195 / 195 probes**, over 35 of 53 declared symbols (2026-12-09; §4.8's `ecs` framing included) | same run |
+| DRAFT `ecs` framing suite (§4.8; known answers, every malformed-flight-1 rule, byte-at-a-time) | **118 / 118** checks (2026-12-09) | **11 / 11** tests (2026-12-09) |
 | Leak on the per-request path (ASan/LSan, exported ABI only, valid + malformed input) | **0 records** | **0 bytes/pass** over 18 000 passes |
 | Builds offline | **yes** | **no** — no vendored crate closure |
 

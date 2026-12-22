@@ -41,8 +41,8 @@
   {
    "name": "dispatch-ignores-handler-dimension",
    "file": "src/entity_core/peer/capability.py",
-   "anchor": "        if not _matches_scope(local_peer, handler_pattern, g.handlers, \"path\"):\n            continue\n        peers = g.peers if g.peers is not None else Scope([local_peer], [])",
-   "replacement": "        peers = g.peers if g.peers is not None else Scope([local_peer], [])",
+   "anchor": "        if not _matches_scope(local_peer, handler_pattern, g.handlers, \"path\"):\n            continue\n        if not peers_match(local_peer, target_peer, _default_peers(local_peer, g)):",
+   "replacement": "        if not peers_match(local_peer, target_peer, _default_peers(local_peer, g)):",
    "expect_fail": [
     "run.posture/narrow-identity-refused-elsewhere"
    ]
@@ -50,8 +50,8 @@
   {
    "name": "discovery-floor-is-open",
    "file": "src/entity_core/peer/peer.py",
-   "anchor": "        floor = _grants_cbor(*_discovery_floor())\n        if entry is None:",
-   "replacement": "        floor = _grants_cbor(*_open_grants_scope())\n        if entry is None:",
+   "anchor": "        floor = _grants_cbor(*_discovery_floor())\n        if not found:",
+   "replacement": "        floor = _grants_cbor(*_open_grants_scope())\n        if not found:",
    "expect_fail": [
     "run.posture/stranger-refused"
    ]
@@ -150,8 +150,8 @@
   {
    "name": "read-site-dead",
    "file": "src/entity_core/peer/peer.py",
-   "anchor": "        if reg is not None:\n            ctx = self._handler_context(",
-   "replacement": "        if reg is not None and False:\n            ctx = self._handler_context(",
+   "anchor": "        if reg is not None:\n            ops = {o.name for o in reg[1].operation_specs()}",
+   "replacement": "        if reg is not None and False:\n            ops = {o.name for o in reg[1].operation_specs()}",
    "expect_fail": [
     "install.handler/witness",
     "embed.host_main/composed-host-serves-fixtures"
@@ -244,8 +244,8 @@
   {
    "name": "evaluator-before-literal-floor",
    "file": "src/entity_core/peer/peer.py",
-   "anchor": "        if expr.type == \"compute/literal\":\n            value = expr.field(\"value\")",
-   "replacement": "        if self._evaluator is not None and ctx is not None:\n            from .extension import ExpressionRequest\n            _early = self._evaluator(ExpressionRequest(expr_path, expr, he), ctx)\n            if isinstance(_early, Outcome):\n                return _early\n        if expr.type == \"compute/literal\":\n            value = expr.field(\"value\")",
+   "anchor": "        if expr.type == \"compute/literal\":\n            if _has_field(expr, \"value\"):",
+   "replacement": "        if self._evaluator is not None and ctx is not None:\n            from .extension import ExpressionRequest\n            _early = self._evaluator(ExpressionRequest(expr_path, expr, he), ctx)\n            if isinstance(_early, Outcome):\n                return _early\n        if expr.type == \"compute/literal\":\n            if _has_field(expr, \"value\"):",
    "expect_fail": [
     "install.evaluator/literal-floor-first"
    ]
@@ -290,8 +290,8 @@
   {
    "name": "path-permission-ignores-operation",
    "file": "src/entity_core/peer/capability.py",
-   "anchor": "        if not _matches_scope(local_peer, operation, g.operations, \"id\"):\n            continue\n        if not _matches_scope(local_peer, path, g.resources, \"path\"):",
-   "replacement": "        if not _matches_scope(local_peer, path, g.resources, \"path\"):",
+   "anchor": "        if not _matches_scope(local_peer, operation, g.operations, \"id\"):\n            continue\n        if not peers_match(local_peer, local_peer, _default_peers(local_peer, g)):",
+   "replacement": "        if not peers_match(local_peer, local_peer, _default_peers(local_peer, g)):",
    "expect_fail": [
     "authority.path_permission/deny-operation"
    ]

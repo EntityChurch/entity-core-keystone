@@ -6,6 +6,13 @@
 // Keep the two copies' codec halves in step by hand until one of them is retired — this is a
 // second copy on purpose, because the probe is a measurement instrument that must not change
 // under a suite that is still a draft.
+//
+// TWO WIRES, chosen per peer and never by trial (see `wireMode` and session.go): the
+// `0.8.2.31` raw-frame hello/nonce handshake below (`dialLegacy`), and the `0.8.4.11` §4.0
+// session (`dialECS`, session.go). Everything above the transport — this codec, the
+// identities, the request builder — is shared; what differs between the two wires at the
+// request layer is exactly what the newer text obliges of an authored request: `audience`
+// (§3.2) and a `system/signature` with no `algorithm` member (§3.5).
 package main
 
 import (
@@ -14,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"sort"
@@ -305,7 +313,7 @@ func frame(env []byte) []byte {
 	return append([]byte{byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}, env...)
 }
 
-func readFull(c net.Conn, b []byte) (int, error) {
+func readFull(c io.Reader, b []byte) (int, error) {
 	got := 0
 	for got < len(b) {
 		n, err := c.Read(b[got:])
@@ -386,8 +394,17 @@ func peerIDOf(pub []byte) string {
 
 // ---------- session ----------
 
+// wireConn is what a session's frames cross: the TCP connection itself on the legacy wire, or
+// the established §4.0 channel (entity-core-go's core/session.Conn, whose Read returns DATA
+// bodies and whose Write seals them) on the session wire. Frames (§1.6) are identical on both.
+type wireConn interface {
+	io.ReadWriter
+	SetDeadline(time.Time) error
+	Close() error
+}
+
 type session struct {
-	c            net.Conn
+	c            wireConn
 	to           time.Duration
 	priv         ed25519.PrivateKey
 	pub          []byte
@@ -411,6 +428,13 @@ func (s *session) send(env []byte) (map[string]interface{}, []byte, error) {
 	if _, err := s.c.Write(frame(env)); err != nil {
 		return nil, nil, fmt.Errorf("write: %w", err)
 	}
+	return s.recv()
+}
+
+// recv reads one frame (§1.6) and decodes it, under the deadline the caller set. send is a write
+// followed by this; the session wire also calls it alone, for the responder's first frame, which
+// answers no request.
+func (s *session) recv() (map[string]interface{}, []byte, error) {
 	hdr := make([]byte, 4)
 	if _, err := readFull(s.c, hdr); err != nil {
 		return nil, nil, fmt.Errorf("no response header: %w", err)
@@ -452,7 +476,22 @@ func (s *session) connectEnv(rid, op string, params []byte) []byte {
 		pair{txt("included"), cmap()})
 }
 
+// dialSession opens an authenticated session on the wire this run was told the peer speaks
+// (`-wire`, main.go). There is no fallback from one wire to the other: a peer that does not
+// speak the declared wire fails at dial, and every case records that.
 func dialSession(addr string, seed byte, to time.Duration) (*session, error) {
+	switch wireMode {
+	case wireLegacy:
+		return dialLegacy(addr, seed, to)
+	case wireSession:
+		return dialECS(addr, seed, to)
+	}
+	return nil, fmt.Errorf("no wire selected (-wire)")
+}
+
+// dialLegacy is the `0.8.2.31` handshake: raw frames on TCP, hello with a nonce, then
+// authenticate signing the authenticate entity. Unchanged from the probe it was lifted from.
+func dialLegacy(addr string, seed byte, to time.Duration) (*session, error) {
 	c, err := net.DialTimeout("tcp", addr, to)
 	if err != nil {
 		return nil, err
@@ -580,6 +619,21 @@ func dialSession(addr string, seed byte, to time.Duration) (*session, error) {
 
 func (s *session) close() { _ = s.c.Close() }
 
+// signatureData is a `system/signature` by this session's identity over target. The legacy wire
+// keeps the `algorithm` member the `0.8.2.31` probe always sent; `0.8.4.11` §3.5 says the type
+// has no such member ("the verifier is the signer's key_type"), so the session wire omits it.
+func (s *session) signatureData(target []byte) []byte {
+	ps := []pair{
+		{txt("target"), bstr(target)},
+		{txt("signer"), bstr(s.selfHash)},
+		{txt("signature"), bstr(ed25519.Sign(s.priv, target))},
+	}
+	if wireMode == wireLegacy {
+		ps = append(ps, pair{txt("algorithm"), txt("ed25519")})
+	}
+	return cmap(ps...)
+}
+
 // authedExecute builds, signs and sends a fully authenticated EXECUTE (§3.2/§5.2):
 // `author` + `capability` in data, a target-matching signature in `included`, and the
 // capability chain material forwarded from the handshake.
@@ -599,15 +653,15 @@ func (s *session) authedExecute(tag, uri, op string, params []byte, targets []st
 		}
 		fields = append(fields, pair{txt("resource"), cmap(pair{txt("targets"), arr(tv...)})})
 	}
+	if wireMode == wireSession {
+		// §3.2 (0.8.4.11): `audience` is required on every EXECUTE that carries `author`, and
+		// names the peer the request is for — the session's peer, as its hello proved it.
+		fields = append(fields, pair{txt("audience"), txt(s.remotePeerID)})
+	}
 	rootData := cmap(fields...)
 	rootHash := contentHash("system/protocol/execute", rootData)
 
-	sigData := cmap(
-		pair{txt("target"), bstr(rootHash)},
-		pair{txt("signer"), bstr(s.selfHash)},
-		pair{txt("algorithm"), txt("ed25519")},
-		pair{txt("signature"), bstr(ed25519.Sign(s.priv, rootHash))},
-	)
+	sigData := s.signatureData(rootHash)
 	inc := []pair{
 		{bstr(s.selfHash), s.selfEnt},
 		{bstr(contentHash("system/signature", sigData)), entity("system/signature", sigData)},

@@ -12,8 +12,13 @@
 //
 // Usage:
 //
-//	kpc-driver -host "<contract host command>" -bare-host "<bare host command>" \
+//	kpc-driver -wire <legacy-0.8.2.31|session-0.8.4.11> \
+//	           -host "<contract host command>" -bare-host "<bare host command>" \
 //	           -peer-package <name> -workdir <dir> -out cases.json
+//
+// -wire is required and has no default: it is the wire the peer's contract host is built to
+// speak, declared by the peer (KPC_WIRE in its contract/artifacts.env). session.go says why the
+// driver never picks one by trying.
 package main
 
 import (
@@ -34,10 +39,12 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	coresession "go.entitychurch.org/entity-core-go/core/session"
 )
 
 const (
-	driverVersion   = "kpc-driver/1"
+	driverVersion   = "kpc-driver/2" // /2: the -wire selection and the 0.8.4.11 session wire
 	contractVersion = "2.0-draft.1"
 	hostSeed        = byte(0x41)
 	wideSeed        = byte(0x31)
@@ -57,6 +64,7 @@ type output struct {
 	Driver          string       `json:"driver"`
 	ContractVersion string       `json:"contract_version"`
 	StartedAt       string       `json:"started_at"`
+	Wire            *wireInfo    `json:"wire,omitempty"`
 	HostCmd         string       `json:"host_cmd"`
 	BareHostCmd     string       `json:"bare_host_cmd"`
 	ReadyRecord     interface{}  `json:"ready_record"`
@@ -66,6 +74,14 @@ type output struct {
 }
 
 var out output
+
+// wireInfo records which wire the run spoke, and for the session wire, which channel
+// implementation spoke it (sessionImpl, stamped at build).
+type wireInfo struct {
+	Mode    string `json:"mode"`
+	Channel string `json:"channel,omitempty"`
+	Impl    string `json:"channel_impl,omitempty"`
+}
 
 func record(id string, pass bool, observed, expected string) {
 	out.Cases = append(out.Cases, caseResult{ID: id, Pass: pass, Observed: observed, Expected: expected})
@@ -226,6 +242,7 @@ func main() {
 	peerPackage := flag.String("peer-package", "", "the peer's package name")
 	workdir := flag.String("workdir", "", "scratch directory (HOME for the hosts)")
 	outPath := flag.String("out", "kpc-cases.json", "where to write the case records")
+	wire := flag.String("wire", "", "the wire the peer speaks: "+wireLegacy+" or "+wireSession+" (required; no default, no fallback)")
 	flag.Parse()
 
 	out = output{Driver: driverVersion, ContractVersion: contractVersion,
@@ -240,6 +257,18 @@ func main() {
 		fmt.Fprintln(os.Stderr, out.SetupError)
 		return
 	}
+	switch *wire {
+	case wireLegacy:
+		out.Wire = &wireInfo{Mode: *wire}
+	case wireSession:
+		out.Wire = &wireInfo{Mode: *wire, Channel: coresession.ChannelECS, Impl: sessionImpl}
+	default:
+		out.SetupError = fmt.Sprintf("-wire %q: must be %s or %s — the peer declares it (KPC_WIRE in contract/artifacts.env)", *wire, wireLegacy, wireSession)
+		fmt.Fprintln(os.Stderr, out.SetupError)
+		return
+	}
+	wireMode = *wire
+	fmt.Printf("kpc-driver: wire %s\n", wireMode)
 
 	// ---- setup: identity file, seed policy, nonce ----
 	home := filepath.Join(*workdir, "home")

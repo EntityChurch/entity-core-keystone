@@ -1,0 +1,15 @@
+/
+  Envelope name vectors (ECF §5.3), proposed rows for the ecf-conformance corpus
+  Spec:       ENTITY-CBOR-ENCODING.md §5.3 (the name), §5 (entity hash, ecfv1-sha256),
+              §4.1 (canonical order of the keys); ENTITY-CORE-PROTOCOL.md §3.3 restates it (`request`).
+  Kind:       envelope_name — from `input` compute `root_hash`, `included_keys` (ECF §4.1
+              order), `preimage` (ECF of [root_hash, keys...]) and `name`; each MUST equal.
+  Format:     CBOR diagnostic notation, RFC 8949 §8. The sibling `.cbor` is the
+              canonical-ECF encoding of this array and is the artifact to cite.
+/
+
+[
+  {"id": "envelope_name.1", "description": "root and two included entries; test/b's key sorts first (00223f… < 0084f9…)", "kind": "envelope_name", "input": {"root": {"type": "test/request-name", "data": {"n": 1}}, "included": [{"type": "test/a", "data": {"n": 2}}, {"type": "test/b", "data": {"n": 3}}]}, "root_hash": h'00b573043411fc6130c34e369cae222202acb705e55a6ece4dac5ede2befc6caf9', "included_keys": [h'00223f069cbbea516891fe5e87bbf16e4d7a579dffbc02f3339cfda371e224972e', h'0084f9038104a97b80e10a600e6d4fb2c25182aa0f3f1800b5ae67a860f1345e38'], "preimage": h'83582100b573043411fc6130c34e369cae222202acb705e55a6ece4dac5ede2befc6caf9582100223f069cbbea516891fe5e87bbf16e4d7a579dffbc02f3339cfda371e224972e58210084f9038104a97b80e10a600e6d4fb2c25182aa0f3f1800b5ae67a860f1345e38', "name": h'0012fb05aeb4893c06681dea29017f57ee73399fea71c36342e419e1b20132fc2d'},
+  {"id": "envelope_name.2", "description": "the same entries listed in the other order: the name does not depend on the order written", "kind": "envelope_name", "input": {"root": {"type": "test/request-name", "data": {"n": 1}}, "included": [{"type": "test/b", "data": {"n": 3}}, {"type": "test/a", "data": {"n": 2}}]}, "root_hash": h'00b573043411fc6130c34e369cae222202acb705e55a6ece4dac5ede2befc6caf9', "included_keys": [h'00223f069cbbea516891fe5e87bbf16e4d7a579dffbc02f3339cfda371e224972e', h'0084f9038104a97b80e10a600e6d4fb2c25182aa0f3f1800b5ae67a860f1345e38'], "preimage": h'83582100b573043411fc6130c34e369cae222202acb705e55a6ece4dac5ede2befc6caf9582100223f069cbbea516891fe5e87bbf16e4d7a579dffbc02f3339cfda371e224972e58210084f9038104a97b80e10a600e6d4fb2c25182aa0f3f1800b5ae67a860f1345e38', "name": h'0012fb05aeb4893c06681dea29017f57ee73399fea71c36342e419e1b20132fc2d'},
+  {"id": "envelope_name.3", "description": "root only: an envelope with no included entries is named by a one-element array", "kind": "envelope_name", "input": {"root": {"type": "test/request-name", "data": {"n": 1}}, "included": []}, "root_hash": h'00b573043411fc6130c34e369cae222202acb705e55a6ece4dac5ede2befc6caf9', "included_keys": [], "preimage": h'81582100b573043411fc6130c34e369cae222202acb705e55a6ece4dac5ede2befc6caf9', "name": h'008a930a74b4a7c6cea85e19d305caa56932060b12b6fde317f88b49b64a84950e'}
+]

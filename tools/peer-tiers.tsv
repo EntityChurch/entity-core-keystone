@@ -47,7 +47,8 @@
 #   Readers: tools/tier-status.py (fields by index), tools/run-cohort-census.sh (rewrites $3),
 #   tools/run-s2-sweep.sh + tools/run-axis-sweep.sh ($1/$2), tools/arc-probe/summarize.py and
 #   tools/arc-probe/run-mint-floor.sh ($1), tools/spec-pin-gate.py (BY HEADER NAME — it must
-#   read this file as it stood at an arbitrary older commit, where index 3 is the note).
+#   read this file as it stood at an arbitrary older commit, where index 3 is the note),
+#   tools/peer-contract/run.sh ($4 = spec_pin, by index: refuses a legacy wire at a 0.8.4+ pin).
 #   Audit every reader's EXTRACTION before moving a column here; `grep -rn peer-tiers` finds
 #   the readers and says nothing about how they parse.
 #

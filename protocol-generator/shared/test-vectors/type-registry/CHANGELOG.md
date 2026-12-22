@@ -10,6 +10,15 @@ this file is the narrative behind it.
 
 ## What this corpus is, and what it is NOT
 
+**It holds two artifact sets, and they answer different questions.**
+
+| Artifacts | Derived from | Answers |
+|---|---|---|
+| `type-registry-core-vectors.{cbor,diag}`, `type-registry-core-shapes.json` | the specification's own type blocks, by the rule `ENTITY-CORE-PROTOCOL.md` §9.5 states | *what does a `--profile core` peer publish?* — **the set to render against** |
+| `type-registry-vectors.{cbor,diag}`, `type-registry-shapes.json` | a harvest of the reference implementation's registry (below) | *what did one implementation publish?* — a record, kept byte-identical because peers read it by path |
+
+The rest of this section describes the harvest. The core set is described in the 2026-12-09 entry.
+
 **It is not an arch-authored canonical corpus, and the distinction is load-bearing.** The two
 sibling corpora here — `ecf-conformance/` and `crypto-agility/` — are vendored byte-identical from
 `entity-core-protocol`, which authors them. This one is **derived**: it is harvested from
@@ -34,6 +43,81 @@ the harvest is evidence of what the reference peer serves, and pruning it destro
 never a drop-list.
 
 ---
+
+## 2026-12-09 — the core floor, rendered from the specification's blocks; three artifacts added
+
+**Three artifacts are new. The three harvest artifacts did not change**, byte for byte.
+
+| Artifact | sha256 | Note |
+|---|---|---|
+| `type-registry-core-vectors.cbor` | `35bf5750e7b66f8bc38f8f04e59fa9ece7f7bc0570c5af4db669fe127acd82aa` | **New. This is the number to cite** |
+| `type-registry-core-vectors.diag` | `d499877903f4b926d4c54275464c47613ee98c5d06fd499fbc52e1ad7b628540` | New |
+| `type-registry-core-shapes.json` | `325440bfbb3b01f06763199a54c8de0b0036ac7f77eea79d1a55abb57cfe92b5` | New |
+| `type-registry-vectors.{cbor,diag}`, `type-registry-shapes.json` | as in the 2026-09-02 entry | **Unchanged** |
+
+**What the new set is.** The types a `--profile core` peer publishes at `ENTITY-CORE-PROTOCOL.md` `0.8.4.11`
+(with `ENTITY-NATIVE-TYPE-SYSTEM.md` `4.15`), each rendered from its own block by the rule §9.5 states — *"A core
+block determines its published entity"*: name, `extends` only where the block has it, each field-spec as written,
+comments not part of it. **59 types:** the 54 §9.5 lists as unconditional, and its conditional class —
+`system/type/validate-request`, `…/validate-result` and `…/violation` where the `system/type` handler is registered,
+`system/signature/keep-request` and `…/keep-result` where `system/signature` is. The record shape is the harvest's
+(`{name, tree_path, content_hash, data}`, sorted by name) and the shapes file uses the harvest's schema, so a reader
+of either moves to the new one by changing a path.
+
+**How it is made.** `protocol-generator/shared/tools/render-type-floor/render_type_floor.py` reads the vendored
+text and nothing else: it parses each type's home block (§9.5 names the home of each class), renders it, encodes it
+canonically (`ENTITY-CBOR-ENCODING.md` §4.1) and hashes `{type: "system/type", data}` (§4.2). No value is typed in
+by hand. Before it writes anything it reproduces the deletion-marker instance hash `ENTITY-NATIVE-TYPE-SYSTEM.md`
+§4.9 publishes (`689ae467…e0a6`) from its own encoder. `--check` regenerates in memory and compares byte for byte;
+the `.diag` header records the two source documents by sha256.
+
+**Against the harvest, 18 types differ** — 15 of the 54, and three of the conditional class:
+
+| type | what the block says | harvest | core |
+|---|---|---|---|
+| `system/bounds` | + optional `chain_depth` | `cd0b0a87…422d` | `af53b402…f05e` |
+| `system/capability/policy-entry` | + optional `expires_at`, `minted_under` | `35b8798e…c4e7` | `37895a0d…516c` |
+| `system/capability/token` | + optional `minted_under`, `nonce` | `a5e7ebbd…0d6b` | `a2e9d1c4…d960` |
+| `system/deletion-marker` | `fields: {}` is written (below) | `2a887a7e…8dc0` | `e1658260…342f` |
+| `system/delivery-spec` | `operation` optional | `dd3caa62…a70c` | `dd6866ff…4e1e` |
+| `system/handler` | + optional `constraint_keys` | `dd2302c2…9935` | `ff85b74c…1719` |
+| `system/handler/manifest` | its own block: no `extends`, `pattern` optional, + optional `constraint_keys` | `cae7ff32…e2e7` | `c4b837b7…71e9` |
+| `system/peer` | no `peer_id` | `47772b56…f322` | `fea300f9…c553` |
+| `system/protocol/connect/authenticate` | no `nonce`; + `protocols`, `timestamp`, optional `hash_formats`, `key_types`, `grant` | `659b8253…46b8` | `c3b51a03…4371` |
+| `system/protocol/connect/hello` | no `nonce`, `compression`, `encryption`; + optional `skew_ms` | `5c107209…0620` | `71cc75da…79f3` |
+| `system/protocol/connect/session-proof` | new | absent | `2a6b5a26…22cd` |
+| `system/protocol/error` | `{code, message?}` only | `5b20c13a…9e5e` | `9d4fd215…d5a7` |
+| `system/protocol/execute` | no `durability_request`; + optional `audience`, `expires_at` | `71dd3207…da77` | `002dedb6…f7a3` |
+| `system/protocol/execute/response` | no `durability`; + optional `request`, `budget_consumed` | `abb33f58…4eb5` | `defe1d0d…7a3c` |
+| `system/signature` | no `algorithm` | `a15f82c8…7024` | `7f2fdbed…001c` |
+| `system/type/validate-request` | `type_name`, not `type_path` | `b52b1dcc…f444` | `ecc33f2f…25e6` |
+| `system/signature/keep-request` | new | absent | `a6a9020c…2c6f` |
+| `system/signature/keep-result` | new | absent | `52bc97a1…85d6` |
+
+The other 41 types are byte-identical to the harvest, which is independent evidence that the two renders agree
+wherever the text and the reference registry did not move apart.
+
+**`system/deletion-marker` follows the text, and the implementations do not yet.** `ENTITY-NATIVE-TYPE-SYSTEM.md`
+§4.9 writes the type as `{"name": "system/deletion-marker", "fields": {}}`, and `ENTITY-CBOR-ENCODING.md` §4.1 Rule 6
+forbids dropping a present member, so the entity carries `fields` as an empty map. The harvest, and every
+implementation measured here, publish it without `fields`; the conformance suite currently passes that. Whether it
+also passes `fields: {}` is not established here. A peer diffing against this set sees that one row differ until it
+publishes the text's shape.
+
+**Cross-checked.** The five tier-M1 peers generated in this repository assert type digests in their own tests —
+three for all 54 types, one for 53, one for a subset of ten — and each passes the conformance suite's type checks at
+its current pin. Every digest they assert equals this set, except `system/deletion-marker`, above. The generated
+peers share one lineage, so this is agreement within a cohort, not independent convergence. A check in this
+repository (`tools/type-floor-gate.py`) holds the two equal from now on. The five conditional types are not pinned
+by digest at any of them.
+
+**Why the harvest was not regenerated in place.** Sixteen peers carry a test that reads `type-registry-vectors.*` by path,
+one serves its data bytes at runtime, and six generate their type tables from `type-registry-shapes.json`. A peer
+that implements an older revision diffs its render against the harvest's digests: one such peer's check reads 53 of
+53 equal against the harvest, and 39 of 53 against this set. Two of the five M1 peers also assert, for each type they
+render ahead of the harvest, that the harvest still carries the old digest. Moving the harvest's bytes would turn
+those checks red with no peer having changed; adding the core set beside it turns nothing red. A peer moves to the
+core set when it implements the revision the set records, by changing the path it reads.
 
 ## 2026-12-08 — a fifth core type moved, `system/bounds`; not regenerated
 

@@ -1,5 +1,6 @@
 /*
- * The §4.0 session's Noise (Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256).
+ * The §4.0 session's Noise (Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256), and the
+ * `ecs` channel's bytes around it.
  *
  * This peer does not carry its own Noise implementation. It compiles the codec
  * C-ABI's session (ENTITY-CODEC-C-ABI-V1.md §4.7, prototypes in
@@ -11,3 +12,5 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "../../../ffi-generator/c-abi/entity-core-codec-ffi-c/src/session.c"
+/* ...and the `ecs` channel framing over it (§4.8, ec_ecs_*), likewise in place. */
+#include "../../../ffi-generator/c-abi/entity-core-codec-ffi-c/src/ecs_framing.c"

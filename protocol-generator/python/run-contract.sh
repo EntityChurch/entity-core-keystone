@@ -29,6 +29,10 @@ OUT="${OUT:-output/scratch/peer-contract/python}"
 DRIVER="${DRIVER:-output/peer-contract/kpc-driver}"
 mkdir -p "$REPO_ROOT/$OUT"
 [ -x "$REPO_ROOT/$DRIVER" ] || { echo "run-contract: driver missing at $DRIVER — tools/peer-contract/run.sh builds it" >&2; exit 3; }
+# The wire the driver speaks is the one this peer declares, KPC_WIRE in contract/artifacts.env
+# (tools/peer-contract/run.sh says why it is declared and never tried).
+# shellcheck disable=SC1091
+. "$REPO_ROOT/$PEER_REL/contract/artifacts.env"
 
 podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
   -v "$REPO_ROOT":/work -w "/work/$PEER_REL" \
@@ -52,6 +56,7 @@ podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
     # cwd /tmp/kpc: `python -m` puts the cwd on sys.path, and no source tree may be there.
     unset PYTHONPATH
     (cd /tmp/kpc && /work/'"$DRIVER"' \
+      -wire '"$KPC_WIRE"' \
       -host "python -m kpc_host" \
       -bare-host "python -m entity_core.host" \
       -peer-package entity-core-protocol-python \

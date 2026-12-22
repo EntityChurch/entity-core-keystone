@@ -363,6 +363,8 @@ lint:
 	@python3 tools/watermark-scan.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: watermark-scan — re-run: python3 tools/watermark-scan.py --self-test" >&2; exit 1; }
 	@python3 tools/kprobe-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: kprobe-gate — re-run: python3 tools/kprobe-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/s3-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: s3-gate — re-run: python3 tools/s3-gate.py --self-test" >&2; exit 1; }
+	@python3 tools/vendor-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: vendor-gate — re-run: python3 tools/vendor-gate.py --self-test" >&2; exit 1; }
+	@python3 tools/type-floor-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: type-floor-gate — re-run: python3 tools/type-floor-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/who-moves-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: who-moves-gate — re-run: python3 tools/who-moves-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/generator-spec-free-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: generator-spec-free-gate — re-run: python3 tools/generator-spec-free-gate.py --self-test" >&2; exit 1; }
 	@echo "lint: 15 gate self-tests OK (harness, zlabel, coherence, review-authority, verdict, kind-c, skip-provenance, keystone-spec, ascii-wire, spec-pin, doc-standard, watermark-scan, kprobe, s3, who-moves)"
@@ -427,6 +429,12 @@ lint:
 	@# catches a peer no tranche touched, and it needs a range only the sweep can name.
 	@# Run it when a sweep closes. Regression: `python3 tools/spec-pin-gate.py --self-test`.
 	@python3 tools/spec-pin-gate.py --quiet
+	@echo "lint: the vendored corpora are still copies, and the published corpus pins are true (read-only)…"
+	@# ecf-conformance/ and crypto-agility/ are byte copies of entity-core-protocol specs/test-vectors/. On
+	@# 2026-12-08 ours lacked two files upstream had added seven weeks earlier, and a negative we routed to arch
+	@# (F353) was searched in the stale copy. The pins half runs offline; the copies half needs the sibling and
+	@# prints COULD NOT LOOK without it (never "clean"). Before a release or after a re-vendor: --strict.
+	@python3 tools/vendor-gate.py --quiet
 	@echo "lint: the ed25519-strict corpus is what its generator produces (read-only)…"
 	@# The corpus is keystone-authored and rule-derived: its verdicts come from core §7.3's exact set,
 	@# and the generator self-checks each one against a reference verifier of that set. A hand edit to
@@ -435,6 +443,15 @@ lint:
 	@echo "lint: the ed448-strict corpus is what its generator produces (read-only)…"
 	@# Its twin for Ed448, under C DRAFT 9 item 7. The generator also asserts its signer reproduces RFC 8032 §7.4.
 	@python3 tools/vectors/ed448_strict_gen.py --check protocol-generator/shared/test-vectors/ed448-strict/ed448-strict-vectors.json
+	@echo "lint: the type-registry core floor is what the spec's blocks produce, and what every M1 peer pins (read-only)…"
+	@# type-registry-core-vectors.* is the 0.8.4.11 type floor rendered from the specification's own blocks
+	@# (core §9.5's rule), so a peer catching up from 0.8.2.31 reads it from one place instead of five peers'
+	@# tests (catch-up pilot note 18). The generator's --check is source-produces-artifact against the text the
+	@# artifact names (COULD NOT LOOK, never clean, once that text is no longer vendored); the gate holds the
+	@# artifact equal to each M1 peer's own pins, F354's declared divergence pinned both ways. An M1 peer that
+	@# moves a type moves the corpus in the same commit. Regression: `python3 tools/type-floor-gate.py --self-test`.
+	@python3 protocol-generator/shared/tools/render-type-floor/render_type_floor.py --check
+	@python3 tools/type-floor-gate.py --quiet
 	@echo "lint: gating the keystone peer contract draft and its committed reports (read-only)…"
 	@# The fourteenth gate. protocol-generator/shared/peer-contract/ is the provisional v2 contract
 	@# (run · embed · extend · certify): requirements.toml is the machine truth and CONTRACT-DRAFT.md

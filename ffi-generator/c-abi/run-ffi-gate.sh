@@ -33,6 +33,10 @@
 #                    cited in the FFI status doc.
 #     [6] session vectors (§4.7 DRAFT): each impl reproduces
 #                    conformance/session-vectors-draft.json field for field
+#     [7] ecs framing (§4.8 DRAFT): each impl's own suite — known answers from
+#                    protocol-generator/shared/test-vectors/session/, byte-at-a-time
+#                    feeding, the retry and 0xFF, every malformed-flight-1 rule,
+#                    CLOSE each way. Interop C<->Rust is in stage [4].
 #
 # WHAT IT DOES NOT ASSERT, STATED RATHER THAN IMPLIED
 #   The Rust impl has NO independent conformance harness in this tree.  Its
@@ -73,11 +77,18 @@ FLOOR_CORPUS="${FLOOR_CORPUS:-71}"
 # 143 since 2026-11-01: +25, one per vector of the ed448-strict corpus, each a hard check of
 # BOTH impls against the vector's `expect` (C-ABI §3.8's exact set; before it, C accepted six
 # of them and Rust refused two genuine accepts, and no probe here asked).
-FLOOR_DIFFERENTIAL="${FLOOR_DIFFERENTIAL:-143}"
+# 195 since 2026-12-09: +52, the ecs framing (C-ABI §4.8 DRAFT) -- each impl's initiator
+# against the other's responder both ways, whole and byte at a time (20), and both impls
+# answering every malformed-flight-1 rule, the retry, 0xFF, the flight-2 refusals, the read
+# mark, fed_whole, want and the caller errors alike, each at the byte its rule names (32).
+FLOOR_DIFFERENTIAL="${FLOOR_DIFFERENTIAL:-195}"
 # 60, not 62, since the revision-14 schema (2026-10-12): the set lost key_limit (3) and
 # every row's pad (8) and gained retry_k1 (7) and six negatives — a different set, not a
 # smaller check. A floor moves only with the schema it counts.
 FLOOR_SESSION_FIELDS="${FLOOR_SESSION_FIELDS:-60}"
+# ecs framing (§4.8 DRAFT, 2026-12-09): the C suite's checks and the Rust suite's tests.
+FLOOR_ECS_C="${FLOOR_ECS_C:-118}"
+FLOOR_ECS_RUST="${FLOOR_ECS_RUST:-11}"
 
 fail=0
 stage() { printf '\n\033[1m── [%s] %s\033[0m\n' "$1" "$2"; }
@@ -205,6 +216,23 @@ PY
   [ "$2" -eq 0 ] && [ "$1" -ge "$FLOOR_SESSION_FIELDS" ] && good "$impl reproduces the session vectors" \
     || bad "$impl does not reproduce the session vectors"
 done
+
+stage 7 "ecs framing, §4.8 DRAFT — each impl's suite (floors: C $FLOOR_ECS_C checks, Rust $FLOOR_ECS_RUST tests)"
+OUT=$(podman run $CAPS --security-opt label=disable --rm --network=none -v "$ROOT":/work:Z "$CIMG" \
+        /work/ffi-generator/c-abi/entity-core-codec-ffi-c/build/ecs_test \
+        /work/protocol-generator/shared/test-vectors/session/session-vectors.json 2>&1)
+N=$(printf '%s\n' "$OUT" | sed -n 's/^# RESULT: [A-Z]* (\([0-9]*\)\/[0-9]*).*/\1/p')
+N="${N:-0}"
+printf '%s\n' "$OUT" | grep -E '^(# RESULT|FAIL)' | sed 's/^/  C: /'
+[ "$N" -ge "$FLOOR_ECS_C" ] && printf '%s\n' "$OUT" | grep -q '^# RESULT: PASS' \
+  && good "C ecs_test $N >= $FLOOR_ECS_C, PASS" || bad "C ecs_test ran $N (floor $FLOOR_ECS_C) or did not PASS"
+OUT=$(podman run $CAPS --security-opt label=disable --rm -v "$ROOT":/work:Z -v kc-cargo:/cargo "$RIMG" \
+  sh -c "cd /work/ffi-generator/c-abi/entity-core-codec-ffi-rust && cargo test --release --locked --features test-seeds --test ecs" 2>&1)
+N=$(printf '%s\n' "$OUT" | sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' | head -1)
+N="${N:-0}"
+printf '%s\n' "$OUT" | grep -E '^test result|FAILED|panicked' | sed 's/^/  Rust: /'
+[ "$N" -ge "$FLOOR_ECS_RUST" ] && good "Rust ecs tests $N >= $FLOOR_ECS_RUST" \
+  || bad "Rust ecs tests ran $N (floor $FLOOR_ECS_RUST) or failed (needs the network, as stage 1)"
 
 printf '\n\033[1m══ ffi-generator gate: %s ══\033[0m\n' "$([ $fail -eq 0 ] && echo PASS || echo FAIL)"
 exit $fail

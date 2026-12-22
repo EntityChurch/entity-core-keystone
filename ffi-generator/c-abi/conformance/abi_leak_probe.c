@@ -57,6 +57,13 @@ typedef int32_t (*fn_seed2pub)(const uint8_t *, uint8_t *);
 typedef void   *(*fn_arena_new)(void);
 typedef void    (*fn_arena_free)(void *);
 typedef const char *(*fn_str)(void);
+/* §4.8 DRAFT: the ecs framing (entitycore_session_draft.h) */
+typedef int32_t (*fn_ecs_new)(int32_t, void **);
+typedef void    (*fn_ecs_free)(void *);
+typedef int32_t (*fn_ecs_feed)(void *, const uint8_t *, size_t, size_t *);
+typedef int32_t (*fn_ecs_move)(void *, uint8_t *, size_t, size_t *);
+typedef int32_t (*fn_ecs_write)(void *, const uint8_t *, size_t);
+typedef int32_t (*fn_ecs_close)(void *);
 
 /* A symbol the spec declares but this impl may not export. Report and carry on
  * rather than exit: a probe that dies on the first gap tells you about one
@@ -107,6 +114,13 @@ int main(int argc, char **argv) {
     fn_seed2pub  seed2pub  = (fn_seed2pub)need(h, "ec_ed25519_seed_to_pubkey");
     fn_arena_new anew      = (fn_arena_new)need(h, "ec_arena_new");
     fn_arena_free afree    = (fn_arena_free)need(h, "ec_arena_free");
+    fn_ecs_new   ecs_new   = (fn_ecs_new)need(h, "ec_ecs_new");
+    fn_ecs_free  ecs_free  = (fn_ecs_free)need(h, "ec_ecs_free");
+    fn_ecs_feed  ecs_feed  = (fn_ecs_feed)need(h, "ec_ecs_feed");
+    fn_ecs_move  ecs_take  = (fn_ecs_move)need(h, "ec_ecs_take_output");
+    fn_ecs_move  ecs_read  = (fn_ecs_move)need(h, "ec_ecs_read");
+    fn_ecs_write ecs_write = (fn_ecs_write)need(h, "ec_ecs_write");
+    fn_ecs_close ecs_close = (fn_ecs_close)need(h, "ec_ecs_close");
 
     fprintf(stderr, "impl: %s\n", impl_info ? impl_info() : "(ec_impl_info absent)");
     if (n_missing) {
@@ -191,6 +205,54 @@ int main(int argc, char **argv) {
         seed2pub(seed, pub);
         sign(seed, data, sizeof data, sig);
         verify(pub, data, sizeof data, sig);
+
+        /* --- the ecs framing (§4.8 DRAFT): a whole session, then every way a handle
+         * is abandoned holding something -- a partial record, buffered plaintext,
+         * a queued 0xFF, untaken output, a failure after CLOSE. --- */
+        if (ecs_new && ecs_free && ecs_feed && ecs_take && ecs_read && ecs_write && ecs_close) {
+            static uint8_t wire[200000], fr[70004], rd[70004];
+            size_t n, used, got;
+            void *ei = NULL, *er = NULL;
+            ecs_new(1, &ei);
+            ecs_new(2, &er);
+            ecs_take(ei, wire, sizeof wire, &n);
+            ecs_feed(er, wire, n, &used);
+            ecs_take(er, wire, sizeof wire, &n);
+            ecs_feed(ei, wire, n, &used);
+            fr[0] = 0; fr[1] = 1; fr[2] = 0x11; fr[3] = 0x70; /* 70,000: two DATA messages */
+            ecs_write(ei, fr, sizeof fr);
+            ecs_take(ei, wire, sizeof wire, &n);
+            ecs_feed(er, wire, n, &used);
+            ecs_read(er, rd, sizeof rd, &got);
+            ecs_close(ei);
+            ecs_take(ei, wire, sizeof wire, &n);
+            ecs_feed(er, wire, n, &used);
+            ecs_feed(er, wire, 1, &used);         /* anything after CLOSE: fails */
+            ecs_write(ei, fr, sizeof fr);         /* refused after our CLOSE */
+            ecs_free(er);
+            /* a responder abandoned mid-record with plaintext buffered */
+            void *er2 = NULL, *ei2 = NULL;
+            ecs_new(2, &er2);
+            ecs_new(1, &ei2);
+            ecs_take(ei2, wire, sizeof wire, &n);
+            ecs_feed(er2, wire, n, &used);
+            ecs_take(er2, wire, sizeof wire, &n);
+            ecs_feed(ei2, wire, n, &used);
+            ecs_write(ei2, fr, sizeof fr);
+            ecs_take(ei2, wire, sizeof wire, &n);
+            ecs_feed(er2, wire, n - 100, &used);
+            ecs_free(er2);
+            ecs_write(ei2, fr, sizeof fr);        /* output never taken */
+            ecs_free(ei2);
+            ecs_free(ei);
+            /* 0xFF queued and never taken; a malformed offer; an untaken flight 1 */
+            static const uint8_t noff[] = { 'E','C','S',1, 1, 3,'a','b','c', 0,2, 9,9 };
+            static const uint8_t bad[] = { 'E','C','S',1, 2, 1,'x', 1,'x' };
+            void *e3 = NULL, *e4 = NULL, *e5 = NULL;
+            ecs_new(2, &e3); ecs_feed(e3, noff, sizeof noff, &used); ecs_free(e3);
+            ecs_new(2, &e4); ecs_feed(e4, bad, sizeof bad, &used); ecs_free(e4);
+            ecs_new(1, &e5); ecs_free(e5);
+        }
 
         if (rssmode && i == passes / 10) mid = rss_kb();
     }

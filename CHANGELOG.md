@@ -19,6 +19,18 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
   §9 oracle mechanics now live. Each file's digest is in the snapshot's `MANIFEST.md`. (An intermediate
   `v0.8.4.10/` existed on the development branch only, and is removed with it.)
 
+### Added
+
+- **The codec C-ABI frames the `ecs` channel (DRAFT, `ENTITY-CODEC-C-ABI-V1.md` §4.8).** Fifteen `ec_ecs_*` symbols,
+  declared in `entitycore_session_draft.h` and exported by both implementations, carry the channel's bytes above the
+  DRAFT session of §4.7: the initiator's offer of the one suite and its `M1`, the responder's answer, retry and `0xFF`,
+  every malformed-flight refusal at the byte its rule names, `len16`-delimited transport messages, the byte stream of
+  `DATA` bodies split at 65,518 bytes, and `CLOSE` in each direction. It is sans-IO: the caller feeds the bytes it
+  receives, writes what is queued, and keeps the socket, the clock and every bound's value, so a language that cannot
+  hand a C library a file descriptor can bind it. Two counters give `ENTITY-CORE-PROTOCOL` §4.10 (g)'s
+  pre-establishment count exactly, whatever the chunking. Additive: no existing symbol changed. The `c` peer's `ecs`
+  channel now runs on it, and its conformance result is unchanged.
+
 ### Fixed
 
 - **Tier M1's five peers report an incomplete withdrawal when a stored grant cannot be read.** A capability token at
@@ -27,6 +39,15 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - **Tier M1's five peers decide a delegation link's `created_at` before its validity interval.** A link created
   later than the verifier's clock plus its skew is `403 capability_not_yet_valid` whatever its interval, as §5.5
   requires; one whose interval was also expired or empty was answered `403 capability_expired`.
+- **The vendored `ecf-conformance/` and `crypto-agility/` corpora are copies of their source again.** The ECF corpus
+  lacked `envelope-name-vectors.{cbor,diag}` (the envelope's name, `ENTITY-CBOR-ENCODING.md` §5.3), which the source
+  has carried since `0.8.3.29`, and two prose files had drifted. All three are re-vendored byte-for-byte; no existing
+  vector moved. `tools/vendor-gate.py` now checks both corpora against their source and every published corpus pin
+  against its file.
+- **The `session/` corpus cites the current text.** Its `spec` value named `ENTITY-CORE-PROTOCOL 0.8.3.26 §4.0`; it
+  now names `ENTITY-CHANNEL-ECS 1.3 §2–§3`. No value changed, and every value equals the specification's own
+  `channel-bindings/ecs-session-vectors.json`, which its changelog now says. The artifact's digest moves
+  (`623f62a8…` → `f1e14446…`).
 
 ## [0.8.4] — 2026-12-03
 

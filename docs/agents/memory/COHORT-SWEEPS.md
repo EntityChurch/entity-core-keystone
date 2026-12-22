@@ -12,7 +12,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 - CURRENT STATE 2026-08-21 — the `c1b0708` re-pin IS landed; M1 is 5/5 at 0-FAIL
 - BRING ONE OR TWO PEERS ALL THE WAY TO THE TARGET BEFORE SWEEPING 45 — IT IS THE ONLY THING THAT ANSWERS "IS THE TEXT IMPLEMENTABLE AS WRITTEN", AND IT PAYS FOR ITSELF IN ONE CORRECTION
-- A CATCH-UP'S SESSION STEP BREAKS EVERY HARNESS THAT DIALS THE PEER, NOT ONLY THE ORACLE — THE PEER-CONTRACT DRIVER STILL SPEAKS `0.8.2.31`, SO A CERTIFIED NON-M1 PEER'S REPORT GOES UNREPRODUCIBLE THE DAY IT CATCHES UP
+- A CATCH-UP'S SESSION STEP BREAKS EVERY HARNESS THAT DIALS THE PEER, NOT ONLY THE ORACLE — SO THE WIRE A HARNESS SPEAKS IS DECLARED PER PEER, NEVER GUESSED, AND A CATCH-UP RE-RUNS THE PLANTS AS WELL AS THE REPORT
 - A PORT CARRIES THE REFERENCE'S NON-TEXT ARTIFACTS ACROSS, AND FINDS ~NOTHING ABOUT THE TEXT — THE DISCOVERY CHANNEL IS A BLIND READ USED AS A COVERAGE INSTRUMENT
 - IN A CATCH-UP, PORT THE REFERENCE'S MODULE WHOLE, NOT ITS FAILING ROWS ONE BY ONE — ONE `capability` PORT CLOSED 91 OF 194
 - FIX THE EMPTY-`included` ENCODER IN THE SAME STEP AS THE SESSION — WITHOUT IT ~70 ROWS READ "NO ANSWER" AND THE SESSION CODE CANNOT BE VERIFIED AGAINST THE ORACLE AT ALL
@@ -139,16 +139,27 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   when `tier-status.py` and `check-set-gate.py --tracked` disagree about which peers are green,
   suspect the INPUT before the peers.** They disagreed here, and the tracked gate was right.
 
-- **A CATCH-UP'S SESSION STEP BREAKS EVERY HARNESS THAT DIALS THE PEER, NOT ONLY THE ORACLE — THE PEER-CONTRACT DRIVER STILL SPEAKS `0.8.2.31`, SO A CERTIFIED NON-M1 PEER'S REPORT GOES UNREPRODUCIBLE THE DAY IT CATCHES UP.** CANDIDATE 2026-12-08 (python pilot, step 0). **What happened:** python's session landed and
-  the oracle measured it, and `tools/peer-contract/run.sh python` into scratch then failed every case at dial:
-  the contract driver (`tools/peer-contract/driver/wire.go`) opens with the `0.8.2.31` `hello`/nonce raw-frame
-  handshake. python's committed `status/KEYSTONE-PEER-REPORT.json` (certified 35/35) describes the tree
-  BEFORE the session and cannot be re-measured. **Mechanism:** `report.py --check` in `make lint` recomputes the
-  verdict from the COMMITTED observations, so it stays green while nothing can reproduce them — a gate over a
-  record, not over the peer. rust and typescript hit the same wall when they catch up. **Enforcement point:
-  none yet.** Owed: the driver speaks the §4 session (once, for every peer), and a peer whose source moved
-  after its contract report is flagged stale the way `s3-gate` flags an S3 smoke against the current tree.
-  Until then a contract verdict for a caught-up peer is not cited.
+- **A CATCH-UP'S SESSION STEP BREAKS EVERY HARNESS THAT DIALS THE PEER, NOT ONLY THE ORACLE — SO THE WIRE A HARNESS SPEAKS IS DECLARED PER PEER, NEVER GUESSED, AND A CATCH-UP RE-RUNS THE PLANTS AS WELL AS THE REPORT.** CANDIDATE 2026-12-08 (python pilot, step 0); driver fixed 2026-12-09. **This entry used to say** the
+  peer-contract driver still spoke `0.8.2.31`, that python's committed 35/35 described the tree before its session
+  and could not be re-measured, and that there was no enforcement point. **What happened:** python's session landed and
+  the oracle measured it, and `tools/peer-contract/run.sh python` then failed every case at dial: the driver
+  (`tools/peer-contract/driver/wire.go`) opened with the `0.8.2.31` raw-frame `hello`/nonce handshake. **Mechanism:**
+  `report.py --check` in `make lint` recomputes the verdict from the COMMITTED observations, so it stayed green while
+  nothing could reproduce them — a gate over a record, not over the peer. **The fix:** the driver speaks both wires and
+  takes `-wire` from the peer: `KPC_WIRE` in `protocol-generator/<peer>/contract/artifacts.env` names what the peer's
+  SOURCE speaks (`legacy-0.8.2.31` or `session-0.8.4.11`), which in a catch-up runs ahead of `spec_pin`. No default, no
+  try-one-then-the-other: a peer on the wrong wire fails at dial (python dialled legacy: 10/56, every wire case red).
+  The session wire's channel is entity-core-go's own `core/session` from a `git archive` at `oracle-pin.env`'s commit
+  (stamped into the report's `driver.wire`); the session proofs and `authenticate` are the driver's own codec, because
+  go's `core/protocol` drags in a store and SQLite its go.sum at the pin does not close over. Re-measured: python 56/56
+  certified on the session (core 1044 · 0F), rust and typescript 56/56 on legacy, case by case equal to their
+  committed reports. **The second half:** python's plants then ran 30/35 — five anchors were in `capability.py` and
+  `peer.py`, which the catch-up ported whole, so `plant.py` reported them NOT APPLIED (it refuses a vacuous plant —
+  that refusal is what made this visible). Re-anchored to the same defect at the new site, 35/35. **Enforcement point:**
+  `run.sh` refuses an absent or unknown `KPC_WIRE`, and a peer pinned at `0.8.4` or later declaring legacy. Still owed:
+  a contract report whose peer source moved after it is flagged stale, as `s3-gate` flags an S3 smoke. ⚠ A rust or
+  typescript report re-taken today reads `not-certified` on core alone — their committed `CONFORMANCE-REPORT.json` is
+  behind the pinned check set — so their certification stands on the committed record until they catch up.
 
 - **A PORT CARRIES THE REFERENCE'S NON-TEXT ARTIFACTS ACROSS, AND FINDS ~NOTHING ABOUT THE TEXT — THE DISCOVERY CHANNEL IS A BLIND READ USED AS A COVERAGE INSTRUMENT.** CANDIDATE 2026-12-08 (python and c pilots + blind reader). **What happened:** both ports reached
   1044 · 0F and reported no text-vs-reference disagreement. A blind reader given only the two snapshots wrote 167

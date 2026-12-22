@@ -45,17 +45,21 @@ test-vectors/
 │   ├── README.md                        vector inventory
 │   └── CHANGELOG.md
 └── type-registry/                     ← DERIVED here, not vendored
-    ├── type-registry-vectors.{cbor,diag}  system/type/* render drift target (150 types)
+    ├── type-registry-core-vectors.{cbor,diag}  the core profile's 59 types, rendered from the spec's blocks
+    ├── type-registry-core-shapes.json          the same definitions, in the shapes schema below
+    ├── type-registry-vectors.{cbor,diag}  system/type/* harvest of the reference registry (150 types)
     ├── type-registry-shapes.json          shape reference consumed by each peer's gen-typedefs
     └── CHANGELOG.md
 ```
 
 **The third one is a different kind of thing and the distinction is load-bearing.** `ecf-conformance/`
 and `crypto-agility/` are byte-identical copies of architecture's canonical fixtures — keystone does
-**not** author canonical bytes (S5). `type-registry/` is **harvested** from the reference
-implementation's registry: a drift/diff target a peer renders against, not a normative pin. It is
-also harvested from a *full* peer, so it carries extension vocabularies a core peer must not publish
-— the 53-name core-floor filter belongs in each peer's `tools/gen-typedefs.py`, never in the harvest.
+**not** author canonical bytes (S5). `type-registry/` is **derived**: its `type-registry-core-*`
+set is generated from the specification's own type blocks (`tools/render-type-floor/`), and is what a core peer's
+render is diffed against; its older `type-registry-vectors.*` set is **harvested** from the reference
+implementation's registry, kept byte-identical because peers read it by path. The harvest is taken from a *full*
+peer, so it carries extension vocabularies a core peer must not publish — the core-floor filter belongs in each
+peer's `tools/gen-typedefs.py`, never in the harvest.
 
 ## The rest of `shared/`
 
@@ -63,7 +67,7 @@ also harvested from a *full* peer, so it carries extension vocabularies a core p
 |---|---|
 | `lifecycle/` | The S1–S5 phase prompt templates the `/entity-rosetta` skill loads (constants / per-phase layers). |
 | `seed-policy/` | Keystone-owned identity→capability seed-policy convention (README + JSON schema + examples + CLI + generator template) — the §6.9a peer-authority bootstrap surface. |
-| `tools/` | Shared cross-language tooling (e.g. `dump-type-registry/`). |
+| `tools/` | Shared cross-language tooling (`dump-type-registry/`, the harvester; `render-type-floor/`, the core type floor from the text). |
 
 ## Versioning
 

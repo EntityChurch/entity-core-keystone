@@ -30,6 +30,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - THE §2.4a NEGATIVE HALF NEEDS A CONSTRUCTOR, NOT AN ASSERTION — a refusal observed through the raw primitive is the bypass the rule exists to forbid
 - TWO SITES FOR ONE REFUSAL, AND ONLY THE ONE THAT RUNS FIRST IS OBSERVABLE — so correcting the other is a measurable NO-OP that reads as "the fix did not work."
 - THE TWO ML-KEM PROVIDERS UNDER THE C-ABI, AS MEASURED — seed formats, the ek check, and where an NNhfs implementation diverges
+- A BYTES-FED COUNTER IS NOT §4.10(g)'S COUNT — a transport message still arriving cannot be judged until it is whole, so a sans-IO channel needs a second counter, and a read mark alone can be held still
+- A CHANNEL THAT ENFORCES CLOSE-ON-A-FRAME-BOUNDARY TURNS EVERY FAKE FRAME HEADER INTO A FAILURE — test fixtures, and the session corpus's own transport rows
 - A MEMBER TYPED BY A NAMED `type_ref` IS A BARE RECORD, NEVER AN ENTITY ENVELOPE — and a peer whose client and server share the mistake passes every test it runs against itself
 
 - AN Ed25519 LIBRARY'S `verify` IS NOT RFC 8032 §5.1.7 UNTIL YOU HAVE READ IT — crypton refuses only `S ≥ 2^253` and reduces the rest, so `S + L` verifies on half of all signatures at a peer that was `0F`
@@ -247,6 +249,19 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `go`'s 53, none publishes a 54th name, and none publishes any extension vocabulary. The floor is a
   hardcoded, order-stable list replicated across each peer's `tools/gen-typedefs.py`. When a scope
   question has 45 existing answers in the tree, ask them before deriving one.
+  **WHAT THE DIFF TARGET IS NOW (2026-12-09): `type-registry-core-vectors.*`, rendered from the
+  spec's blocks — the harvest is a record.** From `0.8.3.39` the oracle measures a type against the
+  block, so the harvest stopped being the target and every moved type was pinned in five M1 tests
+  instead (a catching-up peer read its floor out of ocaml's test). `render-type-floor/` now renders
+  core §9.5's rule mechanically (59 types: 54 + the conditional class); `tools/type-floor-gate.py`
+  holds it equal to every M1 peer's pins in `make lint`, F354's `deletion-marker` declared both ways.
+  **A corpus peers read by path is not regenerated in place — it grows an artifact beside.** 16 peers
+  diff against the harvest in a test, `sql` serves its bytes at runtime, and haskell/swift assert the
+  harvest still carries the OLD digest of each type they render ahead of it ("pinned both ways"):
+  measured, a `0.8.2.31` peer (io) reads 53/53 against the harvest and 39/53 against the floor. So a
+  move of the harvest's bytes is red cohort-wide with no peer changed. **An M1 peer that moves a type
+  moves the core artifact in the same commit** (the gate fails otherwise); a peer catching up
+  changes the path it reads.
 
 - **A RETURN TYPE THAT COLLAPSES N EVENTS THE SPEC ANSWERS N WAYS CANNOT BE MADE CONFORMANT
   DOWNSTREAM, HOWEVER THE LOOP IS WRITTEN — fix the signature, not the caller.** RATIFIED 2026-09-16
@@ -616,6 +631,30 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   set is now 60 fields, and **Go's independent `nnhfs-vectors-go.json` equals C and Rust on every handshake,
   `retry_k1` and transport field** (plus a raw ChaCha20-Poly1305 recomputation of the 7 rows). The handshake bytes
   have not moved since revision 3 — a transport-only revision that changes `m1`…`k2` is a bug in the change.
+
+- **A BYTES-FED COUNTER IS NOT §4.10(g)'S COUNT — a transport message still arriving cannot be judged until it is
+  whole, so a sans-IO channel needs a second counter, and a read mark alone can be held still.** (2026-12-09, measured
+  on the `c` peer moving onto the C-ABI's `ec_ecs_*`.) (g) counts through the first `authenticate`'s last byte and
+  the protection after it in the unit read whole, and none of the bytes that unit carries after it. A socket reader
+  that reads ONE transport message at a time gets this for free (`bytes read − plaintext buffered`, what every hand
+  framing did). A sans-IO `feed` of arbitrary chunks does not: the first cut judged every byte fed while the frame was
+  unfinished and capped reads at `bound + 1 − fed`, so an `authenticate` pipelined with 192 KiB in ONE 65,537-byte
+  message could never be read whole — core P4-a and P4-b went red (`1044 · 586P/2F`). The read mark (count at the
+  read position) is not the fix on its own: empty `DATA` messages never move it, so a stream of them would hold the
+  count still. **Fix:** `ec_ecs_fed_whole` (bytes through the last WHOLE message — the floor while waiting, judged
+  before every read) beside `ec_ecs_read_mark` (exact once the frame's last byte is read), and always read the rest
+  of the message being received. **Enforcement:** `ecs_test`'s fed_whole rows and Rust `tests/ecs.rs`
+  (`read_mark_is_the_section_4_10_g_count`; plant `fed-whole` turns it red), the differential's `fed_whole` probe,
+  and the oracle's `session_42a_p4a`/`p4b` on any peer that binds it.
+
+- **A CHANNEL THAT ENFORCES CLOSE-ON-A-FRAME-BOUNDARY TURNS EVERY FAKE FRAME HEADER INTO A FAILURE.** (2026-12-09.)
+  §4.0 makes a `CLOSE` not on a §1.6 frame boundary malformed; `ec_ecs_*` enforces it on both sides (refused to send,
+  fatal on receipt). The `c` peer's own socketpair test wrote the header `{1,2,3,4}` before 200,000 bytes and then
+  closed — mid-frame — and went red; it now writes the payload's real length. **The session corpus's transport rows
+  are the same shape:** their `DATA` bodies (`61`, `6262`, `636363` / empty, `64`) are not a frame stream, so its two
+  `CLOSE` rows fall mid-frame and can only be replayed at the §4.7 session layer; through §4.8 they are asserted as the
+  refusal they are. **Enforcement:** `ecs_test` / `tests/ecs.rs` `known_answers` (the CLOSE row must fail on receipt
+  and be refused to send).
 
 - **A TLS stack that "has the exporter" can compute it wrong, and two peers on that stack still agree (2026-10-13,
   F104).** The Haskell `tls` package's RFC 9266 exporter derives its secret with an empty context instead of

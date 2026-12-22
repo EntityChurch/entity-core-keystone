@@ -29,6 +29,8 @@ pub mod encode;
 pub mod value;
 /// Session surface (C-ABI §4.7, DRAFT).
 pub mod session;
+/// The `ecs` channel's bytes over the session, sans-IO (C-ABI §4.8, DRAFT).
+pub mod ecs;
 
 /// Safe Rust surface mirroring the ABI. The harness links this (rlib); the FFI
 /// block below wraps the same functions.

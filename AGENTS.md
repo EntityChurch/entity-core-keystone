@@ -206,7 +206,7 @@ Two conformance **oracles** are ground truth (built from `entity-core-go`, see B
   `report.py --check` recomputes every committed `status/KEYSTONE-PEER-REPORT.json` in `make lint`.
   **`plant.py <peer>` is part of bringing a peer up, not an extra**: named defects in a scratch copy must
   turn named cases red after an unplanted copy runs green. Three peers are certified, every plant
-  caught: `rust` 19/19, `python` 35/35, `typescript` 27/27 (`status/KEYSTONE-PEER-PLANTS.json`). None of the 5 M1 peers is. ⚠ python's is pre-session, stale. `docs/spec/SPEC-KEYSTONE-PEER.md` v1.0 stays pinned until v2 is ratified.
+  caught: `rust` 19/19, `python` 35/35, `typescript` 27/27 (`status/KEYSTONE-PEER-PLANTS.json`). None of the 5 M1 peers is. python's is on the session wire. `docs/spec/SPEC-KEYSTONE-PEER.md` v1.0 stays pinned until v2 is ratified.
 - **Peer startup convention: `--name NAME`** loads the peer's Ed25519 identity from
   `~/.entity/peers/NAME/keypair` (entity-core PEM = base64 of a 32-byte seed) — persistent identity
   + peer-manager interop. `--validate` enables the `system/validate/*` conformance

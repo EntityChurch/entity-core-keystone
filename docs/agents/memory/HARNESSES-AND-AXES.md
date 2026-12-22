@@ -29,6 +29,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A PER-PEER ENTRY POINT ONLY WORKS THE WAY ITS AUTHOR HAPPENED TO INVOKE IT, AND NOTHING FINDS THAT UNTIL SOMETHING INVOKES IT DIFFERENTLY — this one class was 15 of the 21 failures across two axes
 - A UNIT THAT NOBODY RUNS GOES STALE UNDER A PEER THAT KEEPS GETTING FIXED, AND IT FAILS IN THE DIRECTION THAT LOOKS LIKE A PEER BUG
 - AN OVERRIDE THAT DOES NOT CROSS THE CONTAINER BOUNDARY MEASURES THE DEFAULT, AND THE REPORT'S FIRST LINE NAMES THE PIN EITHER WAY
+- THE S3 TREE DIGEST COVERS `protocol-generator/<peer>/` ONLY, AND THREE PEERS COMPILE `ffi-generator/` SOURCE IN PLACE — a C-ABI change moves the peer under test and not its digest
 
 ---
 
@@ -846,3 +847,15 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   would have stayed green all five days. **The digest covers tracked AND untracked-not-ignored files**: keyed on tracked files only, its first day's run recorded four peers before their new tests were committed, and the commit moved the digest with no content change, so the gate failed the commit that landed what it had measured. *(Until 2026-12-02 this point read "the sweep at every sign-off … until it
   is gated (owed)": prose, which is theater by our own rule.)* The census cannot see this class (core categories
   present a token the redials do not replace). `tools/amend-probe` renews and was not swept.
+
+- **THE S3 TREE DIGEST COVERS `protocol-generator/<peer>/` ONLY, AND THREE PEERS COMPILE `ffi-generator/` SOURCE IN
+  PLACE — a C-ABI change moves the peer under test and not its digest.** (2026-12-09, found refreshing `c`'s S3 record
+  after moving its `ecs` channel onto `ec_ecs_*`.) `tools/s3-gate.py`'s `tree_digest` hashes every non-ignored file
+  under the peer's directory. `c`'s `src/ecs_session.c` `#include`s
+  `ffi-generator/c-abi/entity-core-codec-ffi-c/src/session.c` and `ecs_framing.c`; haskell's `cbits/ec_session.c` and
+  go's `src/internal/session/csession_release.c` do the same for `session.c` (ocaml's KAT test renames it too): an edit to either file changes what those peers build and run, while their S3
+  records, and the census reports keyed to them, keep reading as current. This session's change happened to touch
+  `c`'s own tree as well, so its digest moved; a C-ABI-only change would not have. **Status: a candidate, not yet a
+  check.** The obvious enforcement is for `tree_digest` to follow a peer's `#include "../../../ffi-generator/…"` lines
+  (or for the peer to declare its out-of-tree inputs), and until it does, a C-ABI change re-runs S3 and the census
+  for `c`, `haskell` and `go` by hand (`grep -rl entity-core-codec-ffi-c/src protocol-generator/` finds them).

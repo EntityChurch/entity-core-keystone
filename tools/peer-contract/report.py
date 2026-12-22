@@ -217,8 +217,8 @@ def build(args):
             "driver_cases": len(cases_doc.get("cases", [])),
             "driver_cases_pass": sum(1 for c in cases_doc.get("cases", []) if c["pass"]),
         },
-        "driver": {"version": cases_doc.get("driver"), "setup_error": cases_doc.get("setup_error"),
-                   "ready_record": cases_doc.get("ready_record")},
+        "driver": {"version": cases_doc.get("driver"), "wire": cases_doc.get("wire"),
+                   "setup_error": cases_doc.get("setup_error"), "ready_record": cases_doc.get("ready_record")},
         "delivery": {
             "commit": git("rev-parse", "HEAD"),
             "tree_dirty": bool(git("status", "--porcelain", "--", f"protocol-generator/{args.peer}",
