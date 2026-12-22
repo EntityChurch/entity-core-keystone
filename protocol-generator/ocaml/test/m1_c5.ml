@@ -408,10 +408,13 @@ let c5_auth ~check =
     (List.for_all (fun n -> match Store.get_at p.Peer.store ~path:(tp ^ n) with Some e -> e.Model.typ = "system/type" | None -> false)
        [ "system/signature/keep-request"; "system/signature/keep-result" ]);
   check "C5-AUTH ... the §9.5 floor stays 54 definitions" (List.length Type_defs.all = 54);
-  check "C5-AUTH ... the published type set is the floor of 54 plus the 2 keep types"
+  (* RE-POINTED 2026-12-08 (core 0.8.4.11 §9.5's conditional class, K-08l-1): system/type is
+     registered here, so §3.10's three types are published too -- 54 + 3 + 2 = 59.
+     BEFORE: 56 (54 + the 2 keep types). *)
+  check "C5-AUTH ... the published type set is the floor of 54 plus the 3 type-handler types plus the 2 keep types"
     (Hashtbl.fold
        (fun path _ n -> if String.length path > String.length tp && String.sub path 0 (String.length tp) = tp then n + 1 else n)
-       p.Peer.store.Store.tree 0 = 56);
+       p.Peer.store.Store.tree 0 = 59);
   let a, _ = try_with [ grant ~handlers:[ "system/signature" ] ~operations:[ "get" ] ~resources:[] ] '\xf5' in
   row ~check "C5-AUTH control: a grant naming system/signature but not keep" a (403, "capability_denied");
   let a, _ =

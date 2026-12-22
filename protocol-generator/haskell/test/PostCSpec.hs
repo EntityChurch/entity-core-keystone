@@ -730,13 +730,16 @@ spec = describe "post-0.8.3.30 C DRAFT 7: a signature means what its math says; 
     -- system/type/*; neither is in the §9.5 floor, so the published set is 54 + 2.
     -- BEFORE (DRAFT 5 decision 3): not published, exactly 54. PLANT: publish
     -- without 'TypeDefs.signatureHandlerTypes'.
-    it "(KP8) C DRAFT 7 item 3c: keep-request and keep-result are published beside the floor; the floor stays 54, 56 bound" $ do
+    -- Re-pointed 2026-12-08 (K-08l-1, core 0.8.4.11 §9.5's conditional class): §3.10's
+    -- three Types handler types are published beside them (K08lSpec (2a)-(2c)), so 59
+    -- bound. Was 56.
+    it "(KP8) C DRAFT 7 item 3c: keep-request and keep-result are published beside the floor; the floor stays 54, 59 bound (with the Types handler's 3)" $ do
       h <- newH False
       let st = peerStore (hPeer h)
       kr <- Store.getAt st (relPath h "system/type/system/signature/keep-request")
       ks <- Store.getAt st (relPath h "system/type/system/signature/keep-result")
       ts <- Store.bindingsUnder st (relPath h "system/type/")
-      (isJust kr, isJust ks, length TypeDefs.allTypes, length ts) `shouldBe` (True, True, 54, 56)
+      (isJust kr, isJust ks, length TypeDefs.allTypes, length ts) `shouldBe` (True, True, 54, 59)
     -- C DRAFT 6 (§1.5): an identity that hashes to signer whose key_type this peer
     -- cannot verify -> 400 unsupported_key_type, before the bytes and before held.
     -- This peer advertises key_types ["ed25519"] and verifies Ed25519 only.

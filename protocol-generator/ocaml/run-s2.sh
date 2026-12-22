@@ -388,7 +388,16 @@ kat() {
 #         B6 -- a link created after F + S is not_yet_valid before its own expired or empty
 #         interval is asked; future + expired 1, future + empty 2, controls 3).
 #         Red first: "selftest: 3 of 3285 FAILED".
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3285}"
+#  3325 = 3285 + 40 (2026-12-08, K-08l-1, core 0.8.4.11 / arch -08-l §3; test/m1_k08l.ml):
+#         V1a 6 (§5.5's created_at test at the ROOT on the request path: single-signer alone,
+#         under a leaf, multi-signer; + 3 controls), V1b 17 (the same at every stored walker:
+#         the handler grant itself, its minted_under root, a policy entry's named root and a
+#         root under its named link, a seed-shaped token entry), T3 11 (§3.10's three types
+#         published, byte-equal, fetchable; validate 501 after scope), O3 6 (§5.2: validity
+#         from the leaf, the first failing link decides). Re-pointed, count unchanged: m1_c5's
+#         published-type count 56 -> 59.
+#         Red first: "selftest: 24 of 3325 FAILED" (23 new rows + the re-pointed count).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3325}"
 
 core() {
   local out

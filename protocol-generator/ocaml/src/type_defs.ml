@@ -27,13 +27,39 @@ let signature_handler_types : (string * Model.entity) list =
   [ def "system/signature/keep-request" [ ("identity", "system/peer"); ("signature", "system/signature") ];
     def "system/signature/keep-result" [ ("path", "primitive/string"); ("stored", "primitive/bool") ] ]
 
+(* core 0.8.4.11 §9.5's conditional class: "Type handler (3), when `system/type` is
+   registered -- §3.10: system/type/validate-request, system/type/validate-result,
+   system/type/violation". This peer registers system/type always (Peer.bootstrap_handlers;
+   its `validate` answers 501 unsupported_operation, §9.3 Level 2), so it publishes the three.
+   §9.5: "A block `T := { fields: { m: S, ... } }` is published at `system/type/T` as `{type:
+   "system/type", data: {name: "T", fields: {m: S, ...}}}` ... each `S` is the field-spec map
+   as written" -- §3.10's blocks, transcribed here member for member (comments are not part of
+   them). Hand-written beside [signature_handler_types], NOT in [Type_defs_data.core_types]:
+   that table is the floor of 54 (generated, tools/gen-typedefs.py), and the floor does not
+   move. Not in [all]. BEFORE (until 2026-12-08): not published (56 bound).
+   PLANT P-T3: drop these from [publish] -> m1_k08l "T3" rows and m1_c5's count row red. *)
+let type_handler_types : (string * Model.entity) list =
+  let m l = Cbor.Map (List.map (fun (k, v) -> (Cbor.Text k, v)) l) in
+  let tref ?(opt = false) t = m ((("type_ref", Cbor.Text t)) :: if opt then [ ("optional", Cbor.Bool true) ] else []) in
+  let arr_opt t = m [ ("array_of", m [ ("type_ref", Cbor.Text t) ]); ("optional", Cbor.Bool true) ] in
+  let def name fields = (name, Model.make ~typ:"system/type" (m [ ("name", Cbor.Text name); ("fields", m fields) ])) in
+  [ def "system/type/validate-request"
+      [ ("entity", tref "core/entity"); ("type_name", tref ~opt:true "system/type/name") ];
+    def "system/type/validate-result"
+      [ ("valid", tref "primitive/bool"); ("violations", arr_opt "system/type/violation");
+        ("unevaluated_fields", arr_opt "primitive/string") ];
+    def "system/type/violation"
+      [ ("field", tref "primitive/string"); ("kind", tref "primitive/string");
+        ("constraint", tref ~opt:true "system/type/name"); ("reason", tref "primitive/string") ] ]
+
 (* Publish every core type at its tree path under the local peer's namespace:
-   /{peer}/system/type/{name}, and beside the floor the Signature Handler's two op types
-   (56 bound). The bytes are also content-addressed in the store.
+   /{peer}/system/type/{name}, and beside the floor the type handler's three types (§9.5's
+   conditional class) and the Signature Handler's two op types (59 bound). The bytes are also
+   content-addressed in the store.
    BEFORE (DRAFT 5, M1 decision 3): the keep types were NOT published while the text was
    silent (A-K40-8); DRAFT 7 rules: publish them. *)
 let publish (store : Store.t) ~(local_peer : string) : unit =
   List.iter
     (fun (name, e) ->
       Store.bind store ~path:("/" ^ local_peer ^ "/system/type/" ^ name) e)
-    (all @ signature_handler_types)
+    (all @ type_handler_types @ signature_handler_types)

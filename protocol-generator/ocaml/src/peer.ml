@@ -429,7 +429,11 @@ let minted_under_live ?(legacy_parent = false) (t : t) (e : Model.entity) : bool
                  system/capability/token, or the entry is refused / dead.
                  PLANT P-H3 (drop this conjunct) -> m1_k07f "H-3" rows red. *)
               List.for_all Capability.is_capability_link chain
-              && List.for_all (fun l -> Capability.temporal_now l = `Valid) chain
+              (* core 0.8.4.11 §5.5's four tests on EVERY link of the persisted chain, the root
+                 included ([Capability.link_validity_now]: created_at first). BEFORE (until
+                 2026-12-08): [temporal_now], the interval test alone -- a root created after
+                 now + S whose not_before had passed was live. PLANT P-V1s: m1_k08l's header. *)
+              && List.for_all (fun l -> Capability.link_validity_now l = `Valid) chain
               && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store e [])
               && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store under [])))
 
@@ -473,7 +477,9 @@ let policy_entry_decodes (e : Model.entity) : bool =
    PLANT P-F12 (read an undecodable entry as absent: [matched_policy_entry] skips it) ->
    m1_k07f "F-12" row red. *)
 let entry_usable (t : t) (e : Model.entity) : bool =
-  policy_entry_decodes e && Capability.temporal_now e = `Valid && minted_under_live t e
+  (* The entry itself takes §5.5's four tests (core 0.8.4.11; a seed-shaped token carries a
+     created_at, a policy-entry none). BEFORE (until 2026-12-08): [temporal_now]. *)
+  policy_entry_decodes e && Capability.link_validity_now e = `Valid && minted_under_live t e
 
 (* §6.2's resolution: exact-match-or-default -- hex, then Base58, then `default`. The ONE
    matcher: the handshake (§6.9a) and `capability:request` (§6.2 steps 2-4) both call it.
@@ -1892,7 +1898,9 @@ let own_grant_verdict (t : t) (pattern : string) : (Model.entity, outcome) resul
       in
       let parent_ok () = minted_under_live ~legacy_parent:true t g in
       if authority && signature && Capability.temporal_fields_representable g
-         && Capability.temporal_now g = `Valid && parent_ok ()
+         (* §5.5's four tests on the grant itself (core 0.8.4.11, created_at first). BEFORE
+            (until 2026-12-08): [temporal_now], the interval test alone. *)
+         && Capability.link_validity_now g = `Valid && parent_ok ()
       then Ok g
       else pd ()
 
@@ -3854,7 +3862,8 @@ let create ~(seed : string) ~(open_grants : bool) ?(conformance = false) () : t 
   in
   (* local identity entity is in the store (root-granter resolution) *)
   Store.put_entity store identity.peer_entity;
-  (* publish the 54 core types (§9.5) *)
+  (* publish the 54 core types (§9.5), the type handler's 3 (§9.5's conditional class; system/type
+     is registered below) and the 2 keep types: 59 ([Type_defs.publish]) *)
   Type_defs.publish store ~local_peer;
   (* bootstrap handlers: handler entity at pattern, interface at index, grant *)
   List.iter

@@ -907,9 +907,15 @@ def chainTtlClampedOk (now : UInt64) : List ResolvedLink → Bool
   | _ => true
 
 /-- `verifyChain`, then — only on a denial — whether the chain would verify but for its
-links' validity intervals. A link that is EXPIRED anywhere on the chain makes the answer
-`expired` (the remedy is to renew from whoever issued it); otherwise one not yet valid makes
-it `notYetValid` (wait). PURE, like `verifyChain`; `now` is the one sampled `F`.
+links' validity intervals. If so, the answer is the verdict of the FIRST link from the leaf
+that fails §5.5's four tests (`rc.links` is leaf first, root last): §5.2 *The order*, "every
+other link test, link by link from the leaf, each link's tests in §5.5's order (signature,
+grantee, validity, delegation): the first failing test decides" (core 0.8.4.11, arch -08-l §3
+item 3). Verdicts are not combined across links. PURE, like `verifyChain`; `now` is the one
+sampled `F`. The code is still emitted at validity's step, after scope (`verifyRequest`).
+BEFORE (until 2026-12-08, K-08l-1): combined — `expired` if ANY link was expired, else
+`notYetValid` if any was — so a not-yet-valid leaf under an expired root answered
+`capability_expired`, the root's.
 
 The untimed walk alone is not "would verify but for its intervals": §5.7's ttl caveat reads
 the clock through its `min(created_at, now + S)` clamp, and that half belongs to the chain
@@ -922,10 +928,10 @@ def classifyChain (rc : ResolvedChain) (localPeer : String) (now : UInt64) : Cha
   | .deny =>
     if rootAuthorityOk rc.rootAuthority && walkUntimed localPeer 0 rc.links == .allow
         && chainTtlClampedOk now rc.links then
-      let vs := rc.links.map (fun l => linkValidity l.entity now)
-      if vs.contains .expired then .expired
-      else if vs.contains .notYetValid then .notYetValid
-      else .deny
+      match (rc.links.map (fun l => linkValidity l.entity now)).find? (· != .valid) with
+      | some .expired => .expired
+      | some .notYetValid => .notYetValid
+      | _ => .deny
     else .deny
 
 /-- Is the resolved root a §3.6 multi-signature quorum? -/

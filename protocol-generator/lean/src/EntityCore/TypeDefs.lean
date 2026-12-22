@@ -4,7 +4,8 @@
   override table; same source the whole cohort renders). Render-from-model: each
   is materialized to a `system/type` entity whose content_hash is computed by our
   own S2 codec, published at `/{peer}/system/type/{name}` at bootstrap. A core
-  peer publishes exactly these 54; matched-if-present for anything outside.
+  peer publishes these 54, plus §9.5's conditional class for each handler it registers
+  (`signatureHandlerTypes`, `typeHandlerTypes`, below); matched-if-present for anything else.
 -/
 import EntityCore.Codec.Value
 
@@ -135,6 +136,18 @@ text was silent (A-K40-8). -/
 def signatureHandlerTypes : List (String × Value) := [
   ("system/signature/keep-request", .map [(.text "name", .text "system/signature/keep-request"), (.text "fields", .map [(.text "signature", .map [(.text "type_ref", .text "system/signature")]), (.text "identity", .map [(.text "type_ref", .text "system/peer")])])]),
   ("system/signature/keep-result", .map [(.text "name", .text "system/signature/keep-result"), (.text "fields", .map [(.text "path", .map [(.text "type_ref", .text "primitive/string")]), (.text "stored", .map [(.text "type_ref", .text "primitive/bool")])])])
+]
+
+/-- §3.10's three types, §9.5's conditional class: *"Type handler (3), when `system/type` is
+registered"* — required at a peer that registers it, matched-if-present at one that does not.
+This peer registers `system/type` (its `validate` answers `501 unsupported_operation`, §9.3
+Level 2), so it publishes them BESIDE `coreTypes` (59 bound with the Signature Handler's 2; the
+floor stays 54). Each field-spec is §3.10's block as written (core 0.8.4.11, arch -08-l §3
+item 2). BEFORE (until 2026-12-08, K-08l-1): not published. -/
+def typeHandlerTypes : List (String × Value) := [
+  ("system/type/validate-request", .map [(.text "name", .text "system/type/validate-request"), (.text "fields", .map [(.text "entity", .map [(.text "type_ref", .text "core/entity")]), (.text "type_name", .map [(.text "type_ref", .text "system/type/name"), (.text "optional", .bool true)])])]),
+  ("system/type/validate-result", .map [(.text "name", .text "system/type/validate-result"), (.text "fields", .map [(.text "valid", .map [(.text "type_ref", .text "primitive/bool")]), (.text "violations", .map [(.text "array_of", .map [(.text "type_ref", .text "system/type/violation")]), (.text "optional", .bool true)]), (.text "unevaluated_fields", .map [(.text "array_of", .map [(.text "type_ref", .text "primitive/string")]), (.text "optional", .bool true)])])]),
+  ("system/type/violation", .map [(.text "name", .text "system/type/violation"), (.text "fields", .map [(.text "field", .map [(.text "type_ref", .text "primitive/string")]), (.text "kind", .map [(.text "type_ref", .text "primitive/string")]), (.text "constraint", .map [(.text "type_ref", .text "system/type/name"), (.text "optional", .bool true)]), (.text "reason", .map [(.text "type_ref", .text "primitive/string")])])])
 ]
 
 end EntityCore.TypeDefs

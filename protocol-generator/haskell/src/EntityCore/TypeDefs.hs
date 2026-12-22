@@ -36,6 +36,7 @@ module EntityCore.TypeDefs
   , typeDefData
   , allTypes
   , signatureHandlerTypes
+  , typeHandlerTypes
   ) where
 
 import Data.Text (Text)
@@ -520,9 +521,38 @@ signatureHandlerTypes =
       ]
   ]
 
+-- | The Types handler's op types — core 0.8.4.11 §9.5's conditional class: "Type
+-- handler (3), when @system/type@ is registered — §3.10", each "required at a peer
+-- that registers its handler". This peer registers @system/type@ (its @validate@
+-- declared and answered 501), so all three are published, each §3.10 block as written
+-- (§9.5: "each @S@ is the field-spec map as written"). NOT in 'allTypes': the floor
+-- stays 54.
+typeHandlerTypes :: [TypeDef]
+typeHandlerTypes =
+  [ def "system/type/validate-request" `withFields`
+      [ ("entity", fref "core/entity")
+      , ("type_name", opt (fref "system/type/name"))
+      ]
+  , def "system/type/validate-result" `withFields`
+      [ ("valid", fref "primitive/bool")
+      , ("violations", opt (farray (fref "system/type/violation")))
+      , ("unevaluated_fields", opt (farray (fref "primitive/string")))
+      ]
+  , def "system/type/violation" `withFields`
+      [ ("field", fref "primitive/string")
+      , ("kind", fref "primitive/string")
+      , ("constraint", opt (fref "system/type/name"))
+      , ("reason", fref "primitive/string")
+      ]
+  ]
+
 -- | Publish every core type at @\/{peer}\/system\/type\/{name}@ (content-addressed
--- in the store too, via 'bind'), and beside the floor the Signature Handler's two op
--- types (C DRAFT 7 item 3c; 56 bound).
+-- in the store too, via 'bind'), and beside the floor §9.5's conditional class for the
+-- two handlers it names that this peer registers: the Signature Handler's two op types
+-- (C DRAFT 7 item 3c) and the Types handler's three (§3.10). 59 bound.
+--
+-- BEFORE (until 2026-12-08, K-08l-1): the Types handler's three were not published
+-- (56 bound), though @system/type@ declared @validate@ with them as its op types.
 --
 -- BEFORE (2026-10-25, DRAFT 5 decision 3): the keep types were NOT published — the
 -- M1 peers agreed not to while the text was silent (A-K40-8). DRAFT 7 rules: publish.
@@ -530,4 +560,4 @@ publish :: Store -> Text -> IO ()
 publish store localPeer =
   mapM_
     (\(name, e) -> bind store ("/" <> localPeer <> "/system/type/" <> name) e)
-    (coreTypes ++ [(tdName td, typeDefEntity td) | td <- signatureHandlerTypes])
+    (coreTypes ++ [(tdName td, typeDefEntity td) | td <- signatureHandlerTypes ++ typeHandlerTypes])

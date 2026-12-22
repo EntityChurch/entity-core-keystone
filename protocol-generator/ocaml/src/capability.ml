@@ -1250,14 +1250,33 @@ let is_attenuated ~local_peer ~child_peer ~parent_peer (child : Model.entity) (p
       | None, _ -> true)
 
 (* S-8 (rev 5, section 5.7): "a link is refused when its created_at is later than
-   F + S". Asked of DELEGATED links (the section 5.7 rule); a root's future created_at
-   is section 5.5's not-yet-valid. An F + S that overflows is no bound. *)
+   F + S". An F + S that overflows is no bound. Asked of EVERY link, the root included
+   ([link_validity_at], core 0.8.4.11 §5.5). BEFORE (until 2026-12-08): asked of delegated
+   links only; a root whose created_at was ahead and whose not_before was not passed. *)
 let created_at_not_future ?(f = now_ms ()) (link : Model.entity) : bool =
   match Model.uint_field link "created_at" with
   | None -> true
   | Some cr ->
       let fs = Int64.add f skew_ms in
       Int64.unsigned_compare fs f < 0 || Int64.unsigned_compare cr fs <= 0
+
+(* core 0.8.4.11 §5.5 *Validity* [MUST]: "every link, the root included, is decided by four
+   tests in this order: the `created_at` test (`capability_not_yet_valid`), an empty interval
+   (`capability_expired`), below `start - S` (`capability_not_yet_valid`), at or past `end + S`
+   (`capability_expired`)". THE one per-link validity predicate: the chain step's validity
+   ([chain_verdict]) and every stored-authority walker (arch -08-l §3.1: "a stored-authority
+   walker judges every link for validity (§6.2 rule 3), so the `created_at` test applies there
+   too") -- Peer.minted_under_live over the persisted chain, Peer.entry_usable over the entry,
+   Peer.own_grant_verdict over the handler grant. The created_at test first, then the interval
+   test ([temporal_at]). [f] is one clock sample per verdict, never per link.
+   BEFORE (until 2026-12-08): the stored walkers asked [temporal_now] (the interval test
+   alone), and the request path asked created_at of delegated links only, so a ROOT, an entry
+   or a handler grant whose created_at was ahead with not_before passed was valid.
+   PLANTS P-V1r / P-V1s: test/m1_k08l.ml's header. *)
+let link_validity_at ?(f = now_ms ()) (link : Model.entity) : temporal =
+  if not (created_at_not_future ~f link) then `Not_yet_valid else temporal_at ~f ~r:r_initial_ms link
+
+let link_validity_now (link : Model.entity) : temporal = link_validity_at ~f:(now_ms ()) link
 
 (* [delegation_caveats_readable link] is post-0.8.3.25 rev 3 S-13's fail-closed rule
    for delegation_caveats: the block, when present (and not null), is a map whose
@@ -1498,8 +1517,9 @@ let holds_issuance_record ~local_peer ~store (h : string) : bool =
 (* ── §5.5 verify_capability_chain, with S-8's codes ─────────────────────────────
    [chain_verdict] is the chain walk WITHOUT revocation, answering which 403 a failure
    is: a structural failure anywhere (signature, linkage, root, attenuation, caveats,
-   CAP-6a, M3/M6) is [Chain_denied]; otherwise any link EXPIRED is [Chain_expired];
-   otherwise any link NOT YET VALID is [Chain_not_yet_valid]. The structural failure
+   CAP-6a, M3/M6) is [Chain_denied]; otherwise the FIRST link from the leaf that is not
+   valid answers its own verdict, [Chain_expired] or [Chain_not_yet_valid] (core 0.8.4.11
+   §5.2 *The order*; until 2026-12-08 any EXPIRED link won, then any NOT YET VALID). The structural failure
    wins because no remedy of time cures it. [verify_capability_chain] is
    [chain_verdict = Chain_ok], kept for every caller that needs only allow/deny. *)
 (* The issuance record is NOT a chain step (core 0.8.3.34 §5.2 step 4b): it is
@@ -1627,8 +1647,6 @@ let chain_verdict ?root_peer ?(carried = false) ~local_peer ~store (capability :
       else begin
         let n = List.length chain in
         let ok = ref true in
-        (* Per LINK, not per chain: [future.(i)] is link i's created_at test (B6). *)
-        let future = Array.make n false in
         List.iteri
           (fun i current ->
             if !ok then begin
@@ -1669,10 +1687,11 @@ let chain_verdict ?root_peer ?(carried = false) ~local_peer ~store (capability :
                        | Some pg, Some cg -> hash_equals pg cg | _ -> false)
                       && is_attenuated ~local_peer ~child_peer ~parent_peer current parent
                       && check_delegation_caveats ~as_sender ~f ~parent ~child:current ~depth:i () in
-                    if not link_ok then ok := false;
+                    if not link_ok then ok := false
                     (* B6 (rev 7 G-2): a FUTURE-DATED link is the predicate's not-yet-valid
-                       arm, answered at the validity step -- not a chain failure. *)
-                    if not (created_at_not_future ~f current) then future.(i) <- true
+                       arm, answered at the validity step -- not a chain failure. Asked below,
+                       of every link ([link_validity_at]); until 2026-12-08 it was asked HERE,
+                       of delegated links only. *)
                 | _ -> ok := false
               end
              end
@@ -1680,21 +1699,28 @@ let chain_verdict ?root_peer ?(carried = false) ~local_peer ~store (capability :
           chain;
         if not !ok then Chain_denied
         else
-          (* S-8 on every link, the root included. E6 created_at first (core 0.8.4 §5.5
-             Validity, "this test is decided before the interval test" [MUST]): a link whose
-             created_at is later than F + S is NOT YET VALID whatever its interval, so its
-             own expiry or empty interval is never asked; every other link takes the interval
-             test ([temporal_at], unchanged). Across links the combination is unchanged: any
-             link's verdict EXPIRED answers capability_expired, then any NOT YET VALID.
-             BEFORE (until 2026-12-08): the created_at test was one chain-wide flag read
-             AFTER the interval verdicts, so a link created after F + S whose interval had
-             expired, or was empty, answered 403 capability_expired.
-             RED FIRST (measured 2026-12-08, the BEFORE tree with the new rows): 3 red
-             (m1_rev11 "E6 created_at first (§5.5)" future + expired / future + empty x2). *)
-          let ts = List.mapi (fun i l -> if future.(i) then `Not_yet_valid else temporal_now l) chain in
-          if List.mem `Expired ts then Chain_expired
-          else if List.mem `Not_yet_valid ts then Chain_not_yet_valid
-          else Chain_ok
+          (* S-8 on every link, the root included: §5.5's four tests ([link_validity_at], the
+             created_at test first -- E6), each link on the one clock sample [f].
+             core 0.8.4.11 §5.2 *The order* [MUST]: "every other link test, link by link from
+             the leaf, each link's tests in §5.5's order ...: the first failing test decides."
+             [chain] is leaf first, so the FIRST link that is not valid answers, with its own
+             verdict. The code is still emitted at validity's step (the dispatcher, after scope).
+             BEFORE (until 2026-12-08): verdicts were combined across links -- any link EXPIRED
+             answered capability_expired, then any NOT YET VALID -- so a not-yet-valid leaf over
+             an expired root answered capability_expired; and the created_at test was asked of
+             delegated links only (a per-link array set in the walk above).
+             RED FIRST (measured 2026-12-08, the BEFORE tree with test/m1_k08l.ml): V1a 3, O3 2
+             of "selftest: 24 of 3325 FAILED".
+             PLANTS P-V1r / P-O3: test/m1_k08l.ml's header. *)
+          let rec first = function
+            | [] -> Chain_ok
+            | l :: rest -> (
+                match link_validity_at ~f l with
+                | `Valid -> first rest
+                | `Expired -> Chain_expired
+                | `Not_yet_valid -> Chain_not_yet_valid)
+          in
+          first chain
       end
 
 (* §5.2 step 4b (core 0.8.3.34): the issuance record of the root, its own step AFTER

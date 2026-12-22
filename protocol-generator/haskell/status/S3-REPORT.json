@@ -4,9 +4,9 @@
   "result": "GREEN",
   "rc": 0,
   "seconds": 3,
-  "oracle_commit": "890e97e40d7206df7dc9ecd81c8e4291ba18843a",
-  "tree_digest": "914ae18e2a210fdfe076d987d2fa7cc49fa09e1d58cfdb058e0f4a4abd4a4d3e",
-  "taken_at": "2026-12-08T15:20:54Z",
+  "oracle_commit": "35ce80ffc30041c539770a5080185557cd78298c",
+  "tree_digest": "a6a3bef2ec5d5ce526114dbcf3334a890c4ebeb357d5cb49a6a1c59642187403",
+  "taken_at": "2026-12-08T20:32:40Z",
   "log_tail": [
     "Test suite logged to:",
     "/work/protocol-generator/haskell/./dist-newstyle/build/x86_64-linux/ghc-9.8.4/entity-core-protocol-haskell-0.1.0.0/t/smoke/test/entity-core-protocol-haskell-0.1.0.0-smoke.log",

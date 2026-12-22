@@ -1078,8 +1078,11 @@ public actor Peer {
         case .absent:
             break
         }
-        if let nb = g.data.uintAt("not_before"), now < nb { return nil }
-        if let ea = g.data.uintAt("expires_at"), ea < now { return nil }
+        // §6.8 item 4 read through §5.5 *Validity*: the peer's own grant is a capability, so its
+        // four tests, the `created_at` test first, with the skew S (K-08l-1, core 0.8.4.11).
+        // BEFORE (until 2026-12-08): `now < not_before` or `expires_at < now` refused — no skew,
+        // no empty-interval test, no `created_at` test.
+        guard Capability.storedEntryValidity(g, now: now) == .valid else { return nil }
         return g
     }
 
@@ -1125,12 +1128,14 @@ public actor Peer {
     /// (`validateOwnGrant`) and a policy entry `configure` wrote (`entryIsLive`, read at
     /// `authenticate`, `renew` and `request`). ONE function, so the two readers cannot disagree.
     ///
-    /// The entry's own interval (§5.5's predicate; a grant's start is its `not_before`, an entry
-    /// has none, and the START of either is carried by the link it was minted under, not by the
-    /// mint instant) and its own marker, then `mintedUnderHolds` over the chain it rests on.
+    /// The entry's own validity (§5.5's four tests, `Capability.storedEntryValidity`: a token
+    /// entry is a capability, `created_at` test first; a policy entry has only `expires_at`) and
+    /// its own marker, then `mintedUnderHolds` over the chain it rests on.
+    /// BEFORE (until 2026-12-08, K-08l-1): a token entry's start was its `not_before` only ("the
+    /// START … is carried by the link it was minted under, not by the mint instant") and its
+    /// `created_at` was never tested, so a future-dated entry with a past `not_before` held.
     func storedAuthorityHolds(_ e: Entity, mintedUnder head: [UInt8], now: UInt64) async -> Bool {
-        let start = e.type == "system/capability/token" ? e.data.uintAt("not_before") : nil
-        guard Capability.validity(start: start, end: e.data.uintAt("expires_at"), f: now) == .valid else { return false }
+        guard Capability.storedEntryValidity(e, now: now) == .valid else { return false }
         // The entry's own marker, then the chain it was minted under: `minted_under` is not a
         // §5.5 link, so `is_revoked` does not walk across it on its own.
         if let h = e.contentHash, await revocationMarkerExists(h) { return false }
@@ -1163,6 +1168,8 @@ public actor Peer {
             // first, before any other test of the link. BEFORE (until 2026-12-07): no link's type
             // was read here.
             guard Capability.isCapabilityToken(current) else { return false }
+            // §5.5's four tests at every link, the root included (`linkValidity` carries the
+            // `created_at` test since K-08l-1, 2026-12-08; BEFORE: the interval only).
             guard Capability.linkValidity(current, now: now) == .valid else { return false }
             guard let ph = current.data.bytesAt("parent") else {
                 return !(await isRevoked(cap: first, capHash: head, snapshot: [:]))
@@ -1640,7 +1647,10 @@ public actor Peer {
         "system/tree": ["get", "put"],
         "system/handler": ["register", "unregister"],
         "system/capability": ["request", "delegate", "revoke", "configure"],
-        "system/type": ["validate"],
+        // §3.10 / §9.3: the core does not implement `validate` — it answers 501
+        // unsupported_operation here, after check_permission and grant validation (K-08l-1,
+        // 2026-12-08). BEFORE: listed, and the body answered `valid: true` checking nothing.
+        "system/type": [],
         "system/validate/echo": ["echo"],
         "system/validate/dispatch-outbound": ["dispatch"],
         "system/signature": ["keep"],

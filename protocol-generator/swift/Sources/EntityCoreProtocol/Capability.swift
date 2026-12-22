@@ -97,10 +97,31 @@ public enum Capability {
     }
 
     /// The predicate for a capability or link: `start = not_before` if present else
-    /// `created_at`, `end = expires_at` (S-8).
+    /// `created_at`, `end = expires_at` (S-8) — §5.5 *Validity*'s FOUR tests, in its order: "every
+    /// link, the root included, is decided by four tests in this order [MUST]: the `created_at`
+    /// test (`capability_not_yet_valid`), an empty interval (`capability_expired`), below
+    /// `start − S` (`capability_not_yet_valid`), at or past `end + S` (`capability_expired`)".
+    /// ONE function, so every site that judges a link or a piece of stored authority — the
+    /// request path's every link (`verifyChainDetailed`), a persisted chain (`Peer.mintedUnderHolds`),
+    /// a stored token entry (`storedEntryValidity`) — applies the same four.
+    /// BEFORE (until 2026-12-08, K-08l-1, core 0.8.4.11): the interval only; the `created_at` test
+    /// ran at `verifyChainDetailed`'s delegated links alone, so a future-dated ROOT (single- or
+    /// multi-signer) and every stored-authority walker admitted a `created_at` later than `now + S`
+    /// whenever `not_before` was in the past.
     public static func linkValidity(_ link: Entity, now f: UInt64, r: UInt64 = R_DISCARD_RECORD_MS) -> Validity {
-        validity(start: link.data.uintAt("not_before") ?? link.data.uintAt("created_at"),
-                 end: link.data.uintAt("expires_at"), f: f, r: r)
+        if futureDated(link, now: f) { return .notYetValid }
+        return validity(start: link.data.uintAt("not_before") ?? link.data.uintAt("created_at"),
+                        end: link.data.uintAt("expires_at"), f: f, r: r)
+    }
+
+    /// §5.5 *Validity* over a piece of STORED authority (§6.2 rule 3, §6.8 items 4–5): a
+    /// `system/capability/token` — the peer's own handler grant, one minted at a caller's request,
+    /// a seed entry in §6.9a.1's detached-signature shape — is a capability, judged by
+    /// `linkValidity`'s four tests; a `system/capability/policy-entry` declares no `created_at` and
+    /// no `not_before` (§3.6), so its interval is `[−∞, expires_at)`.
+    public static func storedEntryValidity(_ e: Entity, now f: UInt64) -> Validity {
+        if e.type == "system/capability/token" { return linkValidity(e, now: f) }
+        return validity(start: nil, end: e.data.uintAt("expires_at"), f: f)
     }
 
     // ── §6.2 CAP-6a: unrepresentable temporal fields on INGEST ──────────────
@@ -1279,21 +1300,18 @@ public enum Capability {
             // S-13 (post-0.8.3.25 rev 3): a restriction this peer cannot read denies —
             // checked on every link, including the presented one, which has no child.
             if !delegationCaveatsReadable(current) { return deny }
-            // S-8: the one validity predicate, recorded (S-5 orders it after scope).
-            // E6 (§5.5 *Validity*, 0.8.4): a delegated link's `created_at` test is decided BEFORE
-            // its interval test — a link whose `created_at` is later than `F + S` is 403
-            // `capability_not_yet_valid` whatever its `not_before`, and whatever its interval says
-            // (expired or empty). The verdict is still only RECORDED: a chain-step refusal on the
+            // S-8: the one validity predicate, recorded (S-5 orders it after scope) — §5.5's four
+            // tests, the `created_at` test first (`linkValidity`), at EVERY link, the root included
+            // (K-08l-1, core 0.8.4.11). The verdict is only RECORDED: a chain-step refusal on the
             // same link below (§5.7 outlives its parent) answers `capability_denied` first, and
-            // scope answers before validity (§5.2's order governs the code emitted).
-            // BEFORE (until 2026-12-08): the interval was noted here and the `created_at` test
-            // applied after attenuation only when the interval verdict was `.valid`, so a
-            // future-dated link with an expired or empty interval answered `capability_expired`.
-            if i < chain.count - 1, futureDated(current, now: now) {
-                if validity == .valid { validity = .notYetValid }
-            } else {
-                note(current)
-            }
+            // scope answers before validity (§5.2's order governs the code emitted). `note` keeps
+            // the first non-valid verdict, leaf first (§5.2 *The order*: the first failing test
+            // decides; verdicts are never combined across links).
+            // BEFORE (E6, 2026-12-08 → K-08l-1 the same day): the `created_at` test ran here for
+            // delegated links only (`i < chain.count - 1`); the root — this arm and the multi-sig
+            // arm above — got the interval alone. Before E6 it ran after attenuation, only when the
+            // interval verdict was `.valid`.
+            note(current)
 
             // Delegation (not for root).
             if i < chain.count - 1 {
@@ -1318,7 +1336,7 @@ public enum Capability {
                 // the predicate's not-yet-valid arm applied to `created_at`: 403
                 // `capability_not_yet_valid`, answered at the validity step (after scope),
                 // never a structural `capability_denied`. BEFORE (2026-10-11): `return deny`.
-                // Decided above, before the link's interval test (E6, 2026-12-08).
+                // Decided above by `note` (`linkValidity`'s first test), at every link (K-08l-1).
                 if !checkDelegationCaveats(parent: parent, child: current, depth: i, now: now, asSender: asSender) { return deny }
             }
         }
@@ -1489,8 +1507,9 @@ public enum Capability {
         return true
     }
 
-    /// S-8 (rev 5, §5.7): a delegation link is refused when its `created_at` is later
-    /// than `F + S` (future-dated) — whatever its `not_before` says.
+    /// S-8 (rev 5, §5.7; §5.5 *Validity*'s first test): a link — the root included — is not yet
+    /// valid when its `created_at` is later than `F + S` (future-dated), whatever its `not_before`
+    /// says. Read by `linkValidity` alone.
     static func futureDated(_ link: Entity, now f: UInt64, s: UInt64 = SKEW_S_MS) -> Bool {
         guard let ca = link.data.uintAt("created_at") else { return false }
         let (fs, of) = f.addingReportingOverflow(s)

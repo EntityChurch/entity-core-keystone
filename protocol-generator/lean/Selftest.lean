@@ -10915,7 +10915,9 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
   rows := rows ++ [
     ("PCk0 keep-request and keep-result ARE published (C DRAFT 7 item 3c)", krPub.isSome && ksPub.isSome, true),
     (s!"PCk0 ... the §9.5 floor stays 54 (got {EntityCore.TypeDefs.coreTypes.length})", EntityCore.TypeDefs.coreTypes.length == 54, true),
-    (s!"PCk0 ... the published type set is the floor plus the 2 keep types (got {typeN})", typeN == 56, true),
+    -- K-08l-1 (0.8.4.11 §9.5's conditional class): + §3.10's three (this peer registers
+    -- system/type), so 54 + 2 + 3. BEFORE (until 2026-12-08): 56.
+    (s!"PCk0 ... the published type set is the floor plus the 2 keep types and §3.10's 3 (got {typeN})", typeN == 59, true),
     ("PCk0 system/handler/system/signature exists, declaring keep: keep-request -> keep-result",
       (match keepOp with
        | some o => (match mapGet o "input_type" with | some (.text t) => t == "system/signature/keep-request" | _ => false)
@@ -14394,6 +14396,191 @@ def k7fCases : IO (List (String × Bool × Bool)) := do
     ++ (← kG5Cases) ++ (← kD1Cases) ++ (← kD3Cases))
 
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- K-08l-1 (arch -08-l §3, core 0.8.4.11, 2026-12-08). Three lines:
+--   1  `created_at` at every link, the root included (§5.5 *Validity*: "every link, the root
+--      included, is decided by four tests in this order [MUST]"), on the request path AND at
+--      every stored-authority walker (§6.2 rule 3, §6.8 item 5).
+--   2  §3.10's three types, published at a peer that registers `system/type` (§9.5's
+--      conditional class), beside the 54 and the Signature Handler's 2.
+--   3  §5.2 *The order*: "link by link from the leaf ... the first failing test decides" — a
+--      validity verdict is the first failing LINK's from the leaf, never combined across links.
+-- Every created_at row is `created_at = now + 1 h, not_before = now − 1 h, expires_at = now + 2 h`:
+-- with a past `not_before` only the created_at test can refuse it (without one, start =
+-- created_at and the interval's own not-yet-valid test refuses it, so the row is vacuous).
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- (1a) the request path's ROOT, single- and multi-signer. Green from the start at this peer:
+`walk` runs `temporalOk` (so `linkValidity`, created_at first) on every link, the root's
+`[]` arm included — recorded as evidence, not as a change. -/
+def k08l1aCases : IO (List (String × Bool × Bool)) := do
+  let sign := EntityCore.Identity.signEntity
+  let now := (← EntityCore.Net.nowMs ()).toNat
+  let hr := 3600000
+  let fut (c : Nat) : List (String × Value) :=
+    [("created_at", u c), ("not_before", u (now - hr)), ("expires_at", u (now + 2 * hr))]
+  let pv ← rdPeer
+  let me := pv.identity
+  let vTok (extra : List (String × Value)) : Entity :=
+    r56Tok me.identityHash clientSelf.identityHash [r56EchoG] extra
+  let vUse (t : Entity) : IO (Nat × String) :=
+    r56Use pv clientSelf t [sign me t, me.peerEntity] "system/validate/echo" "echo"
+  let s1 ← vUse (vTok (fut (now + hr)))
+  let s0 ← vUse (vTok (fut now))
+  let pk ← rdPeer
+  let mk := pk.identity
+  let mroot (c : Nat) : Entity := make "system/capability/token" (.map
+    [ (.text "granter", .map [(.text "signers", .array [.bytes mk.identityHash, .bytes aSelf.identityHash]),
+                              (.text "threshold", u 2)]),
+      (.text "grantee", .bytes ySelf.identityHash), (.text "grants", .array [r56EchoG]),
+      (.text "created_at", u c), (.text "not_before", u (now - hr)), (.text "expires_at", u (now + 2 * hr)) ])
+  let mUse (R : Entity) : IO (Nat × String) :=
+    r56Use pk ySelf R [mk.peerEntity, aSelf.peerEntity, ySelf.peerEntity, sign mk R, sign aSelf R]
+      "system/validate/echo" "echo"
+  let m1 ← mUse (mroot (now + hr))
+  let m0 ← mUse (mroot now)
+  pure [
+    (s!"K08l-1a control: a single-signer root created now (not_before −1 h, expires +2 h) -> 200 (got {s0})", s0.1 == 200, true),
+    (s!"K08l-1a a single-signer ROOT created an hour ahead (not_before −1 h, expires +2 h) -> 403 capability_not_yet_valid (got {s1})",
+      r4Is s1 403 "capability_not_yet_valid", true),
+    (s!"K08l-1a control: a 2-of-2 multi-signer root created now -> 200 (got {m0})", m0.1 == 200, true),
+    (s!"K08l-1a a 2-of-2 multi-signer ROOT created an hour ahead (not_before −1 h, expires +2 h) -> 403 capability_not_yet_valid (got {m1})",
+      r4Is m1 403 "capability_not_yet_valid", true) ]
+
+/-- (1b) the stored-authority walkers: a policy entry (`policyEntryLive`, the entry itself — a
+`system/capability/policy-entry` or the §6.9a token-shaped seed at a policy path — and its
+`minted_under` chain), a persisted chain (`parentValid` → `storedAuthorityVerdict`, root and
+leaf), and the peer's own handler grant (`validateOwnGrantAt`). -/
+def k08l1bCases : IO (List (String × Bool × Bool)) := do
+  let sign := EntityCore.Identity.signEntity
+  let nowU ← EntityCore.Net.nowMs ()
+  let now := nowU.toNat
+  let hr := 3600000
+  let fut (c : Nat) : List (String × Value) :=
+    [("created_at", u c), ("not_before", u (now - hr)), ("expires_at", u (now + 2 * hr))]
+  let pe ← rdPeer
+  let me := pe.identity
+  -- the entry itself: the §6.9a token-shaped seed (a type that declares created_at)
+  let seedF := r56Tok me.identityHash me.identityHash [r56EchoG] (fut (now + hr))
+  let seed0 := r56Tok me.identityHash me.identityHash [r56EchoG] (fut now)
+  let lSeedF ← EntityCore.Peer.policyEntryLive pe seedF nowU
+  let lSeed0 ← EntityCore.Peer.policyEntryLive pe seed0 nowU
+  -- the entry itself: a policy-entry carrying created_at / not_before (members its type does
+  -- not declare; the fail-closed reading judges them, see the report)
+  let pEntry (extra : List (String × Value)) : Entity :=
+    make "system/capability/policy-entry" (.map
+      ([(.text "peer_pattern", .text "default"), (.text "grants", .array [r56EchoG])]
+       ++ extra.map (fun kv => (.text kv.1, kv.2))))
+  let lPeF ← EntityCore.Peer.policyEntryLive pe (pEntry (fut (now + hr))) nowU
+  let lPe0 ← EntityCore.Peer.policyEntryLive pe (pEntry [("expires_at", u (now + 2 * hr))]) nowU
+  -- the entry's minted_under chain: a persisted root created an hour ahead
+  let rF := r56Tok me.identityHash clientSelf.identityHash [r56EchoG] (fut (now + hr))
+  let r0 := r56Tok me.identityHash clientSelf.identityHash [r56EchoG] (fut now)
+  EntityCore.Store.putEntity pe.store rF
+  EntityCore.Store.putEntity pe.store r0
+  let lMuF ← EntityCore.Peer.policyEntryLive pe (pEntry [("minted_under", .bytes rF.hash)]) nowU
+  let lMu0 ← EntityCore.Peer.policyEntryLive pe (pEntry [("minted_under", .bytes r0.hash)]) nowU
+  -- a persisted two-link chain whose ROOT is future-dated, and one whose LEAF is
+  let leafOn (r : Entity) (c : Nat) : Entity :=
+    r56Tok clientSelf.identityHash xSelf.identityHash [r56EchoG] (fut c) (some r.hash)
+  let cRootF := leafOn rF now
+  let cLeafF := leafOn r0 (now + hr)
+  let c00 := leafOn r0 now
+  for e in [cRootF, cLeafF, c00] do EntityCore.Store.putEntity pe.store e
+  let pRootF ← EntityCore.Peer.parentValid pe cRootF.hash nowU
+  let pLeafF ← EntityCore.Peer.parentValid pe cLeafF.hash nowU
+  let p00 ← EntityCore.Peer.parentValid pe c00.hash nowU
+  -- the peer's own handler grant (no minted_under), future-dated
+  let ownOf (c : Nat) : IO (Except String (Option Entity)) := do
+    let g := r56Tok me.identityHash me.identityHash [] (fut c)
+    EntityCore.Store.bind pe.store (grantPathFor pe.localPeer "system/validate/echo") g
+    EntityCore.Store.bind pe.store (localAbs pe ("system/signature/" ++ hex g.hash)) (sign me g)
+    EntityCore.Peer.validateOwnGrantAt pe "system/validate/echo" nowU
+  let gF ← ownOf (now + hr)
+  let g0 ← ownOf now
+  let isOk (r : Except String (Option Entity)) : Bool := match r with | .ok (some _) => true | _ => false
+  let isPD (r : Except String (Option Entity)) : Bool := match r with | .error c => c == "permission_denied" | .ok _ => false
+  pure [
+    ("K08l-1b control: a token-shaped seed at a policy path created now (not_before −1 h, expires +2 h) is live", lSeed0, true),
+    ("K08l-1b a token-shaped seed at a policy path CREATED AN HOUR AHEAD (not_before −1 h, expires +2 h) is not live (policyEntryLive)", lSeedF, false),
+    ("K08l-1b control: a policy entry expiring in 2 h is live", lPe0, true),
+    ("K08l-1b a policy entry carrying created_at +1 h, not_before −1 h, expires +2 h is not live (policyEntryLive, the entry itself)", lPeF, false),
+    ("K08l-1b control: a policy entry whose minted_under root was created now is live", lMu0, true),
+    ("K08l-1b a policy entry whose minted_under ROOT was created an hour ahead is not live", lMuF, false),
+    ("K08l-1b control: a persisted two-link chain, both links created now -> parentValid", p00, true),
+    ("K08l-1b a persisted two-link chain whose ROOT was created an hour ahead -> not parentValid (storedAuthorityVerdict)", pRootF, false),
+    ("K08l-1b a persisted two-link chain whose LEAF was created an hour ahead -> not parentValid", pLeafF, false),
+    ("K08l-1b control: the peer's own handler grant created now validates (validateOwnGrantAt)", isOk g0, true),
+    ("K08l-1b the peer's own handler grant CREATED AN HOUR AHEAD -> 403 permission_denied (validateOwnGrantAt)", isPD gF, true) ]
+
+/-- (2) §3.10's three types, rendered here from the spec's blocks as written, independently of
+`TypeDefs`, and compared by content hash with what the peer publishes. -/
+def k08l2Expected : List (String × Value) :=
+  let tr (t : String) : Value := .map [(.text "type_ref", .text t)]
+  let opt (t : String) : Value := .map [(.text "type_ref", .text t), (.text "optional", .bool true)]
+  let arrOpt (t : String) : Value := .map [(.text "array_of", tr t), (.text "optional", .bool true)]
+  let blk (n : String) (fs : List (String × Value)) : String × Value :=
+    (n, .map [(.text "name", .text n), (.text "fields", .map (fs.map (fun kv => (.text kv.1, kv.2))))])
+  [ blk "system/type/validate-request"
+      [("entity", tr "core/entity"), ("type_name", opt "system/type/name")],
+    blk "system/type/validate-result"
+      [("valid", tr "primitive/bool"), ("violations", arrOpt "system/type/violation"),
+       ("unevaluated_fields", arrOpt "primitive/string")],
+    blk "system/type/violation"
+      [("field", tr "primitive/string"), ("kind", tr "primitive/string"),
+       ("constraint", opt "system/type/name"), ("reason", tr "primitive/string")] ]
+
+def k08l2Cases : IO (List (String × Bool × Bool)) := do
+  let p ← tCreate (openGrants := false) (conformance := false)
+  let mut rows : List (String × Bool × Bool) := []
+  for (n, d) in k08l2Expected do
+    let want := make "system/type" d
+    let got ← EntityCore.Store.getAt p.store (localAbs p ("system/type/" ++ n))
+    let (st, _, res) ← r56Get p ("system/type/" ++ n)
+    rows := rows ++ [
+      (s!"K08l-2 {n} is published at system/type/{n}, byte-equal to §3.10's block (hash {(got.map (fun e => hex e.hash)).getD "none"})",
+        (got.map (fun e => baEq e.hash want.hash)) == some true, true),
+      (s!"K08l-2 ... and tree:get serves it (status {st})",
+        st == 200 && (res.map (fun e => baEq e.hash want.hash)) == some true, true) ]
+  pure rows
+
+/-- (3) validity is decided link by link from the leaf; the first failing link decides. -/
+def k08l3Cases : IO (List (String × Bool × Bool)) := do
+  let sign := EntityCore.Identity.signEntity
+  let now := (← EntityCore.Net.nowMs ()).toNat
+  let hr := 3600000
+  let pb ← rdPeer
+  let me := pb.identity
+  let root (extra : List (String × Value)) : Entity :=
+    r56Tok me.identityHash xSelf.identityHash [r56AbsG pb "*" "*"] extra
+  let link (r : Entity) (extra : List (String × Value)) : Entity :=
+    r56Tok xSelf.identityHash clientSelf.identityHash [r56AbsG pb "system/validate/echo" "echo"] extra (some r.hash)
+  let useB (r l : Entity) : IO (Nat × String) :=
+    r56Use pb clientSelf l [r, sign me r, sign xSelf l, me.peerEntity, xSelf.peerEntity] "system/validate/echo" "echo"
+  -- leaf not yet valid (created an hour ahead, its own interval expired as its parent's), root expired
+  let rExp := root [("created_at", u 1), ("expires_at", u (now - 60000))]
+  let a ← useB rExp (link rExp [("created_at", u (now + hr)), ("not_before", u 1), ("expires_at", u (now - 60000))])
+  -- leaf expired, root not yet valid (not_before an hour ahead)
+  let rNyv := root [("created_at", u now), ("not_before", u (now + hr)), ("expires_at", u (now + 3 * hr))]
+  let b ← useB rNyv (link rNyv [("created_at", u 1), ("expires_at", u (now - 60000))])
+  -- leaf expired, root not yet valid by its created_at alone
+  let rNyvC := root [("created_at", u (now + hr)), ("not_before", u (now - hr)), ("expires_at", u (now + 3 * hr))]
+  let c ← useB rNyvC (link rNyvC [("created_at", u 1), ("expires_at", u (now - 60000))])
+  -- control: a VALID leaf under a not-yet-valid root -> the root's verdict (the first FAILING link)
+  let d ← useB rNyv (link rNyv [("created_at", u now), ("expires_at", u (now + 2 * hr))])
+  pure [
+    (s!"K08l-3 leaf NOT YET VALID (created_at +1 h) under an EXPIRED root -> the leaf's 403 capability_not_yet_valid (got {a})",
+      r4Is a 403 "capability_not_yet_valid", true),
+    (s!"K08l-3 leaf EXPIRED under a NOT-YET-VALID root (not_before +1 h) -> the leaf's 403 capability_expired (got {b})",
+      r4Is b 403 "capability_expired", true),
+    (s!"K08l-3 leaf EXPIRED under a root created an hour ahead -> the leaf's 403 capability_expired (got {c})",
+      r4Is c 403 "capability_expired", true),
+    (s!"K08l-3 control: a VALID leaf under a NOT-YET-VALID root -> the root's 403 capability_not_yet_valid (got {d})",
+      r4Is d 403 "capability_not_yet_valid", true) ]
+
+def k08lCases : IO (List (String × Bool × Bool)) := do
+  pure ((← k08l1aCases) ++ (← k08l1bCases) ++ (← k08l2Cases) ++ (← k08l3Cases))
+
 
 def main : IO Unit := do
   let peer ← tCreate (openGrants := false) (conformance := false)
@@ -14415,7 +14602,7 @@ def main : IO Unit := do
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
     ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← p4Cases) ++ (← d5Cases) ++ (← d6Cases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases) ++ (← x2Cases) ++ (← x12Cases) ++ (← kdCases)
-    ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases) ++ (← fCases) ++ (← gCases) ++ (← alignCases) ++ (← k7fCases) ++ (← k7iCases)
+    ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases) ++ (← fCases) ++ (← gCases) ++ (← alignCases) ++ (← k7fCases) ++ (← k7iCases) ++ (← k08lCases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

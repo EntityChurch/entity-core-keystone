@@ -209,6 +209,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   the record's absence, never reaching M3/M4. **When a draft adds a refusal, re-read every row whose input now meets
   it first.** **Enforcement point:** `tools/k-probe/k_probe.go` writes the record and runs a readable, recorded twin
   (`ctl_X_record_written`, `K_off_protocol_root_recorded_is_admitted`) as the control for both unreadable arms.
+  **Fourth occurrence, 2026-12-08, inside one predicate: a field that FEEDS the earlier test.** §5.5's `created_at`
+  test (`created_at > now + S` → not yet valid, *"whatever its `not_before`"*) sits before the interval test, and the
+  interval's start IS `created_at` when `not_before` is absent. So a future-dated link with no `not_before` is
+  refused by the interval's "below `start − S`" arm, and go's first K-08l-1 row for its stored-authority walker
+  passed BEFORE the fix. The input that isolates the rule is the clause's own exception: `not_before` in the past.
+  **When a rule says "whatever X", the row sets X to the value that would otherwise admit.** **Enforcement point:**
+  go `TestK08lStoredWalkerAppliesCreatedAtAtEveryLink` (`not_before = now − 1 h`, red before the fix) and the same
+  shape at the four other M1 peers' K-08l-1 rows, checked by the overseer at merge.
 - **AN ORDER-OBSERVATION LOOP MUST BE BOUNDED ON EVERY ORDER IT ASSERTS — AND A PER-PROCESS HASH SEED CAN MAKE ONE
   ORDER UNREACHABLE AT ONE CAPACITY (2026-10-21).** swift's rebuilt F170 test passed for its builder and six times
   in isolation, then failed on the merged tree's full suite: *"no trial examined the decoy first"*. Its loop ran

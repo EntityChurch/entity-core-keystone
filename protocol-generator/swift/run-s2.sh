@@ -28,6 +28,11 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 680 -> 694 (2026-12-08, K-08l-1, core 0.8.4.11: §5.5's four tests at every link, the root and stored
+# authority included; §3.10's three types published; `validate` 501): K08lTests, 14 cases — the root's created_at
+# test (single-signer, chain root, K-of-N root), the own grant / minted-under entry / persisted-chain root / seed
+# entry / policy entry over a future-dated root, the three types bound as the blocks render, validate 501 after
+# check_permission, leaf-first (two rows). Changed in place: SignatureKeepTests' published count 56 -> 59.
 # RAISED 676 -> 680 (2026-12-08, E6, core 0.8.4 §5.5 Validity: a link's created_at test is decided before its interval test): Rev56Tests,
 # 4 cases — testE6CreatedAtFirst* (future created_at + expired / empty interval -> 403 capability_not_yet_valid;
 # controls: an ordinary created_at + expired -> capability_expired, future created_at + outlives parent -> capability_denied).
@@ -427,7 +432,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-680}"
+FLOOR="${SWIFT_TEST_FLOOR:-694}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

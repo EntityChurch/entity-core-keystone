@@ -358,7 +358,8 @@ extension Peer {
         return t
     }
 
-    /// An entry is live unless its own `expires_at` has passed (S-8's predicate, no start),
+    /// An entry is live unless it is not valid now (§5.5's four tests on a token-shaped entry; a
+    /// policy entry's own `expires_at`, no start — `Capability.storedEntryValidity`),
     /// or its `minted_under` — the token of the caller whose `configure` wrote it — does not
     /// resolve in durable state, or a link of its persisted chain is not valid now (S-8) or is
     /// revoked (S-7's `is_revoked`): `storedAuthorityHolds`, the predicate the handler-grant
@@ -389,7 +390,10 @@ extension Peer {
         let ph: [UInt8]
         switch Peer.mintedUnder(e) {  // B C-10
         case .absent:
-            return Capability.validity(start: nil, end: e.data.uintAt("expires_at"), f: now) == .valid
+            // §5.5's four tests on a token entry (§6.9a.1's seed shape), `expires_at` alone on a
+            // policy entry (`storedEntryValidity`). BEFORE (until 2026-12-08, K-08l-1): `expires_at`
+            // alone on both, so a future-dated seed entry was live.
+            return Capability.storedEntryValidity(e, now: now) == .valid
         case .undecodable:
             return false   // A2: present and not bytes — does not decode; matches, grants nothing
         case .link(let h):
@@ -980,14 +984,13 @@ extension Peer {
     // MARK: - Type handler (§6.2)
 
     func typeHandler(operation: String, requestID: String, ctx: HandlerContext) async throws -> BuiltEntity {
-        switch operation {
-        case "validate":
-            // Minimal core: accept (the full §7.6 validation is REFERENCE; S4 land).
-            let ok = try Model.make(type: "system/type/validate-result", fields: [("valid", .bool(true))])
-            return try okResponse(requestID: requestID, result: ok)
-        default:
-            return try errorResponse(requestID: requestID, status: 501, code: "unsupported_operation")
-        }
+        // §3.10 / §9.3 Level 2: `validate` is not implemented here — 501 unsupported_operation,
+        // reached after check_permission (`Peer.implementedOperations` lists nothing for
+        // `system/type`, so dispatch answers before this body runs). BEFORE (until 2026-12-08,
+        // K-08l-1): `validate` answered 200 `valid: true` without checking anything, which §3.10's
+        // "Two validators agree on `valid` for every check both evaluate" forbids.
+        _ = (operation, ctx)
+        return try errorResponse(requestID: requestID, status: 501, code: "unsupported_operation")
     }
 
     // MARK: - small helpers

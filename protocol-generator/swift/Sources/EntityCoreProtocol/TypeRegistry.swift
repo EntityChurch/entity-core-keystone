@@ -458,12 +458,36 @@ public enum TypeRegistry {
         ]),
     ]
 
+    /// §9.5's conditional class, *Type handler (3), when `system/type` is registered* — §3.10's
+    /// three blocks, each `S` its field-spec map as written. This peer always registers
+    /// `system/type` (bootstrap), so it always publishes them. Not floor types: the floor stays 54.
+    /// BEFORE (until 2026-12-08, K-08l-1, core 0.8.4.11): not published.
+    static let typeHandlerTypes: [TypeDef] = [
+        TypeDef(name: "system/type/validate-request", fields: [
+            ("entity", ref("core/entity")),
+            ("type_name", opt(ref("system/type/name"))),
+        ]),
+        TypeDef(name: "system/type/validate-result", fields: [
+            ("valid", ref("primitive/bool")),
+            ("violations", opt(arrayOf(ref("system/type/violation")))),
+            ("unevaluated_fields", opt(arrayOf(ref("primitive/string")))),
+        ]),
+        TypeDef(name: "system/type/violation", fields: [
+            ("field", ref("primitive/string")),
+            ("kind", ref("primitive/string")),
+            ("constraint", opt(ref("system/type/name"))),
+            ("reason", ref("primitive/string")),
+        ]),
+    ]
+
     /// Render every core type entity and publish at /{peer}/system/type/{name}, and beside the
-    /// floor the Signature Handler's two op types (not floor types: 54 + 2 bound).
+    /// floor the conditional class of the two handlers this peer registers (§9.5): the Signature
+    /// Handler's two op types and the Type handler's three (not floor types: 54 + 2 + 3 bound).
     /// BEFORE (2026-10-25, DRAFT 5 decision 3): the keep types were NOT published — the M1 peers
-    /// agreed not to while the text was silent (A-K40-8). DRAFT 7 rules: publish them.
+    /// agreed not to while the text was silent (A-K40-8). DRAFT 7 rules: publish them. The type
+    /// handler's three were added 2026-12-08 (K-08l-1).
     public static func publish(into store: Store, localPeerID: String) async throws {
-        for td in allTypes + signatureHandlerTypes {
+        for td in allTypes + signatureHandlerTypes + typeHandlerTypes {
             let e = try td.toEntity()
             await store.bind(path: "/" + localPeerID + "/system/type/" + td.name, e.entity)
         }

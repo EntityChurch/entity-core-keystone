@@ -396,7 +396,13 @@ run() {
 #         test is decided before the interval test"): + Rev56Spec 4 (future created_at
 #         with an expired / an empty interval, two controls); the two future rows red
 #         before (capability_expired, the created_at test read only on a Valid interval).
-FLOOR="${HS_TEST_FLOOR:-1277}"
+#   1295 = 2026-12-08, K-08l-1 (core 0.8.4.11, arch -08-l §3): + K08lSpec 18 — the
+#         created_at test at every link, the root included (request path, single and
+#         multi-signer, and the stored-authority walker: own grant, its minted_under
+#         root, a policy entry's root), §3.10's three types published (§9.5's conditional
+#         class), and leaf-first validity rows (green before: this peer never combined).
+#         Re-pointed: PostCSpec (KP8) 56 -> 59 bound. Six plants, each red on its named rows.
+FLOOR="${HS_TEST_FLOOR:-1295}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

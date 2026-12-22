@@ -127,7 +127,7 @@ module EntityCore.Capability
 import Data.Bits ((.&.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Maybe (fromMaybe, isJust, mapMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -1391,14 +1391,17 @@ delegationCaveatsReadable link = case field link "delegation_caveats" of
     ok (VText "max_delegation_ttl", VUInt _) = True
     ok _ = False
 
--- | Post-0.8.3.25 S-8 (§5.7 delegation edit): "a link is refused when its
--- @created_at@ is later than @F + S@" — a delegator cannot future-date a link to
--- stretch a lifetime measured from it. Applied to every delegated link (one with a
--- parent); a root's start is S-8's validity predicate's business. A @created_at@
--- that is absent is not a later value. "The comparison with the parent's
+-- | §5.5 *Validity*'s created_at test (§5.7's rule): "A link whose @created_at@ is
+-- later than @now + S@ is 403 @capability_not_yet_valid@, whatever its @not_before@" —
+-- a delegator cannot future-date a link to stretch a lifetime measured from it. A
+-- @created_at@ that is absent is not a later value. "The comparison with the parent's
 -- @created_at@ is not made" — nothing here or in 'isAttenuated' reads the parent's.
--- Since the M1 round (G-2, B6) a failure is the VALIDITY step's not-yet-valid, 403
--- capability_not_yet_valid (read in 'verifyChain'), not a chain-step Deny.
+-- Read by 'validityAt' as the FIRST of its four tests, so on every link the one
+-- predicate judges — the root included (core 0.8.4.11 §5.5: "every link, the root
+-- included") and every link a stored-authority walker judges.
+-- BEFORE (until 2026-12-08, K-08l-1): applied to delegated links only (one with a
+-- parent), and only on the request path ('verifyChain'); a root, and every link
+-- 'EntityCore.Peer.storedAuthorityLive' judges, read the interval alone.
 notFutureDated :: Word64 -> Entity -> Bool
 notFutureDated f link = case uintField link "created_at" of
   Just cr -> cr <= f + skewS
@@ -1620,29 +1623,21 @@ verifyChain ctx rootPeer resolve included capability =
           results = zipWith step [0 ..] chain
           -- S-8: the one validity predicate on every link, leaf first. CAP-6a: a
           -- present but unrepresentable temporal field is malformed — a Deny.
-          -- G-2 (rev 7, built in the M1 round): a DELEGATED link future-dated past
-          -- F + S is the predicate's not-yet-valid arm applied to @created_at@ —
-          -- 403 capability_not_yet_valid at the validity step, after scope. It was
-          -- a chain-step Deny (capability_denied) here until this round.
-          -- E6 (core 0.8.4 §5.5 Validity, "this test is decided before the interval
-          -- test"): the created_at test is decided FIRST, so a future-dated link whose
-          -- interval is also expired or empty is not-yet-valid. Its verdict stays
-          -- deferred to the validity step below: a chain-step refusal on the same link
-          -- (it outlives its parent) still answers capability_denied first. CAP-6a's
-          -- unrepresentable field is still read before both.
-          -- BEFORE (until 2026-12-08): the created_at test ran only when the interval
-          -- predicate returned Valid, so created_at > F + S with an expired or empty
-          -- interval answered capability_expired.
-          validity =
-            [ case validityAt (vcNow ctx) l of
-                Unrepresentable -> Unrepresentable
-                v
-                  | isJust (bytesField l "parent")
-                  , not (notFutureDated (vcNow ctx) l) ->
-                      NotYetValid
-                  | otherwise -> v
-            | l <- chain
-            ]
+          -- Core 0.8.4.11 §5.5 Validity: "every link, the root included, is decided by
+          -- four tests in this order [MUST]" — the created_at test FIRST, then the
+          -- interval's three. All four are 'validityAt', so a single- or multi-signer
+          -- ROOT future-dated past F + S is 403 capability_not_yet_valid whatever its
+          -- @not_before@, as a delegated link is. The verdict is still emitted at the
+          -- validity step, after scope (§5.2's order); a chain-step refusal on the same
+          -- link (it outlives its parent) still answers capability_denied first.
+          -- §5.2 The order (R3): "link by link from the leaf ... the first failing test
+          -- decides" — 'firstInvalid' takes the first non-Valid verdict leaf first;
+          -- verdicts are never combined across links.
+          -- BEFORE (until 2026-12-08, K-08l-1): the created_at test was applied here, to
+          -- DELEGATED links only (@isJust (bytesField l "parent")@); a root read the
+          -- interval alone. (Until the E6 round earlier the same day it also ran only
+          -- when the interval was Valid.)
+          validity = map (validityAt (vcNow ctx)) chain
           firstInvalid = case filter (/= Valid) validity of
             (x : _) -> Just x
             [] -> Nothing
@@ -2075,15 +2070,24 @@ discardRecordR = 1791417600000
 data Validity = Valid | NotYetValid | Expired | Unrepresentable
   deriving (Eq, Show)
 
--- | S-8's ONE predicate: @[start, end)@ with @start = not_before@ if present else
--- @created_at@, @end = expires_at@ (absent: no end). Valid iff @start < end ∧ start −
--- S ≤ F ∧ max(F, R) < end + S@. Below @start − S@ is not yet valid (judged on @F@);
--- at or past @end + S@ is expired (judged on @max(F, R)@). An EMPTY interval
--- (@start ≥ end@, e.g. @ttl_ms: 0@) is valid at no instant and reads as expired.
--- CAP-6a first: a present but non-uint temporal field is malformed, never absent.
+-- | §5.5 *Validity*'s ONE predicate, its four tests in its order (core 0.8.4.11:
+-- "every link, the root included, is decided by four tests in this order [MUST]"):
+-- the @created_at@ test ('notFutureDated': later than @F + S@ is not yet valid,
+-- whatever @not_before@); an EMPTY interval (@start ≥ end@, e.g. @ttl_ms: 0@), valid at
+-- no instant, expired; below @start − S@ not yet valid (judged on @F@); at or past
+-- @end + S@ expired (judged on @max(F, R)@). @start = not_before@ if present else
+-- @created_at@, @end = expires_at@ (absent: no end). CAP-6a before all four: a present
+-- but non-uint temporal field is malformed, never absent.
+--
+-- Every judge of a link calls this: the request path ('verifyChain', every link) and
+-- the stored-authority walker ('EntityCore.Peer.storedAuthorityLive', every link it
+-- walks, the entry itself and the root included).
+-- BEFORE (until 2026-12-08, K-08l-1): the created_at test was not here — the request
+-- path added it for delegated links only, and the stored walker never read it.
 validityAt :: Word64 -> Entity -> Validity
 validityAt f e
   | not (temporalFieldsRepresentable e) = Unrepresentable
+  | not (notFutureDated f e) = NotYetValid
   | emptyInterval = Expired
   | notYet = NotYetValid
   | expired = Expired

@@ -628,7 +628,19 @@
 #         future + expired + out of scope -> scope's capability_denied) + B x2 (a delegated link
 #         future + expired -> not_yet_valid; control: future + outlives its parent -> the chain
 #         step's capability_denied). Red first: 2817 · 4 fail of 2821. PROOF_FLOOR unchanged.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2821}"
+#   2846 = 2026-12-08, K-08l-1 (core 0.8.4.11, arch -08-l §3), every created_at row with a PAST
+#         not_before so only the created_at test can refuse it: 1a x4 (a single- and a 2-of-2
+#         multi-signer ROOT created an hour ahead -> not_yet_valid, + 2 controls; green from the
+#         start: `walk` already ran linkValidity on the root) + 1b x11 (policyEntryLive: a seed
+#         token and a policy entry created an hour ahead are dead, a minted_under root created an
+#         hour ahead kills its entry; parentValid: a persisted chain whose root / leaf is
+#         future-dated; validateOwnGrantAt: a future-dated own grant -> permission_denied; 5
+#         controls) + 2 x6 (§3.10's three types published byte-equal to their blocks, store and
+#         tree:get) + 3 x4 (a not-yet-valid leaf under an expired root -> not_yet_valid; an
+#         expired leaf under a not-yet-valid root, by not_before or by created_at -> expired; a
+#         valid leaf under a not-yet-valid root -> not_yet_valid). PCk0's published count 56 -> 59.
+#         Red first: 2837 · 9 fail of 2846. PROOF_FLOOR unchanged.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2846}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

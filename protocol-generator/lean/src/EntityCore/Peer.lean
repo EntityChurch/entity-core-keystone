@@ -1212,19 +1212,21 @@ def keepAuthoritySigs (peer : Peer) (env : Envelope) (chain : List Entity) : IO 
               if sp.typ == "system/peer" then
                 let _ ← keepEntity peer sg sp
 
-/-- §6.2 0.8.3.26 `configure`: an entry is live iff its `expires_at` (set by `configure` from
-the caller's token) is not passed — §5.5's predicate with no start, at this peer's `now` and
-skew — and its `parent` (the caller's token) passes `parentValid`, through durable state. An
-entry the peer wrote itself carries neither and is live. A dead entry still MATCHES
-(`matchedPolicyEntryOf`); liveness decides only what it grants. -/
+/-- §6.2 0.8.3.26 `configure`: an entry is live iff the entry itself passes §5.5's four tests
+(`linkValidity`, created_at first, at this peer's `now` and skew) — for a
+`system/capability/policy-entry` that is its `expires_at` (set by `configure` from the caller's
+token), for the §6.9a token-shaped seed its whole interval and its `created_at` — and its
+`parent` (the caller's token) passes `parentValid`, through durable state. An entry the peer
+wrote itself carries neither and is live. A dead entry still MATCHES
+(`matchedPolicyEntryOf`); liveness decides only what it grants.
+K-08l-1 (core 0.8.4.11 §5.5 *Validity*, arch -08-l §3 item 1): the entry is judged by the same
+four-test predicate as every link of its `minted_under` chain (`storedAuthorityVerdict`).
+BEFORE (until 2026-12-08): `intervalValidity none (some expires_at)` — no start and no
+`created_at` test, so a seed token created an hour ahead (with a past `not_before`) was live. -/
 def policyEntryLive (peer : Peer) (e : Entity) (now : UInt64) : IO Bool := do
   -- -F Amendment 3 F12: an entry that does not decode as a policy entry is DEAD.
   if !policyEntryDecodes e then return false
-  let expOk := match uintField e "expires_at" with
-    | some x => EntityCore.Capability.intervalValidity none (some x.toNat) now.toNat
-                  EntityCore.Capability.DISCARD_RECORD_R_MS EntityCore.Capability.SKEW_S_MS == .valid
-    | none => true
-  if !expOk then return false
+  if EntityCore.Capability.linkValidity e now != .valid then return false
   match mintedUnderOf e with
   | .absent => pure true
   | .hash ph => parentValid peer ph now
@@ -4035,9 +4037,12 @@ def create (openGrants : Bool) (conformance : Bool) (seed : Option ByteArray := 
                        limits := ← Limits.new }
   -- local identity entity in the store (root-granter resolution)
   EntityCore.Store.putEntity store identity.peerEntity
-  -- publish the 54 core types (§9.5), and beside them the Signature Handler's two op types
-  -- (C DRAFT 7 item 3c; not floor types). BEFORE (DRAFT 5 decision 3): the floor alone.
-  for (name, data) in EntityCore.TypeDefs.coreTypes ++ EntityCore.TypeDefs.signatureHandlerTypes do
+  -- publish the 54 core types (§9.5), and beside them §9.5's conditional class: the Signature
+  -- Handler's two op types (C DRAFT 7 item 3c) and the Type handler's three (§3.10; this peer
+  -- registers `system/type`, 0.8.4.11). BEFORE (DRAFT 5 decision 3): the floor alone; BEFORE
+  -- (until 2026-12-08, K-08l-1): without the three §3.10 types.
+  for (name, data) in EntityCore.TypeDefs.coreTypes ++ EntityCore.TypeDefs.signatureHandlerTypes
+      ++ EntityCore.TypeDefs.typeHandlerTypes do
     EntityCore.Store.bind store ("/" ++ peer.localPeer ++ "/system/type/" ++ name) (make "system/type" data)
   -- bootstrap the core handlers
   for entry in bootstrapHandlers do bootstrapHandler peer entry

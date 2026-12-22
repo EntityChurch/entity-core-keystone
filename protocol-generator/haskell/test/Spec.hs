@@ -77,6 +77,7 @@ import qualified AlignM1Spec
 import qualified K07fSpec
 import qualified K07iSpec
 import qualified RoundESpec
+import qualified K08lSpec
 
 main :: IO ()
 main = hspec $ do
@@ -155,3 +156,4 @@ main = hspec $ do
   K07fSpec.spec
   K07iSpec.spec
   RoundESpec.spec
+  K08lSpec.spec

@@ -843,6 +843,10 @@ let () =
   (* 2026-12-07: K-07g-1 / -F Amendments 4 and 5 -- F17 (F-17), F14 (F-14), F15 (F-15), F16
      (F-16), -H H1 exact (H-4), F-13 (test/m1_k07i.ml). *)
   M1_k07i.k07i ~check;
+  (* 2026-12-08: K-08l-1 -- core 0.8.4.11 (arch -08-l §3): created_at at every link, the root
+     included, at the request path and every stored-authority walker (V1); §3.10's three types
+     published (T3); validity decided from the leaf (O3) (test/m1_k08l.ml). *)
+  M1_k08l.k08l ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1140,7 +1144,10 @@ let () =
   (* 3285 = 3279 + 6 (2026-12-08, core 0.8.4 §5.5 Validity, E6 created_at first:
      test/m1_rev11.ml B6 -- future + expired 1, future + empty 2, controls 3).
      Red first: "selftest: 3 of 3285 FAILED". *)
-  let floor = 3285 in
+  (* 3325 = 3285 + 40 (2026-12-08, K-08l-1, core 0.8.4.11: test/m1_k08l.ml -- V1a 6, V1b 17,
+     T3 11, O3 6; m1_c5's published-type count re-pointed 56 -> 59, count unchanged).
+     Red first: "selftest: 24 of 3325 FAILED". *)
+  let floor = 3325 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

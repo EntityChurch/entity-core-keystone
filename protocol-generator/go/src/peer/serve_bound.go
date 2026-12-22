@@ -235,6 +235,13 @@ func (p *Peer) storedAuthorityVerdict(e Entity) Verdict {
 		if !temporalFieldsRepresentable(current) {
 			return VerdictAuthzDeny
 		}
+		// §5.5's created_at test, at every link this walk judges, the entry and the root
+		// included, before the interval (core 0.8.4.11, -E Am. 3 item 1; arch -08-l §3.1).
+		// BEFORE (until 2026-12-08): only the interval was judged here, so a link with a past
+		// not_before and a future created_at read live.
+		if cr, ok := current.Uint("created_at"); ok && cr > now+VALIDITY_SKEW_MS {
+			return VerdictNotYetValid
+		}
 		if v := validityVerdict(current, now); v != VerdictAllow {
 			return v
 		}

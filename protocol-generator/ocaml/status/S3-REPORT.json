@@ -3,11 +3,11 @@
   "axis": "s3",
   "result": "GREEN",
   "rc": 0,
-  "seconds": 44,
-  "oracle_commit": "890e97e40d7206df7dc9ecd81c8e4291ba18843a",
-  "tree_digest": "25a239a70104075faab9f756c881022a90396fa285ed511dcb570f286ad673aa",
-  "taken_at": "2026-12-08T15:22:25Z",
+  "seconds": 45,
+  "oracle_commit": "35ce80ffc30041c539770a5080185557cd78298c",
+  "tree_digest": "43e894c3122882bae8648b5b76eaaf785d6d899ba2caaf3e31faa5b534149250",
+  "taken_at": "2026-12-08T20:34:13Z",
   "log_tail": [
-    "selftest: all 3285 uncovered-range checks PASS"
+    "selftest: all 3325 uncovered-range checks PASS"
   ]
 }

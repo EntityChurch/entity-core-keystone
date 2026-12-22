@@ -185,7 +185,9 @@ final class SignatureKeepTests: XCTestCase {
         }
         XCTAssertEqual(TypeRegistry.coreTypeCount, 54, "the §9.5 floor does not move")
         let published = await peer.store.allBindings().filter { $0.path.hasPrefix(pfx) }.count
-        XCTAssertEqual(published, 56, "the floor of 54 plus the 2 keep types")
+        // K-08l-1 (2026-12-08, core 0.8.4.11 §9.5's conditional class): + the type handler's 3
+        // (K08lTests). BEFORE: 56.
+        XCTAssertEqual(published, 59, "the floor of 54 plus the 2 keep types plus the type handler's 3")
     }
 
     /// Decision 1: item 2's "at a pointer no field of the entity is compared" includes its `type`.

@@ -686,6 +686,14 @@ mintedUnderLink e = case field e "minted_under" of
 -- entry is not a link: a handler grant's own type is tested by 'validateOwnGrant', a
 -- policy entry's by 'policyEntryDecodes'.
 -- BEFORE (until 2026-12-07): the walk read no link's type.
+--
+-- K-08l-1 (core 0.8.4.11 §5.5 *Validity*, arch -08-l §3.1: "a stored-authority walker
+-- judges every link for validity (§6.2 rule 3), so the @created_at@ test applies there
+-- too"): every link of the walk — the entry itself, its @minted_under@ token, each
+-- @parent@ to the root — is judged by §5.5's four tests in their order, the
+-- @created_at@ test first ('Cap.validityAt', the request path's one predicate).
+-- BEFORE (until 2026-12-08): 'Cap.validityAt' read the interval alone, so an entry or
+-- a link with @created_at > now + S@ and a past @not_before@ was live here.
 storedAuthorityLive :: (ByteString -> Maybe Entity) -> (ByteString -> Bool) -> Word64 -> Entity -> Bool
 storedAuthorityLive resolve revoked now e = case storedWalk resolve e of
   Nothing -> False

@@ -234,8 +234,8 @@ target, not a normative pin, and says so in its own changelog.
 ## Conformance state, honestly
 
 The cohort is measured at **two** pins, by the tier policy: tier M1 (5 peers) at the current
-1042-check set `1e33e6ce…`, against the spec snapshot `v0.8.4.10`, which folds into the `0.8.4` release the amendments on what a withdrawal
-reaches, what a fresh token revokes, which peer a path grant is scoped to, and that every link of a capability chain is a capability token (re-measured 2026-12-08 after two fixes, no check moving; first measured 2026-12-07, with the session in the core profile; the
+1042-check set `1e33e6ce…`, against the spec snapshot `v0.8.4.11`, which folds into the `0.8.4` release the amendments on what a withdrawal
+reaches, what a fresh token revokes, which peer a path grant is scoped to, that every link of a capability chain is a capability token, the order of a request's authorization tests, one definition per type, and the type handler's `validate` types (re-measured 2026-12-08 at an oracle that now requires those types where the handler is registered, the same 1042 checks; earlier that day against `v0.8.4.10`, after two fixes, no check moving; first measured 2026-12-07, with the session in the core profile; the
 then-current 1040-check set `bfafe19e…` earlier that day, without the last; the then-current 1033-check set `65b94fde…` earlier that day, without the last; the then-current 1028-check set
 `920cb19d…`, against `v0.8.4` plus the final draft of one proposed amendment on what a peer answers before a connection is
 authenticated, held from 2026-12-02; that amendment's previous draft held at the then-current 1027-check set `55ee5835…` earlier that day; the then-current

@@ -324,7 +324,9 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        `data` is not a map, at the grants or policy home, is listed unjudged (red before).
 #  482 = 0.8.4 §5.5 *Validity*, 2026-12-08: + E6 created_at first (e6_created_at_first_test.go) —
 #        a future created_at is not_yet_valid before an expired or empty interval (red before).
-FLOOR="${GO_TEST_FLOOR:-482}"
+#  483 = 0.8.4.11 §5.5, 2026-12-08: + K-08l-1 the stored-authority walker applies created_at at every
+#        link, entry and root included (k08l_test.go) — a past not_before no longer hides it (red before).
+FLOOR="${GO_TEST_FLOOR:-483}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the
