@@ -63,12 +63,13 @@ let tok ?parent ?(extra = []) ?(grants = all_grants) (granter : Identity.t) (gra
 
 let u64 k v = (Cbor.Text k, Cbor.Uint v)
 
+(* RE-POINTED 2026-12-07 (-F F13): the peer's own act is [Peer.own_capability_act], the
+   administrative entry; a NULL capability at revoke / configure is now no authority. *)
 let case_a_revoke (p : Peer.t) ?(included = []) (token : Model.entity) =
   ignore
-    (Peer.capability_handler p ~included:(inc included)
+    (Peer.own_capability_act p ~included:(inc included)
        (Wire.make_execute ~request_id:"r56a" ~uri:"system/capability" ~operation:"revoke"
-          ~params:(revoke_params token.Model.hash) ~author:(h p.Peer.identity) ())
-       ~caller_cap:None)
+          ~params:(revoke_params token.Model.hash) ~author:(h p.Peer.identity) ()))
 
 (* ── V -- validity codes (S-6, L-18, S-8) ─────────────────────────────────────── *)
 let v ~check =
@@ -130,7 +131,9 @@ let v ~check =
 (* ── U -- unregister removes no signature (rev 5) ─────────────────────────────── *)
 let u ~check =
   let p = Peer.create ~seed:(String.make 32 '\xb6') ~open_grants:false ~conformance:true () in
-  check "U0 ANTECEDENT: app/u registers" (register_demo p "app/u" [] = 200);
+  (* RE-POINTED 2026-12-07 (our drift 3): an expression_path handler, which always receives a
+     grant; the peer's own compiled no-scope register writes none. *)
+  check "U0 ANTECEDENT: app/u registers" (register_demo p "app/u" [ (Cbor.Text "expression_path", Cbor.Text "app/u-expr") ] = 200);
   let g = at p (grant_path p "app/u") in
   let sp = match g with Some g -> sig_path p g | None -> "" in
   check "U0 the grant and its signature are bound" (g <> None && at p sp <> None);

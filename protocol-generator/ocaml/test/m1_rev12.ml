@@ -184,7 +184,9 @@ let c1 ~check =
 let c2 ~check =
   let p = Peer.create ~seed:(String.make 32 '\x87') ~open_grants:false ~conformance:true () in
   let l = p.Peer.identity in
-  check "C2 ANTECEDENT: app/c2 registers" (register_demo p "app/c2" [] = 200);
+  (* RE-POINTED 2026-12-07 (our drift 3): an expression_path handler, which always receives a
+     grant; the peer's own compiled no-scope register writes none. *)
+  check "C2 ANTECEDENT: app/c2 registers" (register_demo p "app/c2" [ (Cbor.Text "expression_path", Cbor.Text "app/c2-expr") ] = 200);
   let sp = match at p (grant_path p "app/c2") with Some g -> sig_path p g | None -> "" in
   let before = Store.hash_at p.Peer.store ~path:sp in
   check "C2 ANTECEDENT: the grant's signature is bound" (before <> None);

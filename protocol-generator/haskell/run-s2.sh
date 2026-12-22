@@ -376,7 +376,13 @@ run() {
 #   1226 = 2026-12-07, core -G G1 + -F Amendment 2 (F7 row, F9): + FoldGSpec 11 (G-4 x2, G-1,
 #         G-2 x2, G-3 x2, F-10, F9 fail-closed, F-9 + its control); plants: G1 out -> 7 G rows
 #         red, F9 skip back -> F-10 and F9 fail-closed red.
-FLOOR="${HS_TEST_FLOOR:-1226}"
+#   1255 = 2026-12-07, pass 2 K-07f-1 (-H DRAFT 1, -F Amendment 3 F10-F13, -G Amendment 1
+#         G4, drifts 1 and 3): + K07fSpec 17 (H-1, H-2, H-3, H2-covers, F-11, F-12,
+#         F12-shapes, K5 x4, K6, G-5, K8 x3, K9); the floor also takes up AlignM1Spec's 12
+#         (A1-A4), added at 1238 without a raise. Re-pointed: GrantDispatchSpec (4) and
+#         (B2d), AlignM1Spec (A4) (403 -> 501, drift 1), FoldFSpec (F3a) (the expired root
+#         is named, F10). Eleven plants, each red on its named rows.
+FLOOR="${HS_TEST_FLOOR:-1255}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

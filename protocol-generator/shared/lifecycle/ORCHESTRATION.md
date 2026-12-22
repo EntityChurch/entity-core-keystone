@@ -88,6 +88,13 @@ parity on the four.)* For the same reason, a brief's "choose the fail-closed rea
 items the brief names. A builder that applies it to adjacent code it was not sent to creates a split that did not
 exist before (2026-12-07: two of five did, on a null caller capability).
 
+**Never wait on the slowest builder, and do not send a second wave for a few lines.** Align the finished builders'
+splits as soon as their reports are in; the slow one (Lean: minutes per rebuild, and each plant is a rebuild) is
+aligned when it lands. When the alignment is a handful of lines per peer, the overseer makes it directly, with a row
+and a plant each, rather than spawning another builder per peer. *(2026-12-07: four peers sat finished for an hour
+while Lean ran its plants, and a second five-builder wave was briefed for four small splits. The operator stopped it;
+the overseer made the four alignments directly in about the time one builder would have taken to start.)*
+
 Two more things every parallel brief states outright, because each was learned by a builder deviating
 from a brief that did not:
 

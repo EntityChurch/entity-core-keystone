@@ -93,8 +93,12 @@ let r_c ~check =
      declared scope. *)
   (* An EXPLICIT [] is kept ("MAY be empty").
      PLANT RC4: treat an empty internal_scope as absent. *)
+  (* RE-POINTED 2026-12-07 (our drift 3, §6.2 register step 3): the peer's own register of a
+     COMPILED handler with an empty grant scope writes no grant at all (m1_k07f "K9"), so
+     "an explicit [] is kept" is asked of a handler with an expression_path, which always
+     receives its grant. *)
   check "R-c register with an explicit internal_scope [] keeps it"
-    (register_demo p "app/rc-empty" [ (Cbor.Text "internal_scope", Cbor.Array []) ] = 200
+    (register_demo p "app/rc-empty" [ (Cbor.Text "internal_scope", Cbor.Array []); (Cbor.Text "expression_path", Cbor.Text "app/rc-empty-expr") ] = 200
      && grants_at p "app/rc-empty" = Some []);
   (* Proposal §7 case (1): a declared reach is the bound, not the own grant.
      PLANT RC5a: drop the max_scope arm from Capability.serve_bound.
@@ -324,7 +328,9 @@ let r_d ~check =
   (* Row 7 and its two siblings: the grant is valid and the body is not runnable.
      PLANT D7a/b/c: restore 501 no_handler_body / 404 expression_not_found /
      501 unsupported_expression in entity_native_dispatch. *)
-  register_body p "app/rd/nobody" ();
+  (* RE-POINTED 2026-12-07 (our drift 3): the peer's own register of a compiled handler with
+     an empty grant scope writes no grant, so "valid grant" is a declared internal_scope. *)
+  ignore (register_demo p "app/rd/nobody" [ (Cbor.Text "internal_scope", Cbor.Array [ grant ~handlers:[ "system/tree" ] ~operations:[ "get" ] ~resources:[ "app/rd/*" ] ]) ]);
   check "R-d row 7a: valid grant, NO body and no expression_path -> 501 unsupported_operation"
     (drive p ~handlers:cover ~ops "app/rd/nobody" "compute" = (501, "unsupported_operation"));
   register_body p "app/rd/dangling" ~expr:"app/rd/nothing-here" ();
@@ -350,9 +356,12 @@ let r_d ~check =
     (drive p ~handlers:cover ~ops:[ "other" ] "app/rd/ok" "compute" = (403, "capability_denied"));
   (* Row 4: covered caller, NO grant and NO body -> permission_denied, never 501.
      PLANT D4: test the body before the grant. *)
-  register_body p "app/rd/nobody" ();
+  (* RE-POINTED 2026-12-07 (our drift 1, §6.1 *No runnable body* / §6.8 item 1): a compiled
+     handler with NO grant scope and no grant answers 501 (m1_k07f "K8"); this row's subject
+     -- the grant step before the body step -- is a compiled handler WITH a grant scope. *)
+  ignore (register_demo p "app/rd/nobody" [ (Cbor.Text "internal_scope", Cbor.Array [ grant ~handlers:[ "system/tree" ] ~operations:[ "get" ] ~resources:[ "app/rd/*" ] ]) ]);
   unbind_grant p "app/rd/nobody";
-  check "R-d row 4: no grant AND no body -> 403 permission_denied, not 501"
+  check "R-d row 4: a grant scope, no grant AND no body -> 403 permission_denied, not 501"
     (drive p ~handlers:cover ~ops "app/rd/nobody" "compute" = (403, "permission_denied"));
   (* Row 5: a LANGUAGE-NATIVE handler with its grant unbound. PLANT D5: exempt native
      handlers (validate only on the entity-native arm). *)
@@ -1303,7 +1312,9 @@ let r_nol ~check =
      && Store.get_at p.Peer.store ~path:(slot cap_tok) = None && Store.get_by_hash p.Peer.store cap_sig.Model.hash = None);
   (* R-l′: R-d row 7a is the covered antecedent (same handler shape -> 501). *)
   let p = rd_peer () in
-  register_body p "app/rd/nobody" ();
+  (* RE-POINTED 2026-12-07 (our drift 3): "a valid own grant" is a declared internal_scope;
+     the peer's own compiled no-scope register writes no grant. *)
+  ignore (register_demo p "app/rd/nobody" [ (Cbor.Text "internal_scope", Cbor.Array [ grant ~handlers:[ "system/tree" ] ~operations:[ "get" ] ~resources:[ "app/rd/*" ] ]) ]);
   check "R-l′ uncovered caller at a bodiless handler with a valid own grant -> 403 capability_denied, never 501"
     (drive p ~handlers:[ "app/rd/*" ] ~ops:[ "other" ] "app/rd/nobody" "compute" = (403, "capability_denied"))
 

@@ -92,9 +92,12 @@ func s10RawBind(s *Store, path string, e Entity) {
 func TestS10RegisterBindsVerifiedGrantSignatureAndUnregisterKeepsIt(t *testing.T) {
 	f := newRG(t)
 	p := f.p
+	// REWRITTEN 2026-12-07 (K-07f-1 K9): entity-native (an expression_path), so the peer's
+	// own register writes the grant this row is about; a compiled no-scope one gets none.
 	man := mustEntity("system/handler/register-request", cbor.NewMap(cbor.Entry("manifest", cbor.NewMap(
 		cbor.Entry("name", cbor.Text("s10")),
 		cbor.Entry("operations", cbor.NewMap(cbor.Entry("run", emptyMap()))),
+		cbor.Entry("expression_path", cbor.Text("app/s10-expr")),
 	))))
 	res := withResource(ResourceTarget("system/handler/app/s10"))
 	reg := MakeExecute("s10", "/"+p.localPeer+"/system/handler", "register", man, res)

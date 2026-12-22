@@ -303,7 +303,15 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        presented as the capability), A2 (a non-bytes stored minted_under does not decode),
 #        A3 (max_scope confers no grant: system/tree now has none), A4 (the no-scope predicate
 #        sees only installed handlers) — each planted red.
-FLOOR="${GO_TEST_FLOOR:-457}"
+#  469 = K-07f-1 (2026-12-07; core -H DRAFT 1, -F Am. 3, -G Am. 1, keystone drifts 1 and 3): + twelve
+#        in k07f_test.go — H-1, H-2, H-3, H2's two readers (K1), F-11 (K2), the token-shaped
+#        policy home (K3), F-12 (K4), null minted_under (K5), F13's null capability (K6), G-5
+#        (K7), drift 1's 501 (K8), drift 3's no-grant own register (K9) — each planted red.
+#        Rewritten in place, not added: grant_dispatch row 4 (403 → a scoped handler), the S0
+#        end-to-end (system/tree rebound → an installed body), fold_f's two expiry rows, and
+#        five own registers that needed a grant (now entity-native or scoped).
+#  470 = K-07f-1 alignment: + TestAL3PolicyEntryDecodeIsTypeLevelAndAL2DeadTTL (AL2, AL3).
+FLOOR="${GO_TEST_FLOOR:-470}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

@@ -754,11 +754,20 @@ func constraintsDeclared(g grantRec, declared []string) bool {
 // carrying a `constraints` key outside it is unreadable FOR THIS HANDLER and is
 // skipped — another entry may still authorize. nil = the handler declares none.
 func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, handlerPattern string, declaredKeys []string) bool {
+	_, ok := checkPermissionMatch(localPeer, granterPeer, exec, token, handlerPattern, declaredKeys)
+	return ok
+}
+
+// checkPermissionMatch is checkPermission answering WHICH entry allowed the request (-G
+// G4, §5.2): the first entry of token's `grants`, in order, that passes every test of the
+// loop. `grants` is an array inside the signed token, so that order — and the entry — is
+// the same at every peer. Dispatch hands it to the handler (dispatchCtx.matched).
+func checkPermissionMatch(localPeer, granterPeer string, exec Entity, token Entity, handlerPattern string, declaredKeys []string) (grantRec, bool) {
 	operation, _ := exec.Text("operation")
 	uri, _ := exec.Text("uri")
 	targetPeer := extractPeer(localPeer, uri)
 	resource, hasResource := exec.Field("resource")
-	return grantsCover(localPeer, granterPeer, operation, handlerPattern, targetPeer,
+	return grantsCoverMatch(localPeer, granterPeer, operation, handlerPattern, targetPeer,
 		resource, hasResource && resource.Kind == cbor.KindMap, token, declaredKeys)
 }
 
@@ -769,6 +778,13 @@ func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, h
 // its patterns read in granterPeer's frame. Shared so the two cannot drift: the only
 // difference between them is where the target tuple comes from.
 func grantsCover(localPeer, granterPeer, operation, handlerPattern, targetPeer string, resource cbor.Value, hasResource bool, token Entity, declaredKeys []string) bool {
+	_, ok := grantsCoverMatch(localPeer, granterPeer, operation, handlerPattern, targetPeer, resource, hasResource, token, declaredKeys)
+	return ok
+}
+
+// grantsCoverMatch is grantsCover answering the entry that passed: the FIRST, in
+// `grants` order (-G G4).
+func grantsCoverMatch(localPeer, granterPeer, operation, handlerPattern, targetPeer string, resource cbor.Value, hasResource bool, token Entity, declaredKeys []string) (grantRec, bool) {
 	for _, g := range grantsOfToken(token) {
 		// §3.6 rule 2 as the post-0.8.3.23 proposal widens it (P-1): "a grant whose
 		// scope in ANY dimension is unreadable satisfies no dispatch" — including a
@@ -807,9 +823,9 @@ func grantsCover(localPeer, granterPeer, operation, handlerPattern, targetPeer s
 				continue
 			}
 		}
-		return true
+		return g, true
 	}
-	return false
+	return grantRec{}, false
 }
 
 // checkGrantCovers is §5.2's check_grant_covers(handler_path, operation,
@@ -1602,6 +1618,13 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 // carriedResolve — what the request carries and nothing else (-41-B G7) — and the chain
 // collectCarriedChain collected; §1.4's sender and the fixture paths pass their own.
 func verifyCollectedChain(localPeer, rootPeer string, chain []Entity, resolve resolveFn, included Included) Verdict {
+	// -H H1 (§5.5, the M3 loop's first test): every collected entity is a
+	// system/capability/token, before the multi-granter test and before any signature.
+	// Every caller of this function inherits it: verifyRequest (which also asks it ahead
+	// of its format test, as §5.5 orders them), and §1.4's presented-authority arm.
+	if !chainIsTokens(chain) {
+		return VerdictAuthzDeny
+	}
 	root := chain[len(chain)-1]
 	if isMultisig(root) {
 		if rootPeer != localPeer {
@@ -1643,7 +1666,7 @@ func verifyCollectedChain(localPeer, rootPeer string, chain []Entity, resolve re
 		// minted at a caller's request — the handler's own dispatch authority, grantee
 		// this peer — which is never presented. Every link: a stored grant reached as an
 		// ancestor is presented as much as the leaf (go 03e8b27's reading).
-		if _, ok := current.Field("minted_under"); ok {
+		if carriesMintedUnder(current) {
 			return VerdictAuthzDeny
 		}
 		// signature: signer == granter, verify against granter identity. A §3.6
@@ -1724,6 +1747,35 @@ func verifyCollectedChain(localPeer, rootPeer string, chain []Entity, resolve re
 		}
 	}
 	return temporal
+}
+
+// chainIsTokens is core -H H1 (§5.5 verify_capability_chain, the M3 loop's first test):
+// every entity a chain collects — the presented capability AND every parent fetched by
+// hash — is a `system/capability/token`, or the chain is refused (403
+// capability_denied), before the multi-granter test and before any signature. The
+// signature rule separates entities by type, which is inside the hashed bytes; read
+// without its type, a signature a granter made over any entity of an open type carrying
+// a token's fields would verify as a delegation. A parent is as attacker-chosen as the
+// leaf, so every link is tested, not only the presented one.
+// BEFORE (until 2026-12-07): no link's type was read on the chain path; a primitive/any
+// carrying a token's fields, signed by its granter, passed dispatch at any link.
+func chainIsTokens(chain []Entity) bool {
+	for _, link := range chain {
+		if link.Type != "system/capability/token" {
+			return false
+		}
+	}
+	return true
+}
+
+// carriesMintedUnder is §5.2 step 3's test of a PRESENTED link: it carries `minted_under`
+// when the field is present and not null. A null is absent (§1.3), so a link with
+// `minted_under: null` does not carry it; any other present value — bytes, a text, an
+// integer — does, and the chain is refused.
+// BEFORE (until 2026-12-07): presence alone, so a null refused the chain.
+func carriesMintedUnder(link Entity) bool {
+	v, ok := link.Field("minted_under")
+	return ok && v.Kind != cbor.KindNull
 }
 
 // isRevoked is §5.1 is_revoked as post-0.8.3.25 rev 3 S-7 restates it: a chain is
@@ -1855,9 +1907,15 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 	// §5.2 step 3's minted_under test (C-10), over that collection, before every other
 	// link test (-41-C G11's order).
 	for _, link := range chain {
-		if _, ok := link.Field("minted_under"); ok {
+		if carriesMintedUnder(link) {
 			return VerdictAuthzDeny
 		}
+	}
+	// -H H1: the type test is the first of verify_capability_chain's structural tests,
+	// so it precedes the format test below (a non-token link is 403, never the 400 an
+	// address inside it would otherwise draw). verifyCollectedChain asks it again.
+	if !chainIsTokens(chain) {
+		return VerdictAuthzDeny
 	}
 	if chainHasUnrunAddress(chain) {
 		return VerdictUnsupportedFormat

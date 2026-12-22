@@ -501,6 +501,27 @@ public enum Capability {
         resourceTarget: ResourceTarget?, grants: [GrantEntry],
         localPeerID: String, granterFrame: String, declaredConstraintKeys: Set<String> = []
     ) -> Bool {
+        matchedGrant(operation: operation, handlerPattern: handlerPattern, targetPeer: targetPeer,
+                     resourceTarget: resourceTarget, grants: grants, localPeerID: localPeerID,
+                     granterFrame: granterFrame, declaredConstraintKeys: declaredConstraintKeys) != nil
+    }
+
+    /// core -G G4 (Amendment 1 §10.2, `[MUST]`): THE ENTRY `check_permission` MATCHED — the first
+    /// entry of the presented capability's `grants`, in order, that passes every test of its loop
+    /// (all four dimensions on that one entry), or `nil` (DENY). `checkPermission` is this
+    /// function's `!= nil`, so the verdict and the matched entry cannot come apart. Dispatch
+    /// carries the entry in `HandlerContext.matchedGrant`; a handler that applies a grant's
+    /// `allowances` or `constraints` applies THIS entry's, and any further decision from the
+    /// caller's grants goes through `checkPermission` / `checkGrantCovers` /
+    /// `checkPathPermission`, never through matching grant fields itself. (No handler on this
+    /// peer applies `allowances` or `constraints` today; the entry is exposed so none ever
+    /// re-selects one.) BEFORE (until 2026-12-07): `checkPermission` answered a Bool and the
+    /// matched entry was not exposed.
+    public static func matchedGrant(
+        operation: String, handlerPattern: String, targetPeer: String,
+        resourceTarget: ResourceTarget?, grants: [GrantEntry],
+        localPeerID: String, granterFrame: String, declaredConstraintKeys: Set<String> = []
+    ) -> GrantEntry? {
         for g in grants {
             if !g.wellFormed { continue }   // ill-typed in any dimension: satisfies nothing
             // S-13 (rev 4): a `constraints` key the target handler does not declare makes
@@ -517,9 +538,9 @@ public enum Capability {
             if let rt = resourceTarget {
                 if !checkResourceScope(rt, g.resources, localPeerID: localPeerID, granterFrame: granterFrame) { continue }
             }
-            return true
+            return g
         }
-        return false
+        return nil
     }
 
     /// §3.2 resource-target `{targets, exclude?}`.
@@ -801,7 +822,7 @@ public enum Capability {
     /// used it, so a non-capability carrying a `grants` array would have authorized —
     /// unreachable from the wire, since the caller capability is a verified token.)
     public static func authorityGrants(_ authority: Entity?) -> [GrantEntry] {
-        guard let a = authority, a.type == "system/capability/token",
+        guard let a = authority, isCapabilityToken(a),   // -H H2: the type test is "decodable as a capability"
               let gs = a.data.arrayAt("grants") else { return [] }
         return gs.map { GrantEntry.from($0) }
     }
@@ -927,7 +948,8 @@ public enum Capability {
         capability: Entity?, localPeerID: String, frame: String?,
         declaredConstraintKeys: Set<String> = []
     ) -> Bool {
-        guard let cap = capability, cap.type == "system/capability/token" else { return false }
+        // -H H2: "not decodable as a capability" includes its type: system/capability/token (§5.5).
+        guard let cap = capability, isCapabilityToken(cap) else { return false }
         guard let frame else { return false }
         return checkPermission(
             operation: operation, handlerPattern: handlerPath,
@@ -1067,6 +1089,12 @@ public enum Capability {
         return chain
     }
 
+    /// core -H H1/H2: an entity is a capability only if it says so — its `type` is
+    /// `system/capability/token`. The ONE type test the chain step (`verifyChainDetailed`), the
+    /// stored-authority walk (`Peer.mintedUnderHolds`), `checkGrantCovers` and
+    /// `authorityGrants` (§6.3's "not decodable as a capability") share.
+    public static func isCapabilityToken(_ e: Entity) -> Bool { e.type == "system/capability/token" }
+
     /// What collecting a request's chain found (-41-B G7, -41-C G11).
     public enum Collection: Sendable {
         case chain([Entity])
@@ -1160,6 +1188,17 @@ public enum Capability {
         let unrun = ChainOutcome(verdict: .unsupportedFormat, validity: .valid)
         let rootPeer = rootPeerID ?? localPeerID
         guard let chain = collectChain(cap, resolve: resolve) else { return deny }
+        // core -H H1 (DRAFT 1, §5.5's M3 loop, its FIRST test): every collected entity — the
+        // presented capability AND every parent fetched by hash — is a `system/capability/token`
+        // `[MUST]`, or the chain is refused `403 capability_denied`, before the multi-granter
+        // test, before any address is tested for its format, and before any signature. The
+        // signature rule separates entities by type, inside the hashed bytes; this is where a
+        // link's type is read. Every caller inherits it: `verify_request`'s chain step, §1.4's
+        // presented-authority arm (`targetMintedPeersRelaxation`). (Stored authority, §6.5, is
+        // re-read by `Peer.mintedUnderHolds`, which carries the same test per link.)
+        // BEFORE (until 2026-12-07): no link's type was read here — a `primitive/any` carrying a
+        // token's fields, signed by its "granter", verified as a delegation from that granter.
+        if chain.contains(where: { !isCapabilityToken($0) }) { return deny }
         // -41-B G4 (DRAFT 5–7): EVERY ADDRESS INSIDE THE CHAIN — each single-sig `granter`, each
         // `grantee`, and every listed signer of a multi-granter — under a format this peer does
         // not run is refused NAMED at the chain step, before anything in the chain is looked up,

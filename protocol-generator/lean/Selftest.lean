@@ -660,8 +660,11 @@ def rcCases : IO (List (String × Bool × Bool)) := do
   -- — the bootstrap tree's grant, the default's shape, register's fallback to it. r14Cases
   -- X3/B1 assert what replaced them: declared built-in scopes, and `[]` for no declaration.)
   pure [
-    ("R-c: register with an EXPLICIT internal_scope [] keeps it (default is for absent)",
-      s4 == 200 && (match g4 with | some (.array []) => true | _ => false), true),
+    -- RE-DERIVED 2026-12-07 (K-07f K9, our drift 3; §6.2 register: `no_grant_scope` with no
+    -- `expression_path` on the peer's own register -> grant absent, writes 3 and 4 do not occur).
+    -- BEFORE: "keeps it" — an EMPTY grant was written.
+    ("R-c: the peer's own register with an EXPLICIT internal_scope [] (compiled) -> 200 and NO grant",
+      s4 == 200 && g4.isNone, true),
     ("R-c (1): the serve bound is the declared max_scope, carried by register",
       s5 == 200 && (match b5 with | some l => baEq (ecf (.array l)) (ecf (.array [reach])) | none => false), true),
     ("R-c (2): with no max_scope the serve bound is the own grant (here: empty)",
@@ -947,13 +950,17 @@ def rdCases : IO (List (String × Bool × Bool)) := do
   let r3 ← rdSend p3 floorG dout "dispatch"
   -- (4) covered caller, no grant AND no body. PLANT Rd4: dispatch entity-native
   -- (test the body) before validating the grant.
+  -- RE-DERIVED 2026-12-07 (K-07f K8/K9): registered WITH an internal scope, so the 403 is the
+  -- scoped case §6.1 keeps (an empty-scope compiled handler with no grant is 501 since K8, and
+  -- the peer's own empty-scope register writes no grant since K9). BEFORE: no scope declared.
+  let rdScope : List (Value × Value) := [(.text "internal_scope", .array [gV ["system/tree"] ["app/rd/*"] ["get"]])]
   let p4 ← rdPeer
-  let _ ← registerDemo p4 "app/rd-nobody"
+  let _ ← registerDemo p4 "app/rd-nobody" rdScope
   unbindOwnGrant p4 "app/rd-nobody"
   let r4 ← rdSend p4 openG "app/rd-nobody" "run"
   -- (4′) grant present, no body. PLANT Rd4b: restore `501 no_handler_body`.
   let p4b ← rdPeer
-  let _ ← registerDemo p4b "app/rd-nobody"
+  let _ ← registerDemo p4b "app/rd-nobody" rdScope
   let r4b ← rdSend p4b openG "app/rd-nobody" "run"
   -- (6) grant present, signature absent. PLANT Rd6: drop the signature lookup.
   let p6 ← rdPeer
@@ -1031,7 +1038,7 @@ def rdCases : IO (List (String × Bool × Bool)) := do
     ("R-d (2): valid grant, uncovered caller -> 403 capability_denied", r2 == (403, "capability_denied"), true),
     ("R-d (3): uncovered caller AND missing grant -> 403 capability_denied (validation runs after)",
       r3 == (403, "capability_denied"), true),
-    ("R-d (4): no grant AND no body -> 403 permission_denied, never 501", r4 == (403, "permission_denied"), true),
+    ("R-d (4): a scoped handler, no grant AND no body -> 403 permission_denied, never 501", r4 == (403, "permission_denied"), true),
     ("R-d (4'): grant present, no runnable body -> 501 unsupported_operation", r4b == (501, "unsupported_operation"), true),
     ("R-d (6): grant present, signature absent -> 403 permission_denied", r6 == (403, "permission_denied"), true),
     ("R-d (6b): granter is not the local identity -> 403 permission_denied", r6b == (403, "permission_denied"), true),
@@ -1358,7 +1365,10 @@ def riCases : IO (List (String × Bool × Bool)) := do
   -- (canonical) id — the only id a remote can now present.
   let pp ← tCreate (openGrants := false) (conformance := false)
   EntityCore.Store.bind pp.store ("/" ++ pp.localPeer ++ "/system/capability/policy/" ++ canon)
-    (make "system/capability/policy-entry" (.map [(.text "grants", .array [gV ["app/ri"] ["app/ri/*"] ["get"]])]))
+    -- RE-DERIVED 2026-12-07 (K-07f K4, -F Amendment 3 F12): the fixture carries its required
+    -- `peer_pattern`; an entry without one does not decode and is dead. BEFORE: none.
+    (make "system/capability/policy-entry" (.map [(.text "peer_pattern", .text canon),
+      (.text "grants", .array [gV ["app/ri"] ["app/ri/*"] ["get"]])]))
   let (a7, _, n7) ← riHandshake pp canon
   pure [
     ("R-i control: canonical authenticate -> 200, stored id is the presented canonical one",
@@ -4914,7 +4924,9 @@ def r56U : IO (List (String × Bool × Bool)) := do
   let now := (← EntityCore.Net.nowMs ()).toNat
   -- ── U: unregister removes no signature (rev 5) ─────────────────────────────────
   let pu ← tCreate (openGrants := false) (conformance := false)
-  let _ ← registerDemo pu "app/u56"
+  -- RE-DERIVED 2026-12-07 (K-07f K9): an `expression_path`, so the peer's own register still
+  -- writes a grant (a compiled empty-scope one now receives none). BEFORE: no expression_path.
+  let _ ← registerDemo pu "app/u56" [(.text "expression_path", .text "app/u56-lit")]
   let g ← ownGrantOf pu "app/u56"
   let gSlot := s10SlotOf pu.localPeer g.hash
   let ownerTok ← EntityCore.Store.getAt pu.store (localAbs pu ("system/capability/policy/" ++ hex pu.identity.identityHash))
@@ -5938,8 +5950,10 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
       eqG gCon [gV ["system/tree"] ["system/capability/policy/*", "system/capability/revocations/*"] ["get"]], true),
     ("B-2 system/type (pure) declares nothing: it receives NO grant (no entity)", gTyp.isNone, true),
     ("B-2 system/validate/echo (pure) declares nothing: it receives NO grant (no entity)", gEcho.isNone, true),
-    (s!"X3 the peer's OWN registration declaring no scope -> 200 and an EMPTY grant, not the default (got {sIn})",
-      sIn == 200 && eqG gIn [], true) ]
+    -- RE-DERIVED 2026-12-07 (K-07f K9, our drift 3): a compiled handler (no expression_path)
+    -- the peer registers itself with an empty grant scope receives NO grant. BEFORE: an EMPTY one.
+    (s!"X3 the peer's OWN registration declaring no scope (compiled) -> 200 and NO grant, not the default (got {sIn})",
+      sIn == 200 && gIn.isNone, true) ]
   -- B1's enforcement point: a built-in's own write is held to its own grant.
   let pw ← tCreate (openGrants := false) (conformance := false)
   let emptyTok := make "system/capability/token" (.map
@@ -7413,9 +7427,14 @@ def b2Cases : IO (List (String × Bool × Bool)) := do
     (s!"B-2 a CALLER's register declaring no scope -> 200 (got {reg})", reg.1 == 200, true),
     ("B-2 ... its grant IS written, EMPTY", regEmpty, true),
     ("B-2 ... carrying `minted_under` = the presented capability (the revocation link, B C-10)", regParent, true),
-    (s!"B-2 that grant unbound -> 403 permission_denied, the absence is NOT accepted (got {rReg})",
-      rReg == (403, "permission_denied"), true),
-    ("B-2 ... and its serve bound is a refusal (none), not an empty-or-unbounded stand-in", regBound.isNone, true),
+    -- RE-DERIVED 2026-12-07 (K-07f K8, our drift 1; §6.1 *No runnable body*, §6.8 item 1's
+    -- exception keyed on the handler's own fields): the handler has no expression_path and no
+    -- internal_scope, so its absent grant admits nothing and, with no body bound, it answers 501
+    -- after check_permission. BEFORE: 403 permission_denied, and a refusal bound (none).
+    (s!"B-2 that grant unbound -> 501 unsupported_operation (no runnable body), not dispatched (got {rReg})",
+      rReg == (501, "unsupported_operation"), true),
+    ("B-2 ... and its serve bound is EMPTY (admits nothing), never \"no ceiling\"",
+      (match regBound with | some [] => true | _ => false), true),
     ("B-2 ... a covering caller directs it nowhere", viaReg, false) ]
 
 
@@ -10584,7 +10603,8 @@ def pcCases : IO (List (String × Bool × Bool)) := do
     ("PCg5 ... S + L -> no grants (strict)", q7, false) ]
   -- ── PCu: register / unregister (was S10r) ────────────────────────────────────
   let peer ← tCreate (openGrants := false) (conformance := false)
-  let st ← registerDemo peer "app/pc"
+  -- RE-DERIVED 2026-12-07 (K-07f K9): an `expression_path`, so a grant is written.
+  let st ← registerDemo peer "app/pc" [(.text "expression_path", .text "app/pc-lit")]
   let g ← ownGrantOf peer "app/pc"
   let gSlot := s10SlotOf peer.localPeer g.hash
   let gBound ← EntityCore.Peer.signatureFoundAt peer peer.identity.peerEntity g.hash
@@ -11991,7 +12011,9 @@ def kdKCases : IO (List (String × Bool × Bool)) := do
     (s!"KD-K8 delegate mints a child -> 200 (got {dOut.status})", dOut.status == 200 && child.isSome, true),
     ("KD-K8 ... and writes NO record for it (children are not recorded)", childHeld, false) ]
   -- An internal register (the peer's own, no caller): its handler grant is recorded.
-  let rex := tExec "kd-reg" (localAbs p "system/handler") "register" (m11RegReq "app/kd" none)
+  -- RE-DERIVED 2026-12-07 (K-07f K9): a declared scope, so the own register writes a grant.
+  let rex := tExec "kd-reg" (localAbs p "system/handler") "register"
+    (m11RegReq "app/kd" (some [gV ["system/validate/echo"] [] ["echo"]]))
     me.identityHash none (some (targetsV ["system/handler/app/kd"]))
   let rOut ← EntityCore.Peer.register p rex none
   let regHeld ← match ← EntityCore.Store.getAt p.store (grantPathFor p.localPeer "app/kd") with
@@ -12845,10 +12867,11 @@ def fF3Cases : IO (List (String × Bool × Bool)) := do
     ("F3-a names T2 (a second authenticate)", fNames r t2.hash, true),
     ("F3-a names T4 (renew)", fNames r t4.hash, true),
     ("F3-a names T3 (request)", fNames r t3.hash, true),
-    ("F3-a does not name an expired root", fNames r xp.hash, false),
+    -- INVERTED 2026-12-07 (K-07f K2, -F Amendment 3 F10: the naming reads no clock).
+    ("F3-a names an EXPIRED root too (F10)", fNames r xp.hash, true),
     ("F3-a does not name a revoked root", fNames r rv.hash, false),
     ("F3-a does not name another identity's root", fNames r oth.hash, false),
-    (s!"F3-a names exactly those four (got {n})", n == 4, true) ]
+    (s!"F3-a names exactly those five (got {n})", n == 5, true) ]
 
 /-- F3 fails closed: what it cannot judge is an error, never a skip — records and stored
 entries alike. -/
@@ -13524,7 +13547,8 @@ def alA2Cases : IO (List (String × Bool × Bool)) := do
     ("A2 grant reader: a stored handler grant whose minted_under is TEXT is refused (not admitted as peer-own)", gText, false),
     (s!"A2 grant reader ... at dispatch -> 403 permission_denied (got {dText})", r4Is dText 403 "permission_denied", true),
     ("A2 grant reader: minted_under an INTEGER is refused", gInt, false),
-    ("A2 grant reader: minted_under NULL is refused", gNull, false),
+    -- INVERTED 2026-12-07 (K-07f K5, §1.3: null is absent): admitted as the peer's own grant.
+    ("A2 grant reader: minted_under NULL reads as ABSENT -> admitted", gNull, true),
     ("A2 grant reader control: minted_under ABSENT -> admitted (the peer's own grant)", gAbs, true),
     (s!"A2 grant reader control ... at dispatch, not 403 permission_denied (got {dAbs})", r4Is dAbs 403 "permission_denied", false),
     ("A2 grant reader control: minted_under bytes that do not resolve -> refused (existing behaviour)", gBytes, false),
@@ -13533,10 +13557,12 @@ def alA2Cases : IO (List (String × Bool × Bool)) := do
     ("A2 policy reader control: minted_under ABSENT -> live", lAbs, true),
     ("A2 policy resolution: the TEXT entry still matches and grants nothing", mText, false),
     ("A2 policy resolution control: minted_under ABSENT -> grants as written", mAbs, true),
-    ("A2 withdrawal naming: a stored policy entry with a TEXT minted_under -> ERROR (fails closed)", wPText, true),
+    -- INVERTED 2026-12-07 (K-07f K4, -F Amendment 3 F12: the entry is DEAD, the naming must not
+    -- fail on it). BEFORE: ERROR.
+    ("A2 withdrawal naming: a stored policy entry with a TEXT minted_under -> ERROR (fails closed, -F §11.3)", wPText, true),
     ("A2 withdrawal naming: ... an INTEGER minted_under -> ERROR", wPInt, true),
     ("A2 withdrawal naming control: the policy entry with minted_under ABSENT -> no error", wPAbs, false),
-    ("A2 withdrawal naming: a stored handler grant with a TEXT minted_under -> ERROR", wGText, true),
+    ("A2 withdrawal naming: a stored handler grant with a TEXT minted_under -> ERROR (fails closed, -F §11.3)", wGText, true),
     ("A2 withdrawal naming control: the handler grant with minted_under ABSENT -> no error", wGAbs, false),
     ("A2 withdrawal naming control: minted_under bytes that do not resolve -> ERROR (existing behaviour)", wGBytes, true),
     (s!"A2 presented: a link carrying a TEXT minted_under -> 403 capability_denied (got {pText})", r4Is pText 403 "capability_denied", true),
@@ -13599,16 +13625,403 @@ def alA4Cases : IO (List (String × Bool × Bool)) := do
     ("A4 predicate control: conformance ON, it is", EntityCore.Peer.ownDeclaresNoScope true echo, true),
     (s!"A4 antecedent: conformance OFF, echo is not installed -> 404 handler_not_found (got {rMissing})",
       r4Is rMissing 404 "handler_not_found", true),
-    ("A4 conformance OFF, a handler entity written at the echo pattern: its absent grant is a refusal",
-      (match vOff with | .error "permission_denied" => true | _ => false), true),
-    ("A4 ... and its serve bound is a refusal (none), not the empty no-scope bound", bOff.isNone, true),
-    (s!"A4 ... dispatch -> 403 permission_denied, the echo body never runs (got {rOff})", r4Is rOff 403 "permission_denied", true),
+    -- RE-DERIVED 2026-12-07 (K-07f K8, our drift 1): the exception is keyed on the handler's own
+    -- fields (no expression_path, no internal_scope, no grant), so the absent grant admits
+    -- nothing; and no body is bound to an entity the peer did not install, so dispatch answers
+    -- 501. BEFORE: a refusal (permission_denied), a refusal bound (none), 403 permission_denied.
+    ("A4 conformance OFF, a handler entity written at the echo pattern: its absent grant takes the exception (.ok none)",
+      (match vOff with | .ok none => true | _ => false), true),
+    ("A4 ... and its serve bound is the EMPTY no-scope bound (admits nothing)",
+      (match bOff with | some [] => true | _ => false), true),
+    (s!"A4 ... dispatch -> 501 unsupported_operation, the echo body never runs (got {rOff})", r4Is rOff 501 "unsupported_operation", true),
     ("A4 control: conformance ON, echo's absent grant takes the exception (.ok none)",
       (match vOn with | .ok none => true | _ => false), true),
     (s!"A4 control: conformance ON, echo -> 200 (got {rOn})", rOn.1 == 200, true) ]
 
 def alignCases : IO (List (String × Bool × Bool)) := do
   pure ((← alA1Cases) ++ (← alA2Cases) ++ (← alA3Cases) ++ (← alA4Cases))
+
+-- ══ K-07f-1 (2026-12-07): arch's rulings, built at the five M1 peers — core -H DRAFT 1 (H1/H2:
+-- every chain link is a system/capability/token), -F Amendment 3 (F10 the naming reads no
+-- clock, F12 an undecodable policy entry is dead, F13 a null capability is no authority),
+-- -G Amendment 1 G4 (a handler decides from the entry dispatch matched), §1.3's null-is-absent
+-- for `minted_under`, and our drifts 1 (a tree-written compiled empty-scope handler is 501)
+-- and 3 (the peer's own register of a compiled empty-scope handler writes no grant). Every
+-- group was planted red, one plant at a time (the K-07f-1 report).
+
+def kEchoG : Value := gV ["system/validate/echo"] [] ["echo"]
+
+/-- A §5.5 link of type `typ` with a token's fields, `byK` -> `to` under `parent`, signed by
+`byK`. (`typ` = `system/capability/token` is an ordinary delegation.) -/
+def kLink (typ : String) (byK : EntityCore.Identity.Self) (to parent : ByteArray) (now : UInt64) :
+    Entity × Entity :=
+  let t := make typ (.map [(.text "granter", .bytes byK.identityHash), (.text "grantee", .bytes to),
+    (.text "grants", .array [kEchoG]), (.text "created_at", .uint now), (.text "parent", .bytes parent)])
+  (t, EntityCore.Identity.signEntity byK t)
+
+/-- A recorded root this peer issued to `clientSelf`, over echo. -/
+def kRoot (p : EntityCore.Peer.Peer) : IO (Entity × Entity) := do
+  let (r, rs) ← EntityCore.Peer.mintToken p clientSelf.identityHash none [kEchoG]
+  let _ ← EntityCore.Peer.recordIssuance p r
+  pure (r, rs)
+
+/-- H-1 and H-2 (-H §6), through raw dispatch: (H-1 answer, H-2 answer) with the presented /
+middle link of type `typ`. -/
+def kH12Arm (typ : String) : IO ((Nat × String) × (Nat × String)) := do
+  let p ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let now ← EntityCore.Net.nowMs ()
+  let (r, rs) ← kRoot p
+  -- H-1: the presented capability C, clientSelf -> clientSelf under R
+  let (c, cs) := kLink typ clientSelf clientSelf.identityHash r.hash now
+  let (a1, _) ← fSend p clientSelf c [(r.hash, r), (rs.hash, rs), (cs.hash, cs),
+    (p.identity.identityHash, p.identity.peerEntity)] "system/validate/echo" "echo"
+  -- H-2: R -> M (clientSelf -> zSelf, of type `typ`) -> L (zSelf -> zSelf, a token)
+  let (m, ms) := kLink typ clientSelf zSelf.identityHash r.hash now
+  let (l, ls) := kLink "system/capability/token" zSelf zSelf.identityHash m.hash now
+  let (a2, _) ← fSend p zSelf l [(r.hash, r), (rs.hash, rs), (m.hash, m), (ms.hash, ms), (ls.hash, ls),
+    (clientSelf.identityHash, clientSelf.peerEntity), (p.identity.identityHash, p.identity.peerEntity)]
+    "system/validate/echo" "echo"
+  pure (a1, a2)
+
+/-- H-3 (-H §6), in process: a handler grant whose persisted chain (the `minted_under` hop M,
+then M's parent, a recorded root T) has M of type `typ`. Answers (grant validation passes,
+dispatch answer). -/
+def kH3Arm (typ : String) : IO (Bool × (Nat × String)) := do
+  let p ← tCreate (openGrants := false) (conformance := false)
+  let now ← EntityCore.Net.nowMs ()
+  let (t, _) ← kRoot p
+  EntityCore.Store.putEntity p.store t
+  let (m, _) := kLink typ clientSelf zSelf.identityHash t.hash now
+  EntityCore.Store.putEntity p.store m
+  let (g, gs) := EntityCore.Peer.mintTokenAt p now p.identity.identityHash none none
+    [gV ["system/tree"] ["app/h3/*"] ["get"]] (mintedUnder := some m.hash)
+  EntityCore.Store.bind p.store (grantPathFor p.localPeer "app/h3") g
+  EntityCore.Store.bind p.store (sigPathOf p g.hash) gs
+  EntityCore.Store.bind p.store (localAbs p "app/h3") (make "system/handler" (.map
+    [(.text "interface", .text "system/handler/app/h3"), (.text "expression_path", .text "app/h3-lit")]))
+  EntityCore.Store.bind p.store (localAbs p "app/h3-lit") (make "compute/literal" (.map [(.text "value", .uint 7)]))
+  let v ← EntityCore.Peer.validateOwnGrant p (localAbs p "app/h3")
+  let ok := match v with | .ok (some _) => true | _ => false
+  pure (ok, ← rdSend p EntityCore.Peer.openGrantsScope "app/h3" "run")
+
+/-- §1.4 PD-2 with -H: the f39 chain the target minted, the leaf (or the root) of type `typ`. -/
+def kPd2Arm (leafTyp rootTyp : String) : IO Bool := do
+  let p ← tCreate (openGrants := true) (conformance := true)
+  let me := p.identity.identityHash
+  let now ← EntityCore.Net.nowMs ()
+  let (root0, leaf0, _, _) := f39Chain xSelf me now (now + 3600000) now (now + 300000)
+  let root := make rootTyp root0.data
+  let leafData := match leaf0.data with
+    | .map kvs => .map (kvs.map (fun kv => if fValEq kv.1 (.text "parent") then (kv.1, .bytes root.hash) else kv))
+    | d => d
+  let leaf := make leafTyp leafData
+  let inc := r4Pairs [leaf, root, EntityCore.Identity.signEntity xSelf root, EntityCore.Identity.signEntity f39D leaf,
+    xSelf.peerEntity, f39D.peerEntity]
+  let env : Envelope := { root := make "primitive/any" (.map []), included := inc }
+  pure (← EntityCore.Peer.targetMintedPeersRelaxation p env xSelf.peerId leaf).isSome
+
+def kK1Cases : IO (List (String × Bool × Bool)) := do
+  let tok := "system/capability/token"
+  let (h1, h2) ← kH12Arm "primitive/any"
+  let (c1, c2) ← kH12Arm tok
+  let (v3, d3) ← kH3Arm "primitive/any"
+  let (cv3, cd3) ← kH3Arm tok
+  let pdCtl ← kPd2Arm tok tok
+  let pdLeaf ← kPd2Arm "primitive/any" tok
+  let pdRoot ← kPd2Arm tok "primitive/any"
+  -- H2 at the pure functions
+  let p ← tCreate (openGrants := false) (conformance := false)
+  let L := p.localPeer
+  let capG := alCapG ["system/capability/*"] none
+  let body (typ : String) : Entity := make typ (.map
+    [(.text "granter", .bytes p.identity.identityHash), (.text "grantee", .bytes clientSelf.identityHash),
+     (.text "grants", .array [capG]), (.text "created_at", u 1)])
+  let P := "system/capability/revocations/" ++ hex alTarget.hash
+  let cov (typ : String) : Bool :=
+    checkGrantCovers L "system/capability" "revoke" (some (targetsV [P])) (some (body typ)) (some L) == .allow
+  let cpp (typ : String) : Bool :=
+    checkPathPermission L "get" ("/" ++ L ++ "/app/x")
+      (make typ (.map [(.text "grants", .array [gV ["system/tree"] ["app/*"] ["get"]])])) "system/tree"
+  pure [
+    (s!"H-1 a presented primitive/any entity with a token's fields, signed by R's grantee, within R -> 403 capability_denied (got {h1})",
+      r4Is h1 403 "capability_denied", true),
+    (s!"H-1 control: the same fields as a system/capability/token -> served 200 (got {c1})", c1.1 == 200, true),
+    (s!"H-2 the primitive/any entity as the MIDDLE link of three, the leaf a token -> 403 capability_denied (got {h2})",
+      r4Is h2 403 "capability_denied", true),
+    (s!"H-2 control: every link a token -> served 200 (got {c2})", c2.1 == 200, true),
+    ("H-3 a handler grant whose persisted chain has a primitive/any link: grant validation refuses it", v3, false),
+    (s!"H-3 ... dispatch -> 403 permission_denied (got {d3})", r4Is d3 403 "permission_denied", true),
+    ("H-3 control: the link a token -> the grant validates", cv3, true),
+    (s!"H-3 control ... dispatched -> 200 (got {cd3})", cd3.1 == 200, true),
+    ("H1 at §1.4 PD-2 control: a target-minted token chain -> relaxed", pdCtl, true),
+    ("H1 at §1.4 PD-2: the presented leaf a primitive/any -> not presented authority", pdLeaf, false),
+    ("H1 at §1.4 PD-2: the ROOT (a parent link) a primitive/any -> not presented authority", pdRoot, false),
+    ("H2 check_grant_covers: a primitive/any entity with token fields and a covering grant -> DENY", cov "primitive/any", false),
+    ("H2 check_grant_covers control: the same as a token -> ALLOW", cov tok, true),
+    ("H2 check_path_permission: a primitive/any entity with a covering grants array -> DENY", cpp "primitive/any", false),
+    ("H2 check_path_permission control: the same as a token -> ALLOW", cpp tok, true) ]
+
+/-- F-11 (-F §12.5, F10), in process: R holds T1; the clock past T1's `expires_at`; the naming
+includes T1 — through its record, and through a stored entry resting on it with the record
+dropped. Control: after a revoke of T1 it does not. -/
+def kF11Cases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let now ← EntityCore.Net.nowMs ()
+  let exp := now + 60000
+  let past := exp + UInt64.ofNat EntityCore.Capability.SKEW_S_MS + 1000
+  let (t1, _) := EntityCore.Peer.mintTokenAt p now clientSelf.identityHash none (some exp) [kEchoG]
+    (nonce := some (ByteArray.mk (List.replicate 16 (0x11 : UInt8)).toArray))
+  let _ ← EntityCore.Peer.recordIssuance p t1
+  let expiredThen := EntityCore.Capability.linkValidity t1 past == .expired
+  let n0 ← EntityCore.Peer.issuedRootsFor p clientSelf.identityHash past
+  -- (b): T2, expired, reached only through a stored policy entry carrying minted_under = T2
+  let (t2, _) := EntityCore.Peer.mintTokenAt p now clientSelf.identityHash none (some exp) [kEchoG]
+    (nonce := some (ByteArray.mk (List.replicate 16 (0x12 : UInt8)).toArray))
+  EntityCore.Store.putEntity p.store t2
+  EntityCore.Store.bind p.store (localAbs p ("system/capability/policy/" ++ zSelf.peerId))
+    (alEntry (some (.bytes t2.hash)))
+  let nB ← EntityCore.Peer.issuedRootsFor p clientSelf.identityHash past
+  fMark p t1.hash
+  fMark p t2.hash
+  let n1 ← EntityCore.Peer.issuedRootsFor p clientSelf.identityHash past
+  pure [
+    ("F-11 antecedent: at the clock used, T1 is EXPIRED (§5.5 validity)", expiredThen, true),
+    ("F-11 the clock past T1's expires_at: the naming for R includes T1 (its record)", fNames n0 t1.hash, true),
+    ("F-11 ... and an expired T2 reached only through a stored entry's minted_under is named", fNames nB t2.hash, true),
+    ("F-11 control: after revoke of T1 (and T2) the naming does not include them, no error",
+      !fIsErr n1 && !fNames n1 t1.hash && !fNames n1 t2.hash, true) ]
+
+/-- F-12 (-F §12.5, F12), in process through the real connect handler: `default` grants above
+the floor (open); R = zSelf's entry stored as given; R authenticates. Answers the token. -/
+def kF12Arm (entry : Option Entity) : IO (Option Entity × Option Entity × Bool) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  if let some e := entry then
+    EntityCore.Store.bind p.store (localAbs p ("system/capability/policy/" ++ zSelf.peerId)) e
+  let (_, t?, conn) ← fAuth p zSelf "f12"
+  let oR ← EntityCore.Peer.connectRenew p conn
+  let tR := (bytesField oR.result "token").bind (fun h => (oR.included.find? (fun kv => baEq kv.1 h)).map (·.2))
+  let named ← EntityCore.Peer.issuedRootsFor p zSelf.identityHash (← EntityCore.Net.nowMs ())
+  pure (t?, tR, fIsErr named)
+
+def kEntryWith (kvs : List (Value × Value)) : Entity :=
+  make "system/capability/policy-entry" (.map
+    ([(.text "peer_pattern", .text zSelf.peerId), (.text "grants", .array [r56WideG])] ++ kvs))
+
+def kF12Cases : IO (List (String × Bool × Bool)) := do
+  let defaultG := fun (t : Option Entity) =>
+    match fGrantsOf t with
+    | some g => fValEq g (.array (EntityCore.Peer.discoveryFloor ++ EntityCore.Peer.openGrantsScope))
+    | none => false
+  let (aT, rT, eT) ← kF12Arm (some (kEntryWith [(.text "minted_under", .text "x")]))
+  let (aX, _, eX) ← kF12Arm (some (kEntryWith [(.text "expires_at", .text "soon")]))
+  let (aL, _, eL) ← kF12Arm (some (kEntryWith [(.text "ttl_ms", .text "long")]))
+  let (aP, _, eP) ← kF12Arm (some (make "system/capability/policy-entry" (.map
+    [(.text "peer_pattern", .uint 4), (.text "grants", .array [r56WideG])])))
+  let (aG, _, _) ← kF12Arm (some (make "system/capability/policy-entry" (.map
+    [(.text "peer_pattern", .text zSelf.peerId), (.text "grants", .text "all")])))
+  let (aN, _, _) ← kF12Arm (some (make "system/capability/policy-entry" (.map [(.text "grants", .array [r56WideG])])))
+  let badG : Value := match r56WideG with | .map kvs => .map (kvs ++ [(.text "constraints", .uint 7)]) | v => v
+  let (aU, _, _) ← kF12Arm (some (make "system/capability/policy-entry" (.map
+    [(.text "peer_pattern", .text zSelf.peerId), (.text "grants", .array [r56WideG, badG])])))
+  let (aO, _, _) ← kF12Arm (some (make "primitive/any" (.map
+    [(.text "peer_pattern", .text zSelf.peerId), (.text "grants", .array [r56WideG])])))
+  let (aC, rC, _) ← kF12Arm none
+  let (aW, _, _) ← kF12Arm (some (kEntryWith []))
+  pure [
+    ("F-12 R's entry with minted_under a TEXT string: R authenticates -> the FLOOR ONLY (dead, suppresses default)", fFloorOnly aT, true),
+    ("F-12 ... and renew reads it dead too -> the floor only", fFloorOnly rT, true),
+    ("F-12 ... and the naming FAILS CLOSED on it (-F §11.3)", eT, true),
+    ("F-12 control: R's entry removed -> default's grants (floor + open)", defaultG aC, true),
+    ("F-12 control ... renew -> default's grants", defaultG rC, true),
+    ("F-12 control: R's entry as written (decodes) -> its grants, above the floor", !fFloorOnly aW && !defaultG aW, true),
+    ("F12 an entry whose expires_at is not a uint -> floor only (never live with no end)", fFloorOnly aX, true),
+    ("F12 an entry whose ttl_ms is not a uint -> floor only", fFloorOnly aL, true),
+    ("F12 an entry whose peer_pattern is not text -> floor only", fFloorOnly aP, true),
+    ("F12 an entry whose grants is not an array -> floor only, never default", fFloorOnly aG, true),
+    ("F12 an entry with NO peer_pattern -> floor only (a required member)", fFloorOnly aN, true),
+    ("AL3 an entry one of whose grants is unreadable (`constraints: 7`) beside a readable one -> it DECODES (grant members are judged where read, §3.6): above the floor",
+      !fFloorOnly aU && !defaultG aU, true),
+    ("AL3 an entity of another type (primitive/any) at R's policy path -> floor only (dead)", fFloorOnly aO, true),
+    ("F12 ... the naming fails on none of them", eX || eL || eP, false) ]
+
+/-- K5: `minted_under: null` is ABSENT at every reader (§1.3). -/
+def kNullCases : IO (List (String × Bool × Bool)) := do
+  let now ← EntityCore.Net.nowMs ()
+  let p ← tCreate (openGrants := false) (conformance := false)
+  let lNull ← EntityCore.Peer.policyEntryLive p (alEntry (some .null)) now
+  let lText ← EntityCore.Peer.policyEntryLive p (alEntry (some (.text "x"))) now
+  let matchArm (mu : Option Value) : IO Bool := do
+    let q ← tCreate (openGrants := false) (conformance := false)
+    EntityCore.Store.bind q.store (localAbs q ("system/capability/policy/" ++ zSelf.peerId)) (alEntry mu)
+    match ← EntityCore.Peer.matchedPolicyEntryOf q zSelf.identityHash (some zSelf.peerId) with
+    | some e => pure (match field e "grants" with | some (.array l) => !l.isEmpty | _ => false)
+    | none => pure false
+  let mNull ← matchArm (some .null)
+  let grantArm (mu : Option Value) : IO (Nat × String) := do
+    let q ← tCreate (openGrants := false) (conformance := false)
+    alPlantGrant q "system/capability" mu
+    rdSend q EntityCore.Peer.openGrantsScope "system/capability" "request"
+  let dNull ← grantArm (some .null)
+  let dInt ← grantArm (some (.uint 7))
+  let nameArm (policy : Bool) (mu : Option Value) : IO (Except String (List Entity)) := do
+    let q ← tCreate (openGrants := false) (conformance := false)
+    if policy then
+      EntityCore.Store.bind q.store (localAbs q ("system/capability/policy/" ++ zSelf.peerId)) (alEntry mu)
+    else alPlantGrant q "app/k5" mu
+    EntityCore.Peer.issuedRootsFor q clientSelf.identityHash (← EntityCore.Net.nowMs ())
+  let nP ← nameArm true (some .null)
+  let nG ← nameArm false (some .null)
+  let presArm (mu : Option Value) : IO (Nat × String) := do
+    let q ← tCreate (openGrants := false) (conformance := true)
+    let t := make "system/capability/token" (.map
+      ([(.text "granter", .bytes q.identity.identityHash), (.text "grantee", .bytes clientSelf.identityHash),
+        (.text "grants", .array EntityCore.Peer.openGrantsScope), (.text "created_at", u 1)]
+       ++ (match mu with | some v => [(.text "minted_under", v)] | none => [])))
+    pure (m11Ans (← r14Send q clientSelf (t, EntityCore.Identity.signEntity q.identity t) "system/validate/echo" "echo" r56Ping))
+  let pNull ← presArm (some .null)
+  let pText ← presArm (some (.text "x"))
+  pure [
+    ("K5 policy reader: an entry with minted_under NULL is live (absent)", lNull, true),
+    ("K5 policy reader control: minted_under TEXT is not live (dead)", lText, false),
+    ("K5 policy resolution: the NULL entry grants as written", mNull, true),
+    (s!"K5 grant reader: a stored handler grant with minted_under NULL is the peer's own -> dispatched, not 403 permission_denied (got {dNull})",
+      r4Is dNull 403 "permission_denied", false),
+    (s!"K5 grant reader control: minted_under an INTEGER -> 403 permission_denied (got {dInt})",
+      r4Is dInt 403 "permission_denied", true),
+    ("K5 naming: a policy entry with minted_under NULL -> no error, names nothing", !fIsErr nP && (match nP with | .ok l => l.isEmpty | _ => false), true),
+    ("K5 naming: a handler grant with minted_under NULL -> no error, names nothing", !fIsErr nG && (match nG with | .ok l => l.isEmpty | _ => false), true),
+    (s!"K5 presented: a link with minted_under NULL does not carry it -> served 200 (got {pNull})", pNull.1 == 200, true),
+    (s!"K5 presented control: minted_under TEXT -> 403 capability_denied (got {pText})", r4Is pText 403 "capability_denied", true) ]
+
+/-- K6 (-F F13): `configure` with a null caller capability is no authority; the owner capability
+(road (b): a dispatch presenting an authority that covers the write) writes. -/
+def kF13Cases : IO (List (String × Bool × Bool)) := do
+  let run (cap : EntityCore.Peer.Peer → IO (Option Entity)) : IO ((Nat × String) × Bool) := do
+    let q ← tCreate (openGrants := false) (conformance := false)
+    let before := (← r14Entry q "default").map (·.hash)
+    let o ← EntityCore.Peer.capabilityHandler q
+      (tExec "k6" "system/capability" "configure" (m11Entry "default" [kEchoG]) q.identity.identityHash none)
+      (← cap q)
+    let after := (← r14Entry q "default").map (·.hash)
+    let changed := match before, after with | some b, some a => !baEq b a | _, _ => true
+    pure (outcomeAnswer o, changed)
+  let (aN, chN) ← run (fun _ => pure none)
+  let (aO, chO) ← run peerOwnerCap
+  pure [
+    (s!"K6 in-process configure with NO capability -> 403 capability_denied (got {aN})", r4Is aN 403 "capability_denied", true),
+    ("K6 ... and the policy entry is NOT written", chN, false),
+    (s!"K6 control: configure presenting the peer's owner capability -> 200 (got {aO})", aO.1 == 200, true),
+    ("K6 control ... and the policy entry IS written", chO, true) ]
+
+/-- G-5 (-G §10.3), against the matched-entry API (this peer has no handler that applies
+`allowances` or `constraints`): §1's split with B FIRST in `grants`. -/
+def kG5Cases : IO (List (String × Bool × Bool)) := do
+  let p ← tCreate (openGrants := false) (conformance := false)
+  let L := p.localPeer
+  let gA : Value := gGrant ["app/*"] [] none ["get"]
+  let gB (peers : Option (List String)) : Value := match gGrant ["app/*"] [] peers ["get"] with
+    | .map kvs => .map (kvs ++ [(.text "allowances", .map [(.text "scope", .text "content_store")])])
+    | v => v
+  let tok (gs : List Value) : Entity := make "system/capability/token" (.map
+    [(.text "granter", .bytes p.identity.identityHash), (.text "grantee", .bytes clientSelf.identityHash),
+     (.text "grants", .array gs), (.text "created_at", u 1)])
+  let exec := tExec "g5" (localAbs p "system/tree") "get" EntityCore.Wire.emptyParams clientSelf.identityHash
+    none (some (targetsV ["app/x"]))
+  let matched (gs : List Value) := matchedGrantEntry L L exec (tok gs) "system/tree"
+  let permits (gs : List Value) := checkPermission L L exec (tok gs) "system/tree" == .allow
+  let is (o : Option Value) (v : Value) : Bool := match o with | some x => fValEq x v | none => false
+  let split := [gB (some [gQ]), gA]
+  let ctl := [gB none, gA]
+  let none_ := [gGrant ["other/*"] [] none ["get"]]
+  pure [
+    ("G-5 split (B first, peers {include:[Q]}, allowances content_store; A no allowances): dispatch allows", permits split, true),
+    ("G-5 ... the entry dispatch matched is A (B is scoped away), so a handler applies A's allowances", is (matched split) gA, true),
+    ("G-5 control: B's peers absent and B first -> the matched entry is B (its allowances apply)", is (matched ctl) (gB none), true),
+    ("G-5 a token no entry of which covers -> no matched entry, and dispatch denies",
+      (matched none_).isNone && !permits none_, true) ]
+
+/-- K8 (our drift 1): a compiled handler written into the tree with an empty grant scope and
+no grant answers 501 after check_permission; a body is bound only where the peer installed it. -/
+def kD1Cases : IO (List (String × Bool × Bool)) := do
+  let arm (extra : List (Value × Value)) : IO ((Nat × String) × Bool) := do
+    let p ← tCreate (openGrants := false) (conformance := false)
+    EntityCore.Store.bind p.store (localAbs p "app/k8") (make "system/handler" (.map
+      ([(.text "interface", .text "system/handler/app/k8")] ++ extra)))
+    let v ← EntityCore.Peer.validateOwnGrant p (localAbs p "app/k8")
+    pure (← rdSend p EntityCore.Peer.openGrantsScope "app/k8" "run", match v with | .ok none => true | _ => false)
+  let (r0, v0) ← arm []
+  let (rE, _) ← arm [(.text "internal_scope", .array [])]
+  let (rN, _) ← arm [(.text "internal_scope", .null)]
+  let (rS, vS) ← arm [(.text "internal_scope", .array [gV ["system/tree"] ["app/*"] ["get"]])]
+  let pu ← tCreate (openGrants := false) (conformance := false)
+  EntityCore.Store.bind pu.store (localAbs pu "app/k8") (make "system/handler" (.map
+    [(.text "interface", .text "system/handler/app/k8")]))
+  let rU ← rdSend pu EntityCore.Peer.discoveryFloor "app/k8" "run"
+  -- AL1: conformance ON, the echo handler entity REPLACED by a tree write keeps its body (bound by
+  -- installed pattern; the tree's entity is the manifest). PLANT: bind by installed hash → RED.
+  let q ← tCreate (openGrants := false) (conformance := true)
+  let echo := "system/validate/echo"
+  EntityCore.Store.bind q.store (localAbs q echo) (make "system/handler" (.map
+    [(.text "interface", .text ("system/handler/" ++ echo)), (.text "notes", .text "tree-written")]))
+  let rW ← rdSend q EntityCore.Peer.openGrantsScope echo "echo"
+  let q2 ← tCreate (openGrants := false) (conformance := true)
+  let rI ← rdSend q2 EntityCore.Peer.openGrantsScope echo "echo"
+  pure [
+    ("K8 a tree-written compiled handler (no expression_path, no internal_scope, no grant): its absent grant takes the exception", v0, true),
+    (s!"K8 ... dispatch at an app/ path -> 501 unsupported_operation (no runnable body) (got {r0})", r4Is r0 501 "unsupported_operation", true),
+    (s!"K8 ... internal_scope [] -> 501 (got {rE})", r4Is rE 501 "unsupported_operation", true),
+    (s!"K8 ... internal_scope null -> 501 (got {rN})", r4Is rN 501 "unsupported_operation", true),
+    ("K8 control: a non-empty internal_scope and no grant: the absence is a refusal", vS, false),
+    (s!"K8 control ... dispatch -> 403 permission_denied (got {rS})", r4Is rS 403 "permission_denied", true),
+    (s!"K8 order: an uncovered caller at that handler -> 403 capability_denied before the 501 (got {rU})",
+      r4Is rU 403 "capability_denied", true),
+    (s!"AL1 conformance ON, the echo handler entity replaced by a tree write -> 200, the body stays bound to the installed pattern (got {rW})",
+      rW.1 == 200, true),
+    (s!"K8 control: the echo the peer installed -> 200, its body runs (got {rI})", rI.1 == 200, true) ]
+
+/-- K9 (our drift 3): the peer's own `register` of a compiled handler with an empty grant scope
+writes NO grant (§6.2: writes 3 and 4 do not occur). -/
+def kD3Cases : IO (List (String × Bool × Bool)) := do
+  let arm (extraManifest : List (Value × Value)) (requested : Option Value) : IO (Nat × Bool × Bool) := do
+    let p ← tCreate (openGrants := false) (conformance := false)
+    let manifest : Value := .map ([(.text "name", .text "app/k9"), (.text "operations", .map [])] ++ extraManifest)
+    let req := make "system/handler/register-request" (.map ([(.text "manifest", manifest)]
+      ++ (match requested with | some v => [(.text "requested_scope", v)] | none => [])))
+    let exec := tExec "k9" (localAbs p "system/handler") "register" req
+      p.identity.identityHash none (some (targetsV ["system/handler/app/k9"]))
+    let out ← EntityCore.Peer.register p exec
+    let g ← EntityCore.Store.getAt p.store (grantPathFor p.localPeer "app/k9")
+    let sigBound ← match g with
+      | some ge => pure (← EntityCore.Store.getAt p.store (sigPathOf p ge.hash)).isSome
+      | none => pure false
+    let handlerBound := (← EntityCore.Store.getAt p.store (localAbs p "app/k9")).isSome
+      && (← EntityCore.Store.getAt p.store (localAbs p "system/handler/app/k9")).isSome
+    pure (out.status, g.isSome || sigBound, handlerBound)
+  let sc := Value.array [gV ["system/tree"] ["app/*"] ["get"]]
+  let (s0, g0, h0) ← arm [] none
+  let (s1, g1, _) ← arm [] (some (.array []))
+  let (_, gX, _) ← arm [(.text "expression_path", .text "app/k9-lit")] none
+  let (_, gI, _) ← arm [(.text "internal_scope", sc)] none
+  let (_, gR, _) ← arm [] (some sc)
+  -- a CALLER's register with an empty scope still writes all five
+  let pc ← tCreate (openGrants := false) (conformance := false)
+  let tReg ← r14Tok pc clientSelf [gV ["system/handler"] ["*"] ["register"], gV ["system/tree"] ["app/*"] ["get"]]
+  let rc ← r14Register pc tReg "app/k9c" none
+  let gc := (← r14Grant pc "app/k9c").isSome
+  pure [
+    (s!"K9 the peer's own register, compiled, no requested_scope/internal_scope -> 200 (got {s0})", s0 == 200, true),
+    ("K9 ... NO grant and NO grant signature written (writes 3 and 4 do not occur)", g0, false),
+    ("K9 ... the handler and its interface ARE written", h0, true),
+    (s!"K9 ... requested_scope [] (empty) -> 200 and no grant (got {s1})", s1 == 200 && !g1, true),
+    ("K9 control: with an expression_path -> a grant is written", gX, true),
+    ("K9 control: with a non-empty internal_scope -> a grant is written", gI, true),
+    ("K9 control: with a non-empty requested_scope -> a grant is written", gR, true),
+    (s!"K9 control: a CALLER's register with an empty scope -> 200 and a grant is written (got {rc})", rc.1 == 200 && gc, true) ]
+
+def k7fCases : IO (List (String × Bool × Bool)) := do
+  pure ((← kK1Cases) ++ (← kF11Cases) ++ (← kF12Cases) ++ (← kNullCases) ++ (← kF13Cases)
+    ++ (← kG5Cases) ++ (← kD1Cases) ++ (← kD3Cases))
+
 
 
 def main : IO Unit := do
@@ -13631,7 +14044,7 @@ def main : IO Unit := do
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
     ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← p4Cases) ++ (← d5Cases) ++ (← d6Cases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases) ++ (← x2Cases) ++ (← x12Cases) ++ (← kdCases)
-    ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases) ++ (← fCases) ++ (← gCases) ++ (← alignCases)
+    ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases) ++ (← fCases) ++ (← gCases) ++ (← alignCases) ++ (← k7fCases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

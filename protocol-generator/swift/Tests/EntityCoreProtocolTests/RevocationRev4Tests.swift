@@ -247,7 +247,10 @@ final class RevocationRev4Tests: XCTestCase {
             return XCTFail("precondition: the echo manifest is bound")
         }
         pairs.append((.text("constraint_keys"), .array([.text("max_bytes")])))
-        await peer.store.bind(path: path, try Model.make(type: "system/handler", data: .map(pairs)).entity)
+        // K8 (2026-12-07): the peer's own re-declaration (`installManifest`), so the echo body stays
+        // bound; a tree WRITE at this path now has no runnable body (501).
+        await peer.installManifest(pattern: "system/validate/echo",
+                                   try Model.make(type: "system/handler", data: .map(pairs)).entity)
         (s, code) = try await echo(peer, grants: [constrained])
         XCTAssertEqual(s, 200, "echo now declares max_bytes: the entry is readable (got \(code ?? ""))")
     }

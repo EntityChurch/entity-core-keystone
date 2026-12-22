@@ -28,6 +28,15 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 646 -> 663 (2026-12-07, K-07f-1 pass 2: core -H DRAFT 1, -F Amendment 3 F10-F13, -G Amendment 1
+# G4, keystone drifts 1 and 3; 651 ran before it): K07fTests, 12 cases — H-1, H-2, H-3, check_grant_covers'
+# type test, F-11, F-12, K5 x2 (null minted_under absent: stored readers + naming; presented chain), K6 (F13:
+# a null caller capability is no authority), G-5 (the matched entry), K8 (tree-written compiled empty-scope
+# handler -> 501), K9 (the peer's own register of one writes no grant). Changed in place: FoldFTests.testF3
+# (F10: an expired root IS named), GrantDispatchTests (B2 registered row -> 501, row 4 / 4' / R-l' re-pointed
+# to a declared scope), M1AlignTests.testA4 (-> 501), Rev14Tests.testX3 (no grant), and the rows that read a
+# peer-own register's grant now declare a scope (KDraft2, Fold0838, Rev56, Rev12, SignatureMath, ServeBound).
+# Plants in K07fTests' header.
 # RAISED 640 -> 646 (2026-12-07, core -G DRAFT 1 G1 + -F Amendment 2 F7/F9): FoldGTests, 6 cases — G-1
 # (listing, through dispatch), G-2/G-3 (at the tree handler: no omitted-resource route reaches a path
 # here), G-4 (row 2), F-9, F-10. Changed in place: FoldFTests.testF3IssuedRootsForFailsClosed (F9:
@@ -405,7 +414,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-646}"
+FLOOR="${SWIFT_TEST_FLOOR:-663}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

@@ -57,9 +57,11 @@ let revoke_exec (by : Identity.t) (token_h : string) =
   Wire.make_execute ~request_id:"s7" ~uri:"system/capability" ~operation:"revoke" ~params
     ~author:by.Identity.identity_hash ()
 
+(* RE-POINTED 2026-12-07 (-F F13): the peer's own act is [Peer.own_capability_act], the
+   administrative entry; a NULL capability at revoke / configure is now no authority. *)
 let revoke ?included c by token_h =
   let included = Option.value ~default:c.inc included in
-  (Peer.capability_handler c.p ~included (revoke_exec by token_h) ~caller_cap:None).Peer.status
+  (Peer.own_capability_act c.p ~included (revoke_exec by token_h)).Peer.status
 
 let revoked c ?included cap =
   Capability.is_revoked ~local_peer:c.p.Peer.local_peer ~store:c.p.Peer.store cap

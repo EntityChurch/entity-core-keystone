@@ -68,9 +68,13 @@ extension Peer {
             // The five §6.13a writes (manifest, types, grant, grant-sig, interface), the grant
             // attenuated from the caller's presented capability (S-15 rules 2–3), and what
             // verifying that capability later needs persisted (S-10, B5).
-            let grant = try await registerHandler(pattern: pattern, request: params(ctx.execute),
-                                                  presented: ctx.callerCapability, view: ctx.included,
-                                                  createdAt: mintAt)
+            // K9: a register reaching this handler is AT A CALLER'S REQUEST (`atCallerRequest`),
+            // and so performs all five writes, an empty grant scope included.
+            guard let grant = try await registerHandler(pattern: pattern, request: params(ctx.execute),
+                                                        presented: ctx.callerCapability, view: ctx.included,
+                                                        createdAt: mintAt, atCallerRequest: true) else {
+                return try errorResponse(requestID: requestID, status: 500, code: "internal_error")
+            }
             // register-result (§3.12): `{pattern, grant}`, the grant the handler now holds,
             // inline. BEFORE (2026-10-11): `{pattern, registered: true}` — `grant` is
             // required and `registered` is no field of the type; go's K-37 row
@@ -132,9 +136,21 @@ extension Peer {
     /// capability's (none if it has none) and `parent` = its content hash, both set here and
     /// never read from the request; and the presented chain is persisted (`persistAuthority`).
     /// `nil` is the peer's own act: no `parent`, no caller bound.
+    ///
+    /// K9 (keystone drift 3, 2026-12-07; §6.2's register pseudocode, `no_grant_scope` → grant
+    /// absent, *"writes 3 and 4 do not occur"*): the PEER'S OWN `register` (`atCallerRequest`
+    /// false — the administrative entry; the handlers handler always passes true) of a COMPILED
+    /// handler (no `expression_path`) with an EMPTY grant scope (the request's `requested_scope`
+    /// and the manifest's `internal_scope` each absent or empty — `grantScopeEmpty`'s reading;
+    /// `max_scope` never counts) mints NO grant: no issuance record, no grant (write 3), no grant
+    /// signature (write 4); the manifest and interface are written, and `nil` is returned.
+    /// Dispatch then takes §6.5 item 2's no-grant-scope exception for it (K8). A register AT A
+    /// CALLER'S REQUEST performs all five writes whatever its scope, an empty grant included.
+    /// BEFORE (until 2026-12-07): the peer's own register wrote an EMPTY grant (and its record).
     @discardableResult
     func registerHandler(pattern: String, request: CBORValue? = nil, presented: Entity? = nil,
-                         view: [HashKey: Entity] = [:], createdAt: UInt64? = nil) async throws -> BuiltEntity {
+                         view: [HashKey: Entity] = [:], createdAt: UInt64? = nil,
+                         atCallerRequest: Bool = false) async throws -> BuiltEntity? {
         let p = identity.peerID
         // The manifest arrives as a plain map (§3.12 `manifest: system/handler/manifest`);
         // a materialized `{type, data}` wrapper is tolerated and unwrapped.
@@ -150,6 +166,21 @@ extension Peer {
             if let v = manifest?.mapValue(key) { handlerFields.append((key, v)) }
         }
         let handlerEntity = try Model.make(type: "system/handler", fields: handlerFields)
+        // K9: the peer's own register of a compiled handler with no grant scope — writes 1 and 5.
+        if !atCallerRequest, presented == nil, manifest?.mapValue("expression_path") == nil,
+           [request?.mapValue("requested_scope"), manifest?.mapValue("internal_scope")].allSatisfy({
+               $0 == nil || $0?.arrayValue?.isEmpty == true }) {
+            await store.bind(path: "/" + p + "/" + pattern, handlerEntity.entity)
+            // A grant left by an earlier registration at this pattern goes (its signature stays),
+            // as `installHandler` does for a built-in: the handler now holds none.
+            let stale = "/" + p + "/system/capability/grants/" + pattern
+            if await store.getAt(path: stale) != nil { await store.unbind(path: stale) }
+            let iface = try Model.make(type: "system/handler/interface", fields: [
+                ("pattern", .text(pattern)), ("name", .text(pattern)),
+            ])
+            await store.bind(path: "/" + p + "/system/handler/" + pattern, iface.entity)
+            return nil
+        }
         // 3 (built first). grant at system/capability/grants/{pattern}. An ABSENT scope falls
         // through; an explicit `[]` is KEPT ("MAY be empty").
         let grantScope = declaredGrantScope(request) ?? []

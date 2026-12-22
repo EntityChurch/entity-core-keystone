@@ -100,7 +100,8 @@ let configure_inproc pp =
     Wire.make_execute ~request_id:"x7" ~uri:"system/capability" ~operation:"configure" ~params
       ~author:p.Peer.identity.Identity.identity_hash ()
   in
-  let o = Peer.capability_handler p exec ~caller_cap:None in
+  (* RE-POINTED 2026-12-07 (-F F13): the peer's own act, through its administrative entry. *)
+  let o = Peer.own_capability_act p exec in
   let stored = Store.get_at p.Peer.store ~path:("/" ^ p.Peer.local_peer ^ "/system/capability/policy/" ^ pp) <> None in
   (code_of o, stored)
 

@@ -5,11 +5,11 @@
   "rc": 0,
   "seconds": 47,
   "oracle_commit": "98a98e47e58dec51d0e6c327fc493c983dd29372",
-  "tree_digest": "77156a7bcda3424e7437ae8b16f6b66dabe7bb60c0f9107863823b173b852a44",
-  "taken_at": "2026-12-07T21:24:16Z",
+  "tree_digest": "c6a07809ea6dd1dea65756f44fde9227fa0072a97bacd6f7bac684125c22d1e7",
+  "taken_at": "2026-12-08T00:52:34Z",
   "log_tail": [
     "Build completed successfully (58 jobs).",
-    "verdict-core selftest: 2693 pass \u00b7 0 fail (of 2693)",
-    "selftest-floor: OK \u2014 2693 of 2693 passed, 0 failed (floor 2693)"
+    "verdict-core selftest: 2760 pass \u00b7 0 fail (of 2760)",
+    "selftest-floor: OK \u2014 2760 of 2760 passed, 0 failed (floor 2760)"
   ]
 }

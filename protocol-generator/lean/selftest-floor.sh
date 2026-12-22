@@ -576,7 +576,26 @@
 #         -> 10 A2; (e) the presented-chain test back to bytesField -> 1 (A2 presented);
 #         (f) maxScopeFor counted again -> 8 (6 A3, B1 tree, K31 Part B); (g) conformance
 #         handlers consulted unconditionally -> 4 A4.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2693}"
+#   2760 = 2693 + 67 (2026-12-07, K-07f-1: -H DRAFT 1, -F Amendment 3, -G Amendment 1 G4, §1.3
+#         null-is-absent, our drifts 1 and 3; `k7fCases`): K1 15 (H-1/H-2 wire pairs, H-3 stored
+#         pair x2, PD-2 3, H2 pure 4) · F-11 4 · F-12/F12 13 · K5 null 9 · K6 configure 4 · G-5 4
+#         (the matched-entry API) · K8 10 · K9 8. RE-DERIVED in place, not counted: F3-a x2
+#         (expired root now named), A2 grant-null (admitted) and A2 naming x3 (dead, no error),
+#         A4 x3 and B-2 x2 (tree-written compiled empty-scope -> .ok none / empty bound / 501),
+#         R-c and X3 (own compiled empty-scope register -> NO grant), and the fixtures of R-d (4)
+#         and (4'), U, PCu, KD-K9 (given a scope or an expression_path) and R-i (its peer_pattern).
+#         PLANTED red, one at a time, in a scratch copy: (K1a) type test dropped -> 6; (K1b) the
+#         presented capability only -> 2 (H-2, PD-2 root); (K2) the expiry filter back -> 4;
+#         (K4) an undecodable entry read as absent -> 9; (K5a) null malformed again -> 4; (K5b)
+#         null counted as present on the presented chain -> 1; (K6) null capability allowed -> 4;
+#         (K7) entry selected by operations/handlers alone -> 2; (K8a) the exception limited to
+#         installed built-ins -> 13; (K8b) bodies bound by pattern -> 5; (K9) the own register
+#         always writes a grant -> 4. PROOF_FLOOR unchanged (`lake build EntityCoreProofs` green).
+#   2759 = K-07f-1 alignment AL1: the unfinished row for an entity-native overwrite of a granted
+#         built-in dropped (out of scope); the echo-overwrite row now asserts the body stays bound.
+#   2760 = alignment AL3: + another type at a policy path is dead; the unreadable-member row
+#         rewritten (the entry decodes); the naming fails closed on an undecodable minted_under.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2760}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

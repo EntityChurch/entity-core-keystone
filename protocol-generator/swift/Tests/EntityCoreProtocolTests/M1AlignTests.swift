@@ -11,9 +11,10 @@
 //  A3 the no-grant-scope test reads `requested_scope` and `internal_scope` ONLY, at install and
 //     at dispatch, one predicate (§6.2 0.8.3.27/0.8.3.29, §6.8 item 1). BEFORE: install also read
 //     `max_scope`, so `system/tree` was minted an empty grant.
-//  A4 with conformance OFF, the `system/validate/*` handlers are not consulted by the no-scope
-//     predicate: it reads the set of handlers THIS RUN installed (`ownNoScopePatterns`), never a
-//     table. Green from the start (evidence, not a fix); the plant proves it bites.
+//  A4 with conformance OFF, the `system/validate/*` bodies do not run: REWRITTEN 2026-12-07 by
+//     K8 (K07fTests) — the no-scope exception now reads the handler's own fields, and a compiled
+//     body is bound only to the entity the peer installed (`bodyBound`), so a tree-written echo
+//     entity is admitted grantless and answers 501. (Was: the predicate read `ownNoScopePatterns`.)
 //
 // PLANTS (2026-12-07, a scratch copy mounted over the source path, the repo read-only, full
 // suite each; the unplanted tree ran 651 · 0 failures · 0 skips):
@@ -189,7 +190,10 @@ final class M1AlignTests: XCTestCase {
         }
         // (2) the policy reader (`entryIsLive`, F6's same predicate).
         func entry(_ extra: [(String, CBORValue)]) throws -> Entity {
-            try Model.make(type: "system/capability/policy-entry", fields: [("grants", .array([]))] + extra).entity
+            // K4 (2026-12-07): `peer_pattern` is REQUIRED on the type; an entry without it does not
+            // decode and is dead, so this fixture now carries it.
+            try Model.make(type: "system/capability/policy-entry",
+                           fields: [("grants", .array([])), ("peer_pattern", .text("default"))] + extra).entity
         }
         var live = await p.entryIsLive(try entry([]))
         XCTAssertTrue(live, "control: minted_under absent → live on its own expires_at")
@@ -240,7 +244,7 @@ final class M1AlignTests: XCTestCase {
                r.data.bytesAt("grantee") == local.identityHash, r.data.arrayAt("grants")?.isEmpty == true { issuedGrants += 1 }
         }
         XCTAssertEqual(issuedGrants, 0, "no empty self-grant was minted and recorded")
-        let admitted = await p.isOwnNoScopeHandler(pattern: "system/tree")
+        let admitted = await p.isNoGrantScopeHandler(pattern: "system/tree")
         XCTAssertTrue(admitted, "dispatch: the same predicate admits the absence")
         let own = await p.validateOwnGrant(pattern: "system/tree")
         XCTAssertNil(own, "its absent grant admits nothing")
@@ -273,28 +277,30 @@ final class M1AlignTests: XCTestCase {
 
     // MARK: - A4
 
-    /// With conformance OFF: `system/validate/echo` is not a peer-installed no-scope handler — the
-    /// predicate answers false; with nothing at the path, dispatch is 404 (an uninstalled path); and
-    /// a no-scope handler entity a party writes there directly is NOT dispatched under the
-    /// exception (the compiled echo body does not run). CONTROL: conformance ON → admitted, 200.
-    /// PLANT: seed the no-scope set with the conformance patterns whatever the flag.
+    /// With conformance OFF: nothing at `system/validate/echo` → 404 (an uninstalled path). A
+    /// no-scope handler entity a party writes there directly IS admitted grantless (K8: the
+    /// exception is keyed on the handler's own fields) but has NO runnable body — the compiled
+    /// echo body is bound only to the entity the peer installed — so it answers 501, and the echo
+    /// body does not run. CONTROL: conformance ON → the installed entity, served 200.
+    /// REWRITTEN 2026-12-07 (K8): until then this row pinned the planted entity as NOT admitted
+    /// (A4's `ownNoScopePatterns`) and asserted only "not 200".
+    /// PLANT: K8 (b) bind bodies by pattern regardless of installation → the echo body answers 200.
     func testA4ConformanceOffHandlersAreNotConsulted() async throws {
         let cap = try token(granter: local, grants: [grant(["system/validate/echo"], ["echo"], [])])
         let ping = try Model.make(type: "primitive/any", fields: [("ping", .uint(1))])
         let off = try await Peer(seed: seed, conformanceHandlers: false)
-        var admitted = await off.isOwnNoScopeHandler(pattern: "system/validate/echo")
-        XCTAssertFalse(admitted, "conformance off: not a peer-installed handler")
         var r = try await send(off, "system/validate/echo", "echo", params: ping, cap: cap, rid: "a4-off0")
         XCTAssertEqual(r.status, 404, "conformance off, nothing written: an uninstalled path (got \(r.code ?? ""))")
         let planted = try Model.make(type: "system/handler", fields: [("interface", .text("system/handler/system/validate/echo"))])
         await off.store.bind(path: lp + "system/validate/echo", planted.entity)
-        admitted = await off.isOwnNoScopeHandler(pattern: "system/validate/echo")
-        XCTAssertFalse(admitted, "a tree-written entity at the conformance pattern is not peer-installed")
+        var bound = await off.bodyBound(pattern: "system/validate/echo")
+        XCTAssertFalse(bound, "a tree-written entity at the conformance pattern carries no compiled body")
         r = try await send(off, "system/validate/echo", "echo", params: ping, cap: cap, rid: "a4-off1")
-        XCTAssertNotEqual(r.status, 200, "conformance off: the echo body ran under the no-scope exception")
+        XCTAssertEqual(r.status, 501, "conformance off: no runnable body (got \(r.code ?? ""))")
+        XCTAssertEqual(r.code, "unsupported_operation")
         let on = try await Peer(seed: seed, conformanceHandlers: true)
-        admitted = await on.isOwnNoScopeHandler(pattern: "system/validate/echo")
-        XCTAssertTrue(admitted, "control: conformance on → installed, no grant scope")
+        bound = await on.bodyBound(pattern: "system/validate/echo")
+        XCTAssertTrue(bound, "control: conformance on → the installed entity carries the body")
         r = try await send(on, "system/validate/echo", "echo", params: ping, cap: cap, rid: "a4-on")
         XCTAssertEqual(r.status, 200, "control: conformance on → served (got \(r.code ?? ""))")
     }

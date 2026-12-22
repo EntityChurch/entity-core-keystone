@@ -39,7 +39,10 @@ final class ServeBoundTests: XCTestCase {
         manifest += extra
         var req: [(String, CBORValue)] = [("manifest", .textMap(manifest))]
         if let rs = requestedScope { req.append(("requested_scope", rs)) }
-        try await peer.registerHandler(pattern: pattern, request: .textMap(req))
+        // K9 (2026-12-07): these rows read the grant `register` writes, so each is a register AT A
+        // CALLER'S REQUEST (all five writes); the peer's own register of a compiled empty-scope
+        // handler now writes no grant (K07fTests.testK9…).
+        try await peer.registerHandler(pattern: pattern, request: .textMap(req), atCallerRequest: true)
     }
 
     // (testBootstrapTreeTakesTheDefaultSelfGrant, testDefaultSelfGrantShape and

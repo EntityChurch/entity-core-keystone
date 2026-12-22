@@ -205,11 +205,14 @@ let r3 ~check =
   row ~check "R3 unregister aimed at a policy entry -> 404 not_registered" (unreg ("system/handler/system/capability/policy/" ^ pp)) not_registered;
   check "R3 ... the entry is still bound" (pbefore <> None && at p (abs p ("system/capability/policy/" ^ pp)) = pbefore);
   row ~check "R3 unregister at a path that holds nothing -> 404 not_registered" (unreg "system/handler/app/r3/none") not_registered;
-  check "R3 ANTECEDENT: app/r3/h registers" (register_demo p "app/r3/h" [] = 200);
+  (* RE-POINTED 2026-12-07 (our drift 3): an expression_path handler, which always receives a
+     grant; the peer's own compiled no-scope register writes none. *)
+  check "R3 ANTECEDENT: app/r3/h registers" (register_demo p "app/r3/h" [ (Cbor.Text "expression_path", Cbor.Text "app/r3/h-expr") ] = 200);
   Store.bind p.Peer.store ~path:(abs p "app/r3/h") (Model.make ~typ:"primitive/any" (Cbor.Map [ u64 "v" 1L ]));
   row ~check "R3 the handler's path rebound to a non-handler entity -> 404 not_registered" (unreg "system/handler/app/r3/h") not_registered;
   check "R3 ... its grant is still bound (nothing unbound)" (at p (grant_path p "app/r3/h") <> None);
-  check "R3 ANTECEDENT: app/r3/ok registers" (register_demo p "app/r3/ok" [] = 200);
+  (* RE-POINTED 2026-12-07 (our drift 3): an expression_path handler, so a grant is there to unbind. *)
+  check "R3 ANTECEDENT: app/r3/ok registers" (register_demo p "app/r3/ok" [ (Cbor.Text "expression_path", Cbor.Text "app/r3/ok-expr") ] = 200);
   row ~check "R3 admit twin: unregister a registered handler -> 200" (unreg "system/handler/app/r3/ok") ok200;
   check "R3 ... its manifest, interface and grant are unbound"
     (at p (abs p "app/r3/ok") = None && at p (abs p "system/handler/app/r3/ok") = None && at p (grant_path p "app/r3/ok") = None)

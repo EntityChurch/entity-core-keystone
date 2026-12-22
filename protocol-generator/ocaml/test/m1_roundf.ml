@@ -151,9 +151,12 @@ let f3 ~check =
   let other = recorded_root p y () in
   rowb ~check "F3 names T1 (authenticate), T2 (a second authenticate) and T3 (request)"
     (names p x t1 && names p x t2 && names p x t3);
-  rowb ~check "F3 ... and not an expired root, a revoked root or another identity's"
-    (not (names p x expired) && not (names p x revoked) && not (names p x other));
-  rowb ~check "F3 ... exactly three" (match named p x with Some l -> List.length l = 3 | None -> false);
+  (* REWRITTEN 2026-12-07 (-F F10, Amendment 3 §12.1: F3 names "every unrevoked root"): these
+     rows pinned "not an expired root" and "exactly three". An expired root is named. *)
+  rowb ~check "F3 ... and not a revoked root or another identity's"
+    (not (names p x revoked) && not (names p x other));
+  rowb ~check "F3 ... and an EXPIRED root IS named (-F F10)" (names p x expired);
+  rowb ~check "F3 ... exactly four" (match named p x with Some l -> List.length l = 4 | None -> false);
   rowb ~check "F3 the other identity's root is named for it" (names p y other);
   (* within expires_at + S the root is still live (§5.5's end test) *)
   let in_skew = recorded_root p x ~expires_at:(Int64.sub (Peer.now_ms ()) 1_000L) () in
@@ -239,8 +242,10 @@ let f3w ~check =
     | Error _ -> false in
   rowb ~check "F3W-X an expiring root, record dropped, a stored entry resting on it: named within expires_at + S"
     (names_at (Int64.add ex (Int64.sub Capability.skew_ms 1L)));
-  rowb ~check "F3W-X ... not named at expires_at + S"
-    (not (names_at (Int64.add ex Capability.skew_ms)));
+  (* REWRITTEN 2026-12-07 (-F F10): this row pinned "not named at expires_at + S". The naming
+     reads no clock; the root is still named. *)
+  rowb ~check "F3W-X ... and still named at expires_at + S (-F F10: no clock)"
+    (names_at (Int64.add ex Capability.skew_ms));
   (* -F F9 (Amendment 2 §11.3): an entry whose chain does not resolve FAILS THE NAMING
      CLOSED, though its readers refuse it too. BEFORE (Amendment 1 build, until 2026-12-07):
      "F3W an entry the stored-authority predicate refuses (unresolvable link) is skipped, not

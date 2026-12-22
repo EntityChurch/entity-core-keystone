@@ -166,7 +166,8 @@ final class Fold0838Tests: XCTestCase {
         let (ans, tok) = try await authenticate(p, conn: 1)
         expect(ans, 200, nil, "authenticate")
         XCTAssertEqual(nonce(tok)?.count, 16, "the handshake token carries a nonce")
-        let grant = try await p.registerHandler(pattern: "app/f34n")
+        // K9 (2026-12-07): a peer-own register of a compiled empty-scope handler writes no grant; this row needs one, so it declares a scope.
+        let grant = try await p.registerHandler(pattern: "app/f34n", request: k9ScopedRequest())
         XCTAssertEqual(nonce(grant)?.count, 16, "the handler grant `register` mints carries a nonce")
         let token = try XCTUnwrap(tok)
         let r = try await send(p, conn: 1, uri: lp + "system/capability", op: "request",

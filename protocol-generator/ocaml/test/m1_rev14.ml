@@ -170,8 +170,11 @@ let x3 ~check =
       check (Printf.sprintf "X3 no src/ file mentions %S (%s)" needle (String.concat "," hits)) (hits = []))
     [ "default_self_grant" ];
   let p = fresh '\xb5' in
-  check "X3 a handler the PEER registers with no scope -> an EMPTY grant"
-    (register_demo p "app/x3/self" [] = 200 && grants_at p "app/x3/self" = Some []);
+  (* REWRITTEN 2026-12-07 (our drift 3; §6.2 register step 3, "writes 3 and 4 do not
+     occur"): this row pinned "an EMPTY grant" for the peer's own register of a compiled
+     handler declaring no scope. It receives NO grant. *)
+  check "X3 a handler the PEER registers (compiled) with no scope -> NO grant"
+    (register_demo p "app/x3/self" [] = 200 && grants_at p "app/x3/self" = None);
   check "X3 ... an explicit internal_scope is kept"
     (register_demo p "app/x3/int" [ (Cbor.Text "internal_scope", Cbor.Array [ grant ~handlers:[ "system/tree" ] ~operations:[ "get" ] ~resources:[ "app/x3/*" ] ]) ] = 200
      && grants_at p "app/x3/int" = Some [ grant ~handlers:[ "system/tree" ] ~operations:[ "get" ] ~resources:[ "app/x3/*" ] ]);
@@ -245,7 +248,8 @@ let b1 ~check =
   let entry pp = Model.make ~typ:"system/capability/policy-entry" (Cbor.Map [ (Cbor.Text "peer_pattern", Cbor.Text pp); (Cbor.Text "grants", Cbor.Array []) ]) in
   let configure_in (p : Peer.t) pp =
     let exec = Wire.make_execute ~request_id:"b1" ~uri:"system/capability" ~operation:"configure" ~params:(entry pp) ~author:(h p.Peer.identity) () in
-    let o = Peer.capability_handler p exec ~caller_cap:None in
+    (* RE-POINTED 2026-12-07 (-F F13): the peer's own act, through its administrative entry. *)
+    let o = Peer.own_capability_act p exec in
     (o.Peer.status, Option.value ~default:"" (Model.text_field o.Peer.result "code"))
   in
   let pk = Identity.of_seed (String.make 32 '\xb7') in
@@ -286,7 +290,9 @@ let b2 ~check =
     (register p cc ~by:c ~cap:(tk, tks) "app/b2/out" ~extra:(rs [ grant ~handlers:[ "system/tree" ] ~operations:[ "put" ] ~resources:[ "app/b2/*" ] ])) sea;
   check "B2 ... nothing is registered" (at p (abs p "app/b2/out") = None && grant_entity p "app/b2/out" = None);
   check "B2 a handler the PEER registers carries no parent and no expires_at"
-    (register_demo p "app/b2/self" [] = 200
+    (* RE-POINTED 2026-12-07 (our drift 3): an expression_path handler, which always receives
+       a grant; the peer's own compiled no-scope register writes none. *)
+    (register_demo p "app/b2/self" [ (Cbor.Text "expression_path", Cbor.Text "app/b2/self-expr") ] = 200
      && match grant_entity p "app/b2/self" with
         | Some g -> Model.field g "minted_under" = None && Model.field g "expires_at" = None
         | None -> false)
@@ -339,7 +345,7 @@ let b3 ~check =
       ~author:(h p.Peer.identity) ()
   in
   check "B3 an entry the PEER writes itself -> 200, carrying neither expires_at nor parent"
-    ((Peer.capability_handler p exec ~caller_cap:None).Peer.status = 200
+    ((Peer.own_capability_act p exec).Peer.status = 200 (* -F F13: the administrative entry *)
      && match policy_at p z.Identity.peer_id with
         | Some en -> Model.field en "expires_at" = None && Model.field en "minted_under" = None
         | None -> false)

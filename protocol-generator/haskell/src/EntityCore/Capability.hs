@@ -27,7 +27,11 @@ module EntityCore.Capability
   , verifyRequest
   , checkPermission
   , checkPermissionDeclaring
+  , matchedGrant
   , constraintsDeclared
+    -- * -H H1: a link is a capability only if its type says so
+  , isCapabilityToken
+  , carriesMintedUnder
     -- * §1.5 one form per key_type (0.8.3.21) — the @peers@ dimension and paths
   , isCanonicalPeerIdT
   , peersScopeReadable
@@ -123,7 +127,7 @@ module EntityCore.Capability
 import Data.Bits ((.&.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -793,6 +797,21 @@ constraintsDeclared declared g = case grConstraints g of
 -- which is what 'checkPermission' passes).
 checkPermissionDeclaring :: [Text] -> Text -> Text -> Entity -> Entity -> Text -> Verdict
 checkPermissionDeclaring declared localPeer granterPeer exec token handlerPattern =
+  maybe Deny (const Allow) (matchedGrant declared localPeer granterPeer exec token handlerPattern)
+
+-- | -G G4 (core PROPOSAL-POST-0.8.4-G Amendment 1 §10.2, a @[MUST]@): THE GRANT ENTRY
+-- DISPATCH MATCHED — the FIRST entry of the presented capability's @grants@, in
+-- order, that passes every test of 'checkPermissionDeclaring''s loop; 'Nothing' when
+-- none does (DENY). 'checkPermissionDeclaring' IS this function's 'isJust', so the
+-- verdict and the entry a handler decides from can never come from two selections.
+-- A handler that applies a grant's @allowances@ or @constraints@ applies THIS entry's;
+-- any further decision from the caller's grants goes through 'checkPermission',
+-- 'checkGrantCovers' or 'checkPathPermission', never by matching grant fields itself.
+-- (No handler of this core peer applies @allowances@ or @constraints@ today: the
+-- built-ins read the caller's grants only through those three functions and §5.6's
+-- subset test. The entry is exposed for the next one.)
+matchedGrant :: [Text] -> Text -> Text -> Entity -> Entity -> Text -> Maybe Grant
+matchedGrant declared localPeer granterPeer exec token handlerPattern =
   let operation = fromMaybe "" (textField exec "operation")
       uri = fromMaybe "" (textField exec "uri")
       targetPeer = extractPeer localPeer uri
@@ -809,7 +828,9 @@ checkPermissionDeclaring declared localPeer granterPeer exec token handlerPatter
           && case resource of
             Nothing -> True
             Just r -> checkResourceScope localPeer granterPeer r (grResources g)
-   in if any grantOk (grantsOfToken token) then Allow else Deny
+   in case filter grantOk (grantsOfToken token) of
+        (g : _) -> Just g
+        [] -> Nothing
 
 -- ── §5.2 effective targets and §6.3 check_path_permission ─────────────────────
 
@@ -929,7 +950,8 @@ checkPathPermissionIn localPeer frame operation path token handlerPattern =
       -- return DENY". A null authority carries no grants; an entity that is not a
       -- capability token DENIES even if it carries a `grants` array (until
       -- 2026-10-01 'grantsOfToken' read any entity's `grants`, type unchecked).
-      entType token == "system/capability/token" && any grantOk (grantsOfToken token)
+      -- -H H2: "decodable as a capability" includes its type (§5.5).
+      isCapabilityToken token && any grantOk (grantsOfToken token)
 
 -- | §5.2's @check_grant_covers@ (the spec says implementations SHOULD expose it),
 -- transcribed. The grant probe: 'checkPermissionDeclaring''s loop with the target
@@ -966,7 +988,8 @@ checkGrantCovers :: [Text] -> Text -> Maybe Text -> Text -> Text -> Maybe Value 
 checkGrantCovers declared localPeer mframe handlerPath operation resourceTarget mcap =
   case (mcap, mframe) of
     (Just cap, Just frame)
-      | entType cap == "system/capability/token" ->
+      -- -H H2: "decodable as a capability" includes its type (§5.5).
+      | isCapabilityToken cap ->
           let targetPeer = extractPeer localPeer handlerPath
               handlerPattern = handlerPath
               declaredHere = if targetPeer /= localPeer then [] else declared
@@ -1417,6 +1440,29 @@ checkDelegationCaveats asSender f parent child depth =
                     _ -> True
                in depthOk && ttlOk
 
+-- | -H H1 (core PROPOSAL-POST-0.8.4-H DRAFT 1 §4, a @[MUST]@): "Every entity a chain
+-- collects is a @system/capability/token@." The signature rule separates entities by
+-- type, which is inside the hashed bytes; this is where a capability's type is read.
+-- One test, every caller: the chain step of 'verifyRequest', 'verifyChain' (stored
+-- authority reaches it through 'EntityCore.Peer.storedAuthorityLive', §1.4's
+-- presented-authority arm through 'presentedProvenance'), and H2's "decodable as a
+-- capability" at 'checkGrantCovers' and 'checkPathPermissionIn'.
+-- BEFORE (until 2026-12-07): no chain walker read a link's @type@; an entity of any
+-- type carrying a token's fields, signed by its granter, was a link.
+isCapabilityToken :: Entity -> Bool
+isCapabilityToken e = entType e == "system/capability/token"
+
+-- | Does a link CARRY @minted_under@ (C-10, §5.2 step 3)? §1.3: a present null is
+-- equivalent to absent, so @minted_under: null@ carries nothing. Any other present
+-- value — bytes, or a text / integer that would not decode — carries it, and the
+-- link is refused.
+-- BEFORE (until 2026-12-07): a present null was read as carrying it (403).
+carriesMintedUnder :: Entity -> Bool
+carriesMintedUnder e = case field e "minted_under" of
+  Nothing -> False
+  Just VNull -> False
+  Just _ -> True
+
 -- | §5.5 walk to root via parent hashes. Left on too-deep / unreachable.
 collectChain :: Resolver -> Entity -> Either Text [Entity]
 collectChain resolve = go (0 :: Int) []
@@ -1493,6 +1539,10 @@ verifyChain :: VCtx -> Text -> Resolver -> [(ByteString, Entity)] -> Entity -> C
 verifyChain ctx rootPeer resolve included capability =
   case collectChain resolve capability of
     Left _ -> ChainDenied
+    -- -H H1: the M3 loop's FIRST test, on every collected entity (the presented
+    -- capability and every parent fetched by hash), before root trust, the 401
+    -- carve-out, the multi-granter structure and any signature.
+    Right chain | not (all isCapabilityToken chain) -> ChainDenied
     Right chain ->
       let localPeer = vcLocal ctx
           root = last chain
@@ -1564,7 +1614,8 @@ verifyChain ctx rootPeer resolve included capability =
                     -- request -- the handler's own dispatch authority, its grantee this
                     -- peer -- which is never presented. Every link: a stored grant
                     -- reached as an ancestor is presented as much as the leaf.
-                    notMintedUnder = isNothing (field current "minted_under")
+                    -- K5 (§1.3): @minted_under: null@ is absent, not carried.
+                    notMintedUnder = not (carriesMintedUnder current)
                  in (granteeUnres, sigOk && caveatsOk && linkOk && notMintedUnder)
           results = zipWith step [0 ..] chain
           -- S-8: the one validity predicate on every link, leaf first. CAP-6a: a
@@ -1792,7 +1843,12 @@ verifyRequest ctx env =
                             -- precedes every other link test, G4's address format
                             -- tests included. (Until 2026-12-01 the format tests ran
                             -- first, so a chain failing both answered 400, not 403.)
-                            | any (isJust . (`field` "minted_under")) chain -> ReqAuthzDeny
+                            -- -H H1: every collected entity is a token, tested with
+                            -- the structural refusals and before every address test
+                            -- and signature (403 capability_denied). K5: a null
+                            -- minted_under is absent (§1.3), so it is not carried.
+                            | not (all isCapabilityToken chain) -> ReqAuthzDeny
+                            | any carriesMintedUnder chain -> ReqAuthzDeny
                             | chainHasUnrunAddress chain -> ReqUnsupportedFormat
                             | otherwise -> case verifyChain ctx (vcLocal ctx) carried included capability of
                                 ChainUnresolvable -> ReqUnresolvable

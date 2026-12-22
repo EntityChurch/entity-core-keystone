@@ -9,7 +9,7 @@
 --      it minted another.                                   → (F1a) (F1b) (F1c) (F1d)
 --      (the inversions of Fold0838Spec's P1–P5, whose rule -F withdraws)
 --   F3 (§6.2 *Withdrawal*, widened by Amendment 1 §10.2) the peer can name every
---      unexpired, unrevoked root whose grantee is the identity and which it holds,
+--      unrevoked root (expired or not since Amendment 3 F10) whose grantee is the identity and which it holds,
 --      through its issuance record or as a link of a chain a stored entry carrying
 --      @minted_under@ persisted ('issuedRootsFor'), failing closed.
 --                                                              → (F3a) (F3b) (F3c)
@@ -244,19 +244,21 @@ spec = describe "core -F DRAFT 1 + Amendment 1: a mint revokes nothing; withdraw
 
   -- ── F3 ────────────────────────────────────────────────────────────────────
   describe "F3 (section 6.2 Withdrawal, Amendment 1 section 10.2): issuedRootsFor" $ do
-    it "(F3a) names T1, T2 (two authenticates) and T3 (request's root), and not an expired, a revoked or another identity's root" $ do
+    -- RE-POINTED 2026-12-07 (-F Amendment 3 F10, §12.1: "every unrevoked root"): the
+    -- expired root WAS asserted not named; the naming reads no clock, so it is named.
+    it "(F3a) names T1, T2 (two authenticates), T3 (request's root) and an expired root (F10), and not a revoked or another identity's root" $ do
       h <- withPolicy [treeGet, requestG]
       (_, t1) <- handshake h (hClient h)
       (_, t2) <- handshake h (hClient h)
       reqEnv <- presentRawEnv h t1 "system/capability" "request" (makeEntity "system/capability/request" (VMap [(VText "grants", VArray [treeGet])])) Nothing
       Just (t3, _) <- pure (reqEnv >>= tokenOf)
-      _expired <- recordedRoot h (Just (hClient h)) [(VText "expires_at", VUInt 6)]
+      expired <- recordedRoot h (Just (hClient h)) [(VText "expires_at", VUInt 6)]
       revoked <- recordedRoot h (Just (hClient h)) [(VText "tag", VText "revoked")]
       bindAt h ("system/capability/revocations/" <> hexOf (entHash revoked))
         (makeEntity "system/capability/revocation" (VMap [(VText "token", VBytes (entHash revoked)), (VText "revoked_at", VUInt 1)]))
       _ <- recordedRoot h (Just q) [(VText "tag", VText "other")]
       named <- namesFor h (hClient h)
-      (answer reqEnv, hashes named) `shouldBe` ((200, Nothing), Right (sort (map (hexOf . entHash) [fst t1, fst t2, t3])))
+      (answer reqEnv, hashes named) `shouldBe` ((200, Nothing), Right (sort (map (hexOf . entHash) [fst t1, fst t2, t3, expired])))
 
     it "(F3b) fails closed: a record binding another root, a record with no grantee, a failed listing, an unreadable stored entry, a stored root with no grantee are each an error" $ do
       -- a record whose path names one root and whose binding is another

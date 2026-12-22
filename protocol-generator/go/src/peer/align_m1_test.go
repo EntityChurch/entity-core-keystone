@@ -172,12 +172,14 @@ func TestA1RevokeAndConfigureCheckGrantCoversOnP(t *testing.T) {
 // A1's one input on which the old call (checkPermission on a synthetic probe EXECUTE)
 // and check_grant_covers disagree: a presented "capability" that is NOT a
 // system/capability/token — here a primitive/any carrying a token's fields, signed by
-// the local peer and recorded. This peer's verifyRequest and checkPermission test no
-// type, so it passes the dispatcher; check_grant_covers's first line ("capability is null
-// or not decodable as a capability: return DENY") refuses it. BEFORE (driven 2026-12-07
-// against the old call sites): revoke 200 with the marker written, configure 200 with
-// the entry written. Control: the same fields as a system/capability/token → 200.
-// PLANT: drop the type test in checkGrantCovers.
+// the local peer and recorded. When A1 landed this peer's verifyRequest tested no type,
+// so it passed the dispatcher and check_grant_covers's first line refused it. Since core
+// -H H1 (K-07f-1 K1, 2026-12-07) verifyRequest refuses it first, at the chain step, with
+// the same 403 capability_denied — so this row's plant (drop the type test in
+// checkGrantCovers) no longer turns it red; TestH2CheckGrantCoversAndPathPermissionReadTheType
+// holds check_grant_covers's own type test, in process. BEFORE (driven 2026-12-07 against
+// the old call sites): revoke 200 with the marker written, configure 200 with the entry
+// written. Control: the same fields as a system/capability/token → 200.
 func TestA1NonCapabilityPresentedIsDeniedOnP(t *testing.T) {
 	for _, row := range []struct {
 		why    string
@@ -293,7 +295,7 @@ func TestA2NonBytesMintedUnderDoesNotDecode(t *testing.T) {
 		}
 
 		// The withdrawal naming (F3/F9): an entry that does not decode is an error.
-		roots, err := p.IssuedRootsFor(f.y.IdentityHash(), nowMillis())
+		roots, err := p.IssuedRootsFor(f.y.IdentityHash())
 		if (err != nil) != row.refused {
 			t.Errorf("A2 withdrawal: %s: err %v, error want %v", row.why, err, row.refused)
 		}
@@ -312,7 +314,7 @@ func TestA2NonBytesMintedUnderDoesNotDecode(t *testing.T) {
 	p.store.Bind("/"+p.localPeer+"/system/capability/policy/a2", mustEntity("system/capability/policy-entry",
 		cbor.NewMap(cbor.Entry("peer_pattern", cbor.Text("a2")), cbor.Entry("grants", valList()),
 			cbor.Entry("minted_under", text))))
-	if _, err := p.IssuedRootsFor(f.y.IdentityHash(), nowMillis()); err == nil {
+	if _, err := p.IssuedRootsFor(f.y.IdentityHash()); err == nil {
 		t.Error("A2 withdrawal: a stored policy entry whose minted_under is a text string named without error")
 	}
 }

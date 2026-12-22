@@ -25,6 +25,9 @@
 --   A4 the no-scope exception consults only handlers this peer installed: with
 --      conformance off, @system/validate/*@ is not one ('ownNoScopeHandler' gates the
 --      conformance table on the flag; it already did — this pins it). → (A4)
+--      RE-POINTED 2026-12-07 by K8 (K07fSpec): the exception is keyed on the
+--      handler's own fields; installation decides only which handlers have a body.
+--      (A4) now answers 501, and P4 below no longer applies.
 --
 -- PLANTS (run 2026-12-07, each restored from a scratch copy, never from git):
 --   P1 drop the @peers@ match inside 'Cap.checkGrantCovers' → red: A1-revoke,
@@ -251,8 +254,14 @@ spec = describe "M1 alignment round (A1-A4)" $ do
       ((rStatus r, rCode r), fmap entHash got) `shouldBe` ((200, Nothing), Just (entHash e))
 
   -- ── A4 ────────────────────────────────────────────────────────────────────
-  describe "A4: the no-scope exception consults only handlers this peer installed" $
-    it "(A4) conformance OFF: a manifest written at system/validate/echo with no grant is not an own no-scope handler -> 403 permission_denied; control: conformance ON -> echo 200" $ do
+  -- RE-POINTED 2026-12-07 (K8, our drift 1): A4 pinned 403 permission_denied for
+  -- this input ("the no-scope exception consults only handlers this peer
+  -- installed"). §6.5 item 2's exception is keyed on the handler's own fields, and
+  -- §6.1 *No runnable body*: the written manifest has no grant scope and no body (the
+  -- echo body is bound only to the handler --validate installed) -> 501. What A4
+  -- still pins: ownNoScopeHandler (install's predicate) is False with conformance off.
+  describe "A4 (re-pointed by K8): a written system/validate/echo manifest is not an installed handler" $
+    it "(A4) conformance OFF: a manifest written at system/validate/echo with no grant -> 501 unsupported_operation (no body bound), not an own no-scope handler; control: conformance ON -> echo 200" $ do
       let run conformance = do
             h <- newH conformance
             if conformance
@@ -262,4 +271,4 @@ spec = describe "M1 alignment round (A1-A4)" $ do
             pure (ownNoScopeHandler (hPeer h) "system/validate/echo", (rStatus r, rCode r))
       off <- run False
       on <- run True
-      (off, on) `shouldBe` ((False, (403, Just "permission_denied")), (True, (200, Nothing)))
+      (off, on) `shouldBe` ((False, (501, Just "unsupported_operation")), (True, (200, Nothing)))

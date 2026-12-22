@@ -169,10 +169,10 @@ func TestRev12MarkerHasNoRevokedBy(t *testing.T) {
 	if _, ok := m.Uint("revoked_at"); !ok {
 		t.Error("marker revoked_at")
 	}
-	// The peer's own revoke (no author) writes no revoked_by either.
+	// The peer's own revoke writes no revoked_by either (the peer-level road, peerAct —
+	// K-07f-1 K6; it was a no-capability handler call, which revoke now denies).
 	params := mustEntity("system/capability/revoke-request", cbor.NewMap(cbor.Entry("token", cbor.Bytes(c.l1.Hash))))
-	own := MakeExecute("r12", "system/capability", "revoke", params)
-	capabilityHandler{p}.handleOp("revoke", &dispatchCtx{exec: own, included: c.inc})
+	p.peerAct("revoke", params)
 	if _, ok := m11Field(p, c.l1.Hash, "revoked_by"); ok {
 		t.Error("a marker the peer writes on its own decision carries revoked_by")
 	}

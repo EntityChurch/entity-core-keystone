@@ -152,13 +152,23 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
     hitScopedAs h [grantOf ["system/validate/echo"] ["echo"] ["*"]]
       `shouldReturn` (403, Just "capability_denied")
 
-  -- (4) covered caller, no grant AND no body -> permission_denied, never 501.
-  -- PLANT D4: test the body before the grant.
-  it "(4) no grant AND no body -> 403 permission_denied, never 501" $ do
+  -- (4) covered caller, no grant AND no body -> permission_denied, never 501, for a
+  -- handler that HAS a grant scope. PLANT D4: test the body before the grant.
+  -- RE-POINTED 2026-12-07 (K8, our drift 1): this row drove a registered handler with
+  -- an EMPTY grant scope and pinned 403. §6.5 item 2's exception is keyed on the
+  -- handler's OWN fields (no expression_path, internal_scope absent or empty), not on
+  -- who installed it: that handler's absent grant admits nothing and it has no
+  -- runnable body, 501 (§6.1). The 403 half now carries an internal_scope.
+  it "(4) no grant AND no body: with an internal_scope -> 403 permission_denied, never 501; with no grant scope -> 501 (K8)" $ do
     h <- newH True
-    registerApp h "rd-nobody" [] `shouldReturn` 200
+    let regG = grantOf ["system/handler"] ["register"] ["*", "/*/*"]
+    registerApp h "rd-nobody" [(VText "internal_scope", VArray [regG])] `shouldReturn` 200
     unbindAt h "system/capability/grants/app/rd-nobody"
-    hit h openGrants "app/rd-nobody" "run" `shouldReturn` (403, Just "permission_denied")
+    scoped <- hit h openGrants "app/rd-nobody" "run"
+    registerApp h "rd-noscope" [] `shouldReturn` 200
+    unbindAt h "system/capability/grants/app/rd-noscope"
+    noScope <- hit h openGrants "app/rd-noscope" "run"
+    (scoped, noScope) `shouldBe` ((403, Just "permission_denied"), (501, Just "unsupported_operation"))
 
   -- (4') antecedent of (4): grant present, no body -> 501 unsupported_operation.
   -- PLANT D4': restore the private spelling 501 no_handler_body.
@@ -330,12 +340,22 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
         ]
         `shouldBe` [False, False]
     -- PLANT B2d: accept ANY missing grant (drop the ownNoScopeHandler test).
-    it "(B2d) only a COMPILED no-scope handler's absence is accepted: a registered handler's, or a scoped built-in's, is 403" $ do
+    -- RE-POINTED 2026-12-07 (K8, our drift 1): until then a REGISTERED no-scope
+    -- handler's absent grant was 403 permission_denied (the exception was limited to
+    -- the handlers this peer installed). The exception is keyed on the handler's own
+    -- fields: no grant scope -> admits nothing, then 501 (no runnable body); a
+    -- registered handler WITH an internal_scope whose grant is gone stays 403.
+    it "(B2d) the no-scope exception is keyed on the handler's fields: a registered no-scope handler's absence -> 501 (admits nothing); a scoped one's -> 403" $ do
       h <- newH True
       registerApp h "b2-gone" [] `shouldReturn` 200
       unbindAt h "system/capability/grants/app/b2-gone"
-      (,) <$> hit h openGrants "app/b2-gone" "run" <*> ownGrantVerdict (hPeer h) 1 "app/b2-gone"
-        >>= (`shouldBe` ((403, Just "permission_denied"), Left "permission_denied"))
+      let regG = grantOf ["system/handler"] ["register"] ["*", "/*/*"]
+      registerApp h "b2-scoped" [(VText "internal_scope", VArray [regG])] `shouldReturn` 200
+      unbindAt h "system/capability/grants/app/b2-scoped"
+      gone <- (,) <$> hit h openGrants "app/b2-gone" "run" <*> (fmap entHash <$> ownGrantVerdict (hPeer h) 1 "app/b2-gone")
+      scoped <- (,) <$> hit h openGrants "app/b2-scoped" "run" <*> (fmap entHash <$> ownGrantVerdict (hPeer h) 1 "app/b2-scoped")
+      (gone, scoped)
+        `shouldBe` (((501, Just "unsupported_operation"), Right (entHash admitsNothing)), ((403, Just "permission_denied"), Left "permission_denied"))
       -- A3 (2026-12-07): system/tree IS an own no-scope handler (max_scope does not
       -- count); it read False until then.
       map (ownNoScopeHandler (hPeer h)) ["app/b2-gone", "system/tree", "system/validate/dispatch-outbound", "system/validate/echo"]

@@ -334,8 +334,12 @@ extension Peer {
     /// floor". Its `ttl_ms` still applies (the text is silent; see the report).
     func policyLifetimeTerms(_ m: (entry: Entity, live: Bool)?, createdAt: UInt64) -> [UInt64?] {
         guard let m else { return [] }
+        // AL2 (-F F12 with §4.4): an entry that does not decode is dead as an expired one is, and
+        // §4.4's "A dead entry keeps its restrictions — … its `ttl_ms` sets the token's lifetime"
+        // holds for it too: a `ttl_ms` that reads as a uint applies; one that does not reads as
+        // absent (`uintAt` → nil). BEFORE (K4 first build): nothing from it applied.
         var t: [UInt64?] = [Capability.addTTL(createdAt, m.entry.data.uintAt("ttl_ms"))]
-        if m.live { t.append(m.entry.data.uintAt("expires_at")) }
+        if m.live && Peer.policyEntryDecodes(m.entry) { t.append(m.entry.data.uintAt("expires_at")) }
         return t
     }
 
@@ -358,6 +362,10 @@ extension Peer {
     /// signature to check. (post-0.8.3.30 C DRAFT 2 §2 item 5a: "The same holds for the seed
     /// capability"; BEFORE: no reader here verified a seed entry's signature at all.)
     func entryIsLive(_ e: Entity) async -> Bool {
+        // K4 (-F F12): an entry that does not decode as a policy entry is DEAD — it matched
+        // (found by its path, `matchedPolicyEntry`), it grants nothing, and it suppresses
+        // `default`: never read as absent, never as live.
+        guard Peer.policyEntryDecodes(e) else { return false }
         if e.type == "system/capability/token" {
             guard let h = e.contentHash,
                   await store.signatureFoundAtPointer(signer: identity.peerEntity.entity, target: h) else { return false }
@@ -377,6 +385,45 @@ extension Peer {
         // BEFORE (until 2026-12-07): this reader walked its own way (the first link's validity
         // and `is_revoked`), apart from the handler-grant reader, which also read the record.
         return await storedAuthorityHolds(e, mintedUnder: ph, now: now)
+    }
+
+    /// K4 — core -F F12 (Amendment 3 §12.3): whether a stored entry at a policy path DECODES as a
+    /// policy entry. One that does not is DEAD at every reader (`entryIsLive` answers false, so
+    /// `policyGrants` grants nothing; `policyLifetimeTerms` applies nothing): it MATCHES — it is
+    /// found by its path and suppresses `default` — and it is never read as absent and never as
+    /// live. Readers: the handshake mint (`authenticate`, `renew`, the dialer's grant —
+    /// `mintGrant`) and `request`'s ceiling, all through `matchedPolicyEntry`. (`configure` reads
+    /// no stored entry; the withdrawal naming reads `minted_under` alone, through
+    /// `Peer.mintedUnder`, and fails closed on one that does not decode, §11.3.)
+    ///
+    /// Decodes iff, against the entry's declared type:
+    ///  * its type is `system/capability/policy-entry` (§6.9a.0, what `configure` writes) or
+    ///    `system/capability/token` (§6.9a.1's detached-signature shape, how this peer
+    ///    materializes its seed policy, whose signature `entryIsLive` then checks);
+    ///  * `grants` is present and an array (REQUIRED on both types; its entries' readability is
+    ///    `policyGrants`' own test, unchanged);
+    ///  * for a `policy-entry`, `peer_pattern` (REQUIRED) is a text string;
+    ///  * `ttl_ms` and `expires_at` are each absent, `null`, or an unsigned integer;
+    ///  * `minted_under` is absent, `null` (§1.3: absent, K5), or a byte string (A2: a non-bytes
+    ///    value does not decode).
+    /// BEFORE (until 2026-12-07): only a non-bytes `minted_under` was dead; an entry of another
+    /// type, or a non-uint `expires_at`, read through `uintAt` as ABSENT and the entry LIVED, its
+    /// grants applied; a non-uint `ttl_ms` was dropped and the rest of the entry applied.
+    nonisolated static func policyEntryDecodes(_ e: Entity) -> Bool {
+        let isEntry = e.type == "system/capability/policy-entry"
+        guard isEntry || e.type == "system/capability/token" else { return false }
+        guard let g = e.data.mapValue("grants"), g.arrayValue != nil else { return false }
+        if isEntry {
+            guard e.data.mapValue("peer_pattern")?.textValue != nil else { return false }
+        }
+        for key in ["ttl_ms", "expires_at"] {
+            if let v = e.data.mapValue(key) {
+                if case .null = v { continue }
+                guard v.uintValue != nil else { return false }
+            }
+        }
+        if case .undecodable = Peer.mintedUnder(e) { return false }
+        return true
     }
 
     // MARK: - Tree handler (§6.3)

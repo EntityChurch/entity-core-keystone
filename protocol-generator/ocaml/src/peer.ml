@@ -280,6 +280,45 @@ let own_no_scope (t : t) (pattern : string) : bool =
   let installed l = List.exists (fun (p, _, _) -> String.equal p pattern) l in
   declares_no_scope pattern && (installed bootstrap_handlers || (t.conformance && installed conformance_handlers))
 
+(* [body_bound t pattern]: a LANGUAGE-NATIVE body is bound to [pattern] (peer-relative or
+   absolute) only when THIS PEER INSTALLED the handler there itself -- every built-in at
+   bootstrap, and the two §7a conformance handlers only when --validate installed them.
+   §6.1 *No runnable body* / §6.8 item 1 (0.8.3.27): "a compiled handler with an empty
+   grant scope written into the tree directly has no body bound to it and answers `501`".
+   A handler entity written into the tree at a pattern where this peer has compiled code
+   does NOT get that code: what binds a body is the peer's install, never the pattern.
+   BEFORE (until 2026-12-07, our drift 1): the dispatcher selected the body by PATTERN, so
+   with --validate off a tree-written system/handler at system/validate/echo ran the echo
+   body. PLANT P-K8b (bind by pattern regardless of installation) -> m1_k07f "K8 ... echo"
+   rows red. *)
+let body_bound (t : t) (pattern : string) : bool =
+  let pattern = strip_local t pattern in
+  let installed l = List.exists (fun (p, _, _) -> String.equal p pattern) l in
+  installed bootstrap_handlers || (t.conformance && installed conformance_handlers)
+
+(* [tree_no_grant_scope t pattern]: §6.1's / §6.8 item 1's exception, keyed on the RESOLVED
+   handler's OWN FIELDS, not on who installed it: no `expression_path`, its `requested_scope`
+   and `internal_scope` each absent or empty, and NO grant at all at
+   system/capability/grants/{pattern} -- "whose absent grant admits nothing (§6.8) and which
+   answers `501`". (This peer's register never writes `requested_scope` onto the handler
+   entity -- it is a member of the request -- so a stored one exists only if written into the
+   tree; it is read here all the same.) Absent includes null (§1.3). A handler that has a
+   grant scope, or an `expression_path`, with its grant absent stays 403 permission_denied.
+   BEFORE (until 2026-12-07, our drift 1): only the peer's own installed built-ins
+   ([own_no_scope]) took the exception; every other compiled no-scope handler answered 403.
+   PLANT P-K8a (the exception restricted to installed built-ins again) -> m1_k07f "K8" 501
+   rows red. *)
+let tree_no_grant_scope (t : t) (pattern : string) : bool =
+  let empty = function None | Some Cbor.Null | Some (Cbor.Array []) -> true | Some _ -> false in
+  let abs_pattern = "/" ^ t.local_peer ^ "/" ^ strip_local t pattern in
+  match Store.get_at t.store ~path:abs_pattern with
+  | Some he when String.equal he.Model.typ "system/handler" ->
+      (match Model.field he "expression_path" with None | Some Cbor.Null -> true | Some _ -> false)
+      && empty (Model.field he "requested_scope")
+      && empty (Model.field he "internal_scope")
+      && Store.get_at t.store ~path:(Capability.grant_path_for ~local_peer:t.local_peer abs_pattern) = None
+  | _ -> false
+
 (* ── §6.9a seed policy ─────────────────────────────────────────────────────
 
    The declared identity → capability seed policy. Materialized into the tree at
@@ -329,18 +368,24 @@ let seed_entry_grants (t : t) (e : Model.entity) : Cbor.t list =
    only ([~legacy_parent]) -- the `parent` S-15 wrote there before the rename. A policy
    entry is never read through `parent` (configure strips it; a seed-shaped token at
    policy/ is §6.9a.0's, not stored authority). A present link that is not bytes is
-   [`Malformed]: the entry is refused, never read as unlinked. *)
+   [`Malformed]: the entry is refused, never read as unlinked.
+   core §1.3 (null is equivalent to absent), at every stored reader: `minted_under: null` is
+   NO `minted_under` -- the entry reads as unlinked (on a handler grant, the legacy `parent`
+   is then read as before). A non-bytes, NON-null value still does not decode (-F F12).
+   BEFORE (until 2026-12-07): null was [`Malformed], so the entry was refused at dispatch and
+   at resolution and the naming errored. PLANT P-K5s (null -> [`Malformed] again) ->
+   m1_k07f "K5 ... null" stored-reader rows red. *)
 let stored_link ?(legacy_parent = false) (e : Model.entity) : [ `None | `Link of string | `Malformed ] =
   match Model.field e "minted_under" with
   | Some (Cbor.Bytes mh) -> `Link mh
-  | Some _ -> `Malformed
-  | None -> (
+  | Some Cbor.Null | None -> (
       if not legacy_parent then `None
       else
         match Model.field e "parent" with
         | Some (Cbor.Bytes ph) -> `Link ph
         | Some _ -> `Malformed
         | None -> `None)
+  | Some _ -> `Malformed
 
 (* [minted_under_live] is THE stored-authority predicate (§6.2 "Mints at a caller's
    request" rule 3 at the reader, 0.8.3.26), the ONE function every reader of a stored
@@ -379,12 +424,45 @@ let minted_under_live ?(legacy_parent = false) (t : t) (e : Model.entity) : bool
           match Capability.collect_chain under ~resolve_fn:(Capability.resolve [] t.store) with
           | Error _ -> false
           | Ok chain ->
-              List.for_all (fun l -> Capability.temporal_now l = `Valid) chain
+              (* core -H H1 at stored authority (§6.5's dispatch-time grant validation and
+                 policy resolution): every link of the persisted chain is a
+                 system/capability/token, or the entry is refused / dead.
+                 PLANT P-H3 (drop this conjunct) -> m1_k07f "H-3" rows red. *)
+              List.for_all Capability.is_capability_link chain
+              && List.for_all (fun l -> Capability.temporal_now l = `Valid) chain
               && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store e [])
               && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store under [])))
 
+(* core -F F12 (PROPOSAL-POST-0.8.4-F-A Amendment 3 §12.3): does the entity stored at a
+   policy path DECODE as a policy entry? A `system/capability/policy-entry` decodes when
+   every member its type declares has its declared type: `grants` an array, `peer_pattern`
+   text, `ttl_ms` / `expires_at` uints, `notes` text, `minted_under` bytes (a system/hash;
+   A2: a non-bytes value does not decode) -- the optional ones absent or null (§1.3).
+   §6.9a.0's seed-shaped token decodes by its own reader ([seed_entry_grants], the
+   signature at the §3.5 pointer). Any other type at a policy path is no policy entry.
+   One that does not decode is DEAD at every reader: it MATCHES ([matched_policy_entry]
+   finds it by its path), GRANTS NOTHING, and so SUPPRESSES `default` -- never read as
+   absent, never as live. *)
+let policy_entry_decodes (e : Model.entity) : bool =
+  let opt ok k = match Model.field e k with None | Some Cbor.Null -> true | Some v -> ok v in
+  let uint = function Cbor.Uint _ -> true | _ -> false in
+  let text = function Cbor.Text _ -> true | _ -> false in
+  match e.Model.typ with
+  | "system/capability/token" -> true
+  | "system/capability/policy-entry" ->
+      (match Model.field e "grants" with Some (Cbor.Array _) -> true | _ -> false)
+      && (match Model.field e "peer_pattern" with Some (Cbor.Text _) -> true | _ -> false)
+      && opt uint "ttl_ms" && opt uint "expires_at" && opt text "notes"
+      && opt (function Cbor.Bytes _ -> true | _ -> false) "minted_under"
+  | _ -> false
+
+(* The ONE live-entry predicate every policy reader calls ([policy_entry_bound]: `request`'s
+   ceiling and `renew` / authenticate through [handshake_entry_bound]). -F F12: an entry
+   that does not decode is not usable -- dead, not absent.
+   PLANT P-F12 (read an undecodable entry as absent: [matched_policy_entry] skips it) ->
+   m1_k07f "F-12" row red. *)
 let entry_usable (t : t) (e : Model.entity) : bool =
-  Capability.temporal_now e = `Valid && minted_under_live t e
+  policy_entry_decodes e && Capability.temporal_now e = `Valid && minted_under_live t e
 
 (* §6.2's resolution: exact-match-or-default -- hex, then Base58, then `default`. The ONE
    matcher: the handshake (§6.9a) and `capability:request` (§6.2 steps 2-4) both call it.
@@ -489,7 +567,7 @@ let maybe_sweep_issued (t : t) : unit =
 
 (* ── -F F3, §6.2 *Withdrawal reaches live connections*, widened by Amendment 1 §10.2 ──
 
-   [issued_roots_for t ~identity ()] names every unexpired, unrevoked root whose grantee is
+   [issued_roots_for t ~identity ()] names every unrevoked root, expired or not (-F F10), whose grantee is
    [identity] (a system/peer content hash) and which this peer holds, "through its issuance
    record or as a link of a chain a stored entry carrying `minted_under` persisted" ([MUST]
    be able to; exposed here, SHOULD). A complete withdrawal is the policy write, then
@@ -502,12 +580,12 @@ let maybe_sweep_issued (t : t) : unit =
          policy entry (under system/capability/policy/) carrying `minted_under` (or, on a grant,
          the legacy `parent`): the persisted chain walked from that link through each
          token's `parent` to its root (the link with neither), named when its grantee is
-         [identity], it is unexpired and it is unrevoked. This is what reaches a root whose
+         [identity] and it is unrevoked. This is what reaches a root whose
          record was DROPPED (F6: what was built under it outlives the record).
    -F F9 (Amendment 2 §11.3, "whatever the state of that chain's other links"): the walk
    reads NO reader's verdict. An entry its readers refuse -- an interior link revoked,
    expired or not yet valid -- is still walked to its root, and the filter is on the ROOT
-   alone (grantee, unexpired, unrevoked). A refusal is a reading at one moment against one
+   alone (grantee, unrevoked). A refusal is a reading at one moment against one
    clock; a second, clock-dependent filter on the links between would let two peers name
    two lists for one store. The hops walked are exactly the readers' ([stored_link]:
    `minted_under`, or the legacy `parent` on a handler grant only; then each token's
@@ -517,8 +595,13 @@ let maybe_sweep_issued (t : t) : unit =
    is skipped: dispatch already refuses it." So revoking an interior link L, then dropping
    the root's record, hid the root from a withdrawal (-F F-10). PLANT P-F9 (the skip
    restored) -> m1_roundg "F-10" row red.
-   No issuer check (§5.5 *Root trust* admitted every stored root at its mint).
-   Expiry is §5.5's end test: at or past expires_at + S is expired ([Capability.request_expired]).
+   No issuer check (§5.5 *Root trust* admitted every stored root at its mint). No clock is
+   read ([?now] is kept for the callers that pass one, and is unused since F10).
+   -F F11 (Amendment 3 §12.2): the naming reads every entry this peer stores that carries
+   `minted_under`. This peer stores such an entry at exactly two homes -- a handler grant
+   (`register` at a caller's request) and a policy entry (`configure` at a caller's request);
+   it hosts no EXTENSION-IDENTITY `peer_config` and no other writer of the field
+   ([mint_token]'s ?minted_under has one caller, register; configure's entry is the other).
 
    FAILS CLOSED: a path that is listed but unreadable (a store read that raises, or a binding
    whose entity is not held), a record that does not bind the root its path names, a root
@@ -553,9 +636,14 @@ let issued_roots_for ?now (t : t) ~(identity : string) () : (Model.entity list, 
         if deep && deeper then walk (path ^ "/") acc else acc)
       acc (listing prefix)
   in
+  (* -F F10 (Amendment 3 §12.1): the filter on the root is ONE thing, a marker on it, which no
+     clock changes. An EXPIRED root is named too: its expiry is a reading against one clock,
+     and a clock that steps back would make it valid again after a complete withdrawal.
+     BEFORE (until 2026-12-07): `unexpired and unrevoked` -- a root at or past expires_at + S
+     was not named. PLANT P-F10 (the expiry filter restored) -> m1_k07f "F-11" row red. *)
+  ignore now;
   let live_root (r : Model.entity) =
-    (not (Capability.revocation_marker_exists ~local_peer:t.local_peer ~store:t.store r.Model.hash))
-    && match Model.uint_field r "expires_at" with Some ex -> not (Capability.request_expired ~now ex) | None -> true
+    not (Capability.revocation_marker_exists ~local_peer:t.local_peer ~store:t.store r.Model.hash)
   in
   let grantee_of what (r : Model.entity) =
     match Model.bytes_field r "grantee" with Some g -> g | None -> fail "issued roots: %s names no grantee" what
@@ -578,13 +666,17 @@ let issued_roots_for ?now (t : t) ~(identity : string) () : (Model.entity list, 
       (* a record is bound at issued/{hex(h)}, one segment; a deeper path is no record *)
       (walk ~deep:false (issued_prefix t) []);
     (* (b) through the chains stored entries carrying `minted_under` persisted *)
-    let stored ~legacy_parent prefix =
+    let stored ?(decodes = fun _ -> true) ~legacy_parent prefix =
       List.iter
         (fun (path, (e : Model.entity)) ->
           match stored_link ~legacy_parent e with
           | `None -> ()
           (* -F F9: no reader's verdict is read; a link that does not decode fails closed *)
           | `Malformed -> fail "issued roots: the link of %s does not decode" path
+          (* -F §11.3 / F12: "An entry that does not decode ... still fails the naming
+             closed" -- a policy entry carrying a link whose other members do not decode is
+             an Error, never a skip and never a walk (-F F12 reads it dead everywhere). *)
+          | `Link _ when not (decodes e) -> fail "issued roots: the entry at %s does not decode" path
           | `Link lh -> (
               let under =
                 match Store.get_by_hash t.store lh with
@@ -603,7 +695,7 @@ let issued_roots_for ?now (t : t) ~(identity : string) () : (Model.entity list, 
         (walk prefix [])
     in
     stored ~legacy_parent:true ("/" ^ t.local_peer ^ "/system/capability/grants/");
-    stored ~legacy_parent:false ("/" ^ t.local_peer ^ "/system/capability/policy/");
+    stored ~decodes:policy_entry_decodes ~legacy_parent:false ("/" ^ t.local_peer ^ "/system/capability/policy/");
     Ok (List.rev !out)
   with Unjudgeable m -> Error m
 
@@ -1740,7 +1832,9 @@ let own_tree_access (t : t) ~(pattern : string) ~(operation : string) (path : st
   (* B-2: an own no-scope handler holds no grant, and its absence admits nothing -- the
      sub-dispatch is refused as an empty grant's coverage check refuses it, and a grant
      planted at its path is never consulted. *)
-  if own_no_scope t pattern then
+  (* our drift 1: so does ANY compiled handler with no grant scope and no grant
+     ([tree_no_grant_scope]) -- its absent grant admits nothing, exactly as dispatch reads it. *)
+  if own_no_scope t pattern || tree_no_grant_scope t pattern then
     Error (err 403 "capability_denied" ~message:("handler " ^ pattern ^ " declares no scope and holds no grant: tree:" ^ operation ^ " " ^ path))
   else
   match own_grant_verdict t pattern with
@@ -2156,8 +2250,38 @@ let covers_capability_path (t : t) ~included ~(operation : string) ~(rel : strin
     (Some cap)
   = Capability.Allow
 
-let capability_handler (t : t) ?(included = []) (exec : Model.entity)
+(* core -F F13 (Amendment 3 §12.4, arch's ruling on our F335): "A null caller capability is
+   no authority here, as at §5.2: the peer's own withdrawal is a peer-level write (§6.8) or a
+   dispatch presenting an authority that covers P." The capability handler runs under ONE
+   of two authorities, and which one is decided by WHO CALLED, never by a value:
+     - [`Presented cap] -- every dispatch ([capability_handler], the dispatcher's only door):
+       [cap] is the caller's presented capability. At `revoke` / `configure` a [None] is NO
+       authority: check_grant_covers DENIES a null capability (§5.2), so 403
+       capability_denied and nothing is written.
+     - [`Own_act] -- the peer's own act (the operator's withdrawal, local configuration,
+       seeding), set ONLY by [own_capability_act] below: an administrative entry point no
+       request reaches (the dispatcher never calls it) and no handler sub-dispatches through
+       (no handler on this peer calls it). It is §12.4's "explicit state, set only at its
+       administrative entry", i.e. ROAD (a), the peer-level write, by another name. It writes
+       what the peer's own act writes (an entry carrying neither `expires_at` nor
+       `minted_under`), still bounded by the capability handler's OWN grant ([own_writes]).
+   BEFORE (until 2026-12-07): [~caller_cap:None] at `revoke` / `configure` WAS the peer's own
+   act -- "No caller (the peer's own act) is not bounded" -- inferred from the null, so any
+   in-process caller reaching the handler with no capability wrote markers and policy.
+   PLANT P-F13 (read [`Presented None] as [`Own_act] again) -> m1_k07f "F13" rows red. *)
+let rec capability_handler (t : t) ?(included = []) (exec : Model.entity)
     ~(caller_cap : Model.entity option) : outcome =
+  capability_handler_as t ~included exec ~authority:(`Presented caller_cap)
+
+(* The peer's own revoke / configure (road (a), above). Never reached from [dispatch]. *)
+and own_capability_act (t : t) ?(included = []) (exec : Model.entity) : outcome =
+  capability_handler_as t ~included exec ~authority:`Own_act
+
+and capability_handler_as (t : t) ~included (exec : Model.entity)
+    ~(authority : [ `Presented of Model.entity option | `Own_act ]) : outcome =
+  (* what `request` / `delegate` read, unchanged: the presented capability, or none *)
+  let caller_cap = match authority with `Presented c -> c | `Own_act -> None in
+  let own_act = (match authority with `Own_act -> true | `Presented _ -> false) in
   let op = Option.value ~default:"" (Model.text_field exec "operation") in
   let params = entity_field exec "params" in
   let author = Model.bytes_field exec "author" in
@@ -2208,18 +2332,19 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
          may revoke as they bound every other write" -- the caller's grant entry covering
          system/capability:revoke must also cover that path, read in its granter's frame
          (section 5.5a); else 403 capability_denied. 0.8.3.42 names the function:
-         check_grant_covers ([covers_capability_path]). No caller (the peer's own act) is not
-         bounded. The marker is the landed {token, reason?, revoked_at}: revision 13
+         check_grant_covers ([covers_capability_path]). The peer's own act ([`Own_act]) is not
+         bounded; a NULL presented capability is no authority (-F F13). The marker is the landed {token, reason?, revoked_at}: revision 13
          section 0.4 withdrew its expires_at ("a marker is a write revoke's authority
          caused, and it is kept, as landed"), so nothing discards one by age. *)
       | Some token_h -> (
           let mpath = Capability.revocation_marker_path ~local_peer:t.local_peer token_h in
           let covered =
-            match caller_cap with
-            | None -> true
-            | Some cap ->
-                covers_capability_path t ~included ~operation:"revoke"
-                  ~rel:("system/capability/revocations/" ^ Model.hex token_h) cap
+            own_act
+            || match caller_cap with
+               | None -> false   (* -F F13: a null capability is no authority *)
+               | Some cap ->
+                   covers_capability_path t ~included ~operation:"revoke"
+                     ~rel:("system/capability/revocations/" ^ Model.hex token_h) cap
           in
           if not covered then err 403 "capability_denied" ~message:"revoke: the grant does not cover the marker path"
           else
@@ -2237,9 +2362,10 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
                 ok Wire.empty_params))
   | "configure" -> (
       let configure_covers pp =
-        match caller_cap with
-        | None -> true
-        | Some cap -> covers_capability_path t ~included ~operation:"configure" ~rel:("system/capability/policy/" ^ pp) cap
+        own_act
+        || match caller_cap with
+           | None -> false   (* -F F13: a null capability is no authority *)
+           | Some cap -> covers_capability_path t ~included ~operation:"configure" ~rel:("system/capability/policy/" ^ pp) cap
       in
       let configure_entry pp =
         match params with
@@ -2260,8 +2386,9 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
                        (below, the caller) has decided its form, whatever `resource` names --
                        by the same predicate `revoke` applies to its marker path
                        ([covers_capability_path]: §5.2 check_grant_covers, as §6.2 names it).
-                       After classification's 400s, before scope_exceeds_authority. No caller
-                       (the peer's own act) is not bounded. BEFORE (until 2026-12-01): only
+                       After classification's 400s, before scope_exceeds_authority. The peer's
+                       own act ([`Own_act]) is not bounded; a NULL presented capability is no
+                       authority (-F F13): 403 capability_denied, nothing written. BEFORE (until 2026-12-01): only
                        the operation was checked (by the dispatcher, on `resource`), so a
                        grant for one entry could write any peer's, `default` included.
                        PLANT P-F2: drop this arm -> m1_d41 "F2" rows red. *)
@@ -2479,7 +2606,27 @@ let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcom
              peer's own registrations carry neither. *)
           let expires_at = Option.bind caller_cap (fun c -> Model.uint_field c "expires_at") in
           let minted_under = Option.map (fun (c : Model.entity) -> c.Model.hash) caller_cap in
-          let token, sgn = mint_token t ~grantee_hash:t.identity.identity_hash ?minted_under ~created_at:created ?expires_at ~grants:grant_scope () in
+          (* §6.2 register, step 3 (0.8.3.27; the grant-scope condition 0.8.3.29):
+               no_grant_scope = (requested_scope is absent or empty)
+                                and (internal_scope is absent or empty)
+               if presented is null and no_grant_scope and expression_path is absent:
+                 grant = absent      ; writes 3 and 4 do not occur [MUST]
+             "Absent" includes null (§1.3). A register at a caller's request always writes
+             the grant (its `minted_under` is the only link back to the authorizing token),
+             and so does a handler with an `expression_path`.
+             BEFORE (until 2026-12-07, our drift 3): the peer's own register of a compiled,
+             no-scope handler minted, stored and signed an EMPTY grant.
+             PLANT P-K9 (always mint) -> m1_k07f "K9" rows red. *)
+          let empty_or_absent = function None | Some Cbor.Null | Some (Cbor.Array []) -> true | Some _ -> false in
+          let no_grant_scope = empty_or_absent (Model.field req "requested_scope") && empty_or_absent internal_scope in
+          let grant_absent =
+            caller_cap = None && no_grant_scope
+            && (match Model.map_get manifest "expression_path" with None | Some Cbor.Null -> true | Some _ -> false)
+          in
+          let minted =
+            if grant_absent then None
+            else Some (mint_token t ~grantee_hash:t.identity.identity_hash ?minted_under ~created_at:created ?expires_at ~grants:grant_scope ())
+          in
           let types =
             match Model.field req "types" with
             | Some (Cbor.Map kvs) -> List.filter_map (fun (k, v) -> match k with Cbor.Text tn -> Some (tn, v) | _ -> None) kvs
@@ -2491,7 +2638,8 @@ let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcom
              kept through [keep_verified] once the grant is bound (C DRAFT 7 item 3c). *)
           let persist = match caller_cap with Some cap -> authority_to_persist t ~included cap | None -> ([], []) in
           let paths =
-            [ abs pattern; abs interface_rel; abs ("system/capability/grants/" ^ pattern) ]
+            [ abs pattern; abs interface_rel ]
+            @ (if minted = None then [] else [ abs ("system/capability/grants/" ^ pattern) ])
             @ List.map (fun (tn, _) -> abs ("system/type/" ^ tn)) types
           in
           match own_writes t ~pattern:"system/handler" paths with
@@ -2499,16 +2647,19 @@ let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcom
           | None ->
           (* C DRAFT 10 item 3c: the chain is retained against the grant (3), whose binding is
              the authority it serves; its signatures are kept once the grant is bound. *)
-          retain_authority t persist ~owner:token;
+          Option.iter (fun (token, _) -> retain_authority t persist ~owner:token) minted;
           Store.bind t.store ~path:(abs pattern) handler_e;
           (* (2) associated types at system/type/{type_name}. *)
           List.iter (fun (tn, v) -> Store.bind t.store ~path:(abs ("system/type/" ^ tn)) (Model.make ~typ:"system/type" v)) types;
           (* (3) the grant + (4) its signature at the §3.5 pointer, kept through keep once
              the grant is bound (held). BEFORE (DRAFT 5): bound directly at the pointer
              under the handler's /*/system/signature/* grant. *)
-          Store.bind t.store ~path:(abs ("system/capability/grants/" ^ pattern)) token;
-          keep_authority_sigs t persist;
-          ignore (keep_verified t ~sigm:sgn.Model.data ~idm:t.identity.Identity.peer_entity.Model.data);
+          (match minted with
+           | Some (token, sgn) ->
+               Store.bind t.store ~path:(abs ("system/capability/grants/" ^ pattern)) token;
+               keep_authority_sigs t persist;
+               ignore (keep_verified t ~sigm:sgn.Model.data ~idm:t.identity.Identity.peer_entity.Model.data)
+           | None -> ());
           (* (5) handler interface entity (discovery index). *)
           let iface_e =
             Model.make ~typ:"system/handler/interface"
@@ -2517,7 +2668,9 @@ let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcom
           Store.bind t.store ~path:(abs interface_rel) iface_e;
           let result =
             Model.make ~typ:"system/handler/register-result"
-              (Cbor.Map [ (Cbor.Text "pattern", Cbor.Text pattern); (Cbor.Text "grant", token.data) ])
+              (Cbor.Map
+                 ((Cbor.Text "pattern", Cbor.Text pattern)
+                  :: match minted with Some (token, _) -> [ (Cbor.Text "grant", token.data) ] | None -> []))
           in
           ok result)
 
@@ -3374,14 +3527,21 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                       (* S-13 rev 4: the target handler's declared constraint keys, read
                          from its stored system/handler; absent = none (every built-in). *)
                       let constraint_keys = handler_constraint_keys t pattern in
-                      let permitted =
+                      (* core -G G4: check_permission's loop, answering the entry it MATCHED
+                         -- the first of the presented capability's `grants`, in order, that
+                         passes every test ([Capability.matched_grant]). This is the entry a
+                         handler applying a grant's `allowances` / `constraints` applies; no
+                         handler on this peer applies either (it hosts no EXTENSION-QUERY /
+                         -SUBSTITUTE), so it is held here and not threaded further, and no
+                         handler re-selects an entry from the caller's `grants`. *)
+                      let matched =
                         match granter_peer with
-                        | None -> false
+                        | None -> None
                         | Some granter_peer ->
-                            Capability.check_permission ~constraint_keys ~local_peer:t.local_peer ~granter_peer exec cap
+                            Capability.matched_grant ~constraint_keys ~local_peer:t.local_peer ~granter_peer exec cap
                               ~handler_pattern:pattern
-                            = Capability.Allow
                       in
+                      let permitted = matched <> None in
                       match permitted with
                       | false -> err 403 "capability_denied"
                       | true when !temporal_refusal <> None -> err 403 (Option.get !temporal_refusal)
@@ -3414,8 +3574,14 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                              is the absence accepted -- read as admitting nothing
                              ([own_no_scope]). Any other missing grant is 403
                              permission_denied. *)
+                          (* our drift 1 (§6.1 *No runnable body*, §6.8 item 1's exception):
+                             ANY resolved compiled handler with no grant scope and no grant is
+                             admitted with no authority of its own ([tree_no_grant_scope]); it
+                             has a runnable body only if this peer installed it
+                             ([body_bound]), so one written into the tree answers 501 below. *)
                           let own_grant =
                             if own_no_scope t (strip_local t pattern) then Ok None
+                            else if tree_no_grant_scope t pattern then Ok None
                             else Result.map Option.some (own_grant_verdict t (strip_local t pattern))
                           in
                           match own_grant with
@@ -3426,7 +3592,10 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                              absent (§2.10). BEFORE (until 2026-12-01): `once: true` was 501
                              once_unsupported, after a 501 unsupported_operation arm. *)
                           | Ok own_grant ->
-                          match strip_local t pattern with
+                          (* a language-native body only where this peer installed it
+                             ([body_bound]); anything else is the entity-native arm, which
+                             answers 501 for a handler with no expression_path. *)
+                          match (if body_bound t pattern then strip_local t pattern else "") with
                           (* §6.3 needs the caller's capability and the OWNING
                              handler's pattern, and BOTH are CARRIED from here
                              rather than recomputed: the handler-level check MUST

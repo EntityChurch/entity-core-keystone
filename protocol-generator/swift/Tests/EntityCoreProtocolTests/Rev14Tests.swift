@@ -207,20 +207,23 @@ final class Rev14Tests: XCTestCase {
     /// declares only `max_scope` (`system/tree`) and a registration keep an EMPTY grant.
     /// M1 alignment A3 (2026-12-07): `max_scope` is not a grant scope (§6.2 0.8.3.29), so
     /// `system/tree` joins the no-grant list; only the registration keeps an EMPTY grant.
+    /// K9 (2026-12-07, §6.2's register pseudocode): the peer's OWN register of a compiled handler
+    /// with no grant scope (`app/own`) now writes NO grant either — REWRITTEN: this row pinned an
+    /// EMPTY grant for it until 2026-12-07. A register at a caller's request still writes one
+    /// (K07fTests.testK9…); a peer-own register that declares a scope still gets exactly it.
     func testX3NoDeclaredScopeIsAnEmptyGrant() async throws {
         let peer = try await Peer(seed: localSeed, conformanceHandlers: true)
-        try await peer.registerHandler(pattern: "app/own")
-        for p in ["system/type", "system/protocol/connect", "system/validate/echo", "system/tree"] {
+        let none = try await peer.registerHandler(pattern: "app/own")
+        XCTAssertNil(none, "K9: the peer's own register of a compiled empty-scope handler mints no grant")
+        for p in ["system/type", "system/protocol/connect", "system/validate/echo", "system/tree", "app/own"] {
             let g = await ownGrant(peer, p)
-            XCTAssertNil(g, "\(p): a compiled no-scope handler holds no grant (B-2)")
+            XCTAssertNil(g, "\(p): a compiled no-scope handler holds no grant (B-2, K9)")
         }
-        for p in ["app/own"] {
-            let g = await ownGrant(peer, p)
-            XCTAssertNotNil(g, "\(p) has a grant")
-            XCTAssertEqual(g?.data.arrayAt("grants")?.count, 0, "\(p): no declared scope is an EMPTY grant")
-            XCTAssertNil(g?.data.mapValue("minted_under"), "\(p): the peer's own act carries no minted_under (B C-10)")
-            XCTAssertNil(g?.data.mapValue("expires_at"), "\(p): and no caller bound")
-        }
+        try await peer.registerHandler(pattern: "app/own-scoped", request: k9ScopedRequest())
+        let g = await ownGrant(peer, "app/own-scoped")
+        XCTAssertNotNil(g, "a peer-own register that declares a scope has a grant")
+        XCTAssertNil(g?.data.mapValue("minted_under"), "the peer's own act carries no minted_under (B C-10)")
+        XCTAssertNil(g?.data.mapValue("expires_at"), "and no caller bound")
     }
 
     // MARK: - B1: every built-in declares its scope, and its writes are checked against it

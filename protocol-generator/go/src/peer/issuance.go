@@ -97,21 +97,28 @@ func (p *Peer) SweepIssuanceRecords(now uint64) int {
 	return dropped
 }
 
-// IssuedRootsFor is -F F3 as Amendment 1 §10.2 widens it (§6.2 *Withdrawal reaches live
-// connections*, [MUST] to be able to, SHOULD expose): every unexpired, unrevoked root whose
-// grantee is identityHash and which this peer HOLDS, through either of two branches, the
-// union deduplicated by root hash:
+// IssuedRootsFor is -F F3 as Amendment 1 §10.2 widens it and Amendment 3 §12.1 (F10)
+// corrects it (§6.2 *Withdrawal reaches live connections*, [MUST] to be able to, SHOULD
+// expose): every UNREVOKED root — expired or not — whose grantee is identityHash and which
+// this peer HOLDS, through either of two branches, the union deduplicated by root hash:
 //
 //	(a) its issuance record (§5.1) — the tokens authenticate and renew delivered and
 //	    those request minted alike, since every root is recorded at mint and a mint
 //	    revokes nothing (§4.2, F1);
 //	(b) as the root of a chain a stored entry carrying `minted_under` persisted (§6.2
 //	    *Mints at a caller's request* rule 3; §6.5 *a handler that stores authority for
-//	    later*): every handler grant under /{local}/system/capability/grants/ and every
-//	    policy entry under /{local}/system/capability/policy/ carrying `minted_under`
-//	    (or the pre-rename `parent`, the reading storedAuthorityVerdict gives it), walked
+//	    later*): every entry bound under /{local}/system/capability/grants/ or
+//	    /{local}/system/capability/policy/ carrying `minted_under` (or the pre-rename
+//	    `parent`, the reading storedAuthorityVerdict gives it), WHATEVER ITS TYPE, walked
 //	    as storedAuthorityVerdict walks it (storedHop, resolved from durable state) to the
-//	    link carrying neither.
+//	    link carrying neither. -F Am. 3 F11: the subject is the field, not a list of
+//	    operations. The two homes are every place this peer's authority readers read a
+//	    stored `minted_under` entry — register writes the first, configure the second, and
+//	    a tree `put` there is read by the same readers — and nothing else this peer stores
+//	    is read as authority. A null `minted_under` is absent (§1.3): a root.
+//	    BEFORE (until 2026-12-07): a policy path's entry was walked only when it was a
+//	    system/capability/policy-entry; a token-shaped entry there carrying `minted_under`
+//	    was skipped as "minted under nothing".
 //
 // Branch (b) is what F6 makes necessary: a stored entry does not read its root's record
 // (§5.1), so a handler R registered under T1 outlives T1's dropped record, and a naming
@@ -129,12 +136,17 @@ func (p *Peer) SweepIssuanceRecords(now uint64) int {
 // that does not bind the root its path names, a root (from either branch) that names no
 // grantee, or a stored entry's chain that does not resolve (or cycles) — INCLUDING one
 // its readers refuse for exactly that reason — is an error, never a skip: a withdrawal
-// that silently missed one would leave a token live without saying so. Expiry is §5.5's
-// end test: at or past expires_at + S is expired.
+// that silently missed one would leave a token live without saying so.
+// THE NAMING READS NO CLOCK (-F Am. 3 F10): its one filter on a root is a marker, which no
+// clock changes. An expired root still held is named, and costs one `revoke`: a clock
+// that steps back past its expires_at must not return it after a complete withdrawal.
+// BEFORE (until 2026-12-07): the root was filtered on §5.5's end test (at or past
+// expires_at + S, against a `now` argument), so an expired root was not named and not
+// revoked, and read valid again if the clock stepped back. The `now` parameter is gone.
 // BEFORE (-F DRAFT 1, 2026-12-07): branch (a) only. BEFORE (Am. 1 build, 2026-12-07): an
 // entry storedAuthorityVerdict refused was skipped, its root unnamed and an unresolvable
 // chain read as "nothing to name" rather than an error.
-func (p *Peer) IssuedRootsFor(identityHash []byte, now uint64) ([]Entity, error) {
+func (p *Peer) IssuedRootsFor(identityHash []byte) ([]Entity, error) {
 	var roots []Entity
 	seen := map[string]bool{}
 	name := func(root Entity, where string) error {
@@ -143,9 +155,6 @@ func (p *Peer) IssuedRootsFor(identityHash []byte, now uint64) ([]Entity, error)
 			return errors.New("issued roots: the root at " + where + " names no grantee")
 		}
 		if !bytesEqual(grantee, identityHash) || revocationMarkerExists(p.localPeer, p.store, root.Hash) {
-			return nil
-		}
-		if ex, ok := root.Uint("expires_at"); ok && now >= ex+VALIDITY_SKEW_MS {
 			return nil
 		}
 		if k := hexOf(root.Hash); !seen[k] {
@@ -181,16 +190,12 @@ func (p *Peer) IssuedRootsFor(identityHash []byte, now uint64) ([]Entity, error)
 			return nil, err
 		}
 		for _, se := range entries {
-			if base == "system/capability/policy/" && se.e.Type != "system/capability/policy-entry" {
-				continue // a token-shaped seed entry: read by its signature, minted under nothing
-			}
 			if _, ok, bad := storedHop(se.e); !ok && !bad {
 				continue // minted by the peer's own act: a root, recorded (branch a) if presentable
 			}
 			// -F Am. 2 F9: NO reader's verdict is read here. An entry storedAuthorityVerdict
 			// refuses today (an interior link revoked, expired, not yet valid) is walked to
-			// its root like any other; only the ROOT is filtered (name: grantee, unrevoked,
-			// unexpired). BEFORE (2026-12-07, Am. 1 build): `if storedAuthorityVerdict(se.e)
+			// its root like any other; only the ROOT is filtered (name: grantee, unrevoked). BEFORE (2026-12-07, Am. 1 build): `if storedAuthorityVerdict(se.e)
 			// != VerdictAllow { continue }` — a clock-dependent second filter, so a withdrawal
 			// after a link was refused did not name the root, and two peers could return two
 			// lists for one store.

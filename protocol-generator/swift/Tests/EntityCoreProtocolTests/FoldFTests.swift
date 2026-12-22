@@ -6,7 +6,7 @@
 //   F1 (§4.2 [MUST]) a mint revokes nothing: authenticate, renew and the      testF1AFreshHandshakeRevokesNothing,
 //      dialer's mint leave every earlier token live and recorded              testF1AMintWritesNoMarkerAndKeepsEveryRecord
 //      (the inversions of Fold0838Tests' .38 and .41 rows)
-//   F3 (§6.2 *Withdrawal*) name every unexpired, unrevoked root whose grantee  testF3IssuedRootsForNamesEveryRoot
+//   F3 (§6.2 *Withdrawal*) name every unrevoked root (expired too, F10) whose   testF3IssuedRootsForNamesEveryRoot
 //      is the identity; fail closed on what cannot be judged                  testF3IssuedRootsForFailsClosed
 //   F3 widened (Am. 1 §10.2) … or which a stored `minted_under` entry's        testF3WidenedNamesTheRootsStoredAuthorityRestsOn
 //      persisted chain rests on, the record dropped or not
@@ -256,8 +256,10 @@ final class FoldFTests: XCTestCase {
 
     // MARK: - F3: every root issued to an identity
 
-    /// Every root for the identity — both handshakes' and request's — and nothing else: not
-    /// another identity's, not a revoked one, not an expired one.
+    /// Every root for the identity — both handshakes' and request's, and an EXPIRED one (-F F10,
+    /// Amendment 3 §12.1: the naming reads no clock) — and nothing else: not another identity's,
+    /// not a revoked one. REWRITTEN 2026-12-07 (K07f K2): this row pinned the expired root as NOT
+    /// named, and 3 roots; it is named, and 4.
     func testF3IssuedRootsForNamesEveryRoot() async throws {
         let p = try await Peer(seed: localSeed, seedPolicy: .debugOpen())
         let d1 = try await p.authenticateSession(1, as: r)
@@ -280,13 +282,14 @@ final class FoldFTests: XCTestCase {
         try await mark(p, revoked.hash)
         let others = try await recorded(other)
         let got = names(try await p.issuedRootsFor(r.identityHash, now: now))
-        for (name, t) in [("T1 (authenticate)", t1), ("T2 (a second authenticate)", t2), ("T3 (request)", t3)] {
+        for (name, t) in [("T1 (authenticate)", t1), ("T2 (a second authenticate)", t2), ("T3 (request)", t3),
+                          ("an expired root (F10)", expired)] {
             XCTAssertTrue(got.contains(Hex.encode(t.hash)), "F3: \(name) is not named")
         }
-        for (name, t) in [("an expired root", expired), ("a revoked root", revoked), ("another identity's root", others)] {
+        for (name, t) in [("a revoked root", revoked), ("another identity's root", others)] {
             XCTAssertFalse(got.contains(Hex.encode(t.hash)), "F3: \(name) is named")
         }
-        XCTAssertEqual(got.count, 3, "F3: \(got.count) roots named, want 3")
+        XCTAssertEqual(got.count, 4, "F3: \(got.count) roots named, want 4")
     }
 
     /// F3 fails closed: a record or a stored chain it cannot judge is an error, never a skip.

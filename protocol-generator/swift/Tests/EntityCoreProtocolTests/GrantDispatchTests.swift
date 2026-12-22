@@ -81,9 +81,15 @@ final class GrantDispatchTests: XCTestCase {
         return g
     }
 
-    func registerNoBody(_ p: Peer, _ rel: String, expressionPath: String? = nil) async throws {
+    /// `scoped`: the manifest declares a non-empty `internal_scope`, so the peer's own register
+    /// mints a grant (K9, 2026-12-07: with no grant scope it mints none).
+    func registerNoBody(_ p: Peer, _ rel: String, expressionPath: String? = nil, scoped: Bool = false) async throws {
         var manifest: [(String, CBORValue)] = [("name", .text(rel)), ("operations", .textMap([("run", .map([]))]))]
         if let e = expressionPath { manifest.append(("expression_path", .text(e))) }
+        if scoped {
+            manifest.append(("internal_scope", .array([SeedGrant(handlers: ["system/tree"], resources: [rel + "/*"],
+                                                                 operations: ["get"]).toValue()])))
+        }
         try await p.registerHandler(pattern: rel, request: .textMap([("manifest", .textMap(manifest))]))
     }
 
@@ -128,34 +134,36 @@ final class GrantDispatchTests: XCTestCase {
         for rel in ["system/validate/echo", "system/type", "system/protocol/connect", "system/tree"] {
             let bound = await p.store.isBound(path: grantPath(rel))
             XCTAssertFalse(bound, "\(rel): a no-scope built-in was given a grant")
-            let admitted = await p.isOwnNoScopeHandler(pattern: rel)
+            let admitted = await p.isNoGrantScopeHandler(pattern: rel)
             XCTAssertTrue(admitted, "\(rel)")
         }
         // Built-ins that declare a grant scope (`internal_scope`) are never admitted grantless.
         for rel in ["system/handler", "system/capability", granted] {
             let bound = await p.store.isBound(path: grantPath(rel))
             XCTAssertTrue(bound, "\(rel) declares a scope and holds a grant")
-            let admitted = await p.isOwnNoScopeHandler(pattern: rel)
+            let admitted = await p.isNoGrantScopeHandler(pattern: rel)
             XCTAssertFalse(admitted, "\(rel)")
         }
         let r = try await send(p, "system/validate/echo", "echo", try echoCap())
         XCTAssertEqual(r.0, 200, "the grantless no-scope built-in was refused: \(r.1 ?? "")")
     }
 
-    // A handler registered with no scope still holds a grant (its mint is always written), and
-    // its absence is NOT admitted: 403 permission_denied.
-    // PLANT: extend B-2's admission (or its no-mint) to registered handlers.
-    func testB2RegisteredNoScopeHandlerStillHasAGrant() async throws {
+    // REWRITTEN 2026-12-07 (K8 + K9; until then this row pinned "a registered no-scope handler
+    // still holds an EMPTY grant, and its absence is 403 permission_denied"). The PEER'S OWN
+    // register of a compiled handler with no grant scope writes NO grant (§6.2's register
+    // pseudocode, K9), and the no-grant-scope exception is keyed on the handler's own fields, not
+    // on who installed it (§6.5 item 2, K8): admitted grantless, no body bound → 501.
+    // With a declared scope and its grant removed it stays 403 permission_denied (row 4).
+    // PLANTS: K9 (b) mint the empty grant again; K8 (a) restrict the exception to built-ins.
+    func testB2RegisteredNoScopeHandlerHoldsNoGrantAndIs501() async throws {
         let p = try await peer()
         try await registerNoBody(p, "app/b2-reg")
         let g = await p.store.getAt(path: grantPath("app/b2-reg"))
-        XCTAssertNotNil(g, "a registered no-scope handler was given no grant")
-        XCTAssertEqual(g?.data.arrayAt("grants")?.count, 0)
-        let admitted = await p.isOwnNoScopeHandler(pattern: "app/b2-reg")
-        XCTAssertFalse(admitted)
-        await unbindGrant(p, "app/b2-reg")
+        XCTAssertNil(g, "K9: the peer's own register of a compiled no-scope handler minted a grant")
+        let admitted = await p.isNoGrantScopeHandler(pattern: "app/b2-reg")
+        XCTAssertTrue(admitted, "K8: the exception reads the handler's own fields")
         assertAnswer(try await send(p, "app/b2-reg", "run", try cap(["app/b2-reg"], ["run"])),
-                     403, "permission_denied", "B-2: a registered handler's missing grant")
+                     501, "unsupported_operation", "K8: no grant scope, no grant, no runnable body")
     }
 
     // A grant left at a no-scope built-in's path by a pre-B-2 run is unbound at boot (its
@@ -208,11 +216,13 @@ final class GrantDispatchTests: XCTestCase {
                      403, "capability_denied", "row 3")
     }
 
-    // (4) covered caller, no grant AND no body → permission_denied, never 501.
+    // (4) covered caller, no grant AND no body → permission_denied, never 501 — for a handler
+    // that DECLARES a grant scope (K8, 2026-12-07: one with none takes §6.5 item 2's exception
+    // and is 501; this row was re-pointed onto a declared `internal_scope` then).
     // PLANT: test the body before the grant.
     func testNoGrantAndNoBodyIsPermissionDenied() async throws {
         let p = try await peer()
-        try await registerNoBody(p, "app/rd-nobody")
+        try await registerNoBody(p, "app/rd-nobody", scoped: true)
         await unbindGrant(p, "app/rd-nobody")
         assertAnswer(try await send(p, "app/rd-nobody", "run", try cap(["app/rd-nobody"], ["run"])),
                      403, "permission_denied", "row 4")
@@ -225,7 +235,7 @@ final class GrantDispatchTests: XCTestCase {
     // check_permission.
     func testRlPrimeUncoveredCallerAtBodilessHandlerIsCapabilityDenied() async throws {
         let p = try await peer()
-        try await registerNoBody(p, "app/rd-nobody")
+        try await registerNoBody(p, "app/rd-nobody", scoped: true)   // K9: so it holds a grant
         assertAnswer(try await send(p, "app/rd-nobody", "run", try cap(["system/tree"], ["get"])),
                      403, "capability_denied", "row R-l′")
     }
@@ -234,7 +244,7 @@ final class GrantDispatchTests: XCTestCase {
     // PLANT: answer the no-body arm with 404 handler_not_found.
     func testNoBodyIsUnsupportedOperation() async throws {
         let p = try await peer()
-        try await registerNoBody(p, "app/rd-nobody")
+        try await registerNoBody(p, "app/rd-nobody", scoped: true)   // K9: so the grant is present
         assertAnswer(try await send(p, "app/rd-nobody", "run", try cap(["app/rd-nobody"], ["run"])),
                      501, "unsupported_operation", "row 4′")
     }

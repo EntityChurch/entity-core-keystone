@@ -82,10 +82,12 @@ func (f rdFixture) unbindGrant(rel string) {
 	f.p.store.Unbind(grantPathFor(f.p.localPeer, rel))
 }
 
-// An entity-native handler at app/<name>, optionally with an expression_path.
-func (f rdFixture) entityNative(name string, exprPath string) {
+// An entity-native handler at app/<name>, optionally with an expression_path, and any
+// extra manifest pairs (an internal_scope).
+func (f rdFixture) entityNative(name string, exprPath string, extra ...cbor.Pair) {
 	pairs := []cbor.Pair{cbor.Entry("name", cbor.Text(name)), cbor.Entry("operations",
 		cbor.NewMap(cbor.Entry("run", emptyMap())))}
+	pairs = append(pairs, extra...)
 	if exprPath != "" {
 		pairs = append(pairs, cbor.Entry("expression_path", cbor.Text(exprPath)))
 	}
@@ -141,10 +143,15 @@ func TestRdUncoveredCallerBeatsMissingGrant(t *testing.T) {
 
 // (4) covered caller, no grant AND no body → permission_denied, never 501.
 // PLANT: test the body before the grant (dispatch entity-native before validating).
+// REWRITTEN 2026-12-07 (K-07f-1 K8): the handler declares a NON-EMPTY internal_scope. This
+// row pinned 403 for a compiled handler with an EMPTY grant scope, no grant and no body,
+// which §6.1 / §6.8 item 1 answer 501 (TestK8TreeWrittenCompiledNoScopeIs501); with a grant
+// scope the missing grant is still 403 permission_denied ahead of the missing body.
 func TestRdNoGrantAndNoBodyIsPermissionDenied(t *testing.T) {
 	f := newRD(t, WithOpenGrants())
 	defer f.done()
-	f.entityNative("rd-nobody", "")
+	f.entityNative("rd-nobody", "", cbor.Entry("internal_scope", valList(grantSpec{
+		handlers: []string{"system/tree"}, operations: []string{"get"}, resources: []string{"app/*"}}.toCbor())))
 	f.unbindGrant("app/rd-nobody")
 	f.want("app/rd-nobody", "run", 403, "permission_denied", "row 4")
 }
@@ -154,7 +161,9 @@ func TestRdNoGrantAndNoBodyIsPermissionDenied(t *testing.T) {
 func TestRdNoBodyIsUnsupportedOperation(t *testing.T) {
 	f := newRD(t, WithOpenGrants())
 	defer f.done()
-	f.entityNative("rd-nobody", "")
+	// (K-07f-1 K9: a grant scope, so the own register writes the grant this antecedent names.)
+	f.entityNative("rd-nobody", "", cbor.Entry("internal_scope", valList(grantSpec{
+		handlers: []string{"system/tree"}, operations: []string{"get"}, resources: []string{"app/*"}}.toCbor())))
 	f.want("app/rd-nobody", "run", 501, "unsupported_operation", "row 4′")
 }
 

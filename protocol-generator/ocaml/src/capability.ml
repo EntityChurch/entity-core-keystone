@@ -660,8 +660,20 @@ let grant_covers ~local_peer ~granter_peer ~operation ~handler_pattern ~target_p
 (* [constraint_keys] -- the keys the target handler declares (S-13 rev 4), read by the
    dispatcher from its stored system/handler; [] (the default) = declares none, which
    is every built-in handler's declaration. *)
-let check_permission ?(constraint_keys = []) ~local_peer ~granter_peer (exec : Model.entity) (token : Model.entity)
-    ~(handler_pattern : string) : verdict =
+(* core -G G4 (PROPOSAL-POST-0.8.4-G-A Amendment 1 §10.2, a [MUST]): "When
+   `check_permission` allows a request, the entry it matched is the first entry of the
+   presented capability's `grants`, in order, that passes every test of its loop. A handler
+   that applies a grant's `allowances` or `constraints` to the request applies that
+   entry's." [matched_grant] IS check_permission's loop, answering that entry (or [None] =
+   DENY); [check_permission] is [matched_grant <> None], so the two cannot disagree about
+   which entry allowed. The dispatcher calls [matched_grant] and holds the entry it answers
+   (Peer.dispatch); a handler that needs a grant's allowances or constraints reads THAT
+   entry, never a re-selection over the caller's `grants` (no handler on this peer applies
+   either today: it hosts no EXTENSION-QUERY / -SUBSTITUTE).
+   PLANT P-G4 (select the first entry by `operations` / `handlers` alone) -> m1_k07f "G-5"
+   row red. *)
+let matched_grant ?(constraint_keys = []) ~local_peer ~granter_peer (exec : Model.entity) (token : Model.entity)
+    ~(handler_pattern : string) : grant option =
   let operation = Option.value ~default:"" (Model.text_field exec "operation") in
   let uri = Option.value ~default:"" (Model.text_field exec "uri") in
   let target_peer = extract_peer ~local_peer uri in
@@ -670,7 +682,13 @@ let check_permission ?(constraint_keys = []) ~local_peer ~granter_peer (exec : M
     constraints_declared ~constraint_keys g
     && grant_covers ~local_peer ~granter_peer ~operation ~handler_pattern ~target_peer ~resource g
   in
-  if List.exists grant_ok (grants_of_token token) then Allow else Deny
+  List.find_opt grant_ok (grants_of_token token)
+
+let check_permission ?(constraint_keys = []) ~local_peer ~granter_peer (exec : Model.entity) (token : Model.entity)
+    ~(handler_pattern : string) : verdict =
+  match matched_grant ~constraint_keys ~local_peer ~granter_peer exec token ~handler_pattern with
+  | Some _ -> Allow
+  | None -> Deny
 
 (* §5.2 check_grant_covers: the grant-probe helper -- check_permission's scope loop with
    the target tuple supplied directly. [handler_path] is the uri the dispatch WOULD
@@ -1308,6 +1326,17 @@ let check_delegation_caveats ?(as_sender = false) ~(f : int64) ~(parent : Model.
         depth_ok && ttl_ok
       end
 
+(* core -H H1: a link is a capability only if its type says so (§7.3: domain separation
+   between entities is by type, which is inside the hashed bytes). The one predicate the
+   chain step ([chain_verdict]) and the stored-authority reader (Peer.minted_under_live)
+   share. *)
+let is_capability_link (e : Model.entity) : bool = String.equal e.Model.typ "system/capability/token"
+
+(* A link CARRIES `minted_under` when the member is present and not null (§1.3: null is
+   equivalent to absent). Any other present value -- bytes or not -- carries it. *)
+let carries_minted_under (e : Model.entity) : bool =
+  match Model.field e "minted_under" with None | Some Cbor.Null -> false | Some _ -> true
+
 (* collect_authority_chain (§5.5) — walk to root via parent hashes. *)
 let collect_chain (cap : Model.entity) ~resolve_fn : (Model.entity list, string) result =
   let rec go current depth acc =
@@ -1535,13 +1564,32 @@ let chain_verdict ?root_peer ?(carried = false) ~local_peer ~store (capability :
   let f = now_ms () in
   match collect_chain capability ~resolve_fn with
   | Error _ -> Chain_denied
+  (* core -H H1 (PROPOSAL-POST-0.8.4-H-A DRAFT 1 §4, a [MUST]): "Every entity a chain
+     collects is a `system/capability/token`. One that is not is refused at the chain step,
+     `403 capability_denied`, with M3's structural checks and before any signature, at every
+     caller of this function." The FIRST structural test, over EVERY collected entity --
+     the presented capability and each parent reached by hash -- ahead of the `minted_under`
+     test, the multi-granter (quorum) test and every signature. Every caller inherits it:
+     verify_request's chain step ([~carried:true]), §1.4's presented-authority arm
+     ([target_minted_presented]) and [verify_capability_chain]. Stored authority at this
+     peer is not re-verified through here; its reader ([Peer.minted_under_live]) runs
+     [is_capability_link] over the persisted chain itself.
+     BEFORE (until 2026-12-07): no link's type was read here, so a `primitive/any` carrying
+     a token's fields and signed by its granter for any other purpose verified as a
+     delegation (-H §1).
+     PLANTS: P-H1a (drop the arm) -> m1_k07f "H-1", "H-2" rows red; P-H1b (test the
+     presented capability only) -> m1_k07f "H-2" rows red. *)
+  | Ok chain when not (List.for_all is_capability_link chain) -> Chain_denied
   (* B C-10 (§5.2 step 3, one row in §5.2a): a presented capability that carries
      `minted_under` is refused 403 capability_denied -- at ANY link of the presented
      chain, not the leaf alone (a stored grant reached as an ancestor is presented too).
      `minted_under` marks a grant minted at a caller's request, which is the handler's
      dispatch authority and never a credential. Without this, the renamed grant would
-     verify as a root token: the rename alone fails open. *)
-  | Ok chain when List.exists (fun c -> Model.field c "minted_under" <> None) chain -> Chain_denied
+     verify as a root token: the rename alone fails open.
+     core §1.3 (null is equivalent to absent): a link whose `minted_under` is null does
+     NOT carry it. BEFORE (until 2026-12-07): any present value, null included, refused.
+     PLANT P-K5p (null carries again) -> m1_k07f "K5 presented ... null" row red. *)
+  | Ok chain when List.exists carries_minted_under chain -> Chain_denied
   | Ok chain ->
       let root = List.nth chain (List.length chain - 1) in
       let root_ok =
@@ -1809,6 +1857,10 @@ let verify_request ?(deadline_passed = false) ~local_peer ~store (env : Model.en
                 | `Too_deep -> Req_chain_too_deep
                 | `Unrun -> Req_unsupported_format
                 | `Unreachable -> Req_authz_deny
+                (* AL4: -H H1 is the M3 loop's FIRST test, and §5.5 runs the M3 loop before the
+                   format loop: a non-token link answers 403 capability_denied even when it also
+                   carries an address under an unrun format. BEFORE: the named 400 won. *)
+                | `Ok chain when not (List.for_all is_capability_link chain) -> Req_authz_deny
                 | `Ok chain when chain_has_unrun_address chain -> Req_unsupported_format
                 | `Ok _ -> (
                     match chain_verdict ~carried:true ~local_peer ~store capability included with

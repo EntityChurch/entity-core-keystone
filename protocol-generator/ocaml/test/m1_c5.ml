@@ -469,7 +469,9 @@ let c5_kept ~check =
   let p = Peer.create ~seed:(String.make 32 '\xfd') ~open_grants:false ~conformance:true () in
   let lp = p.Peer.local_peer in
   let pattern = "app/c5/kept" in
-  check "C5-KEPT ANTECEDENT: register a handler" (register_demo p pattern [] = 200);
+  (* RE-POINTED 2026-12-07 (our drift 3): an expression_path handler, which always receives a
+     grant; the peer's own compiled no-scope register writes none. *)
+  check "C5-KEPT ANTECEDENT: register a handler" (register_demo p pattern [ (Cbor.Text "expression_path", Cbor.Text "app/c5/kept-expr") ] = 200);
   let gtok = Option.get (Store.get_at p.Peer.store ~path:(Capability.grant_path_for ~local_peer:lp pattern)) in
   let sp = "/" ^ lp ^ "/system/signature/" ^ Model.hex gtok.Model.hash in
   let before = Store.hash_at p.Peer.store ~path:sp in

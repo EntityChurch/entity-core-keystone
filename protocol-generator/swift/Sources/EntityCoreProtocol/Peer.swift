@@ -89,17 +89,23 @@ public final class HandlerContext: @unchecked Sendable {
     /// The peer on the other end of the session this request arrived on — the `audience` of
     /// any EXECUTE `outbound` sends (§3.2 0.8.3.26). `nil` for an internal context.
     public let sessionPeerID: String?
+    /// core -G G4 (`[MUST]`): the grant entry `check_permission` MATCHED at dispatch — the first
+    /// entry of `callerCapability.grants`, in order, passing every test of its loop
+    /// (`Capability.matchedGrant`). A handler that applies a grant's `allowances` or
+    /// `constraints` applies THIS entry's; it never re-selects one by matching grant fields.
+    /// `nil` on an internal context that never passed dispatch.
+    public let matchedGrant: Capability.GrantEntry?
     init(execute: Entity, included: [HashKey: Entity], pattern: String, suffix: String,
          resourceTarget: Capability.ResourceTarget?, callerIdentityHash: [UInt8]?,
          callerCapability: Entity?, handlerGrant: Entity? = nil,
          serveBound: [Capability.GrantEntry]?, callerFrame: String? = nil, outbound: OutboundDispatch?,
-         sessionPeerID: String? = nil) {
+         sessionPeerID: String? = nil, matchedGrant: Capability.GrantEntry? = nil) {
         self.execute = execute; self.included = included; self.pattern = pattern
         self.suffix = suffix; self.resourceTarget = resourceTarget
         self.callerIdentityHash = callerIdentityHash; self.callerCapability = callerCapability
         self.handlerGrant = handlerGrant; self.serveBound = serveBound
         self.callerFrame = callerFrame; self.outbound = outbound
-        self.sessionPeerID = sessionPeerID
+        self.sessionPeerID = sessionPeerID; self.matchedGrant = matchedGrant
     }
 }
 
@@ -221,7 +227,7 @@ public actor Peer {
         // occur for it"* — grant scope is `requested_scope` and `internal_scope`, each absent or
         // empty; *"`max_scope` does not count, because it is the serve bound and confers
         // nothing."* Decided by `compiledNoGrantScope` on the manifest just written — the SAME
-        // predicate dispatch asks (`isOwnNoScopeHandler`), so the two cannot read it apart.
+        // predicate dispatch asks (`isNoGrantScopeHandler`), so the two cannot read it apart.
         // Dispatch admits the absence for exactly these patterns and reads it as admitting
         // nothing; the serve bound is still `max_scope` where declared. A grant from a previous
         // run (a restored store) is unbound.
@@ -229,8 +235,8 @@ public actor Peer {
         // (`reach` = `max_scope`) while dispatch read `requested_scope`/`internal_scope` only, so
         // `system/tree` (`max_scope`, no `internal_scope`) was minted an EMPTY grant (writes 3
         // and 4, plus an issuance record) that authorized nothing.
+        installedManifests[pattern] = manifest.hash   // K8 / AL1: this pattern carries a body
         if Peer.compiledNoGrantScope(manifest.entity) {
-            ownNoScopePatterns.insert(pattern)
             let gp = "/" + p + "/system/capability/grants/" + pattern
             // post-0.8.3.30 C DRAFT 5 item 3a: "A peer keeps the signatures over its own handler
             // grants … at its own invariant pointers" — the stale grant goes, its signature
@@ -451,16 +457,49 @@ public actor Peer {
         }
     }
 
-    /// B-2: the patterns of the handlers this peer installed itself that declare no scope, and
-    /// so hold no grant (`installHandler`).
-    private var ownNoScopePatterns: Set<String> = []
+    /// K8 (keystone drift 1, 2026-12-07): the handlers whose LANGUAGE-NATIVE BODY this peer bound,
+    /// by pattern (the value, the hash of the manifest first installed, is not read — AL1). A body
+    /// runs only at a pattern the peer itself installed: a handler entity written into the tree at
+    /// an `app/` path, or at a pattern where this peer has a compiled body it did not install (the
+    /// `system/validate/*` bodies with conformance OFF), is bound to NO body and answers §6.1's
+    /// *No runnable body*, `501 unsupported_operation`.
+    /// BEFORE (until 2026-12-07): `invokeHandler` chose a body by pattern alone, so a tree-written
+    /// `system/handler` at `system/validate/echo` with conformance off ran the echo body.
+    private var installedManifests: [String: [UInt8]] = [:]
 
-    /// B-2: the one case where a missing own grant is NOT `403 permission_denied` — a handler
-    /// this peer compiled in and installed itself, whose entity declares no scope, with NOTHING
-    /// bound at its grant path. Any other absence (a registered handler, a declared scope, a
-    /// grant that is present but invalid) stays a refusal.
-    func isOwnNoScopeHandler(pattern: String) async -> Bool {
-        guard ownNoScopePatterns.contains(pattern) else { return false }
+    /// The peer's OWN (re)declaration of a handler at `pattern`: binds `manifest` there and records
+    /// `pattern` as installed, so its compiled body (if any) is bound (K8 / AL1). An administrative
+    /// entry, reachable from no request and no handler. A tree write over an already-installed
+    /// pattern keeps its body too (AL1); this is needed only to install a pattern anew.
+    func installManifest(pattern: String, _ manifest: Entity) async {
+        let path = "/" + localPeerID + "/" + pattern
+        await store.bind(path: path, manifest)
+        if let h = await store.hashAt(path: path) { installedManifests[pattern] = h }
+    }
+
+    /// Whether `pattern` (peer-relative) is one this peer installed a compiled body at (K8 / AL1).
+    /// §6.1: *"The mechanism for associating language-native code with a handler manifest is
+    /// implementation-defined"*; keystone's choice is the INSTALLED PATTERN. The handler entity at
+    /// that pattern, whoever last wrote it, is the manifest the body runs under (the tree is the
+    /// source of truth); a pattern this peer never installed has no body → 501.
+    /// BEFORE (AL1, 2026-12-07): bound to the installed manifest's HASH, so a tree write over an
+    /// installed built-in unbound its body.
+    func bodyBound(pattern: String) async -> Bool {
+        installedManifests[pattern] != nil
+    }
+
+    /// §6.5 item 2's exception and §6.1 (K8, keystone drift 1, 2026-12-07): a missing grant is NOT
+    /// `403 permission_denied` for ANY resolved handler — installed by this peer, registered, or
+    /// written into the tree — that is COMPILED (no `expression_path`) with an empty grant scope
+    /// (`grantScopeEmpty`: its stored `internal_scope`, and a stored `requested_scope` should an
+    /// entity carry one, each absent or empty; `max_scope` never counts) and with NOTHING bound at
+    /// its grant path. The test is keyed on the handler entity's own fields, never on whether the
+    /// peer installed it. Such a handler holds no grant and is dispatched admitting nothing; if no
+    /// body is bound to it (`bodyBound`) it answers `501 unsupported_operation`. A grant that is
+    /// PRESENT and invalid, or a declared grant scope with no grant, stays `403 permission_denied`.
+    /// BEFORE (M1 alignment A4 → 2026-12-07): the exception was limited to the patterns this run
+    /// installed (`ownNoScopePatterns`), so a tree-written compiled empty-scope handler answered 403.
+    func isNoGrantScopeHandler(pattern: String) async -> Bool {
         guard await store.getAt(path: Capability.grantPath(localPeerID: localPeerID, pattern: pattern)) == nil,
               let h = await store.getAt(path: "/" + localPeerID + "/" + pattern), h.type == "system/handler" else { return false }
         return Peer.compiledNoGrantScope(h)
@@ -913,11 +952,13 @@ public actor Peer {
         // handlers are installed without the field, so they declare none.
         let declared = Set((await store.getAt(path: resolved.pattern))?.data
             .arrayAt("constraint_keys")?.compactMap { $0.textValue } ?? [])
-        let permitted = Capability.checkPermission(
+        // -G G4: the verdict AND the entry it matched, from one function (the first entry, in
+        // `grants` order, passing every test); the entry rides in the context below.
+        let matched = Capability.matchedGrant(
             operation: operation, handlerPattern: handlerPatternRel, targetPeer: targetPeer,
             resourceTarget: resourceTarget, grants: Capability.grants(of: cap),
             localPeerID: localPeerID, granterFrame: granterFrame, declaredConstraintKeys: declared)
-        if !permitted {
+        if matched == nil {
             return (try? errorResponse(requestID: reqID, status: 403, code: "capability_denied")) ?? fallbackError()
         }
         // S-5's pinned order, rest of it: chain (above), scope (just above), validity (S-6 /
@@ -941,11 +982,12 @@ public actor Peer {
         // A grant minted at a caller's request is read with its `parent` link's validity and
         // revocation (§6.2 0.8.3.26, *Mints at a caller's request* rule 3); that link failing
         // is a check the grant fails, so it too is `permission_denied` (§6.8 0.8.3.26).
-        // B-2: a compiled no-scope handler the peer installed holds NO grant; that absence is
-        // accepted for it alone and admits NOTHING — an EMPTY serve bound (never nil-as-
+        // B-2 / K8: a compiled handler with an empty grant scope and NOTHING at its grant path —
+        // whoever wrote it (§6.5 item 2's exception is keyed on the handler's own fields) — holds
+        // NO grant; that absence is accepted for it alone and admits NOTHING — an EMPTY serve bound (never nil-as-
         // unbounded) and `handlerGrant: nil`, which every sub-dispatch and own write refuses.
         let ownGrant = await validateOwnGrant(pattern: handlerPatternRel)
-        let grantless = ownGrant == nil ? await isOwnNoScopeHandler(pattern: handlerPatternRel) : false
+        let grantless = ownGrant == nil ? await isNoGrantScopeHandler(pattern: handlerPatternRel) : false
         if ownGrant == nil && !grantless {
             return (try? errorResponse(requestID: reqID, status: 403, code: "permission_denied")) ?? fallbackError()
         }
@@ -967,7 +1009,11 @@ public actor Peer {
         // holds it to every handler's own switch.) 0.8.3.40 removed the `once` step that followed
         // it: a request carrying `once` is served as if it were absent. BEFORE (until
         // 2026-12-01): `once: true` was 501 once_unsupported here.
-        if !Peer.implementsOperation(pattern: handlerPatternRel, operation: operation) {
+        // K8: a body is bound only to a handler entity this peer installed (`bodyBound`); any
+        // other — tree-written at an `app/` path or at a pattern this peer has a body for — has
+        // no runnable body (§6.1) → 501, here, after check_permission and grant validation.
+        if !(await bodyBound(pattern: handlerPatternRel))
+            || !Peer.implementsOperation(pattern: handlerPatternRel, operation: operation) {
             return (try? errorResponse(requestID: reqID, status: 501, code: "unsupported_operation")) ?? fallbackError()
         }
 
@@ -976,7 +1022,7 @@ public actor Peer {
             execute: root, included: env.included, pattern: handlerPatternRel, suffix: resolved.suffix,
             resourceTarget: resourceTarget, callerIdentityHash: root.data.bytesAt("author"),
             callerCapability: caller, handlerGrant: ownGrant, serveBound: bound, callerFrame: granterFrame,
-            outbound: outbound, sessionPeerID: sess.remotePeerID)
+            outbound: outbound, sessionPeerID: sess.remotePeerID, matchedGrant: matched)
         return await invokeHandler(pattern: handlerPatternRel, operation: operation, requestID: reqID, ctx: ctx)
     }
 
@@ -1038,12 +1084,29 @@ public actor Peer {
     /// which answers `nil` for a non-bytes value, so such an entry read as the peer's OWN
     /// (no link to check): a stored grant was admitted and a policy entry lived on its own
     /// `expires_at`, and the naming skipped it.
+    ///
+    /// K5 (2026-12-07, §1.3: *a present `null` on an optional field is equivalent to absent*;
+    /// `-F` §12.3: *"`minted_under: null` is absent, not an entry that does not decode"*): a
+    /// `minted_under` of `null` reads `.absent`, at every reader of this function (both stored
+    /// readers and the naming) — and `carriesMintedUnder`, the presented chain's test, agrees.
+    /// Non-bytes, NON-null values still do not decode. BEFORE (A2 → 2026-12-07): `null` was
+    /// `.undecodable` — a stored grant refused, a policy entry dead, the naming errored.
     enum MintedUnderRead { case absent, link([UInt8]), undecodable }
 
     nonisolated static func mintedUnder(_ e: Entity) -> MintedUnderRead {
         guard let v = e.data.mapValue("minted_under") else { return .absent }
+        if case .null = v { return .absent }   // K5: §1.3, null is absent
         if case let .bytes(b) = v { return .link(b) }
         return .undecodable
+    }
+
+    /// §5.2 step 3's "a presented capability that carries `minted_under`" (B C-10), read as
+    /// `mintedUnder` reads it: carried iff present and not `null` (K5, §1.3). A non-null value of
+    /// any type is carried (and refused). BEFORE (until 2026-12-07): any present value, `null`
+    /// included, was "carried", so a link with `minted_under: null` was refused 403.
+    nonisolated static func carriesMintedUnder(_ e: Entity) -> Bool {
+        if case .absent = mintedUnder(e) { return false }
+        return true
     }
 
     /// -F F6 (core -F §10.1; §5.1 *A stored entry carrying `minted_under` does not read its
@@ -1084,6 +1147,12 @@ public actor Peer {
         guard let first = await store.getByHash(head) else { return false }
         var current = first
         for _ in 0...64 {
+            // core -H H1 at stored authority (§6.5, H-3): every link of the persisted chain is a
+            // `system/capability/token`, or the stored authority is refused (a handler grant fails
+            // dispatch-time validation, 403 permission_denied; a policy entry grants nothing) —
+            // first, before any other test of the link. BEFORE (until 2026-12-07): no link's type
+            // was read here.
+            guard Capability.isCapabilityToken(current) else { return false }
             guard Capability.linkValidity(current, now: now) == .valid else { return false }
             guard let ph = current.data.bytesAt("parent") else {
                 return !(await isRevoked(cap: first, capHash: head, snapshot: [:]))
@@ -1100,8 +1169,8 @@ public actor Peer {
     struct IssuedRootsError: Error, CustomStringConvertible { let description: String }
 
     /// -F F3 (§6.2 *Withdrawal reaches live connections*, `[MUST]` to be able to, SHOULD expose),
-    /// widened by Amendment 1 (§10.2): every unexpired, unrevoked root whose grantee is
-    /// `identityHash` and which this peer holds —
+    /// widened by Amendment 1 (§10.2) and Amendment 3 (§12.1 F10, §12.2 F11): every UNREVOKED root,
+    /// expired or not, whose grantee is `identityHash` and which this peer holds —
     ///
     ///  (a) through its ISSUANCE RECORD: the tokens `authenticate` and `renew` delivered and those
     ///      `request` minted alike, since every root is recorded at mint (§5.1) and a mint revokes
@@ -1112,6 +1181,10 @@ public actor Peer {
     ///      walked from `minted_under` (or a stored grant's legacy `parent`), then each link's own
     ///      `parent`, to the link with neither. Under F6 such an entry outlives its root's record,
     ///      so without (b) a withdrawal could not name the root it rests on.
+    ///      F11 (§12.2: *any entry this peer stores that carries `minted_under`, whichever
+    ///      operation or extension stored it*): those two are EVERY home on this peer — the only
+    ///      writers of `minted_under` are `register` (`registerHandler`) and `configure`
+    ///      (`capabilityConfigure`); this peer hosts no extension that stores one.
     ///
     /// Deduplicated by root hash. A complete withdrawal is the policy write, then `revoke` of
     /// every root this names.
@@ -1119,13 +1192,14 @@ public actor Peer {
     /// It FAILS CLOSED: a record or entry that is listed and cannot be read, a record that does
     /// not bind the root its path names, a root with no grantee, a persisted chain that does not
     /// resolve or runs past the depth bound is an ERROR, never a skip. No issuer check (§5.5 *Root
-    /// trust* admitted every stored root when it was persisted). Expiry is §5.5's end test: at or
-    /// past `expires_at + S` is expired.
+    /// trust* admitted every stored root when it was persisted). No clock is read (F10,
+    /// `rootNamed`). A `minted_under: null` is absent (K5); any other non-bytes value does not
+    /// decode and fails the naming closed (§11.3).
     ///
     /// -F F9 (Amendment 2 §11.3): THE NAMING READS NO READER'S VERDICT. A stored entry counts
     /// "whatever the state of that chain's other links": it is walked to its root whether or not
     /// `storedAuthorityHolds` refuses it now (an interior link revoked, expired or not yet valid),
-    /// and the only filter is on the ROOT (grantee, unexpired, unrevoked — `rootNamed`). A
+    /// and the only filter is on the ROOT (grantee, unrevoked — `rootNamed`; F10). A
     /// refusal is a reading against one clock; a second filter on the links between would let
     /// two peers return two lists for one store. BEFORE (2026-12-07, Amendment 1 build): an
     /// entry `storedAuthorityHolds` refused was SKIPPED — so a root whose record was dropped and
@@ -1188,16 +1262,20 @@ public actor Peer {
         return roots
     }
 
-    /// F3's test of one root: its grantee is `identityHash`, it is unexpired (§5.5's end test) and
-    /// unrevoked. A root that names no grantee cannot be judged: an error, never a skip.
+    /// F3's test of one root: its grantee is `identityHash` and it is unrevoked. A root that names
+    /// no grantee cannot be judged: an error, never a skip.
+    ///
+    /// -F F10 (Amendment 3 §12.1): THE NAMING READS NO CLOCK. Every UNREVOKED root is named,
+    /// expired or not — an expiry read at the naming is a reading against one clock, and a clock
+    /// that steps back makes an unnamed expired root valid again after a complete withdrawal. A
+    /// marker is permanent; it is the one filter. (`now` is still taken: nothing here reads it.)
+    /// BEFORE (until 2026-12-07): a root at or past `expires_at + S` was not named.
     private func rootNamed(_ root: Entity, _ h: [UInt8], for identityHash: [UInt8], now: UInt64,
                            at what: String) async throws(IssuedRootsError) -> Bool {
         guard let grantee = root.data.bytesAt("grantee") else {
             throw IssuedRootsError(description: "issued roots: the root at \(what) names no grantee")
         }
         guard grantee.elementsEqual(identityHash) else { return false }
-        if let ea = root.data.uintAt("expires_at"),
-           Capability.validity(start: nil, end: ea, f: now) == .expired { return false }
         return !(await revocationMarkerExists(h))
     }
 
@@ -1379,7 +1457,7 @@ public actor Peer {
         // request, which is the minting peer's dispatch authority and never presented. Read over
         // the one collection (-41-C G11: after collection). BEFORE (until 2026-12-01): before
         // the depth test, over a snapshot that read the store.
-        if chain.contains(where: { $0.data.mapValue("minted_under") != nil }) {
+        if chain.contains(where: { Peer.carriesMintedUnder($0) }) {
             return .authzDeny(code: "capability_denied")
         }
         // A K-of-N root counts the constituent signatures that verify (landed §5.5 M4).

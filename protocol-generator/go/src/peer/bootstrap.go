@@ -133,7 +133,8 @@ func (p *Peer) bootstrapHandlerEntities(spec bootstrapSpec) error {
 	if spec.maxScope != nil {
 		hpairs = append(hpairs, cbor.Entry("max_scope", spec.maxScope()))
 	}
-	p.store.Bind("/"+local+"/"+spec.pattern, mustEntity("system/handler", cbor.NewMap(hpairs...)))
+	he := mustEntity("system/handler", cbor.NewMap(hpairs...))
+	p.store.Bind("/"+local+"/"+spec.pattern, he)
 	p.store.Bind("/"+local+"/system/handler/"+spec.pattern, mustEntity("system/handler/interface", cbor.NewMap(
 		cbor.Entry("pattern", cbor.Text(spec.pattern)),
 		cbor.Entry("name", cbor.Text(spec.name)),

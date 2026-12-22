@@ -54,12 +54,16 @@ func registerDemo(t *testing.T, p *Peer, pattern string, extra ...cbor.Pair) {
 
 // An EXPLICIT empty scope is kept ("MAY be empty").
 // PLANT: treat an empty internal_scope as absent.
+// REWRITTEN 2026-12-07 (K-07f-1 K9): the handler carries an expression_path. §6.2's "MAY be
+// empty" is for a register at a caller's request and for an entity-native handler; the
+// peer's own register of a COMPILED handler with an empty grant scope writes no grant.
 func TestRcRegisterWithExplicitEmptyScopeKeepsIt(t *testing.T) {
 	p, err := NewPeer(make([]byte, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	registerDemo(t, p, "app/rc-empty", cbor.Entry("internal_scope", cbor.Value{Kind: cbor.KindArray}))
+	registerDemo(t, p, "app/rc-empty", cbor.Entry("internal_scope", cbor.Value{Kind: cbor.KindArray}),
+		cbor.Entry("expression_path", cbor.Text("app/rc-empty-expr")))
 	if g := grantsAt(t, p, "app/rc-empty"); len(g.Array) != 0 {
 		t.Fatalf("explicit internal_scope [] was replaced (%d entries) — the default is for ABSENT, not empty", len(g.Array))
 	}
@@ -88,12 +92,15 @@ func TestRcServeBoundIsDeclaredMaxScope(t *testing.T) {
 // Proposal §7 case (2), the antecedent of (1): no max_scope -> the own grant.
 // PLANT: return "no ceiling" (ok=false or a wildcard) when max_scope is absent —
 // the EXTENSION-TREE §8.5 reduction §6.8 names.
+// REWRITTEN 2026-12-07 (K-07f-1 K9): entity-native (an expression_path), so the own
+// register still writes its (empty) grant; a compiled one with an empty scope gets none.
 func TestRcServeBoundDefaultsToOwnGrant(t *testing.T) {
 	p, err := NewPeer(make([]byte, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	registerDemo(t, p, "app/rc-own", cbor.Entry("internal_scope", cbor.Value{Kind: cbor.KindArray}))
+	registerDemo(t, p, "app/rc-own", cbor.Entry("internal_scope", cbor.Value{Kind: cbor.KindArray}),
+		cbor.Entry("expression_path", cbor.Text("app/rc-own-expr")))
 	got, ok := p.serveBound("app/rc-own")
 	if !ok {
 		t.Fatal("serveBound reported no bound although the own grant exists")

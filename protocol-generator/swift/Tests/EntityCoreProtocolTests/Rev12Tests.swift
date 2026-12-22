@@ -328,7 +328,8 @@ final class Rev12Tests: XCTestCase {
 
     func testC2UnregisterAfterRebindingKeepsTheOtherTokensSignature() async throws {
         let peer = try await Peer(seed: localSeed)
-        try await peer.registerHandler(pattern: "app/c2")
+        // K9 (2026-12-07): a peer-own register of a compiled empty-scope handler writes no grant; this row needs one, so it declares a scope.
+        try await peer.registerHandler(pattern: "app/c2", request: k9ScopedRequest())
         let p = "/" + local.peerID + "/"
         // Another token this peer signed, its signature bound at its slot.
         let other = try token(local, y, parent: nil, nonce: 42)

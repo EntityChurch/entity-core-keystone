@@ -1194,6 +1194,41 @@ def checkPermission (localPeer granterPeer : String)
       (grantCoversTuple localPeer granterPeer operation handlerPattern targetPeer resource declaredKeys)
   then .allow else .deny
 
+/-- Core -G Amendment 1 G4 (§5.2, after `check_permission`'s pseudocode) `[MUST]`: *"A handler
+decides from the grant entry dispatch matched"*. When `checkPermission` allows a request, the
+entry it matched is the FIRST entry of the presented capability's `grants`, in order, that
+passes every test of its loop — `grantCoversTuple`, the same predicate, over the same list, in
+the same order, so this is `some` exactly when `checkPermission` answers `.allow`. Answers the
+RAW entry (a `Value`), so a handler that applies a grant's `allowances` or `constraints` reads
+that entry's own. Dispatch carries it in `DispatchCtx.matchedGrant`. Any further decision a
+handler makes from the caller's grants goes through `checkPermission`, `checkGrantCovers` or
+`checkPathPermission`, never by matching grant fields itself. (No handler of this peer applies
+`allowances` or `constraints` today; the entry is exposed for the first that does.)
+A separate function rather than a change to `checkPermission`, which is a proof surface
+(`checkPermission_no_grants_deny`). -/
+def matchedGrantEntry (localPeer granterPeer : String)
+    (exec token : Entity) (handlerPattern : String) (declaredKeys : List String := []) : Option Value :=
+  let operation := (textField exec "operation").getD ""
+  let uri := (textField exec "uri").getD ""
+  let targetPeer := extractPeer localPeer uri
+  let resource := field exec "resource"
+  let entries : List Value := match field token "grants" with | some (.array l) => l | _ => []
+  entries.find? (fun v =>
+    grantCoversTuple localPeer granterPeer operation handlerPattern targetPeer resource declaredKeys (parseGrant v))
+
+/-- Core -H H1 (§5.5 `verify_capability_chain`, the M3 loop's FIRST test, post-0.8.4 -H DRAFT 1)
+`[MUST]`: *"Every entity a chain collects is a `system/capability/token`"* — the presented
+capability AND every parent fetched by hash. One that is not is refused at the chain step, `403
+capability_denied`, with M3's structural checks and before any signature, at every caller: a
+request's chain (`verifyRequest`), stored authority (`storedAuthorityVerdict`, §6.5), and §1.4's
+presented-authority arm (`targetMintedPeersRelaxation`). The signature rule (§7.3) separates
+entities by type, which is inside the hashed bytes; read without its type, a signature over any
+entity the granter signed for another purpose would verify as a delegation.
+BEFORE (until 2026-12-07): no caller tested any link's type, so a `primitive/any` entity
+carrying a token's fields, signed by a holder, was that holder's delegation. -/
+def chainLinksAreTokens (chain : List Entity) : Bool :=
+  chain.all (·.typ == "system/capability/token")
+
 /-- §5.2 `check_grant_covers` (0.8.3.42 names it at `revoke` and `configure`, §6.2 *`revoke`
 and `configure` are authorized on the path they write*; §6.14 SHOULD expose it). The target
 tuple is supplied directly rather than extracted from an EXECUTE: `handlerPath` is the URI the
@@ -1216,6 +1251,7 @@ def checkGrantCovers (localPeer handlerPath operation : String) (resource : Opti
     (capability : Option Entity) (frame : Option String) (declaredKeys : List String := []) : Verdict :=
   match capability, frame with
   | some cap, some granterPeer =>
+    -- -H H2: "decodable as a capability" includes its type, `system/capability/token` (§5.5).
     if cap.typ != "system/capability/token" then .deny else
     let targetPeer := extractPeer localPeer handlerPath
     if (grantsOfToken cap).any
@@ -1325,6 +1361,7 @@ def checkPathPermission (localPeer operation path : String) (token : Entity)
   -- foreign-granted relative pattern (`app/*`, the granter's `app`) was read as the
   -- LOCAL peer's and a listing showed entries the dispatch check refuses.
   let rf := resourceFrame.getD localPeer
+  -- -H H2: "decodable as a capability" includes its type, `system/capability/token` (§5.5).
   token.typ == "system/capability/token" &&
   (grantsOfToken token).any (fun g =>
     g.wellTyped   -- §5.2 `grant_readable`, the same predicate dispatch calls (0.8.3.24, V-3)

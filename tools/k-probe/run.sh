@@ -19,6 +19,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 TO_STATUS=0; [ "${1:-}" = "--to-status" ] && { TO_STATUS=1; shift; }
+# Any other flag (`--help` included) is refused BEFORE the build: read as a peer name, it started a
+# full oracle build and a :Z run over the repo while builders were editing peers (2026-12-07).
+for a in "$@"; do case "$a" in -*) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2;; esac; done
 REPO="$PWD"
 . tools/podman-caps.sh
 GO_REPO="${GO_REPO:-$REPO/../entity-core-go}"

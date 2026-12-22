@@ -43,6 +43,7 @@ type Peer struct {
 	// grant stays a refusal.
 	noGrant map[string]bool
 
+
 	netOnce sync.Once
 	netSt   *netState // the sessions' shared bounds and records (transport.go)
 }
@@ -144,6 +145,64 @@ type dispatchCtx struct {
 	// observable here, but the field is named for the owner because that is what
 	// the parameter means.
 	pattern string
+
+	// matched is the grant entry dispatch matched (-G G4, §5.2: "A handler decides from
+	// the grant entry dispatch matched [MUST]") — the FIRST entry of callerCap's `grants`,
+	// in order, that passed every test of check_permission's loop (checkPermissionMatch).
+	// A handler that applies a grant's `allowances` or `constraints` applies THIS entry's
+	// (matchedGrant); any further decision from the caller's grants goes through
+	// checkPermission / checkGrantCovers / checkPathPermission, never by matching grant
+	// fields itself. hasMatched is false on a context dispatch did not build.
+	matched    grantRec
+	hasMatched bool
+
+	// peerAct is the peer's OWN administrative act (core -F Am. 3 F13, §6.2 / §6.8
+	// *Peer-level writes*): the operator's withdrawal (configure the entry, then revoke
+	// every root the naming names), local configuration. It is SET IN ONE PLACE ONLY,
+	// peerAct() below — the administrative entry, which builds its own context and is
+	// reachable from no request: runChain, the connect route and every handler's
+	// sub-dispatch build contexts that leave it false. It is NEVER inferred from a null
+	// capability: a context with no capability and no peerAct is no authority, and
+	// revoke and configure deny it 403 capability_denied (check_grant_covers on a null).
+	peerAct bool
+}
+
+// peerAct runs a system/capability operation (`revoke`, `configure`) as the peer's own
+// administrative act — §6.8 *Peer-level writes*, outside the dispatch chain: no
+// capability is presented, none is checked, and nothing is minted under one (the entry
+// carries neither `minted_under` nor `expires_at`). It is the one place dispatchCtx's
+// peerAct is set (core -F Am. 3 F13: "an explicit state, set only at its administrative
+// entry and reachable from no request and no handler's sub-dispatch").
+// BEFORE (until 2026-12-07): the peer's own act was a handler call with NO capability,
+// and revoke/configure read that null as the peer's own act — so any in-process caller
+// reaching system/capability with no capability wrote markers and policy entries.
+func (p *Peer) peerAct(op string, params Entity) outcome {
+	exec := MakeExecute("peer-act", "/"+p.localPeer+"/system/capability", op, params,
+		withAuthor(p.identity.IdentityHash()))
+	return capabilityHandler{p}.handleOp(op, &dispatchCtx{exec: exec, included: make(Included), peerAct: true})
+}
+
+// matchedGrant is the entry a handler applies (-G G4): dispatch's matched entry, or ok ==
+// false when this context was not built by dispatch (no entry was matched, so none is
+// applied). No handler of this peer applies allowances or constraints today; this is the
+// one accessor one must use.
+func (ctx *dispatchCtx) matchedGrant() (grantRec, bool) {
+	if ctx == nil || !ctx.hasMatched {
+		return grantRec{}, false
+	}
+	return ctx.matched, true
+}
+
+// boundBody is the language-native body bound to the handler at rel (peer-relative) —
+// K8 / AL1. §6.1: "The mechanism for associating language-native code with a handler
+// manifest is implementation-defined"; keystone's choice is the INSTALLED PATTERN. A body is
+// bound only when rel is a pattern the peer installed (p.handlers, filled by bootstrap — the
+// system/validate/* bodies only when --validate installed them); the system/handler entity at
+// rel, whoever last wrote it, is the manifest it runs under (the tree is the source of truth).
+// A handler entity at a pattern the peer never installed gets no body → 501.
+func (p *Peer) boundBody(rel string) (handler, bool) {
+	inst, ok := p.handlers[rel]
+	return inst, ok
 }
 
 // handler is a bootstrapped system handler.
@@ -326,10 +385,59 @@ func (p *Peer) seedEntryGrants(e Entity) (cbor.Value, bool) {
 // or unresolvable (storedAuthorityVerdict — validity and is_revoked, never §5.5
 // linkage, and never the root's issuance record: -F Am. 1 F6, §5.1). It is the one
 // predicate dispatch's validateOwnGrantCode runs too. A dead entry still matches; it grants nothing and contributes no lifetime
-// term. Only a policy-entry carries `expires_at`/`parent`; a token-shaped seed entry is
-// read by seedEntryGrants' own signature check.
+// term. A token-shaped seed entry is read by seedEntryGrants' own signature check — and,
+// when it carries `minted_under`, by this predicate as well (below).
+//
+// -F Am. 3 F12: an entry at a policy path that does not decode is DEAD, never absent and
+// never live — it matches (it is found by its path), grants nothing, and suppresses
+// `default`. Its `minted_under` present and not a byte string (storedHop's bad hop; A2)
+// is refused here, so every reader that asks this predicate — authenticate and renew
+// (mintHandshakeToken → deriveSeedGrants), `request` (requestCeiling) — reads it dead;
+// an entry of another type, or a policy-entry whose `grants` is not an array, grants
+// nothing through seedEntryGrants. A `minted_under` that is null is absent (§1.3).
+// That reading reaches a TOKEN-shaped entry too: one carrying `minted_under` (present,
+// not null) is a stored entry minted under a caller, so it is asked this predicate like a
+// policy-entry. BEFORE (until 2026-12-07): any token at a policy path was live here, its
+// `minted_under` unread — so a text `minted_under` on a token-shaped entry was live.
 func (p *Peer) policyEntryLive(e Entity) bool {
-	return e.Type != "system/capability/policy-entry" || p.storedAuthorityVerdict(e) == VerdictAllow
+	if !policyEntryDecodes(e) {
+		return false // -F F12 / AL3: matches, grants nothing, suppresses default
+	}
+	if e.Type == "system/capability/policy-entry" {
+		return p.storedAuthorityVerdict(e) == VerdictAllow
+	}
+	if v, ok := e.Field("minted_under"); ok && v.Kind != cbor.KindNull {
+		return p.storedAuthorityVerdict(e) == VerdictAllow
+	}
+	return true
+}
+
+// policyEntryDecodes is -F §12.3 F12's "does not decode as a policy entry", read as a
+// type-level decode (AL3): a policy-entry whose grants is an array, peer_pattern text,
+// expires_at / ttl_ms uint, null or absent, and minted_under bytes, null or absent; a
+// token-shaped entry is decoded as that shape and only its minted_under is tested. Any other
+// type is dead. Grant members are not judged here (§3.6: an unreadable grant grants nothing
+// where it is read).
+func policyEntryDecodes(e Entity) bool {
+	optKind := func(name string, k cbor.Kind) bool {
+		v, ok := e.Field(name)
+		return !ok || v.Kind == cbor.KindNull || v.Kind == k
+	}
+	switch e.Type {
+	case "system/capability/policy-entry":
+		g, ok := e.Field("grants")
+		if !ok || g.Kind != cbor.KindArray {
+			return false
+		}
+		if pp, ok := e.Field("peer_pattern"); !ok || pp.Kind != cbor.KindText {
+			return false
+		}
+		return optKind("expires_at", cbor.KindUint) && optKind("ttl_ms", cbor.KindUint) &&
+			optKind("minted_under", cbor.KindBytes)
+	case "system/capability/token":
+		return optKind("minted_under", cbor.KindBytes)
+	}
+	return false
 }
 
 // matchedPolicyEntry is §6.2's resolution for a remote identity: exact match on its
@@ -886,7 +994,11 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if !frameOK || granterPeer == "" {
 		return errOutcome(403, "capability_denied", "")
 	}
-	if !checkPermission(p.localPeer, granterPeer, exec, callerCap, pattern, p.declaredConstraintKeys(pattern)) {
+	// -G G4 (§5.2): the entry dispatch MATCHED — the first of the presented capability's
+	// `grants`, in order, that passes every test of check_permission's loop — is what a
+	// handler applies (its allowances, its constraints); it reaches the handler in ctx.
+	matched, permitted := checkPermissionMatch(p.localPeer, granterPeer, exec, callerCap, pattern, p.declaredConstraintKeys(pattern))
+	if !permitted {
 		return errOutcome(403, "capability_denied", "")
 	}
 	if hasDeferred {
@@ -909,8 +1021,13 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// followed operation-existence: a request carrying `once` is served as if it were
 	// absent (§2.10). BEFORE (0.8.3.27 until 2026-12-01): `once: true` → 501
 	// once_unsupported here.
+	// K8 (§6.1 *No runnable body*, §6.8 item 1): the compiled body runs only for the
+	// handler the peer installed (boundBody) — never for a handler entity written into
+	// the tree at a pattern where the peer has a body, nor for one at a pattern it did not
+	// install. Such a handler has no runnable body: entityNativeDispatch answers 501.
+	// BEFORE (until 2026-12-07): p.handlers[stripped] alone, whatever entity was bound.
 	stripped := p.stripLocal(pattern)
-	if inst, ok := p.handlers[stripped]; ok {
+	if inst, ok := p.boundBody(stripped); ok {
 		if ops, known := p.handlerOps[stripped]; known && !ops[operation] {
 			return op501(operation)
 		}
@@ -918,6 +1035,7 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 			exec: exec, conn: c, included: env.Included,
 			callerCap: callerCap, hasCap: true,
 			pattern: pattern, ownGrant: ownGrant,
+			matched: matched, hasMatched: true,
 		})
 	}
 	return p.entityNativeDispatch(pattern)

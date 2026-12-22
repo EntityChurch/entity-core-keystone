@@ -100,7 +100,9 @@ let s10_peer ~check =
                      (Option.get (Store.get_at p.Peer.store ~path:("/" ^ lp ^ "/system/capability/policy/" ^ Model.hex p.Peer.identity.Identity.identity_hash))).Model.hash in
   check "S10r bootstrap: the owner capability's self-signature is bound at the local slot"
     (Store.get_at p.Peer.store ~path:owner_slot <> None);
-  ignore (register_demo p "app/s10/reg" []);
+  (* RE-POINTED 2026-12-07 (our drift 3): an expression_path handler, which always receives a
+     grant; the peer's own compiled no-scope register writes none. *)
+  ignore (register_demo p "app/s10/reg" [ (Cbor.Text "expression_path", Cbor.Text "app/s10/reg-expr") ]);
   check "S10r register: the handler grant's signature is the local peer's, at the local slot" (own_sig_ok "app/s10/reg")
 
 (* ── Y2: one encoding per varint ───────────────────────────────────────────── *)

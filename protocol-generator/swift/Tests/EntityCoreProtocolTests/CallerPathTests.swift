@@ -58,7 +58,10 @@ final class CallerPathTests: XCTestCase {
             ("interface", .text("system/handler/system/tree")),
             ("max_scope", .array([treeGrant(["get", "put"], resources)])),
         ])
-        await f.peer.store.bind(path: "/" + f.local.peerID + "/system/tree", h.entity)
+        // AL1 (2026-12-07): a tree WRITE over the installed tree's handler entity keeps the compiled
+        // body (bound by installed pattern); the re-declared `max_scope` is the bound it serves
+        // under. PLANT: bind the body to the installed manifest's hash → these rows go RED (501).
+        await f.peer.store.bind(path: "/" + f.peer.localPeerID + "/system/tree", h.entity)
     }
 
     /// Dispatch a signed tree EXECUTE through the whole chain; returns (status, result data).
@@ -109,7 +112,10 @@ final class CallerPathTests: XCTestCase {
         let h = try Model.make(type: "system/handler", fields: [
             ("interface", .text("system/handler/system/tree")),
         ])
-        await f.peer.store.bind(path: "/" + f.local.peerID + "/system/tree", h.entity)
+        // AL1 (2026-12-07): a tree WRITE over the installed tree's handler entity keeps the compiled
+        // body (bound by installed pattern); the re-declared `max_scope` is the bound it serves
+        // under. PLANT: bind the body to the installed manifest's hash → these rows go RED (501).
+        await f.peer.store.bind(path: "/" + f.peer.localPeerID + "/system/tree", h.entity)
         // M1 alignment A3 (2026-12-07): the tree declares no grant scope (only `max_scope`), so it
         // holds NO grant (§6.2 0.8.3.29); with `max_scope` gone too, its bound is §6.8 item 1's
         // "otherwise admits nothing" — `nil` here, which dispatch reads as the empty bound.

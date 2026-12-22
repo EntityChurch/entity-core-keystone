@@ -1218,9 +1218,14 @@ func (h capabilityHandler) revoke(ctx *dispatchCtx) outcome {
 	// check_grant_covers("system/capability", "revoke", {targets: [P]}, caller_capability,
 	// local_peer_id), whatever EXECUTE.resource carries; DENY is 403 capability_denied.
 	// BEFORE (until 2026-12-07): checkPermission on a synthetic probe EXECUTE (same tuple).
-	if ctx.hasCap {
+	// Core -F Am. 3 F13: a NULL caller capability is no authority here — check_grant_covers
+	// denies it, 403 capability_denied, nothing written. The peer's own withdrawal is a
+	// peer-level write through peerAct() (§6.8), the only context carrying peerAct.
+	// BEFORE (until 2026-12-07): `if ctx.hasCap { … }` — a null capability was read as the
+	// peer's own act and the marker was written unchecked.
+	if !ctx.peerAct {
 		res := ResourceTarget(markerRel)
-		if !p.checkGrantCovers("system/capability", "revoke", &res, ctx.callerCap, true, capResolve(ctx.included, p.store)) {
+		if !p.checkGrantCovers("system/capability", "revoke", &res, ctx.callerCap, ctx.hasCap, capResolve(ctx.included, p.store)) {
 			return errOutcome(403, "capability_denied", "revoke: the capability does not cover "+markerRel)
 		}
 	}
@@ -1290,15 +1295,18 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 	// capability_denied. Order: classification's 400s above, then this, then the mint
 	// rules below (readability, then 403 scope_exceeds_authority). The dispatcher's check
 	// still ran; this one is not replaced by it. The write stays under the handler's own
-	// grant. A configure the peer makes itself (no caller capability) is its own act.
+	// grant. A configure the peer makes itself is peerAct() (F13, below).
 	// BEFORE (until 2026-12-01): only the dispatcher's check on EXECUTE.resource ran, so
 	// a caller authorized for policy/{X} wrote the entry at any Y.
 	// BEFORE (2026-12-01 until 2026-12-07): checkPermission on a synthetic probe EXECUTE
 	// carrying the same tuple; now §5.2's check_grant_covers, the function §6.2 names.
+	// Core -F Am. 3 F13: a NULL caller capability is no authority — check_grant_covers
+	// denies it (403 capability_denied, nothing written). Only peerAct() (§6.8 peer-level
+	// write) configures with no capability. BEFORE (until 2026-12-07): `if ctx.hasCap`.
 	policyRel := "system/capability/policy/" + pp
-	if ctx.hasCap {
+	if !ctx.peerAct {
 		res := ResourceTarget(policyRel)
-		if !p.checkGrantCovers("system/capability", "configure", &res, ctx.callerCap, true, capResolve(ctx.included, p.store)) {
+		if !p.checkGrantCovers("system/capability", "configure", &res, ctx.callerCap, ctx.hasCap, capResolve(ctx.included, p.store)) {
 			return errOutcome(403, "capability_denied", "configure: the capability does not cover "+policyRel)
 		}
 	}
@@ -1313,8 +1321,8 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 	}
 	// S-15 (revision 11): the entry's grants ⊆ the caller's PRESENTED capability, by the
 	// `request` subset test, else 403 scope_exceeds_authority. An empty `grants` stays
-	// valid (landed CAP-2 — the withdrawal form). A configure the peer makes itself (no
-	// caller capability) is its own act and is not bounded. BEFORE (until 2026-10-11):
+	// valid (landed CAP-2 — the withdrawal form). A configure the peer makes itself
+	// (peerAct, §6.8) is not bounded; past the check above, every other context has a cap. BEFORE (until 2026-10-11):
 	// no bound against the caller — a configure-only token minted any policy.
 	if ctx.hasCap && !grantsWithinCapability(p.localPeer, g, ctx.callerCap, capResolve(ctx.included, p.store)) {
 		return errOutcome(403, "scope_exceeds_authority", "configure: the entry grants more than the caller's capability covers")
@@ -1486,6 +1494,18 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 			expiry = &ex
 		}
 	}
+	// K9 (§6.2 register, 0.8.3.27/0.8.3.29): `no_grant_scope` reads BOTH requested_scope
+	// and internal_scope (each absent, null or empty); for the peer's OWN register (no
+	// presented capability) of a COMPILED handler (no expression_path) it means NO grant:
+	// writes 3 and 4 do not occur, nothing is minted or recorded, and dispatch admits the
+	// absence (absentGrantAdmitted → 501, no body). A register at a caller's request
+	// always writes all five.
+	// BEFORE (until 2026-12-07): the own register minted, recorded and bound an EMPTY grant.
+	rsV, hasRS := req.Field("requested_scope")
+	noGrantScope := (!hasRS || rsV.Kind == cbor.KindNull || (rsV.Kind == cbor.KindArray && len(rsV.Array) == 0)) &&
+		(!hasInternal || internalScope.Kind == cbor.KindNull || (internalScope.Kind == cbor.KindArray && len(internalScope.Array) == 0))
+	compiled := !hasExpr || exprPath.Kind == cbor.KindNull
+	noGrant := !ctx.hasCap && noGrantScope && compiled
 	token, sig := p.mintTokenMintedUnder(createdAt, p.identity.IdentityHash(), grantScope, parentH, expiry)
 
 	// Every path register binds is checked against the handlers handler's own grant
@@ -1494,7 +1514,10 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	plan, planOK := p.chainPersistPlan(ctx)
 	// The grant's signature is NOT in this write set: it is kept through keepVerified once
 	// the grant is bound (C DRAFT 7 item 3c — the peer's own handlers keep through keep).
-	writes := []string{abs(pattern), abs(interfaceRel), abs("system/capability/grants/" + pattern)}
+	writes := []string{abs(pattern), abs(interfaceRel)}
+	if !noGrant {
+		writes = append(writes, abs("system/capability/grants/"+pattern))
+	}
 	if types, ok := req.Field("types"); ok && types.Kind == cbor.KindMap {
 		for _, kv := range types.Map {
 			if kv.Key.Kind == cbor.KindText {
@@ -1510,7 +1533,7 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	// nothing. A grant minted at a caller's request carries `minted_under` and is never
 	// honoured when presented (§5.2 step 3), so it is not a presentable root and is not
 	// recorded (SPEC-AMBIGUITY-LOG A-K2-2).
-	if parentH == nil {
+	if parentH == nil && !noGrant {
 		if err := p.recordIssued(token); err != nil {
 			return storageFailure(err)
 		}
@@ -1554,11 +1577,17 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 
 	// (3) the handler grant + (4) its signature at §3.5, with the chain its `parent`
 	// names (B5) persisted first, so the grant's parent resolves the moment it binds.
-	plan.retain(p, token)
-	p.store.Bind(abs("system/capability/grants/"+pattern), token)
-	plan.keepSigs(p)
-	if kr, ok := keepRequestOf(sig, p.identity.PeerEntity()); ok {
-		p.keepVerified(kr) // BEFORE (DRAFT 5): bound directly at the pointer under the handler's grant
+	if noGrant {
+		// K9: no grant. An earlier registration's grant at this pattern is unbound, so the
+		// absence is what dispatch reads (as bootstrap does for its own no-scope handlers).
+		p.store.Unbind(abs("system/capability/grants/" + pattern))
+	} else {
+		plan.retain(p, token)
+		p.store.Bind(abs("system/capability/grants/"+pattern), token)
+		plan.keepSigs(p)
+		if kr, ok := keepRequestOf(sig, p.identity.PeerEntity()); ok {
+			p.keepVerified(kr) // BEFORE (DRAFT 5): bound directly at the pointer under the handler's grant
+		}
 	}
 
 	// (5) handler interface entity (discovery index).
@@ -1568,12 +1597,13 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 		cbor.Entry("operations", operations),
 	)))
 
-	tokenData, _ := token.Field("grants")
-	_ = tokenData
-	return okOutcome(mustEntity("system/handler/register-result", cbor.NewMap(
-		cbor.Entry("pattern", cbor.Text(pattern)),
-		cbor.Entry("grant", token.Data),
-	)))
+	resultPairs := []cbor.Pair{cbor.Entry("pattern", cbor.Text(pattern))}
+	if !noGrant {
+		// K9: the peer's own no-grant register has no token to report; `grant` is omitted
+		// rather than a token nobody minted (the own act is in-process; no wire reader).
+		resultPairs = append(resultPairs, cbor.Entry("grant", token.Data))
+	}
+	return okOutcome(mustEntity("system/handler/register-result", cbor.NewMap(resultPairs...)))
 }
 
 func (h handlersHandler) unregister(ctx *dispatchCtx) outcome {

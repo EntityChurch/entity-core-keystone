@@ -101,8 +101,8 @@ func (p *Peer) validateOwnGrant(pattern string) (Entity, bool) {
 // `parent` ("not a §5.5 chain link") — the grant's granter is the local peer and its
 // parent's grantee is the registrant.
 //
-// The ONE admitted absence (§6.8 item 1, 0.8.3.27/0.8.3.29): a compiled handler the peer
-// installed itself with an empty grant scope has no grant by design (ownNoScope). Its
+// The ONE admitted absence (§6.8 item 1, 0.8.3.27/0.8.3.29): a compiled handler — no
+// `expression_path` — with an empty grant scope and no grant (absentGrantAdmitted). Its
 // absence answers the ZERO entity, which is no capability — check_path_permission and
 // the outbound sub-dispatch gate deny on it, so it admits nothing of its own; its serve
 // bound is its max_scope when declared (system/tree), else none. Any other missing grant
@@ -110,7 +110,7 @@ func (p *Peer) validateOwnGrant(pattern string) (Entity, bool) {
 func (p *Peer) validateOwnGrantCode(pattern string) (Entity, string) {
 	g, ok := p.store.GetAt(grantPathFor(p.localPeer, pattern))
 	if !ok {
-		if p.ownNoScope(p.stripLocal(pattern)) {
+		if p.absentGrantAdmitted(p.stripLocal(pattern)) {
 			return Entity{}, ""
 		}
 		return Entity{}, "permission_denied"
@@ -146,8 +146,44 @@ func (p *Peer) validateOwnGrantCode(pattern string) (Entity, string) {
 // at dispatch, which resolves no handler first). It never reads a static table of
 // every spec the peer COULD install (lean's bootstrapHandlers ++ conformanceHandlers).
 func (p *Peer) ownNoScope(rel string) bool {
-	_, compiled := p.handlers[rel]
+	_, compiled := p.boundBody(rel)
 	return compiled && p.noGrant[rel]
+}
+
+// absentGrantAdmitted is §6.8 item 1's exception, keyed on the HANDLER'S OWN FIELDS (§6.1
+// *No runnable body*: "except one with no `expression_path`, whose `requested_scope` and
+// `internal_scope` are each absent or empty, and no grant at all … which answers 501"),
+// never on whether the peer installed it (K-07f-1 K8):
+//   - a handler whose body the peer bound (boundBody): its declared grant scope is the one
+//     bootstrap recorded (ownNoScope — a built-in carries its scope in code, not on its
+//     entity), so system/tree is dispatched and system/handler's missing grant is 403;
+//   - any other resolved system/handler: no `expression_path` (absent or null) and its
+//     stored `internal_scope` and `requested_scope` (this peer stores the first; the
+//     second is read where a tree write put it) each absent, null or an empty array. It
+//     has no body, so it answers 501 after check_permission (entityNativeDispatch). A
+//     non-empty, or non-array, scope keeps the refusal: 403 permission_denied.
+//
+// BEFORE (until 2026-12-07): ownNoScope alone — the exception was limited to installed
+// built-ins, so a compiled empty-scope handler written into the tree answered 403.
+func (p *Peer) absentGrantAdmitted(rel string) bool {
+	if _, bound := p.boundBody(rel); bound {
+		return p.noGrant[rel]
+	}
+	he, ok := p.store.GetAt("/" + p.localPeer + "/" + rel)
+	if !ok || he.Type != "system/handler" {
+		return false
+	}
+	if v, has := he.Field("expression_path"); has && v.Kind != cbor.KindNull {
+		return false
+	}
+	return scopeAbsentOrEmpty(he, "internal_scope") && scopeAbsentOrEmpty(he, "requested_scope")
+}
+
+// scopeAbsentOrEmpty: e's key is absent, null (§1.3), or an empty array. Any other value
+// is a scope that is neither absent nor empty.
+func scopeAbsentOrEmpty(e Entity, key string) bool {
+	v, has := e.Field(key)
+	return !has || v.Kind == cbor.KindNull || (v.Kind == cbor.KindArray && len(v.Array) == 0)
 }
 
 // storedHop is the next link up a stored entry's persisted chain: `minted_under` (S-15's
@@ -215,6 +251,16 @@ func (p *Peer) storedAuthorityVerdict(e Entity) Verdict {
 		parent, ok := resolve(ph)
 		if !ok {
 			return VerdictRevoked
+		}
+		// -H H1 at stored authority (§6.5, §6.8 item 5): every link of the persisted
+		// chain — the capability the entry was minted under and each `parent` above it —
+		// is a system/capability/token. One that is not is refused here, so dispatch-time
+		// grant validation answers 403 permission_denied and policy resolution reads the
+		// entry dead. (The entry itself is not a link: a handler grant's own type is
+		// validateOwnGrantCode's test; a policy entry is a policy entry.)
+		// BEFORE (until 2026-12-07): no type was read on this walk.
+		if parent.Type != "system/capability/token" {
+			return VerdictAuthzDeny
 		}
 		walk = append(walk, parent)
 		current = parent

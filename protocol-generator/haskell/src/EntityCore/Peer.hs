@@ -39,6 +39,8 @@ module EntityCore.Peer
   , sessionProof
   , mintGrantFor
   , issuedRootsFor
+  , capabilityHandler
+  , Outcome (..)
   , storedAuthorityLive
   , DialTarget (..)
   , recordConnection
@@ -100,7 +102,6 @@ import EntityCore.Capability
   , Verdict (..)
   , canonicalize
   , checkCallerPathIn
-  , checkPermissionDeclaring
   , coveredByCallerExclude
   , serveBoundOf
   , extractPeer
@@ -489,15 +490,69 @@ matchPolicyEntry p now identityHash mPeerId = do
       at path = do
         me <- Store.getAt (peerStore p) path
         case me of
-          Just e -> do
-            ok' <- entryLive p now e
-            pure (Just (e, ok'))
+          -- -F F12: an entry stored here that does not decode MATCHES (it is found
+          -- by its path), grants nothing and suppresses @default@ — dead, never
+          -- absent and never live ('policyEntryDecodes').
+          Just e
+            | not (policyEntryDecodes e) -> pure (Just (e, False))
+            | otherwise -> do
+                ok' <- entryLive p now e
+                pure (Just (e, ok'))
           Nothing -> pure Nothing
   firstJustM
     ( [at (base <> hexOf identityHash)]
         ++ [at (base <> pid) | Just pid <- [mPeerId]]
         ++ [at (base <> "default")]
     )
+
+-- | -F F12 (Amendment 3 §12.3): does an entity stored at a policy path DECODE as a
+-- policy entry? "A stored entry at a policy path whose @minted_under@ is present and
+-- not a @system/hash@, or that otherwise does not decode as a policy entry" is DEAD
+-- at every reader: it matches, grants nothing, and suppresses @default@ (§3.6: a
+-- grant the verifier cannot read grants nothing; §5.1: losing state never widens).
+-- Every reader of a policy entry — the handshake mint and @renew@ ('deriveSeedGrants')
+-- and @capability:request@ — resolves through 'matchPolicyEntry', which calls this.
+--
+-- Two shapes are stored at a policy path (§6.9a.0):
+--
+--   * @system/capability/policy-entry@ decodes when, per its type: @minted_under@ is
+--     absent, null (§1.3: absent) or a byte string ('mintedUnderLink'); @grants@ is
+--     present and an array; @peer_pattern@ is present and a text string; @expires_at@
+--     and @ttl_ms@ are each absent, null or an unsigned integer; @notes@ absent, null
+--     or text. The members of @grants@ are not judged here: an unreadable entry is
+--     skipped where it is read (§3.6, 'Cap.grantReadable'), as in any token.
+--   * the token-shaped seed (@system/capability/token@, the peer's own) decodes when
+--     its @minted_under@ is absent, null or bytes; its signature is judged by
+--     'seedEntryGrants'.
+--
+-- Any other type stored at a policy path does not decode.
+-- BEFORE (until 2026-12-07): an entry of another type, or a policy entry whose
+-- @ttl_ms@ was not an integer, read as LIVE (its grants applied — none for another
+-- type — and an ill-typed @ttl_ms@ as no lifetime at all); a token-shaped entry's
+-- @minted_under@ was not read.
+policyEntryDecodes :: Entity -> Bool
+policyEntryDecodes e
+  | entType e == "system/capability/policy-entry" =
+      muOk
+        && isArray (field e "grants")
+        && isText (field e "peer_pattern")
+        && optional isUInt "expires_at"
+        && optional isUInt "ttl_ms"
+        && optional (isText . Just) "notes"
+  | entType e == "system/capability/token" = muOk
+  | otherwise = False
+  where
+    muOk = either (const False) (const True) (mintedUnderLink e)
+    isArray (Just (VArray _)) = True
+    isArray _ = False
+    isText (Just (VText _)) = True
+    isText _ = False
+    isUInt (VUInt _) = True
+    isUInt _ = False
+    optional good k = case field e k of
+      Nothing -> True
+      Just VNull -> True
+      Just v -> good v
 
 -- | Is a policy entry live at @now@ (§6.2 Mints at a caller's request, rule 3)? The
 -- ONE stored-authority predicate ('storedAuthorityLive'), against DURABLE state (the
@@ -571,11 +626,21 @@ mintedUnderLink e = case field e "minted_under" of
 -- record"): 'validateOwnGrant' re-read the root's record and 'entryLive' did not — the
 -- split -F Amendment 1 rules on. 'entryLive' also checked only the @minted_under@
 -- token's own validity, not every link's.
+--
+-- -H H1 (core PROPOSAL-POST-0.8.4-H DRAFT 1; "every caller of this function: … stored
+-- authority (§6.5)"): every link of the persisted chain past the entry itself — the
+-- @minted_under@ token and each @parent@ above it — is a @system/capability/token@
+-- ('Cap.isCapabilityToken'), or the entry is refused (a handler grant: 403
+-- permission_denied at dispatch-time grant validation; a policy entry: dead). The
+-- entry is not a link: a handler grant's own type is tested by 'validateOwnGrant', a
+-- policy entry's by 'policyEntryDecodes'.
+-- BEFORE (until 2026-12-07): the walk read no link's type.
 storedAuthorityLive :: (ByteString -> Maybe Entity) -> (ByteString -> Bool) -> Word64 -> Entity -> Bool
 storedAuthorityLive resolve revoked now e = case storedWalk resolve e of
   Nothing -> False
   Just walk ->
-    all (\l -> Cap.validityAt now l == Cap.Valid) walk
+    all Cap.isCapabilityToken (drop 1 walk)
+      && all (\l -> Cap.validityAt now l == Cap.Valid) walk
       && (length walk == 1 || not (any (Cap.isRevoked revoked resolve) walk))
 
 -- | The matched entry's @expires_at@ (an absolute timestamp, B3).
@@ -665,7 +730,7 @@ sweepIssuedRecords p t = do
 
 -- | -F F3 (core PROPOSAL-POST-0.8.4-F §4, widened by Amendment 1 §10.2; §6.2
 -- *Withdrawal reaches live connections*: MUST be able to name, SHOULD expose): every
--- unexpired, unrevoked root whose grantee is @identityHash@ and which this peer holds,
+-- unrevoked root (F10: expired or not) whose grantee is @identityHash@ and which this peer holds,
 -- "through its issuance record or as a link of a chain a stored entry carrying
 -- @minted_under@ persisted". A complete withdrawal is the policy write, then @revoke@
 -- of every root this names. An identity can hold several: a mint revokes nothing (F1).
@@ -681,7 +746,7 @@ sweepIssuedRecords p t = do
 --       a grant and a policy entry alike, so an entry the reader admits through it is
 --       one this names): the root of its persisted
 --       chain ('storedWalk': @minted_under@ first, then each token's @parent@, to the
---       link with neither), named if its grantee is the identity, it is unexpired and
+--       link with neither), named if its grantee is the identity and it is
 --       unrevoked. -F F9 (Amendment 2 §11.3): "whatever the state of that chain's
 --       other links" — an entry its readers refuse ('storedAuthorityLive': an
 --       expired or revoked interior link) is NOT skipped; only the root is filtered.
@@ -689,14 +754,29 @@ sweepIssuedRecords p t = do
 --       No issuer check (§5.5 Root trust admitted every stored root when it was
 --       persisted).
 --
--- Expiry is §5.5's end test: at or past @expires_at + S@ is expired. It FAILS CLOSED
+-- It FAILS CLOSED
 -- ('Left'): a listing whose read fails, a record or stored entry that is listed but
 -- unreadable, a record that binds a root other than the one its path names, a root
 -- with no grantee, a stored entry whose persisted chain does not resolve, or a root's
 -- marker that cannot be read is an error, never a skip — a
 -- withdrawal that silently missed one would leave a token live without saying so.
+--
+-- -F F10 (Amendment 3 §12.1): "every UNREVOKED root", expired or not — THE NAMING READS
+-- NO CLOCK. The filter on the root is one thing, a marker, which no clock changes; an
+-- expired root still held is named (a clock that steps back would read it valid
+-- again). The @Word64@ argument is the caller's clock and is read by nothing: kept so
+-- that no caller's clock can change the answer, and so the exported signature holds.
+-- BEFORE (until 2026-12-07): a root at or past @expires_at + S@ at @now@ was skipped.
+--
+-- -F F11 (§12.2): the naming reads every entry THIS PEER stores carrying
+-- @minted_under@. Its homes here are two, and both are read below: @register@'s handler
+-- grant (@system/capability/grants/{pattern}@) and @configure@'s policy entry
+-- (@system/capability/policy/{peer_pattern}@). No other operation of this peer writes
+-- the field ('mintTokenLinked' with @"minted_under"@ is called by @register@ alone;
+-- @configure@ sets it on the entry), and this core peer hosts no extension that stores
+-- one (no @peer_config@).
 issuedRootsFor :: Peer -> ByteString -> Word64 -> IO (Either Text [Entity])
-issuedRootsFor p identityHash now = do
+issuedRootsFor p identityHash _now = do
   let st = peerStore p
       local = peerLocal p
       recBase = Cap.issuedBase local <> "/"
@@ -711,14 +791,12 @@ issuedRootsFor p identityHash now = do
   let markerRead h = case treeRead (Cap.revocationMarkerPath local h) of
         Left _ -> Left ("issued roots: the revocation marker of " <> hexOf h <> " could not be read")
         Right m -> Right (isJust m)
-      expired r = case uintField r "expires_at" of
-        Just ex -> now >= ex && now - ex >= Cap.skewS
-        Nothing -> False
-      -- a root: named, skipped (another identity's, expired, revoked), or an error
+      -- a root: named, skipped (another identity's, revoked), or an error. F10: no
+      -- expiry test — an expired root is named.
       judge what r = case bytesField r "grantee" of
         Nothing -> Left ("issued roots: " <> what <> " names no grantee")
         Just g
-          | g /= identityHash || expired r -> Right Nothing
+          | g /= identityHash -> Right Nothing
           | otherwise -> (\rv -> if rv then Nothing else Just r) <$> markerRead (entHash r)
       fromRecord (path, h, me) = case me of
         Nothing -> Left ("issued roots: the record at " <> path <> " is unreadable")
@@ -738,7 +816,7 @@ issuedRootsFor p identityHash now = do
               Right Nothing
           -- -F F9 (Amendment 2 §11.3): the walk to the root, "whatever the state of
           -- that chain's other links"; only the ROOT is judged ('judge': grantee,
-          -- unexpired, unrevoked). A chain that does not resolve fails closed.
+          -- unrevoked). A chain that does not resolve fails closed.
           -- BEFORE (2026-12-07, Amendment 1): an entry 'storedAuthorityLive' refused
           -- (an expired or revoked interior link, an unresolved link) was SKIPPED, so a
           -- withdrawal missed the root of an entry refused today and live tomorrow.
@@ -2961,7 +3039,12 @@ operationRefusal p pattern exec =
   let op = fromMaybe "" (textField exec "operation")
       unsupported what = pure (Just (errMsg 501 "unsupported_operation" (what <> ": " <> op)))
       implements what ops = if op `elem` ops then pure Nothing else unsupported what
-   in case stripLocal p pattern of
+      rel = stripLocal p pattern
+   in -- K8: a compiled body only for a handler this peer installed; any other
+      -- handler is judged as an entity-native one (no expression_path: 501).
+      if not (ownInstalled p rel)
+        then either Just (const Nothing) <$> entityNativeBody p pattern
+        else case rel of
         "system/tree" -> implements "tree" ["get", "put"]
         "system/capability" -> implements "capability" ["request", "revoke", "configure", "delegate"]
         "system/handler" -> implements "handler" ["register", "unregister"]
@@ -3309,10 +3392,17 @@ validateOwnGrant p now revoked pattern = do
             if sigOk && storedAuthorityLive stored revoked now g
               then Right g
               else Left "permission_denied"
-    -- B-2: the ONE accepted absence — a compiled built-in that declares no scope
-    -- received no grant, and reads as admitting nothing ('admitsNothing'). Any
-    -- other missing grant is still 403 permission_denied.
-    Nothing | ownNoScopeHandler p (stripLocal p pattern) -> pure (Right admitsNothing)
+    -- §6.5 item 2's exception and §6.1 *No runnable body* (K8, our drift 1): the ONE
+    -- accepted absence is a handler that by ITS OWN FIELDS has no grant scope — no
+    -- @expression_path@ and an absent or empty @internal_scope@ ('noGrantScopeEntity')
+    -- — whatever installed it. Its absent grant reads as admitting nothing
+    -- ('admitsNothing'). Any other missing grant is still 403 permission_denied.
+    -- BEFORE (until 2026-12-07): the exception was limited to the handlers this peer
+    -- installed ('ownNoScopeHandler'), so a tree-written compiled handler with an empty
+    -- scope answered 403 permission_denied where §6.1 answers 501.
+    Nothing -> do
+      mh <- Store.getAt (peerStore p) ("/" <> peerLocal p <> "/" <> stripLocal p pattern)
+      pure (if maybe False noGrantScopeEntity mh then Right admitsNothing else Left "permission_denied")
     _ -> pure (Left "permission_denied")
 
 -- | 'validateOwnGrant' against durable state (the store and the marker set), at
@@ -3555,9 +3645,15 @@ dispatch p conn env = do
                                   -- S-13 rev 4: the TARGET handler's declared constraint keys;
                                   -- a grant entry carrying any other key is skipped.
                                   declared <- handlerConstraintKeys p pattern
-                                  let verdict = case mGranterPeer of
-                                        Nothing -> Deny
-                                        Just granterPeer -> checkPermissionDeclaring declared (peerLocal p) granterPeer exec cap pattern
+                                  -- -G G4: the entry dispatch MATCHED — the first of
+                                  -- the presented grants, in order, passing every test
+                                  -- of check_permission's loop ('Cap.matchedGrant'). The
+                                  -- verdict is its presence, so the entry a handler
+                                  -- would decide from and the allow come from ONE
+                                  -- selection. (No built-in applies allowances or
+                                  -- constraints; see 'Cap.matchedGrant'.)
+                                  let matched = mGranterPeer >>= \granterPeer -> Cap.matchedGrant declared (peerLocal p) granterPeer exec cap pattern
+                                      verdict = maybe Deny (const Allow) matched
                                   case verdict of
                                     Deny -> pure (errOc 403 "capability_denied")
                                     -- S-5's one order: chain, then scope, then expiry /
@@ -3582,6 +3678,11 @@ dispatch p conn env = do
                                       -- the `once` step that followed it: a request
                                       -- carrying `once` is served as if it were absent.)
                                       Just refusal -> pure refusal
+                                      -- K8: a language-native body is bound only to a
+                                      -- handler this peer installed ('ownInstalled');
+                                      -- any other is entity-native (501 when it has no
+                                      -- expression_path, already answered above).
+                                      Nothing | not (ownInstalled p (stripLocal p pattern)) -> entityNativeDispatch p pattern
                                       Nothing -> case stripLocal p pattern of
                                       -- §6.3 needs the OWNING handler's pattern and the
                                       -- caller's capability; both were just computed here,
@@ -3842,13 +3943,48 @@ conformanceHandlers =
   ]
 
 -- | B-2: is @pattern@ (peer-relative) a handler THIS PEER compiled in and
--- installed itself that declares no scope? Only such a handler's missing grant
--- is accepted at dispatch; a registered handler's grant is always written (its
--- @parent@ is the revocation link), so its absence stays a refusal.
+-- installed itself that declares no scope — one the peer's own install wrote no
+-- grant for ('installBootstrapHandler')?
+-- K8 (2026-12-07): dispatch no longer consults this. The no-grant-scope exception is
+-- keyed on the stored handler's own fields ('noGrantScopeEntity'), and installation
+-- decides only which handlers have a language-native body ('ownInstalled').
 ownNoScopeHandler :: Peer -> Text -> Bool
-ownNoScopeHandler p pattern =
+ownNoScopeHandler p pattern = ownInstalled p pattern && declaresNoScope pattern
+
+-- | K8 (§6.5 item 2's exception, §6.1 *No runnable body*, §6.2's register pseudocode):
+-- does a stored handler entity have NO GRANT SCOPE by its own fields? A
+-- @system/handler@ with no @expression_path@ (a compiled handler; §1.3: null is
+-- absent) whose stored @internal_scope@ is absent, null or an empty array. Nothing
+-- else counts: @max_scope@ is the serve bound and confers nothing (A3), and this peer
+-- does not store a @requested_scope@ on the handler entity (it is a member of the
+-- register-request only). Fail closed: an @expression_path@ present with any other
+-- value, or an @internal_scope@ that is not an array, is not "no grant scope".
+-- Keyed on the handler's fields, NOT on who installed it.
+noGrantScopeEntity :: Entity -> Bool
+noGrantScopeEntity h =
+  entType h == "system/handler"
+    && absentOrNull (field h "expression_path")
+    && case field h "internal_scope" of
+      Nothing -> True
+      Just VNull -> True
+      Just (VArray []) -> True
+      _ -> False
+  where
+    absentOrNull Nothing = True
+    absentOrNull (Just VNull) = True
+    absentOrNull _ = False
+
+-- | K8: a language-native body is bound ONLY to a handler THIS PEER installed — the
+-- built-ins always, the @system/validate/*@ conformance handlers only when
+-- @--validate@ installed them. A handler entity written into the tree at a pattern
+-- where this peer has a compiled body does NOT get that body: it has no runnable body
+-- (§6.1), 501 unsupported_operation, after @check_permission@ and the grant
+-- validation ('operationRefusal', 'dispatch').
+-- BEFORE (until 2026-12-07): bodies were bound by PATTERN, so a manifest written at
+-- @system/validate/echo@ on a peer without @--validate@ ran the echo body.
+ownInstalled :: Peer -> Text -> Bool
+ownInstalled p pattern =
   pattern `elem` [pat | (pat, _, _) <- bootstrapHandlers ++ (if peerConformance p then conformanceHandlers else [])]
-    && declaresNoScope pattern
 
 -- | B-2: what an own no-scope handler's ABSENT grant reads as — a token granting
 -- nothing. It is never written and never signed: an in-memory stand-in whose

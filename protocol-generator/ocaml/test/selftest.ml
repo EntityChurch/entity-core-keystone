@@ -834,6 +834,10 @@ let () =
      non-bytes minted_under does not decode, A3 the no-grant-scope test, A4 the conformance
      handlers off (test/m1_align5.ml). *)
   M1_align5.align5 ~check;
+  (* 2026-12-07: K-07f-1 -- -H H1/H2 (H-1..H-3), -F Amendment 3 (F10 F-11, F12 F-12, F13),
+     -G G4 (G-5), minted_under null is absent (K5), our drifts 1 (K8) and 3 (K9)
+     (test/m1_k07f.ml). *)
+  M1_k07f.k07f ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1110,7 +1114,16 @@ let () =
        "non-matching" expected_hash that is an unrun format (Z2: C6, PUT, PUT-H, KC15), and
        ZT re-derived to Z-h (200). Plants in m1_d41's header. See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 3135 in
+  (* 3211 = 3135 + 1 + 75 (2026-12-07, K-07f-1: test/m1_k07f.ml 75 -- H 12, F-11 4, F-12 10,
+     K5 14, F13 12, G-5 4, K8 10, K9 9 -- and m1_roundf's F3 "not an expired root" row split
+     in two by -F F10). Rewritten, count unchanged: m1_roundf F3W-X ("still named at
+     expires_at + S"), m1_rev14 X3 ("NO grant", our drift 3), m1_rules R-d row 4 (a grant
+     scope, our drift 1). Re-pointed to the administrative entry (-F F13): m1_post23 Q-8,
+     m1_post24 X7, m1_s7, m1_rev56 case_a_revoke, m1_rev14 B1/B3; to a handler that is
+     granted (our drift 3): m1_rules R-c / R-d 7a / R-l', m1_s10 S10r, m1_rev56 U, m1_rev12 C2,
+     m1_rev14 B2, m1_rev15 R3 x2, m1_c5 C5-KEPT. Plants in m1_k07f's header. *)
+  (* 3213 = 3211 + 2 (K-07f-1 alignment AL4: H1 before the unrun-format test, + control). *)
+  let floor = 3213 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

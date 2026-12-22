@@ -71,13 +71,13 @@ func newS7(t *testing.T) s7Chain {
 	return s7Chain{f: f, z: z, root: root, l1: l1, l2: l2, inc: inc}
 }
 
-func (c s7Chain) revokeExec(by Identity, token Entity) Entity {
-	params := mustEntity("system/capability/revoke-request", cbor.NewMap(cbor.Entry("token", cbor.Bytes(token.Hash))))
-	return MakeExecute("s7", "system/capability", "revoke", params, withAuthor(by.IdentityHash()))
-}
-
+// revoke is the peer's own revoke of token — since -F Am. 3 F13 (K-07f-1 K6) through the
+// peer-level road, peerAct(); `by` no longer selects anything (it was the author of an
+// in-process call with no capability, which revoke now denies).
 func (c s7Chain) revoke(by Identity, token Entity) {
-	capabilityHandler{c.f.p}.handleOp("revoke", &dispatchCtx{exec: c.revokeExec(by, token), included: c.inc})
+	_ = by
+	params := mustEntity("system/capability/revoke-request", cbor.NewMap(cbor.Entry("token", cbor.Bytes(token.Hash))))
+	c.f.p.peerAct("revoke", params)
 }
 
 func TestS7IntermediateLink(t *testing.T) {
