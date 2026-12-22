@@ -91,7 +91,10 @@ def test_h8_remote_put_attributes_the_remote_caller() -> None:
 
     # "Under what authority?" (§7.2) — both authorities the write ran under.
     assert ctx.caller_capability is not None, "context carried no caller_capability"
-    assert ctx.handler_grant is not None, "context carried no handler_grant"
+    # 0.8.4.11 §6.9 / §6.8: `system/tree` is a compiled built-in with an empty grant
+    # scope — it declares `max_scope` alone and has NO grant — so its write runs under
+    # no own grant and the slot reads as absent, never invented.
+    assert ctx.handler_grant is None, "system/tree has no own grant (§6.9)"
     assert ctx.handler_pattern == "system/tree"
     assert ctx.operation == "put"
     assert ctx.request_id, "context carried no request_id"
@@ -147,8 +150,13 @@ def _token(local_peer: str, handlers: list[str], ops: list[str], resources: list
     })
 
 
+#: A canonical Ed25519 peer-id: since 0.8.4.11 §6.3 check_path_permission matches
+#: `peers` against the local peer, and a value that is not a peer-id satisfies nothing.
+LP = "2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg"
+
+
 def test_h9_path_permission_allows_a_covered_path() -> None:
-    lp = "peer1"
+    lp = LP
     tok = _token(lp, ["system/tree"], ["put"], ["/" + lp + "/app/*"])
     assert check_path_permission("put", "/" + lp + "/app/x", tok, "system/tree", lp)
 
@@ -156,7 +164,7 @@ def test_h9_path_permission_allows_a_covered_path() -> None:
 def test_h9_path_permission_denies_each_dimension_independently() -> None:
     """Three controls, one per dimension.  One control cannot tell "the function
     denies" from "the function checks the dimension I care about"."""
-    lp = "peer1"
+    lp = LP
     tok = _token(lp, ["system/tree"], ["put"], ["/" + lp + "/app/*"])
     # resource outside the grant
     assert not check_path_permission("put", "/" + lp + "/other/x", tok, "system/tree", lp)

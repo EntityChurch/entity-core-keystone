@@ -10,6 +10,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
+- "NO ORACLE CHECK" IS SEARCHED IN THE NAMES THE ORACLE DECLARES, NOT THE NAMES OUR REPORTS CARRY — ~700 CHECKS RUN ONLY OUTSIDE `--profile core`
+- **"NO ORACLE CHECK" IS SEARCHED IN THE NAMES THE ORACLE DECLARES, NOT THE NAMES OUR REPORTS CARRY — ~700 CHECKS RUN ONLY OUTSIDE `--profile core`.** CANDIDATE 2026-12-08 (catch-up research, verification pass). **What happened:** a convergence review called
+  22 obligations "no oracle check" after searching the 1002 check names our census reports carry; `strings` on
+  `output/s4-oracles/validate-peer` declares **1439** (`r.Declare(…)`), ~700 of them in categories `--profile core` skips.
+  Several "missing" checks exist and only run outside core (`*_wrong_root_type_invalid_request`,
+  `preadmission_multiplex_inflight_survives`), which turns the ask to go from *write it* into *run it in core*. **Mechanism:**
+  a report lists what ran, not what exists. **Enforcement point (a habit until scripted):** a "no check" claim searches
+  three sets — reported names (+ `spec_ref`, `message`), declared names from `strings`, every identifier in the strings —
+  and says which. Reading names and declared spec refs from the binary is not reading the oracle's source.
+
 - **ONE RELEASED TEXT IS VENDORED, PINNED BY DIGEST — MOVING THE PIN DELETES THE OLD COPY IN THE SAME COMMIT.**
   2026-12-03. *This entry used to say the opposite:* when `0.8.4` was re-folded under its own number (`-42-A` folded
   with the header unchanged), the displaced bytes were kept under the revision they actually were, `v0.8.3.42/`, and

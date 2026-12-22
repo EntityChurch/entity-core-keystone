@@ -101,70 +101,83 @@ def read_frame(sock: socket.socket, max_frame: int = MAX_FRAME) -> bytes:
     return _recv_exact(sock, n)
 
 
-# ── §4.11 pre-admission refusal classification (0.8.2.25) ─────────────────────
-#: The message that rides with each code.  A FIXED TABLE, never ``str(exc)``: the
-#: internal exception texts carry section signs, and a wire-visible string must stay
-#: ASCII (two peers in this cohort have been killed at runtime by a non-ASCII byte in
-#: an encoded string).  It is also the reason nothing here echoes attacker-supplied
-#: bytes back.
+# ── §4.11 the receive boundary, cause-major ──────────────────────────────────
+class FramingError(Exception):
+    """Bytes that are not RFC 8949 well-formed (one item, nothing trailing): §4.11's
+    framing row, ``400 invalid_request``."""
+
+
+class NestingError(Exception):
+    """Received nesting depth past the declared bound (§4.10(d)): ``400
+    invalid_request`` on a session; before establishment, no byte."""
+
+
+def decode_frame(payload: bytes) -> Envelope:
+    """The receive boundary, cause-major (§4.11): framing → nesting depth →
+    non-canonical ECF → the closed wrapper → the entity test → hash format → the
+    root's binding → the ``included`` key bindings. Each cause raises its own error;
+    :func:`pre_admission_refusal` maps it to its code."""
+    from .. import _cbor
+    from .handshake import wf_check
+    from .model import envelope_of_cbor
+
+    verdict = wf_check(payload)
+    if verdict == "malformed":
+        raise FramingError("frame is not well-formed CBOR")
+    if verdict == "deep":
+        raise NestingError("nesting depth past the declared bound")
+    return envelope_of_cbor(_cbor.decode(payload))
+
+
+#: The message that rides with each code. A FIXED TABLE, never ``str(exc)``: a
+#: wire-visible string must stay ASCII and echo nothing attacker-supplied.
 _REFUSAL_MESSAGE = {
     "payload_too_large": "inbound frame exceeds the configured maximum size",
     "hash_mismatch": "an entity was addressed by a hash that does not bind to it",
-    "non_canonical_ecf": "CBOR tags are forbidden anywhere in an entity data field",
+    "non_canonical_ecf": "the frame decodes as CBOR and is not canonical ECF",
+    "unsupported_content_hash_format": "a content_hash names a format this peer does not run",
     "invalid_request": "frame did not decode into an envelope",
 }
 
 
 def pre_admission_refusal(exc: BaseException) -> tuple[int, str, str]:
-    """Map a pre-admission failure to the ``(status, code, message)`` §4.11 assigns
-    its CAUSE.
-
-    *"The frame obligation belongs to the class; the CODE belongs to the cause
-    ``[MUST]``"* — a single code for the class would answer an honest caller under the
-    wrong reason and send them to the wrong layer.
-
-    ===================================  ==============================  =============
-    cause                                answer                          stated at
-    ===================================  ==============================  =============
-    connect-auth proof-of-possession     401 authentication_failed       §4.6, §4.7
-                                         (the connect handler's, not
-                                         this function's)
-    envelope over the configured max     413 payload_too_large           §4.10(a), N14
-    resolution integrity (mis-keyed)     400 hash_mismatch               §5.2a, §1.8
-    framing / never becomes an Envelope  400 invalid_request             §4.7, §4.11
-    root is neither EXECUTE nor          400 invalid_request             §3.3, §4.11
-      EXECUTE_RESPONSE                   (in dispatch, not here)
-    ===================================  ==============================  =============
-
-    THE TAG ARM KEEPS ``non_canonical_ecf`` AND THAT IS DELIBERATE.  §4.11 rules that
-    code non-conformant *"on the framing arm"* and gives its reason in the same
-    sentence: ``ENTITY-CBOR-ENCODING`` "defines that code for CBOR tag-policy
-    violations specifically", which that document still MUSTs at decode time (§6.3).
-    Those two rows are disjoint by CAUSE rather than in conflict, and §6.3 says so
-    itself: a tag in a DATA-FIELD position is the policy violation with its own code,
-    while "the envelope and entity-wrapper CBOR shapes are fixed maps and contain no
-    positions where a tag could legally be placed; any tag encountered in those
-    structures is a structurally invalid frame rejected by ordinary decoder
-    validation" — i.e. the framing arm.  Everything else this decoder calls
-    non-canonical (a non-minimal head, an indefinite length, mis-ordered keys) is
-    genuinely "non-canonical CBOR that never becomes an Envelope" and takes
-    ``invalid_request``.
-
-    ORDER IS LOAD-BEARING: both pairs below are subclass/superclass, so the specific
-    arm must be tested first or it can never be reached.
-    """
-    from .model import HashMismatchError
-    from ..errors import TagRejectedError
+    """Map a receive-boundary failure to the ``(status, code, message)`` §4.11 assigns
+    its CAUSE. Subclass arms are tested before their parents."""
+    from ..errors import NonCanonicalEcfError
+    from .model import HashMismatchError, UnsupportedHashFormatError
 
     if isinstance(exc, FrameTooLargeError):
         code, status = "payload_too_large", 413
-    elif isinstance(exc, HashMismatchError):  # before BadEntityError, its parent
-        code, status = "hash_mismatch", 400
-    elif isinstance(exc, TagRejectedError):  # before NonCanonicalEcfError, its parent
+    elif isinstance(exc, (FramingError, NestingError, TruncatedFrameError)):
+        code, status = "invalid_request", 400
+    elif isinstance(exc, NonCanonicalEcfError):
         code, status = "non_canonical_ecf", 400
+    elif isinstance(exc, HashMismatchError):
+        code, status = "hash_mismatch", 400
+    elif isinstance(exc, UnsupportedHashFormatError):
+        code, status = "unsupported_content_hash_format", 400
     else:
         code, status = "invalid_request", 400
     return status, code, _REFUSAL_MESSAGE[code]
+
+
+def seal_response(env: Envelope, req_name: bytes | None, signer) -> Envelope:
+    """§3.3 at the responder: the response names the envelope it answers (``request``;
+    ``None`` for a refusal at or before the receive boundary) and carries the
+    responder's signature over its root in ``included``."""
+    from .model import Included
+
+    root = env.root
+    if req_name is not None and root.type == "system/protocol/execute/response" and isinstance(root.data, dict):
+        data = {k: v for k, v in root.data.items() if k != "request"}
+        data["request"] = bytes(req_name)
+        root = Entity.make(root.type, data)
+    inc = Included()
+    for e in env.included.values():
+        inc.add(e)
+    if signer is not None:
+        inc.add(signer.sign_entity(root))
+    return Envelope(root=root, included=inc)
 
 
 def framing_refusal(exc: BaseException) -> bool:
@@ -184,7 +197,7 @@ def frame_of_envelope(env: Envelope) -> bytes:
 
 
 def envelope_of_frame(payload: bytes) -> Envelope:
-    return decode_envelope(payload)
+    return decode_frame(payload)
 
 
 # ── EXECUTE builder (§3.2) ────────────────────────────────────────────────────
@@ -197,8 +210,11 @@ def make_execute(
     author: bytes | None = None,
     capability: bytes | None = None,
     resource: Any = None,
+    audience: str | None = None,
+    expires_at: int | None = None,
 ) -> Entity:
-    """Build a system/protocol/execute entity (§3.2)."""
+    """Build a system/protocol/execute entity (§3.2). ``audience`` is required with
+    ``author``; ``expires_at`` is the author's deadline (§3.2, §4.2a)."""
     data: dict[str, Any] = {
         "request_id": request_id,
         "uri": uri,
@@ -211,6 +227,10 @@ def make_execute(
         data["capability"] = bytes(capability)
     if resource is not None:
         data["resource"] = resource
+    if audience is not None:
+        data["audience"] = audience
+    if expires_at is not None:
+        data["expires_at"] = expires_at
     return Entity.make("system/protocol/execute", data)
 
 

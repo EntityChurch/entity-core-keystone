@@ -33,6 +33,15 @@ ec_status ec_make_execute(const char *request_id, const char *uri, const char *o
                           ec_entity *params, const uint8_t *author, const uint8_t *capability,
                           ec_value *resource, ec_entity **out)
 {
+    return ec_make_execute_ex(request_id, uri, operation, params, author, capability, resource,
+                              NULL, NULL, out);
+}
+
+ec_status ec_make_execute_ex(const char *request_id, const char *uri, const char *operation,
+                             ec_entity *params, const uint8_t *author, const uint8_t *capability,
+                             ec_value *resource, const char *audience, const uint64_t *expires_at,
+                             ec_entity **out)
+{
     ec_status st = EC_ERR_OOM;
     ec_value *m = ec_map();
     ec_value *params_cbor = NULL;
@@ -53,8 +62,14 @@ ec_status ec_make_execute(const char *request_id, const char *uri, const char *o
         if ((st = put_kv(m, "capability", ec_bytes(capability, 33))) != EC_OK) { goto cleanup; }
     }
     if (resource) {
-        if ((st = put_kv(m, "resource", resource)) != EC_OK) { goto cleanup; }
+        if ((st = put_kv(m, "resource", resource)) != EC_OK) { resource = NULL; goto cleanup; }
         resource = NULL;
+    }
+    if (audience) {
+        if ((st = put_kv(m, "audience", ec_text(audience))) != EC_OK) { goto cleanup; }
+    }
+    if (expires_at) {
+        if ((st = put_kv(m, "expires_at", ec_int_u(*expires_at))) != EC_OK) { goto cleanup; }
     }
     st = ec_entity_make_owning("system/protocol/execute", m, out);
     return st;          /* m consumed by make_owning */
@@ -132,4 +147,111 @@ ec_status ec_resource_target(const char *target, ec_value **out)
     }
     *out = m;
     return EC_OK;
+}
+
+/* ── §5.2's member-types step (0.8.4.11) ────────────────────────────────────────
+ * Every member §3.2 declares for system/protocol/execute, where present, has its declared
+ * type — judged through every type the declaration names (resource, bounds, deliver_to),
+ * stopping at params.data, which is the handler's. params is a core/entity whose
+ * content_hash binds it. A member §3.2 does not declare is open content (§2.10). It runs
+ * on every EXECUTE before signature and authority (§4.7 step 1a on a connect operation
+ * too). Translated from the python peer's member_types.py (itself go's member_types.go). */
+
+static bool mt_text(const ec_value *v) { return v && v->kind == EC_TEXT; }
+static bool mt_uint(const ec_value *v) { return v && v->kind == EC_INT && !v->as.i.negative; }
+
+static bool mt_text_list(const ec_value *v)
+{
+    if (!v || v->kind != EC_ARRAY) { return false; }
+    for (size_t i = 0; i < v->as.arr.len; i++) {
+        if (v->as.arr.items[i]->kind != EC_TEXT) { return false; }
+    }
+    return true;
+}
+
+/* a system/hash that decodes (not malformed; an unrun format decodes) */
+static bool mt_hash(const ec_value *v)
+{
+    if (!v || v->kind != EC_BYTES || v->as.bytes.len == 0) { return false; }
+    uint64_t code = 0;
+    size_t used = 0;
+    return ec_varint_decode(v->as.bytes.p, v->as.bytes.len, &code, &used) == EC_OK &&
+           used < v->as.bytes.len;
+}
+
+typedef bool (*mt_pred)(const ec_value *);
+typedef struct mt_field { const char *key; mt_pred typed; } mt_field;
+
+static bool mt_record(const ec_value *v, const mt_field *fields, size_t n,
+                      const char *const *required, size_t nreq)
+{
+    if (!v || v->kind != EC_MAP) { return false; }
+    for (size_t i = 0; i < nreq; i++) {
+        if (!ec_map_get(v, required[i])) { return false; }
+    }
+    for (size_t i = 0; i < n; i++) {
+        const ec_value *f = ec_map_get(v, fields[i].key);
+        if (f && !fields[i].typed(f)) { return false; }
+    }
+    return true;
+}
+
+static bool mt_resource(const ec_value *v)
+{
+    static const mt_field f[] = { { "targets", mt_text_list }, { "exclude", mt_text_list } };
+    static const char *const req[] = { "targets" };
+    if (!mt_record(v, f, 2, req, 1)) { return false; }
+    return ec_map_get(v, "targets")->as.arr.len > 0;   /* §3.2: at least one entry */
+}
+
+static bool mt_bounds(const ec_value *v)
+{
+    static const mt_field f[] = {
+        { "ttl", mt_uint }, { "budget", mt_uint }, { "chain_id", mt_text },
+        { "parent_chain_id", mt_text }, { "cascade_depth", mt_uint }, { "chain_depth", mt_uint },
+        { "visited", mt_text_list },
+    };
+    return mt_record(v, f, 7, NULL, 0);
+}
+
+static bool mt_delivery(const ec_value *v)
+{
+    static const mt_field f[] = { { "uri", mt_text }, { "operation", mt_text } };
+    static const char *const req[] = { "uri" };
+    return mt_record(v, f, 2, req, 1);
+}
+
+static bool mt_any_bytes(const ec_value *v) { return v && v->kind == EC_BYTES; }
+
+static bool mt_params(const ec_value *v)
+{
+    static const mt_field f[] = { { "type", mt_text }, { "content_hash", mt_any_bytes } };
+    static const char *const req[] = { "type", "data", "content_hash" };
+    if (!mt_record(v, f, 2, req, 3)) { return false; }
+    ec_entity *e = NULL;
+    if (ec_entity_of_cbor(v, &e) != EC_OK) { return false; }
+    ec_entity_unref(e);
+    return true;
+}
+
+static bool mt_non_empty_text(const ec_value *v) { return mt_text(v) && v->as.bytes.len > 0; }
+
+bool ec_execute_fields_typed(const ec_entity *exec)
+{
+    static const mt_field members[] = {
+        { "request_id", mt_non_empty_text },   /* primitive/string, non-empty */
+        { "uri", mt_text },                    /* system/tree/path */
+        { "operation", mt_text },              /* primitive/string */
+        { "resource", mt_resource },           /* system/protocol/resource-target */
+        { "params", mt_params },               /* core/entity, its content_hash binding */
+        { "bounds", mt_bounds },               /* system/bounds */
+        { "deliver_to", mt_delivery },         /* system/delivery-spec */
+        { "author", mt_hash },                 /* system/hash */
+        { "capability", mt_hash },             /* system/hash */
+        { "audience", mt_text },               /* system/peer-id */
+        { "expires_at", mt_uint },             /* primitive/uint */
+    };
+    const ec_value *d = exec ? exec->data : NULL;
+    if (!d || d->kind != EC_MAP) { return false; }
+    return mt_record(d, members, sizeof members / sizeof members[0], NULL, 0);
 }

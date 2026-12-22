@@ -1,4 +1,4 @@
-"""The V7 §9.5 core type-registry floor (53 types).
+"""The §9.5 core type-registry floor (54 types, ENTITY-CORE-PROTOCOL 0.8.4.11).
 
 CLEAN-ROOM: the type definitions below are an in-code MODEL rendered through the
 peer's own S2 codec; the served entity's content_hash is computed by our own
@@ -120,37 +120,44 @@ def _core_type_defs() -> list[dict]:
         ], layout=["format_code", "digest"]),
         _type_def("system/peer", fields=[
             ("key_type", _fref("primitive/string")),
-            ("peer_id", _fref("system/peer-id")),
             ("public_key", _fref("primitive/bytes")),
         ]),
         _type_def("system/peer-id", extends="primitive/string"),
         _type_def("system/signature", fields=[
-            ("algorithm", _fref("primitive/string")),
             ("signature", _fref("primitive/bytes")),
             ("signer", _fref("system/hash")),
             ("target", _fref("system/hash")),
         ]),
         # protocol surface (6)
+        # §3.8's blocks (0.8.4.11): the session's declarations and its proof.
         _type_def("system/protocol/connect/authenticate", fields=[
+            ("grant", _opt(_fref("system/capability/grant"))),
+            ("hash_formats", _opt(_farray(_sp_string))),
             ("key_type", _fref("primitive/string")),
-            ("nonce", _fref("primitive/bytes")),
+            ("key_types", _opt(_farray(_sp_string))),
             ("peer_id", _fref("system/peer-id")),
+            ("protocols", _farray(_sp_string)),
             ("public_key", _fref("primitive/bytes")),
+            ("timestamp", _fref("primitive/uint")),
         ]),
         _type_def("system/protocol/connect/hello", fields=[
-            ("protocols", _farray(_sp_string)),
-            ("nonce", _fref("primitive/bytes")),
-            ("peer_id", _fref("system/peer-id")),
-            ("timestamp", _fref("primitive/uint")),
-            ("compression", _opt(_farray(_sp_string))),
-            ("encryption", _opt(_farray(_sp_string))),
             ("hash_formats", _opt(_farray(_sp_string))),
             ("key_types", _opt(_farray(_sp_string))),
+            ("peer_id", _fref("system/peer-id")),
+            ("protocols", _farray(_sp_string)),
+            ("skew_ms", _opt(_fref("primitive/uint"))),
+            ("timestamp", _fref("primitive/uint")),
+        ]),
+        _type_def("system/protocol/connect/session-proof", fields=[
+            ("binding", _fref("primitive/bytes")),
+            ("channel", _fref("primitive/string")),
+            ("declarations", _fref("system/hash")),
+            ("peer_id", _fref("system/peer-id")),
+            ("role", _fref("primitive/string")),
         ]),
         _type_def("system/protocol/error", fields=[
             ("code", _fref("primitive/string")),
             ("message", _opt(_fref("primitive/string"))),
-            ("rejected_marker", _opt(_fref("system/hash"))),
         ]),
         _type_def("system/protocol/execute", fields=[
             ("operation", _fref("primitive/string")),
@@ -162,14 +169,16 @@ def _core_type_defs() -> list[dict]:
             ("capability", _opt(_fref("system/hash"))),
             ("deliver_to", _opt(_fref("system/delivery-spec"))),
             ("deliver_token", _opt(_fref("system/hash"))),
-            ("durability_request", _opt(_fref("system/durability-request"))),
             ("resource", _opt(_fref("system/protocol/resource-target"))),
+            ("audience", _opt(_fref("system/peer-id"))),
+            ("expires_at", _opt(_fref("primitive/uint"))),
         ]),
         _type_def("system/protocol/execute/response", fields=[
             ("request_id", _fref("primitive/string")),
             ("result", _fref("core/entity")),
             ("status", _fref("primitive/uint")),
-            ("durability", _opt(_fref("system/durability-result"))),
+            ("budget_consumed", _opt(_fref("primitive/uint"))),
+            ("request", _opt(_fref("system/hash"))),
         ]),
         _type_def("system/protocol/resource-target", fields=[
             ("targets", _farray(_sp_tree_path)),
@@ -223,6 +232,8 @@ def _core_type_defs() -> list[dict]:
             ("peer_pattern", _fref("primitive/string")),
             ("notes", _opt(_fref("primitive/string"))),
             ("ttl_ms", _opt(_fref("primitive/uint"))),
+            ("expires_at", _opt(_fref("primitive/uint"))),
+            ("minted_under", _opt(_fref("system/hash"))),
         ]),
         _type_def("system/capability/token", fields=[
             ("created_at", _fref("primitive/uint")),
@@ -234,6 +245,8 @@ def _core_type_defs() -> list[dict]:
             ("not_before", _opt(_fref("primitive/uint"))),
             ("parent", _opt(_fref("system/hash"))),
             ("resource_limits", _opt(_fref("system/resource-limits"))),
+            ("minted_under", _opt(_fref("system/hash"))),
+            ("nonce", _opt(_fref("primitive/bytes"))),
         ]),
         _type_def("system/capability/multi-granter", fields=[
             ("signers", _farray(_sp_hash)),
@@ -241,6 +254,7 @@ def _core_type_defs() -> list[dict]:
         ]),
         # handler machinery (6)
         _type_def("system/handler", fields=[
+            ("constraint_keys", _opt(_farray(_sp_string))),
             ("interface", _fref("system/tree/path")),
             ("expression_path", _opt(_fref("system/tree/path"))),
             ("internal_scope", _opt(_farray(_sp_grant_entry))),
@@ -251,10 +265,11 @@ def _core_type_defs() -> list[dict]:
             ("operations", _fmap_of("", _sp_op_spec)),
             ("pattern", _fref("system/tree/path")),
         ]),
-        _type_def("system/handler/manifest", extends="system/handler/interface", fields=[
+        _type_def("system/handler/manifest", fields=[
+            ("constraint_keys", _opt(_farray(_sp_string))),
             ("name", _fref("primitive/string")),
             ("operations", _fmap_of("", _sp_op_spec)),
-            ("pattern", _fref("system/tree/path")),
+            ("pattern", _opt(_fref("system/tree/path"))),
             ("expression_path", _opt(_fref("system/tree/path"))),
             ("internal_scope", _opt(_farray(_sp_grant_entry))),
             ("max_scope", _opt(_farray(_sp_grant_entry))),
@@ -323,6 +338,7 @@ def _core_type_defs() -> list[dict]:
         _type_def("system/bounds", fields=[
             ("budget", _opt(_fref("primitive/uint"))),
             ("cascade_depth", _opt(_fref("primitive/uint"))),
+            ("chain_depth", _opt(_fref("primitive/uint"))),
             ("chain_id", _opt(_fref("primitive/string"))),
             ("parent_chain_id", _opt(_fref("primitive/string"))),
             ("ttl", _opt(_fref("primitive/uint"))),
@@ -334,7 +350,7 @@ def _core_type_defs() -> list[dict]:
             ("max_visited_length", _opt(_fref("primitive/uint"))),
         ]),
         _type_def("system/delivery-spec", fields=[
-            ("operation", _fref("primitive/string")),
+            ("operation", _opt(_fref("primitive/string"))),
             ("uri", _fref("system/tree/path")),
         ]),
         _type_def("system/deletion-marker"),

@@ -268,13 +268,15 @@ static void t_effective_targets(void)
     ec_cap_effective_free(&eff);
     ec_entity_unref(e3);
 
-    /* The caller-exclude arm is fail-OPEN on an unmatchable pattern (section 5.4): the
-     * target SURVIVES. The opposite of the grant arm, deliberately. */
+    /* 0.8.4.11 §5.2 effective_targets: "AN UNMATCHABLE CALLER EXCLUDE COVERS EVERY
+     * TARGET. FIRST, before any target is tested" -- the set is empty, §3.3's
+     * narrowed-to-empty. (Through 0.8.2.31 this arm was fail-OPEN and the target
+     * survived; the expectation moved with the text.) */
     const char *xn[] = { "../nope" };
     ec_entity *e4 = exec_of(t1, 1, true, xn, 1, true);
     ec_cap_effective_targets(LOCAL, e4, &eff);
-    check("an unmatchable CALLER exclude carves out nothing (fail-open)",
-          eff.had_resource && eff.len == 1);
+    check("an unmatchable CALLER exclude covers every target (present, empty)",
+          eff.had_resource && eff.len == 0);
     ec_cap_effective_free(&eff);
     ec_entity_unref(e4);
 }
@@ -393,6 +395,7 @@ static void t_decode_cause_split(void)
     {
         uint8_t bogus[33];
         memset(bogus, 0x11, sizeof(bogus));
+        bogus[0] = 0x00;   /* a run format: hash format precedes the bindings (§4.11) */
         ec_value *m = ec_map();
         ec_map_put(m, ec_text("root"), entity_v(root->type, ec_value_clone(root->data), root->hash));
         ec_value *inc = ec_map();
@@ -407,10 +410,25 @@ static void t_decode_cause_split(void)
     {
         uint8_t bogus[33];
         memset(bogus, 0x22, sizeof(bogus));
+        bogus[0] = 0x00;
         ec_value *m = ec_map();
         ec_map_put(m, ec_text("root"), entity_v(root->type, ec_value_clone(root->data), bogus));
         check("a tampered root content_hash -> EC_ERR_HASH_MISMATCH",
               decode_env(m) == EC_ERR_HASH_MISMATCH);
+    }
+    /* 0.8.4.11 §4.11, cause-major: an address under a format this peer does not run is
+     * named before any binding is recomputed -> unsupported_content_hash_format. */
+    {
+        uint8_t unrun[33];
+        memset(unrun, 0x11, sizeof(unrun));
+        ec_value *m = ec_map();
+        ec_map_put(m, ec_text("root"), entity_v(root->type, ec_value_clone(root->data), root->hash));
+        ec_value *inc = ec_map();
+        ec_map_put(inc, ec_bytes(unrun, 33),
+                   entity_v(good->type, ec_value_clone(good->data), good->hash));
+        ec_map_put(m, ec_text("included"), inc);
+        check("an included key under an unrun format -> EC_ERR_UNSUPPORTED_HASH_FORMAT",
+              decode_env(m) == EC_ERR_UNSUPPORTED_HASH_FORMAT);
     }
     /* STRUCTURAL faults stay EC_ERR_BAD_INPUT -> invalid_request. This is the
      * discriminator: if both causes collapsed into one status the split above would pass

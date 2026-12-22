@@ -118,18 +118,16 @@ ec_status ec_env_add(ec_envelope *env, ec_entity *entity);
 ec_entity *ec_env_get(const ec_envelope *env, const uint8_t *h33);
 
 ec_status ec_env_to_wire(const ec_envelope *env, uint8_t **out, size_t *out_len);
+/* THE RECEIVE BOUNDARY (§3.1, §4.11), cause-major; see entity.c for the code map. */
 ec_status ec_env_of_wire(const uint8_t *in, size_t in_len, ec_envelope **out);
+/* §3.3's name of an envelope: 0x00 || SHA-256(ECF([root.hash, sorted included keys])). */
+ec_status ec_env_name(const ec_envelope *env, uint8_t out[33]);
 
-/* §6.3 rejection reporting: recover ONLY the request_id from a frame the strict
- * decoder rejected, so the rejection can be delivered as a correlated
- * `400 non_canonical_ecf` response instead of silence. The frame stays rejected —
- * nothing else is read out of it. Returns a malloc'd string, or NULL when even the
- * request_id is unrecoverable (an unattributable frame, where silence is the only
- * option left). See ec_ecf_decode_salvage in ecf.c. */
-char *ec_salvage_request_id(const uint8_t *in, size_t in_len);
+/* Peer-internal statuses beyond the public enum (negative, non-overlapping). */
+#define EC_ERR_NESTING ((ec_status)-102)   /* §4.10(d): nesting past the declared bound */
 
-/* Tag-tolerant decode. STRICTLY for ec_salvage_request_id — see ecf.c. */
-ec_status ec_ecf_decode_salvage(const uint8_t *in, size_t in_len, ec_value **out);
+/* (0.8.4.11: the request_id of a refused frame is read by the lenient walk in wf.c —
+ * ec_peek_frame — which tolerates every non-canonical form, not only tags.) */
 
 /* ── store (foundation §1.7): content(hash→entity) + tree(path→hash) ─────────── */
 /* pthread_rwlock_t-guarded (§4.8 data-race safety, N6). Emit bus is live with zero
@@ -196,9 +194,16 @@ struct ec_io;  /* transport-private */
 
 typedef struct ec_conn {
     bool established;
-    uint8_t issued_nonce[32];
-    bool have_nonce;
-    char *hello_peer_id;        /* owned; initiator's claimed peer_id from hello */
+    /* Served over a session binding (§4.0); false for an in-process sub-dispatch. */
+    bool on_session;
+    /* The channel's binding value (§4.0 C-0) and the binding's registered name (§4.0a),
+     * stamped by the transport; every session proof is checked against them. */
+    uint8_t binding[32];
+    bool have_binding;
+    const char *channel;        /* static string, e.g. "ecs" */
+    /* The session's peer, recorded when `authenticate` is accepted (§4.6). */
+    char *remote_peer_id;       /* owned */
+    ec_entity *remote_peer;     /* its identity entity, +1 ref */
     struct ec_io *io;           /* reentry seam: the connection this request arrived on */
     int out_counter;
     pthread_mutex_t lock;
@@ -225,5 +230,8 @@ const ec_identity *ec_peer_identity(const ec_peer *p);
  */
 ec_status ec_peer_dispatch(ec_peer *p, ec_conn *conn, const ec_envelope *env,
                            ec_envelope **out);
+
+/* This peer's connect handler in any §1.4 spelling. */
+bool ec_peer_is_connect_uri(ec_peer *p, const char *uri);
 
 #endif /* EC_PEER_INTERNAL_H */

@@ -17,3 +17,4 @@ scope-bin
 *.pc
 # dist artifacts (the make dist source tarball is built on demand, not committed)
 entity-core-protocol-c-*.tar.gz
+session-bin

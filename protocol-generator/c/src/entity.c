@@ -9,6 +9,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "peer_internal.h"
+#include "wf.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -403,10 +404,18 @@ ec_status ec_env_to_wire(const ec_envelope *env, uint8_t **out, size_t *out_len)
             goto cleanup;
         }
     }
-    if (ec_map_put(m, ki, vi) != EC_OK) {
-        goto cleanup;
+    /* §3.1: an `included` with no entries is written ABSENT — absent and empty are one
+     * fact with one spelling. A frame carrying nothing beside its root is `{root}`. */
+    if (env->included_len == 0) {
+        ec_value_free(ki);
+        ec_value_free(vi);
+        ki = vi = NULL;
+    } else {
+        if (ec_map_put(m, ki, vi) != EC_OK) {
+            goto cleanup;
+        }
+        ki = vi = NULL;
     }
-    ki = vi = NULL;
     st = ec_ecf_encode(m, out, out_len);
     ec_value_free(m);
     return st;
@@ -417,54 +426,101 @@ cleanup:
     return st;
 }
 
+/* §3.1's closed wrapper + core/entity's test: an entity map directly in a frame's
+ * envelope holds exactly `type` (non-empty text), `data` and `content_hash` (bytes). */
+static bool wire_entity_shape(const ec_value *v)
+{
+    if (!v || v->kind != EC_MAP || v->as.map.len != 3) { return false; }
+    const ec_value *t = ec_map_get(v, "type");
+    const ec_value *h = ec_map_get(v, "content_hash");
+    return t && t->kind == EC_TEXT && t->as.bytes.len > 0 && ec_map_get(v, "data") &&
+           h && h->kind == EC_BYTES;
+}
+
+/* how a system/hash value reads: 0 ok, 1 malformed / wrong width, 2 unrun format */
+static int hash_verdict(const ec_value *h)
+{
+    uint64_t code = 0;
+    size_t used = 0;
+    if (h->as.bytes.len == 0 ||
+        ec_varint_decode(h->as.bytes.p, h->as.bytes.len, &code, &used) != EC_OK ||
+        used >= h->as.bytes.len) {
+        return 1;
+    }
+    if (code != 0) { return 2; }
+    return h->as.bytes.len == used + 32 ? 0 : 1;
+}
+
+/* THE RECEIVE BOUNDARY (§3.1, §4.11), cause-major: framing (RFC 8949 well-formedness)
+ * -> nesting depth (§4.10(d)) -> non-canonical ECF (the whole frame: tags, invalid
+ * UTF-8, undefined, unassigned simple values, non-minimal heads, key order, duplicate
+ * keys — re-encoding must reproduce the bytes) -> the closed wrapper -> the entity test
+ * -> hash format (malformed wins over unrun) -> the root's binding -> the `included` key
+ * bindings. Translated from the python peer's decode_frame / envelope_of_cbor.
+ *   EC_ERR_BAD_INPUT -> 400 invalid_request      EC_ERR_NESTING -> 400 invalid_request
+ *   EC_ERR_NON_CANONICAL_ECF -> 400 non_canonical_ecf
+ *   EC_ERR_UNSUPPORTED_HASH_FORMAT -> 400 unsupported_content_hash_format
+ *   EC_ERR_HASH_MISMATCH -> 400 hash_mismatch */
 ec_status ec_env_of_wire(const uint8_t *in, size_t in_len, ec_envelope **out)
 {
+    int wf = ec_wf_check(in, in_len);
+    if (wf == 1) { return EC_ERR_BAD_INPUT; }
+    if (wf == 2) { return EC_ERR_NESTING; }
     ec_value *m = NULL;
     ec_status st = ec_ecf_decode(in, in_len, &m);
-    if (st != EC_OK) {
-        return st;
-    }
+    if (st == EC_ERR_OOM) { return st; }
+    if (st != EC_OK) { return EC_ERR_NON_CANONICAL_ECF; }
+    uint8_t *re = NULL;
+    size_t rl = 0;
+    st = ec_ecf_encode(m, &re, &rl);
+    bool canonical = st == EC_OK && rl == in_len && memcmp(re, in, in_len) == 0;
+    free(re);
+    if (!canonical) { ec_value_free(m); return st == EC_ERR_OOM ? st : EC_ERR_NON_CANONICAL_ECF; }
+
     ec_entity *root = NULL;
     ec_envelope *env = NULL;
-    const ec_value *root_v = ec_map_get(m, "root");
-    if (!root_v || root_v->kind != EC_MAP) {
-        st = EC_ERR_BAD_INPUT;
-        goto cleanup;
+    st = EC_ERR_BAD_INPUT;
+    const ec_value *root_v = m->kind == EC_MAP ? ec_map_get(m, "root") : NULL;
+    const ec_value *inc = m->kind == EC_MAP ? ec_map_get(m, "included") : NULL;
+    if (!root_v || m->as.map.len != (size_t)(1 + (inc ? 1 : 0)) || !wire_entity_shape(root_v)) {
+        goto cleanup;   /* the wire wrapper is not closed */
     }
+    if (inc && (inc->kind != EC_MAP || inc->as.map.len == 0)) {
+        goto cleanup;   /* `included` is present only with entries */
+    }
+    size_t n = inc ? inc->as.map.len : 0;
+    for (size_t i = 0; i < n; i++) {
+        const ec_value *k = inc->as.map.entries[i].key, *v = inc->as.map.entries[i].val;
+        if (k->kind != EC_BYTES || !wire_entity_shape(v)) { goto cleanup; }
+    }
+    /* hash format over every content_hash and every included key: malformed wins */
+    int verdict = hash_verdict(ec_map_get(root_v, "content_hash"));
+    for (size_t i = 0; i < n && verdict != 1; i++) {
+        int a = hash_verdict(inc->as.map.entries[i].key);
+        int b = hash_verdict(ec_map_get(inc->as.map.entries[i].val, "content_hash"));
+        if (a == 1 || b == 1) { verdict = 1; }
+        else if (a == 2 || b == 2) { verdict = 2; }
+    }
+    if (verdict == 1) { goto cleanup; }
+    if (verdict == 2) { st = EC_ERR_UNSUPPORTED_HASH_FORMAT; goto cleanup; }
     st = ec_entity_of_cbor(root_v, &root);
-    if (st != EC_OK) {
-        goto cleanup;
-    }
+    if (st != EC_OK) { goto cleanup; }
     st = ec_env_new(root, &env);
-    if (st != EC_OK) {
-        goto cleanup;
-    }
-    const ec_value *inc = ec_map_get(m, "included");
-    if (inc && inc->kind == EC_MAP) {
-        for (size_t i = 0; i < inc->as.map.len; i++) {
-            const ec_value *k = inc->as.map.entries[i].key;
-            const ec_value *v = inc->as.map.entries[i].val;
-            if (!k || k->kind != EC_BYTES || k->as.bytes.len != 33 || !v || v->kind != EC_MAP) {
-                st = EC_ERR_BAD_INPUT;
-                goto cleanup;
-            }
-            ec_entity *ent = NULL;
-            st = ec_entity_of_cbor(v, &ent);
-            if (st != EC_OK) {
-                goto cleanup;
-            }
-            /* §3.1: the included key MUST equal the entity's content_hash (N5). */
-            if (memcmp(k->as.bytes.p, ent->hash, 33) != 0) {
-                ec_entity_unref(ent);
-                st = EC_ERR_HASH_MISMATCH;   /* §5.2a, 0.8.2.24 N4/N5 */
-                goto cleanup;
-            }
-            st = ec_env_add(env, ent);
+    if (st != EC_OK) { goto cleanup; }
+    for (size_t i = 0; i < n; i++) {
+        const ec_value *k = inc->as.map.entries[i].key, *v = inc->as.map.entries[i].val;
+        ec_entity *ent = NULL;
+        st = ec_entity_of_cbor(v, &ent);
+        if (st != EC_OK) { goto cleanup; }
+        /* §3.1: the included key MUST equal the entity's content_hash (§5.2a). */
+        if (k->as.bytes.len != 33 || memcmp(k->as.bytes.p, ent->hash, 33) != 0) {
             ec_entity_unref(ent);
-            if (st != EC_OK) {
-                goto cleanup;
-            }
+            st = EC_ERR_HASH_MISMATCH;
+            goto cleanup;
         }
+        st = ec_env_add(env, ent);
+        ec_entity_unref(ent);
+        if (st != EC_OK) { goto cleanup; }
     }
     ec_entity_unref(root);
     ec_value_free(m);
@@ -477,23 +533,38 @@ cleanup:
     return st;
 }
 
-char *ec_salvage_request_id(const uint8_t *in, size_t in_len)
+static int key_cmp33(const void *a, const void *b) { return memcmp(a, b, 33); }
+
+/* §3.3's name of an envelope (a response's `request`): SHA-256 over the ECF array
+ * [root.content_hash, every included key in ECF §1.3 order (encoded length first, then
+ * bytewise)], as a system/hash under 0x00. One function for the caller and the
+ * responder. */
+ec_status ec_env_name(const ec_envelope *env, uint8_t out[33])
 {
-    ec_value *m = NULL;
-    if (ec_ecf_decode_salvage(in, in_len, &m) != EC_OK) {
-        return NULL;
+    uint8_t (*keys)[33] = env->included_len ? malloc(env->included_len * 33) : NULL;
+    if (env->included_len && !keys) { return EC_ERR_OOM; }
+    for (size_t i = 0; i < env->included_len; i++) { memcpy(keys[i], env->included[i].hash, 33); }
+    if (env->included_len) { qsort(keys, env->included_len, 33, key_cmp33); }
+    ec_value *arr = ec_array();
+    ec_status st = arr ? EC_OK : EC_ERR_OOM;
+    if (st == EC_OK) {
+        ec_value *r = ec_bytes(env->root->hash, 33);
+        if (!r || ec_array_push(arr, r) != EC_OK) { ec_value_free(r); st = EC_ERR_OOM; }
     }
-    char *rid = NULL;
-    /* The envelope and entity-wrapper shapes are fixed maps with no legal tag
-     * position (§6.3), so a frame whose ONLY defect is a tag inside some entity's
-     * `data` still has a structurally sound root — which is exactly the case this
-     * recovers. Anything deeper is left unread. */
-    const ec_value *root = (m && m->kind == EC_MAP) ? ec_map_get(m, "root") : NULL;
-    const ec_value *data = (root && root->kind == EC_MAP) ? ec_map_get(root, "data") : NULL;
-    const ec_value *rv = (data && data->kind == EC_MAP) ? ec_map_get(data, "request_id") : NULL;
-    if (rv && rv->kind == EC_TEXT) {
-        rid = strdup((const char *)rv->as.bytes.p);
+    for (size_t i = 0; st == EC_OK && i < env->included_len; i++) {
+        ec_value *k = ec_bytes(keys[i], 33);
+        if (!k || ec_array_push(arr, k) != EC_OK) { ec_value_free(k); st = EC_ERR_OOM; }
     }
-    ec_value_free(m);
-    return rid;
+    free(keys);
+    uint8_t *enc = NULL;
+    size_t el = 0;
+    if (st == EC_OK) { st = ec_ecf_encode(arr, &enc, &el); }
+    ec_value_free(arr);
+    if (st == EC_OK) {
+        out[0] = 0x00;
+        st = ec_sha256(enc, el, out + 1);
+    }
+    free(enc);
+    return st;
 }
+

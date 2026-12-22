@@ -39,16 +39,19 @@ void ec_listener_stop(ec_listener *l);
 
 /* ── client side: dialer + initiator handshake ───────────────────────────────── */
 
-/* A dialed, authenticated session (§4.4): the minted cap token + granter + sig. */
-typedef struct ec_session ec_session;
+/* A dialed, authenticated session over `ecs` (§4.1, §4.4): the minted cap token +
+ * granter + sig. (Named ec_client, not ec_session: the codec C-ABI's Noise handle is
+ * `struct ec_session`.) */
+typedef struct ec_client ec_client;
 
-/* Dial host:port, start the reader thread, drive the §4.1 handshake. +1 refs held
- * inside; free with ec_session_close. *out set on EC_OK. */
-ec_status ec_session_dial(ec_peer *initiator, const char *host, int port, ec_session **out);
-void ec_session_close(ec_session *s);
+/* Dial host:port over `ecs`, check the responder's first frame (§4.7, a discovery dial),
+ * authenticate (§4.6), start the reader thread. Free with ec_client_close (which sends
+ * CLOSE). *out set on EC_OK. */
+ec_status ec_client_dial(ec_peer *initiator, const char *host, int port, ec_client **out);
+void ec_client_close(ec_client *s);
 
-const char *ec_session_remote_peer(const ec_session *s);   /* borrow */
-bool ec_session_has_capability(const ec_session *s);
+const char *ec_client_remote_peer(const ec_client *s);   /* borrow */
+bool ec_client_has_capability(const ec_client *s);
 
 /*
  * Build, sign, and send an authenticated EXECUTE; await its correlated response
@@ -56,7 +59,7 @@ bool ec_session_has_capability(const ec_session *s);
  * On EC_OK *out_resp is the response envelope (+1 ref; caller frees with ec_env_free),
  * or NULL if the connection closed before a reply.
  */
-ec_status ec_session_execute(ec_session *s, const char *uri, const char *operation,
+ec_status ec_client_execute(ec_client *s, const char *uri, const char *operation,
                              ec_entity *params, ec_value *resource, ec_envelope **out_resp);
 
 /* response helpers */

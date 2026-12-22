@@ -37,6 +37,8 @@ from .wire import (
 )
 from .peer import Conn, Peer
 from .identity import Identity, peer_id_of_public_key
+from .session import EcsChannel, SessionFailed
+from .wire import TruncatedFrameError
 
 
 def _set_nodelay(sock: socket.socket) -> None:
@@ -49,9 +51,13 @@ def _set_nodelay(sock: socket.socket) -> None:
 class TransportIO:
     """A per-connection IO endpoint shared by server + client."""
 
-    def __init__(self, sock: socket.socket, max_frame_bytes: int = MAX_FRAME) -> None:
+    def __init__(self, sock: socket.socket, max_frame_bytes: int = MAX_FRAME, signer=None) -> None:
         _set_nodelay(sock)
         self.sock = sock
+        #: The identity that signs every response this end writes (§3.3).
+        self.signer = signer
+        #: §3.3: responses a caller discarded (counted, never answered).
+        self.discarded = 0
         #: The §4.10(a) bound this connection ENFORCES.  It is the same value a
         #: handler body reads back through ``DispatchCtx.frame_budget()`` — the
         #: accessor would be a lie if the reader and the enforcer could differ.
@@ -61,11 +67,22 @@ class TransportIO:
         self._pending: dict[str, Envelope | None] = {}  # request_id -> response
         self._waiting: set[str] = set()
         self._closed = False
+        #: Admitted EXECUTEs not yet answered (§4.0 *Close*: answer what was admitted).
+        self.inflight = 0
+        #: The session ended on a rule that sends no byte (§4.0).
+        self.no_byte = False
 
     def write_framed(self, env: Envelope) -> None:
         payload = frame_of_envelope(env)
         with self._write_lock:
             write_frame(self.sock, payload)
+
+    def write_response(self, env: Envelope, req_name: bytes | None) -> None:
+        """Seal (sign; name the request when it passed the boundary) and write one
+        EXECUTE_RESPONSE (§3.3)."""
+        from .wire import seal_response
+
+        self.write_framed(seal_response(env, req_name, self.signer))
 
     def _route_response(self, env: Envelope) -> None:
         request_id = env.root.text("request_id") or ""
@@ -105,108 +122,125 @@ class TransportIO:
         except OSError:
             pass
 
-    def _salvage_request_id(self, payload: bytes) -> str:
-        """Recover ONLY the ``request_id`` from a frame the strict decoder rejected, so
-        the refusal can be delivered CORRELATED rather than as §4.11's uncorrelated
-        best-effort frame.  ``""`` when nothing is recoverable.
+    @staticmethod
+    def _salvage_request_id(payload: bytes) -> str:
+        """The ``request_id`` read from a frame the strict boundary refused, if it is
+        text, else ``""`` (§3.3). Nothing else is read out of the frame."""
+        from .handshake import peek_frame
 
-        The frame stays rejected: nothing is built from it, nothing is stored, and a tag
-        is never interpreted — the salvage decode exists solely to read back the
-        correlation key.  The envelope and entity-wrapper shapes are fixed maps with no
-        legal tag position, so a frame whose ONLY defect is a tag inside some entity's
-        ``data`` still has a structurally sound root, which is exactly the case worth
-        recovering (and the one CAP-6a's ``>2^64`` half arrives as — a bignum can only
-        reach a peer as a major-type-6 tag).
-        """
-        from .._cbor import decode_salvage
+        return peek_frame(payload)[3]
 
-        try:
-            v = decode_salvage(payload)
-            request_id = v["root"]["data"]["request_id"]
-        except Exception:  # noqa: BLE001 — any failure means "no id", never a crash
-            return ""
-        return request_id if isinstance(request_id, str) else ""
+    @staticmethod
+    def _root_reads_as_response(payload: bytes) -> bool:
+        """A refused frame whose root ``type`` reads as an EXECUTE_RESPONSE is
+        discarded and counted, never answered (§3.3)."""
+        from .handshake import peek_frame
 
-    def _refuse_pre_admission(self, request_id: str, status: int, code: str, message: str) -> None:
-        """Put the coded EXECUTE_RESPONSE §4.11 (0.8.2.25) requires on the wire for a
-        frame refused BEFORE it becomes an admitted request.
+        return peek_frame(payload)[0] == "system/protocol/execute/response"
 
-        *"A peer that refuses a frame pre-admission MUST put a coded EXECUTE_RESPONSE on
-        the wire ``[MUST]`` — correlated by ``request_id`` where the id is available, and
-        otherwise as a best-effort coded frame carrying no correlation."*
-
-        §4.9(c)'s deliver-or-signal rule is scoped to *"every request the peer ADMITS"*
-        and therefore reaches none of these, which is why §4.11 exists.  The two
-        non-conformant behaviours it names are SEPARATE failures and this peer had one of
-        each: DROPPING the frame (the un-salvageable arm below used to fall through to
-        silence — *"the weaker of the two precisely because nothing surfaces it"*), and
-        CLOSING with no coded frame (the oversize arm, which returned straight out of the
-        read loop).  A bare close is indistinguishable from a network fault (§4.6), and on
-        a multiplexed connection it destroys unrelated ADMITTED requests.
-
-        AN EMPTY ``request_id`` IS THE BEST-EFFORT FORM, not a bug: it is what the section
-        prescribes where no id can be recovered, and guessing one would correlate the
-        refusal to somebody else's in-flight request.
-        """
-        from .model import Envelope, Included
+    def _refuse_pre_admission(self, request_id: str, status: int, code: str, message: str,
+                              req_name: bytes | None = None) -> None:
+        """§4.11's coded, signed refusal: naming the envelope only when it passed the
+        receive boundary; otherwise no ``request`` (the best-effort form)."""
+        from .model import Envelope
         from .wire import error_result, make_response
 
         try:
-            self.write_framed(Envelope(
-                root=make_response(request_id, status, error_result(code, message)),
-                included=Included(),
-            ))
+            self.write_response(Envelope.of(make_response(request_id, status, error_result(code, message))),
+                                req_name)
         except Exception:  # noqa: BLE001 — a dead socket, not a protocol decision
             return
 
     def read_loop(self, on_execute: Callable[[Envelope], None]) -> None:
-        """§6.11 demux: EXECUTE_RESPONSE -> route; EXECUTE -> dispatch on its own
-        thread (§4.8)."""
+        """§6.11 demux: EXECUTE_RESPONSE -> route; EXECUTE -> member types, then
+        dispatch on its own thread (§4.8); anything else -> 400 invalid_request."""
+        from .member_types import execute_fields_typed
         from .wire import envelope_of_frame, framing_refusal, pre_admission_refusal
 
         while True:
             try:
                 payload = read_frame(self.sock, self.max_frame_bytes)
             except Exception as exc:  # noqa: BLE001 — OSError/ConnectionError included
-                # The stream is desynchronized on both REFUSABLE arms — an oversize body
-                # was never drained, a truncated one never arrived — so the coded frame
-                # goes out and THEN the loop ends. §4.11 makes the frame mandatory and
-                # leaves the close to us; closing is the only sound choice once the
-                # framing is lost, and it is a CHOICE rather than an alternative to
-                # answering. An ordinary hangup is not a refusal and gets nothing.
+                # §4.0: a frame cut by a CLOSE and any failure of the binding's
+                # protection end the session with NO byte.
+                if isinstance(exc, SessionFailed) or (
+                    isinstance(exc, TruncatedFrameError)
+                    and getattr(self.sock, "close_received", False)
+                ):
+                    self.no_byte = True
+                    return
+                # Oversize / truncated: the stream is desynchronized — the coded frame
+                # (no `request`), then the loop ends.
                 if framing_refusal(exc):
                     status, code, message = pre_admission_refusal(exc)
                     self._refuse_pre_admission("", status, code, message)
                 return
             try:
                 env = envelope_of_frame(payload)
-            except Exception as exc:  # noqa: BLE001 — every decode fault is a refusal
-                # A COMPLETE frame the decoder refused. The framing is intact, so we
-                # answer and KEEP SERVING — and the refusal MUST be a status rather than
-                # silence (§4.11; §4.9(c) says the same from the other direction). A
-                # silent skip leaves the sender blocked until its own §6.11(c) deadline
-                # and makes a refusal indistinguishable from a dead peer.
-                #
-                # THE CODE IS THE CAUSE'S (§4.11, §5.2a). This answered
-                # `non_canonical_ecf` for every cause until 0.8.2.24/.25 pinned them
-                # apart: a mis-keyed `included` entry is `400 hash_mismatch` (its
-                # encoding is canonical — what is false is the claim the key makes), a
-                # tag-policy violation keeps `non_canonical_ecf`, and everything else
-                # that never becomes an Envelope is `400 invalid_request`.
+            except Exception as exc:  # noqa: BLE001 — every boundary fault is a refusal
+                if self._root_reads_as_response(payload):
+                    self.discarded += 1
+                    continue
                 status, code, message = pre_admission_refusal(exc)
-                self._refuse_pre_admission(
-                    self._salvage_request_id(payload), status, code, message
-                )
+                self._refuse_pre_admission(self._salvage_request_id(payload), status, code, message)
                 continue
-            if env.root.type == "system/protocol/execute/response":
+            rtype = env.root.type
+            if rtype == "system/protocol/execute/response":
                 self._route_response(env)
+            elif rtype == "system/protocol/execute":
+                if not execute_fields_typed(env.root):
+                    rid = env.root.field("request_id")
+                    self._refuse_pre_admission(rid if isinstance(rid, str) else "", 400,
+                                               "invalid_request", "member types", env.name())
+                    continue
+                with self._cond:
+                    self.inflight += 1
+                threading.Thread(target=self._run_execute, args=(on_execute, env), daemon=True).start()
             else:
-                threading.Thread(target=on_execute, args=(env,), daemon=True).start()
+                rid = env.root.field("request_id")
+                self._refuse_pre_admission(rid if isinstance(rid, str) else "", 400, "invalid_request",
+                                           "root entity is neither EXECUTE nor EXECUTE_RESPONSE", env.name())
+
+    def _run_execute(self, on_execute: Callable[[Envelope], None], env: Envelope) -> None:
+        try:
+            on_execute(env)
+        finally:
+            with self._cond:
+                self.inflight -= 1
+                self._cond.notify_all()
+
+    def wait_idle(self, timeout: float) -> None:
+        """Wait (bounded) until every admitted request has been answered."""
+        import time as _t
+
+        end = _t.monotonic() + timeout
+        with self._cond:
+            while self.inflight > 0:
+                left = end - _t.monotonic()
+                if left <= 0:
+                    return
+                self._cond.wait(left)
 
 
-# ── server ────────────────────────────────────────────────────────────────────
+
+
+# ── server: the responder (§4.0–§4.2, §4.10 (f)–(g)) ──────────────────────────
+#: §4.10 (g) — bytes received before establishment, the binding's exchange included.
+PRE_ESTABLISHMENT_BYTES = 64 * 1024
+#: §4.10 (f) — time from accept to the decision on the session's first `authenticate`.
+AUTHENTICATE_DEADLINE_S = 10.0
+#: §4.2 — the declared deadline that ends a refused session's drain, counted from the
+#: decision on the `authenticate`, the refusal's write and the `CLOSE` included.
+REFUSED_DRAIN_DEADLINE_S = 10.0
+#: §4.0 *Close* — how long an ending session waits to answer what it admitted.
+CLOSE_DRAIN_S = 30.0
+
+_CONNECT = "system/protocol/connect"
+
+
 class Listener:
-    """A running TCP listener for a peer."""
+    """A running TCP listener for a peer; every accepted connection is an `ecs`
+    responder (core §4.0a: a listening peer accepts `ecs` over TCP)."""
 
     def __init__(self, peer: Peer, port: int, host: str = "127.0.0.1") -> None:
         self.peer = peer
@@ -220,45 +254,227 @@ class Listener:
         #: requested value — so a readiness record built from it cannot echo a flag the
         #: listener ignored.
         self.host, self.port = self._sock.getsockname()[:2]
+        self._session_seq = 0
+        self._seq_lock = threading.Lock()
         self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._accept_thread.start()
 
     def _accept_loop(self) -> None:
         while True:
             try:
-                conn_sock, _ = self._sock.accept()
-            except OSError:
+                conn_sock, addr = self._sock.accept()
+            except OSError as exc:
+                # A transient accept() error must not end the accept loop; only a
+                # closed listening socket does.
+                if self._sock.fileno() < 0:
+                    return
+                if isinstance(exc, (ConnectionAbortedError, InterruptedError)) or exc.errno in (
+                    getattr(__import__("errno"), "EMFILE", -1),
+                    getattr(__import__("errno"), "ENFILE", -1),
+                    getattr(__import__("errno"), "ECONNABORTED", -1),
+                ):
+                    continue
                 return
-            threading.Thread(target=self._serve, args=(conn_sock,), daemon=True).start()
+            threading.Thread(target=self._serve, args=(conn_sock, addr), daemon=True).start()
 
-    def _serve(self, conn_sock: socket.socket) -> None:
-        tio = TransportIO(conn_sock, self.peer.max_frame_bytes)
+    def _serve(self, raw: socket.socket, addr=None) -> None:
+        _set_nodelay(raw)
+        state = {"decided": False, "expired": False}
+        lock = threading.Lock()
+
+        def expire() -> None:  # §4.10 (f): met at the DECISION, not at the drain
+            with lock:
+                if state["decided"]:
+                    return
+                state["expired"] = True
+            try:
+                raw.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = threading.Timer(AUTHENTICATE_DEADLINE_S, expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            self._serve_session(raw, addr, state, lock)
+        finally:
+            timer.cancel()
+            try:
+                raw.close()
+            except OSError:
+                pass
+
+    def _serve_session(self, raw: socket.socket, addr, state: dict, lock) -> None:
+        from .member_types import execute_fields_typed
+        from .wire import NestingError, envelope_of_frame, error_result, pre_admission_refusal
+
+        try:
+            ch = EcsChannel.accept(raw, in_limit=PRE_ESTABLISHMENT_BYTES)
+        except (SessionFailed, OSError):
+            return  # closed with no byte
+        tio = TransportIO(ch, self.peer.max_frame_bytes, signer=self.peer.identity)
         cn = Conn()
+        cn.on_session = True
+        cn.binding = ch.binding
+        cn.channel = ch.channel
         cn.outbound = tio.outbound  # wire the §6.11 reentry seam to this conn
-        # Stamp the bound this connection enforces onto the per-connection state, so
-        # a handler body reads back the number in force rather than a module default.
         cn.max_frame_bytes = tio.max_frame_bytes
 
+        # §4.1: as soon as the channel is established, the responder's first frame.
+        from .handshake import peek_frame, responder_first_frame
+
+        try:
+            tio.write_framed(responder_first_frame(self.peer.identity, ch.binding, ch.channel))
+        except OSError:
+            return
+
+        # §4.2: before establishment the responder answers ONE frame, the session's
+        # first `authenticate`; every other frame, and a CLOSE, ends with no byte. A
+        # frame refused for its size ends the session with no byte, whatever it is.
+        try:
+            payload = read_frame(ch, self.peer.max_frame_bytes)
+        except Exception:  # noqa: BLE001 — oversize, truncated, CLOSE, (g), protection
+            return
+        # §4.10 (g): count through the transport message carrying the frame's last
+        # byte, less the bytes of later frames that message carries.
+        if ch.in_bytes - ch.buffered > PRE_ESTABLISHMENT_BYTES:
+            return
+        resp: Envelope | None = None
+        req_name: bytes | None = None
+        try:
+            env = envelope_of_frame(payload)
+        except Exception as exc:  # noqa: BLE001
+            # Nesting depth, a refused response, or anything not an `authenticate`
+            # ends the session with no byte; a refused `authenticate` is answered with
+            # its cause's code and no `request`, then closed.
+            if isinstance(exc, NestingError):
+                return
+            rtype, uri, op, rid = peek_frame(payload)
+            if rtype != "system/protocol/execute" or not self.peer.is_connect_uri(uri) or op != "authenticate":
+                return
+            status, code, message = pre_admission_refusal(exc)
+            resp = Envelope.of(make_response(rid, status, error_result(code, message)))
+            env = None
+        if env is not None:
+            root = env.root
+            if (root.type != "system/protocol/execute" or not isinstance(root.field("uri"), str)
+                    or not self.peer.is_connect_uri(root.text("uri") or "")
+                    or root.field("operation") != "authenticate"):
+                return
+            req_name = env.name()
+            rid = root.field("request_id")
+            rid = rid if isinstance(rid, str) else ""
+            if not execute_fields_typed(root):
+                resp = Envelope.of(make_response(rid, 400, error_result("invalid_request", "member types")))
+            else:
+                try:
+                    resp = self.peer.dispatch(cn, env)
+                except Exception:  # noqa: BLE001
+                    resp = Envelope.of(make_response(rid, 500, error_result("internal_error")))
+        with lock:
+            if state["expired"]:
+                return
+            state["decided"] = True
+        if cn.established:
+            ch.in_limit = None
+            record = self._record_session(cn, addr)
+            try:
+                try:
+                    tio.write_response(resp, req_name)  # type: ignore[arg-type]
+                except OSError:
+                    return
+                self._serve_established(tio, ch, cn)
+            finally:
+                self._drop_record(record)
+            return
+        # A refused `authenticate`: the coded refusal, then CLOSE, then drain — by
+        # transport message, assembling no frame — to a declared deadline (§4.2).
+        import time as _t
+
+        end = _t.monotonic() + REFUSED_DRAIN_DEADLINE_S
+        try:
+            tio.write_response(resp, req_name)  # type: ignore[arg-type]
+        except OSError:
+            return
+        ch.in_limit = None
+        ch.send_close()
+        try:
+            while True:
+                left = end - _t.monotonic()
+                if left <= 0:
+                    return
+                raw.settimeout(left)
+                msg = ch.read_message()
+                if msg is None or msg[0] == 0x02:
+                    return
+        except Exception:  # noqa: BLE001 — timeout, protection failure, reset
+            return
+
+    def _serve_established(self, tio: TransportIO, ch: EcsChannel, cn: Conn) -> None:
         def on_execute(env: Envelope) -> None:
-            # per-request isolation: an adversarial request must NOT tear down the
-            # connection (§4.9 no-crash; §3.3 every EXECUTE gets a response).
+            # per-request isolation (§4.9 no-crash; §3.3 every EXECUTE gets a response).
+            name = env.name()
             try:
                 resp = self.peer.dispatch(cn, env)
                 if resp is not None:
-                    tio.write_framed(resp)
+                    tio.write_response(resp, name)
             except Exception:
-                request_id = env.root.text("request_id") or ""
                 from .wire import error_result
 
+                rid = env.root.field("request_id")
                 try:
-                    tio.write_framed(Envelope.of(
-                        make_response(request_id, 500, error_result("internal_error"))
-                    ))
+                    tio.write_response(Envelope.of(make_response(
+                        rid if isinstance(rid, str) else "", 500, error_result("internal_error"))), name)
                 except OSError:
                     pass
 
         tio.read_loop(on_execute)
+        if tio.no_byte:
+            tio.close()
+            return
+        # §4.0 *Close*: answer what was admitted, then send our own CLOSE.
+        tio.wait_idle(CLOSE_DRAIN_S)
+        ch.send_close()
         tio.close()
+
+    def _record_session(self, cn: Conn, addr) -> str | None:
+        """§3.13: a `system/connection` record lives exactly as long as its session, and
+        carries `parameters.channel`."""
+        with self._seq_lock:
+            self._session_seq += 1
+            seq = self._session_seq
+        if not cn.remote_peer_id:
+            return None
+        path = "/" + self.peer.local_peer + "/system/connection/" + cn.remote_peer_id + "/s" + str(seq)
+        address = ""
+        if isinstance(addr, tuple) and len(addr) >= 2:
+            address = f"{addr[0]}:{addr[1]}"
+        rec = Entity.make("system/connection", {
+            "peer_id": cn.remote_peer_id,
+            "transport": "tcp",
+            "address": address,
+            "status": "active",
+            "established_at": self.peer.now_millis(),
+            "parameters": {
+                "channel": cn.channel,
+                "suite": "Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256",
+                "protocol_version": "entity-core/1.0",
+                "hash_format": "ecfv1-sha256",
+            },
+        })
+        try:
+            self.peer.store.bind(path, rec)
+        except Exception:  # noqa: BLE001
+            return None
+        return path
+
+    def _drop_record(self, path: str | None) -> None:
+        if path is None:
+            return
+        try:
+            self.peer.store.unbind(path)
+        except Exception:  # noqa: BLE001
+            pass
 
     def close(self) -> None:
         # shutdown() first: close() alone does not wake a thread blocked in accept(), and
@@ -280,8 +496,13 @@ def listen(peer: Peer, port: int = 0, host: str = "127.0.0.1") -> Listener:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Client side — dialer + initiator handshake (drives the two-peer loopback)
+# Client side — the initiator (§4.1, §4.7, §4.10 (i))
 # ══════════════════════════════════════════════════════════════════════════════
+#: §4.10 (i) — a dialer's time to a verified `authenticate` response, the transport's
+#: connect and the channel's exchange included, as ONE absolute deadline.
+DIAL_DEADLINE_S = 10.0
+
+
 class HandshakeError(Exception):
     def __init__(self, step: str, status: int = 0, code: str = "") -> None:
         super().__init__(f"{step} failed: status {status} {code}")
@@ -291,18 +512,48 @@ class HandshakeError(Exception):
 
 
 class ClientConnection:
-    """An initiator-side session that drives the §4.1 handshake + authenticated
-    EXECUTEs over a real TCP connection."""
+    """An initiator-side session over `ecs`: the channel exchange, the responder's
+    first frame checked (§4.7), then `authenticate` and authenticated EXECUTEs."""
 
-    def __init__(self, host: str, port: int) -> None:
-        sock = socket.create_connection((host, port))
-        self._io = TransportIO(sock)
+    def __init__(self, host: str, port: int, peer_id: str | None = None) -> None:
+        import time as _t
+
+        self._deadline = _t.monotonic() + DIAL_DEADLINE_S
+        sock = socket.create_connection((host, port), timeout=DIAL_DEADLINE_S)
+        _set_nodelay(sock)
+        try:
+            sock.settimeout(max(0.01, self._deadline - _t.monotonic()))
+            self._ch = EcsChannel.connect(sock)
+            first = read_frame(self._ch)
+        except Exception as exc:  # noqa: BLE001
+            sock.close()
+            raise HandshakeError("channel", 0, "connection_broken") from exc
+        from .handshake import FirstFrameRefused, check_responder_first_frame
+        from .wire import envelope_of_frame
+
+        try:
+            hello_env = envelope_of_frame(first)
+            self.remote_peer = check_responder_first_frame(
+                hello_env, self._ch.binding, self._ch.channel, peer_id)
+        except (FirstFrameRefused, Exception) as exc:  # noqa: BLE001 — no byte
+            sock.close()
+            raise HandshakeError("first_frame", 0, "authentication_failed") from exc
+        self.remote_peer_id = hello_env.root.text("peer_id") or ""
+        self.remote_hello = hello_env.root
+        self._io = TransportIO(self._ch)
         self._req_counter = 0
-        self.remote_peer_id = ""
         self.capability: Entity | None = None
         self._granter_peer: Entity | None = None
         self._cap_sig: Entity | None = None
         threading.Thread(target=self._io.read_loop, args=(lambda env: None,), daemon=True).start()
+
+    @property
+    def binding(self) -> bytes:
+        return self._ch.binding
+
+    @property
+    def channel(self) -> EcsChannel:
+        return self._ch
 
     def _next_request_id(self) -> str:
         self._req_counter += 1
@@ -311,48 +562,43 @@ class ClientConnection:
     def _send(self, req: Envelope) -> Envelope | None:
         return self._io.outbound(req)
 
+    def send_raw_frame(self, payload: bytes) -> None:
+        """Write raw frame bytes onto the session (tests drive malformed frames)."""
+        from .wire import write_frame
+
+        write_frame(self._ch, payload)
+
     def close(self) -> None:
+        try:
+            self._ch.send_close()
+        except Exception:  # noqa: BLE001
+            pass
         self._io.close()
 
-    # ── initiator handshake (§4.1 forward leg: hello -> authenticate) ────────
+    # ── initiator handshake (§4.1, §4.6) ─────────────────────────────────────
     def handshake(self, local: Identity) -> None:
-        import os
+        import time as _t
 
-        from .model import Envelope as Env
+        from .handshake import authenticate_params, session_proof
 
-        hello = Entity.make("system/protocol/connect/hello", {
-            "peer_id": local.peer_id,
-            "nonce": os.urandom(32),
-            "protocols": ["entity-core/1.0"],
-            "timestamp": int(__import__("time").time() * 1000),
-            "hash_formats": ["ecfv1-sha256"],
-            "key_types": ["ed25519"],
-        })
-        r1 = self._send(Env.of(make_execute(self._next_request_id(), "system/protocol/connect", "hello", hello)))
-        if r1 is None:
-            raise HandshakeError("hello", 0, "connection_broken")
-        self._require_ok(r1, "hello")
-        remote_hello = response_result(r1)
-        if remote_hello is None:
-            raise HandshakeError("hello", code="bad_response")
-        self.remote_peer_id = remote_hello.text("peer_id") or ""
-        remote_nonce = remote_hello.bytes_("nonce")
-
-        auth = Entity.make("system/protocol/connect/authenticate", {
-            "peer_id": local.peer_id,
-            "public_key": bytes(local.public_key),
-            "key_type": "ed25519",
-            "nonce": remote_nonce,
-        })
-        auth_sig = local.sign_entity(auth)
-        r2 = self._send(Env.of(
-            make_execute(self._next_request_id(), "system/protocol/connect", "authenticate", auth),
-            local.peer_entity,
-            auth_sig,
-        ))
+        auth = authenticate_params(local)
+        proof, proof_sig = session_proof(local, "initiator", self._ch.binding, self._ch.channel, auth)
+        req = Envelope.of(
+            make_execute(self._next_request_id(), _CONNECT, "authenticate", auth),
+            local.peer_entity, proof, proof_sig,
+        )
+        try:
+            self._ch.settimeout(max(0.01, self._deadline - _t.monotonic()))
+        except OSError:
+            pass
+        r2 = self._send(req)
         if r2 is None:
             raise HandshakeError("authenticate", 0, "connection_broken")
         self._require_ok(r2, "authenticate")
+        try:
+            self._ch.settimeout(None)
+        except OSError:
+            pass
         grant = response_result(r2)
         if grant is None:
             raise HandshakeError("authenticate", code="bad_grant")
@@ -379,10 +625,12 @@ class ClientConnection:
             code = res.text("code") or ""
         raise HandshakeError(step, status, code)
 
+    def execute_raw(self, env: Envelope) -> Envelope | None:
+        """Send an already-built envelope and await its response."""
+        return self._send(env)
+
     # ── authenticated EXECUTE (§5.8 full authority chain in `included`) ──────
     def execute(self, local: Identity, uri: str, operation: str, params: Entity, resource=None) -> Envelope | None:
-        from .model import Envelope as Env
-
         if self.capability is None:
             raise RuntimeError("execute before handshake")
         exec_e = make_execute(
@@ -390,9 +638,10 @@ class ClientConnection:
             author=local.identity_hash,
             capability=self.capability.hash,
             resource=resource,
+            audience=self.remote_peer_id,
         )
         exec_sig = local.sign_entity(exec_e)
-        env = Env.of(
+        env = Envelope.of(
             exec_e, self.capability, self._granter_peer, local.peer_entity, self._cap_sig, exec_sig
         )
         return self._send(env)
@@ -404,5 +653,8 @@ def _find_signature(target: bytes, included) -> Entity | None:
     return find_signature(target, included)
 
 
-def dial(host: str, port: int) -> ClientConnection:
-    return ClientConnection(host, port)
+def dial(host: str, port: int, peer_id: str | None = None) -> ClientConnection:
+    """Dial ``host:port`` over `ecs`. With ``peer_id`` the responder must prove that
+    identity (§4.7); without it the dial is a discovery dial and the caller accepts the
+    received ``peer_id``."""
+    return ClientConnection(host, port, peer_id)

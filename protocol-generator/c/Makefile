@@ -26,10 +26,12 @@ endif
 # BSD extras (TCP_NODELAY visibility) while staying strict-c11 elsewhere.
 STD       = -std=c11 -pedantic -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE
 WARN      = -Wall -Wextra -Werror
-INC       = -Iinclude
+# The codec C-ABI's session (src/ecs_session.c compiles it in place) and its draft header.
+ABI_INC   = -I../../ffi-generator/c-abi/spec
+INC       = -Iinclude $(ABI_INC)
 # the peer-internal headers (peer_internal.h / capability.h / wire.h / transport.h)
 # live alongside the .c files in src/; tests + host include them via -Isrc.
-PEER_INC  = -Iinclude -Isrc
+PEER_INC  = -Iinclude -Isrc $(ABI_INC)
 LIB_NAME  = entity_core_protocol
 # Release line (S5): 0.1.0-pre — promotion to 0.1.0 is gated on arch v0.1 sign-off +
 # a first external C consumer. The pkg-config Version: field is dotted-numeric-only by
@@ -58,7 +60,8 @@ CODEC_SRC = src/ecf.c src/varint.c src/base58.c src/content_hash.c \
             src/peer_id.c src/crypto.c
 # S3 peer-machinery sources (L1–L4 + foundation), on top of the codec.
 PEER_SRC  = src/entity.c src/store.c src/identity.c src/capability.c \
-            src/wire.c src/dispatch.c src/transport.c src/core_typedefs.c
+            src/wire.c src/dispatch.c src/transport.c src/core_typedefs.c \
+            src/ecs.c src/ecs_session.c src/handshake.c src/wf.c
 SRC       = $(CODEC_SRC) $(PEER_SRC)
 OBJ       = $(SRC:.c=.o)
 
@@ -86,7 +89,7 @@ else
 endif
 SODIUM_SO_LINK = -lsodium
 
-.PHONY: all test smoke spike scope clean dist install uninstall pc typereg
+.PHONY: all test smoke spike scope session clean dist install uninstall pc typereg
 
 all: lib$(LIB_NAME).a lib$(LIB_NAME).so conformance entity-peer-c
 
@@ -118,8 +121,8 @@ entity-peer-c: $(SRC) src/host.c include/entity_core/protocol.h
 
 # §9.5 type-registry render-from-model byte-diff harness (sanitized): renders all 53
 # core types and prints their content_hash; the runner diffs vs type-registry-vectors.
-typereg-bin: $(CODEC_SRC) src/entity.c src/core_typedefs.c test/typereg.c
-	$(CC) $(STD) $(WARN) $(SAN) $(PEER_INC) $(CODEC_SRC) src/entity.c \
+typereg-bin: $(CODEC_SRC) src/entity.c src/wf.c src/core_typedefs.c test/typereg.c
+	$(CC) $(STD) $(WARN) $(SAN) $(PEER_INC) $(CODEC_SRC) src/entity.c src/wf.c \
 	    src/core_typedefs.c test/typereg.c -o typereg-bin $(SODIUM_LINK) $(PTHREAD) -lm
 
 typereg: typereg-bin
@@ -135,13 +138,25 @@ scope-bin: $(SRC) test/scope_algebra.c
 scope: scope-bin
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./scope-bin
 
+# The §4.0 session layer (sanitized): the shared session corpus replayed with a SEEDED,
+# renamed copy of the C-ABI session (test/ecs_session_seeded.c), and this peer's `ecs`
+# channel (src/ecs.c over the release copy) driven over a socketpair.
+session-bin: src/ecs.c src/ecs_session.c test/ecs_session_seeded.c test/session.c
+	$(CC) $(STD) $(WARN) $(SAN) $(PEER_INC) -Itest src/ecs.c src/ecs_session.c \
+	    test/ecs_session_seeded.c test/session.c -o session-bin $(SODIUM_LINK) $(PTHREAD)
+
+session: session-bin
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./session-bin
+
 spike: $(CODEC_SRC) test/spike.c include/entity_core/protocol.h
 	$(CC) $(STD) $(WARN) $(SAN) $(INC) $(CODEC_SRC) test/spike.c -o spike $(SODIUM_LINK) -lm
 	ASAN_OPTIONS=detect_leaks=1 ./spike
 
-test: conformance scope-bin
+test: conformance scope-bin session-bin typereg-bin
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./conformance
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./typereg-bin
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./scope-bin
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./session-bin
 
 smoke: smoke-bin
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./smoke-bin
@@ -183,5 +198,5 @@ dist:
 
 clean:
 	rm -f $(OBJ) lib$(LIB_NAME).a lib$(LIB_NAME).so conformance smoke-bin \
-	    entity-peer-c typereg-bin spike scope-bin *.o $(PC_NAME).pc
+	    entity-peer-c typereg-bin spike scope-bin session-bin *.o $(PC_NAME).pc
 	rm -rf $(DISTNAME) $(DISTNAME).tar.gz

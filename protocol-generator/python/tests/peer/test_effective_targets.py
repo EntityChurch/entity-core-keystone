@@ -75,11 +75,11 @@ def test_survivors_keep_the_callers_own_spelling() -> None:
     assert eff == ["app/x"], "raw survivor, not /{local}/app/x"
 
 
-def test_caller_exclude_is_fail_open_on_an_unmatchable_pattern() -> None:
-    """§5.4 rules the caller-exclude arm separately from the GRANT arm: `canon` answers
-    the sentinel, `matches_pattern` answers False, and the target simply SURVIVES.  The
-    matchable control beside it is what says the exclude works at all — without it a
-    peer that ignored `exclude` entirely would pass this."""
-    assert _effective_targets(LOCAL, _exec({"targets": ["app/x"], "exclude": ["../nope"]})) \
-        == ["app/x"]
+def test_caller_exclude_unmatchable_covers_every_target() -> None:
+    """0.8.4.11 §5.4's table (`effective_targets` row) and §5.2's pseudocode: *"An
+    unmatchable caller exclude entry MUST cover every target — the effective set is
+    empty — evaluated before any target is tested."* (Until 0.8.3.29 the caller arm was
+    fail-OPEN and the target survived; this test asserted that.)  The matchable control
+    beside it is what says the exclude works at all."""
+    assert _effective_targets(LOCAL, _exec({"targets": ["app/x"], "exclude": ["../nope"]})) == []
     assert _effective_targets(LOCAL, _exec({"targets": ["app/x"], "exclude": ["app/x"]})) == []

@@ -161,7 +161,9 @@ def _frame_header_over_bound_is_refused(max_frame_bytes: int | None, seed: int):
     responder = Peer(_fixed_seed(seed), **kwargs)
     ln = listen(responder, 0)
     try:
-        s = socket.create_connection(("127.0.0.1", ln.port))
+        from tests.peer._session_client import established
+
+        s = established(ln.port)
         try:
             s.sendall(struct.pack(">I", CONFIGURED_BOUND + 1))
             s.settimeout(2.0)

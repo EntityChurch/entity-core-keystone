@@ -115,14 +115,14 @@ ec_status ec_identity_sign(const ec_identity *id, const ec_entity *target, ec_en
     }
     kt = ec_text("target");    vt = ec_bytes(target->hash, 33);
     ks = ec_text("signer");    vs = ec_bytes(id->identity_hash, 33);
-    ka = ec_text("algorithm"); va = ec_text("ed25519");
     kg = ec_text("signature"); vg = ec_bytes(sig, EC_ED25519_SIG_LEN);
-    if (!kt || !vt || !ks || !vs || !ka || !va || !kg || !vg) {
+    /* §3.5 (0.8.4.11): a signature carries {target, signer, signature} — no `algorithm`;
+     * the key type is the signer identity's. */
+    if (!kt || !vt || !ks || !vs || !kg || !vg) {
         goto cleanup;
     }
     if (ec_map_put(data, kt, vt) != EC_OK) { goto cleanup; } kt = vt = NULL;
     if (ec_map_put(data, ks, vs) != EC_OK) { goto cleanup; } ks = vs = NULL;
-    if (ec_map_put(data, ka, va) != EC_OK) { goto cleanup; } ka = va = NULL;
     if (ec_map_put(data, kg, vg) != EC_OK) { goto cleanup; } kg = vg = NULL;
     return ec_entity_make_owning("system/signature", data, out);
 cleanup:

@@ -693,6 +693,33 @@ typedef struct cursor {
 
 static ec_status dec_value(cursor *c, int depth, ec_value **out);
 
+/* RFC 3629 UTF-8: shortest form, no surrogates, at most U+10FFFF. */
+static bool utf8_ok(const uint8_t *s, size_t n)
+{
+    size_t i = 0;
+    while (i < n) {
+        uint8_t b = s[i];
+        size_t k;
+        uint32_t cp;
+        if (b < 0x80) { i++; continue; }
+        if ((b & 0xE0) == 0xC0) { k = 1; cp = b & 0x1F; }
+        else if ((b & 0xF0) == 0xE0) { k = 2; cp = b & 0x0F; }
+        else if ((b & 0xF8) == 0xF0) { k = 3; cp = b & 0x07; }
+        else { return false; }
+        if (n - i <= k) { return false; }
+        for (size_t j = 1; j <= k; j++) {
+            if ((s[i + j] & 0xC0) != 0x80) { return false; }
+            cp = (cp << 6) | (s[i + j] & 0x3F);
+        }
+        if ((k == 1 && cp < 0x80) || (k == 2 && cp < 0x800) || (k == 3 && cp < 0x10000) ||
+            cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            return false;
+        }
+        i += k + 1;
+    }
+    return true;
+}
+
 /* Decode a CBOR head argument for the given additional-info `info`. Enforces
  * minimal (canonical) encoding: reject any longer-than-needed form. */
 static ec_status dec_arg(cursor *c, int info, uint64_t *out)
@@ -882,6 +909,8 @@ static ec_status dec_value(cursor *c, int depth, ec_value **out)
             ec_status st = dec_len(c, info, &len);
             if (st != EC_OK) return st;
             if (c->i + len > c->len) return EC_ERR_TRUNCATED;
+            /* P-6: invalid UTF-8 in a text string is well-formed CBOR that is not ECF. */
+            if (!utf8_ok(c->o + c->i, len)) return EC_ERR_NON_CANONICAL_ECF;
             *out = ec_text_n((const char *)(c->o + c->i), len);
             c->i += len;
             return *out ? EC_OK : EC_ERR_OOM;
@@ -919,8 +948,11 @@ static ec_status dec_value(cursor *c, int depth, ec_value **out)
                 ec_value *key = NULL, *val = NULL;
                 st = dec_value(c, depth + 1, &key);
                 if (st != EC_OK) { ec_value_free(map); return st; }
-                /* keys must be text or bytes (canonical) */
-                if (key->kind != EC_TEXT && key->kind != EC_BYTES) {
+                /* Keys: text, bytes or integers. An integer key is well-formed ECF (§9.2
+                 * lists no key-type rule among the non-canonical members), so a frame
+                 * carrying one reaches the wrapper test and is refused THERE
+                 * (invalid_request), not here. Other key kinds stay refused. */
+                if (key->kind != EC_TEXT && key->kind != EC_BYTES && key->kind != EC_INT) {
                     ec_value_free(key);
                     ec_value_free(map);
                     return EC_ERR_NON_CANONICAL_ECF;

@@ -2,7 +2,8 @@
  * smoke.c — the S3 phase exit gate: a two-C-peer loopback over real localhost TCP.
  *
  * A RESPONDER peer listens; an INITIATOR peer (a second identity) dials it and drives the
- * §4.1 forward handshake (hello → authenticate), then exercises the wire-level peer
+ * §4.1 handshake over the `ecs` channel (the responder's first frame checked, then
+ * authenticate), then exercises the wire-level peer
  * surface end to end:
  *   Scenario 1 (core ops, default seed policy):
  *     - session established (capability minted)         §4.1
@@ -81,7 +82,7 @@ static ec_value *make_scoped_grant(const char *const *h, size_t nh,
 /* ── scenario 1 ──────────────────────────────────────────────────────────────── */
 
 typedef struct demux_worker {
-    ec_session *s;
+    ec_client *s;
     char *uri;
     bool ok;
 } demux_worker;
@@ -97,7 +98,7 @@ static void *demux_run(void *arg)
         return NULL;
     }
     ec_envelope *r = NULL;
-    if (ec_session_execute(w->s, w->uri, "get", params, res, &r) == EC_OK && r) {
+    if (ec_client_execute(w->s, w->uri, "get", params, res, &r) == EC_OK && r) {
         ec_entity *rr = ec_response_result(r);
         w->ok = (ec_response_status(r) == 200) && rr &&
                 strcmp(rr->type, "system/handler/interface") == 0;
@@ -128,18 +129,18 @@ static int scenario_core(void)
     }
     printf("Responder listening on 127.0.0.1:%d (peer %s)\n", port, ec_peer_local(responder));
 
-    ec_session *sess = NULL;
-    if (ec_session_dial(initiator, "127.0.0.1", port, &sess) != EC_OK) {
+    ec_client *sess = NULL;
+    if (ec_client_dial(initiator, "127.0.0.1", port, &sess) != EC_OK) {
         fprintf(stderr, "dial/handshake failed\n");
         ec_listener_stop(l);
         ec_peer_free(responder);
         ec_peer_free(initiator);
         return 1;
     }
-    const char *remote = ec_session_remote_peer(sess);
+    const char *remote = ec_client_remote_peer(sess);
 
     printf("Handshake:\n");
-    check("session established (capability minted)", ec_session_has_capability(sess));
+    check("session established (capability minted)", ec_client_has_capability(sess));
     check("remote peer_id matches responder",
           remote && strcmp(remote, ec_peer_local(responder)) == 0);
 
@@ -151,7 +152,7 @@ static int scenario_core(void)
         ec_entity *params = NULL;
         ec_empty_params(&params);
         ec_envelope *r = NULL;
-        ec_session_execute(sess, uri, "noop", params, NULL, &r);
+        ec_client_execute(sess, uri, "noop", params, NULL, &r);
         check("unregistered path -> 404", r && ec_response_status(r) == 404);
         ec_env_free(r);
         ec_entity_unref(params);
@@ -165,7 +166,7 @@ static int scenario_core(void)
         ec_empty_params(&params);
         ec_resource_target("system/handler/system/tree", &res);
         ec_envelope *r = NULL;
-        ec_session_execute(sess, uri, "get", params, res, &r);
+        ec_client_execute(sess, uri, "get", params, res, &r);
         check("granted tree get -> 200", r && ec_response_status(r) == 200);
         ec_entity *rr = ec_response_result(r);
         check("tree get returns a system/handler/interface entity",
@@ -191,7 +192,7 @@ static int scenario_core(void)
         ec_entity *params = NULL;
         ec_entity_make_owning("system/capability/request", pm, &params);
         ec_envelope *r = NULL;
-        ec_session_execute(sess, uri, "request", params, NULL, &r);
+        ec_client_execute(sess, uri, "request", params, NULL, &r);
         check("capability request -> 200", r && ec_response_status(r) == 200);
         ec_env_free(r);
         ec_entity_unref(params);
@@ -220,7 +221,7 @@ static int scenario_core(void)
         check(msg, correlated == N);
     }
 
-    ec_session_close(sess);
+    ec_client_close(sess);
     ec_listener_stop(l);
     ec_peer_free(responder);
     ec_peer_free(initiator);
@@ -248,14 +249,14 @@ static int scenario_extensibility(void)
     if (ec_listener_start(responder, 0, &l, &port) != EC_OK) {
         return 1;
     }
-    ec_session *sess = NULL;
-    if (ec_session_dial(initiator, "127.0.0.1", port, &sess) != EC_OK) {
+    ec_client *sess = NULL;
+    if (ec_client_dial(initiator, "127.0.0.1", port, &sess) != EC_OK) {
         ec_listener_stop(l);
         ec_peer_free(responder);
         ec_peer_free(initiator);
         return 1;
     }
-    const char *remote = ec_session_remote_peer(sess);
+    const char *remote = ec_client_remote_peer(sess);
     int emit_before = __atomic_load_n(&g_emit_events, __ATOMIC_SEQ_CST);
 
     printf("Extensibility (open-grants + --validate):\n");
@@ -276,7 +277,7 @@ static int scenario_extensibility(void)
         ec_value *res = NULL;
         ec_resource_target("system/handler/demo", &res);
         ec_envelope *r = NULL;
-        ec_session_execute(sess, uri, "register", req, res, &r);
+        ec_client_execute(sess, uri, "register", req, res, &r);
         check("handler register -> 200 (live, not 501)", r && ec_response_status(r) == 200);
         check("emit hook fired on register's tree writes (§6.13(c))",
               __atomic_load_n(&g_emit_events, __ATOMIC_SEQ_CST) > emit_before);
@@ -293,7 +294,7 @@ static int scenario_extensibility(void)
         ec_entity *payload = NULL;
         ec_entity_make_owning("primitive/any", pm, &payload);
         ec_envelope *r = NULL;
-        ec_session_execute(sess, uri, "echo", payload, NULL, &r);
+        ec_client_execute(sess, uri, "echo", payload, NULL, &r);
         check("§7a echo -> 200", r && ec_response_status(r) == 200);
         ec_entity *rr = ec_response_result(r);
         check("§7a echo returns params verbatim", rr && strcmp(rr->type, "primitive/any") == 0);
@@ -302,7 +303,7 @@ static int scenario_extensibility(void)
         ec_entity_unref(payload);
     }
 
-    ec_session_close(sess);
+    ec_client_close(sess);
     ec_listener_stop(l);
     ec_peer_free(responder);
     ec_peer_free(initiator);
@@ -330,7 +331,7 @@ static ec_value *resource_v(const char *const *targets, size_t nt,
 }
 
 /* Drive one tree request and check (status, code). `resource` is consumed. */
-static void tree_case(ec_session *sess, const char *remote, const char *op,
+static void tree_case(ec_client *sess, const char *remote, const char *op,
                       ec_value *resource, uint64_t want_status, const char *want_code,
                       const char *name)
 {
@@ -339,7 +340,7 @@ static void tree_case(ec_session *sess, const char *remote, const char *op,
     ec_entity *params = NULL;
     ec_empty_params(&params);
     ec_envelope *r = NULL;
-    ec_session_execute(sess, uri, op, params, resource, &r);
+    ec_client_execute(sess, uri, op, params, resource, &r);
     uint64_t st = r ? ec_response_status(r) : 0;
     const char *code = "";
     ec_entity *rr = r ? ec_response_result(r) : NULL;
@@ -374,14 +375,14 @@ static int scenario_tree_ladder(void)
     ec_listener *l = NULL;
     int port = 0;
     if (ec_listener_start(responder, 0, &l, &port) != EC_OK) { return 1; }
-    ec_session *sess = NULL;
-    if (ec_session_dial(initiator, "127.0.0.1", port, &sess) != EC_OK) {
+    ec_client *sess = NULL;
+    if (ec_client_dial(initiator, "127.0.0.1", port, &sess) != EC_OK) {
         ec_listener_stop(l);
         ec_peer_free(responder);
         ec_peer_free(initiator);
         return 1;
     }
-    const char *remote = ec_session_remote_peer(sess);
+    const char *remote = ec_client_remote_peer(sess);
 
     printf("Tree ladder (section 3.3 on the EFFECTIVE list):\n");
     const char *qa[] = { "app/qA" };
@@ -430,7 +431,7 @@ static int scenario_tree_ladder(void)
     tree_case(sess, remote, "bogusop", resource_v(qa, 1, NULL, 0), 501, "unsupported_operation",
               "unknown op WITH a resource -> 501 (the differential)");
 
-    ec_session_close(sess);
+    ec_client_close(sess);
     ec_listener_stop(l);
     ec_peer_free(responder);
     ec_peer_free(initiator);

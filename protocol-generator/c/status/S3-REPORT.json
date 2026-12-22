@@ -1,0 +1,15 @@
+{
+  "peer": "c",
+  "axis": "s3",
+  "result": "GREEN",
+  "rc": 0,
+  "seconds": 4,
+  "oracle_commit": "227ca862a37a865df1c3bf910a2a4a0d6e01522f",
+  "tree_digest": "2679711ea907d6e942d3987bae586a818b9163dd2b4369ce94c9778382a04188",
+  "taken_at": "2026-12-09T02:06:45Z",
+  "log_tail": [
+    "  [PASS] unknown op with NO resource -> 501 (operation resolved first)",
+    "  [PASS] unknown op WITH a resource -> 501 (the differential)",
+    "SMOKE: PASS (19/19)"
+  ]
+}

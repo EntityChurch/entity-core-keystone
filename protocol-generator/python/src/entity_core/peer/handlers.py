@@ -13,7 +13,19 @@ from dataclasses import dataclass
 from typing import Any
 
 from .capability import (
+    HASH_MALFORMED,
+    HASH_UNRUN,
+    HASH_WRONG_WIDTH,
     GrantRec,
+    _link_granter_peer,
+    _non_canonical_peer_segment,
+    cap_resolve,
+    classify_hash,
+    collect_chain,
+    is_canonical_peer_id,
+    peer_id_decodes,
+    peer_id_of,
+    path_rules_hold,
     _canon,
     _grant_subset,
     _grants_of_token,
@@ -21,11 +33,13 @@ from .capability import (
     check_outbound_sub_dispatch,
     check_path_permission,
     extract_peer,
+    NO_PEER,
     grant_path_for,
     is_peer_id,
     matches_pattern,
     peer_relative_of,
 )
+from .capability import effective_targets as _cap_effective_targets
 from .._varint import decode_varint
 from ..content_hash import content_hash
 from .identity import verify_signature
@@ -78,6 +92,10 @@ class DispatchCtx:
     #: The peer's configured frame bound, used only when this context carries no
     #: connection.  Never read it directly — call :meth:`frame_budget`.
     peer_max_frame: int = MAX_FRAME
+    #: The frame the presented capability is evaluated in (its granter's peer_id) and
+    #: the grant entry dispatch MATCHED (-G G4), which a handler applies.
+    granter_peer: str = ""
+    matched: Any = None
 
     def exec_context(self) -> ExecContext:
         """The §6.8a execution context for a §6.10 tree-change event.
@@ -168,78 +186,10 @@ def _str_array(exec_e: Entity, key: str) -> list[str] | None:
 
 
 def _effective_targets(local_peer: str, exec_e: Entity) -> list[str] | None:
-    """§5.2's effective target list (0.8.2.20).
-
-    The caller's own ``resource.exclude`` removes entries from the request BEFORE
-    anything else looks at it, and the survivors are returned in the caller's OWN
-    spelling — 0.8.2.21 is explicit that ``effective_targets`` yields raw
-    survivors rather than canonical forms.
-
-    Returns ``None`` when the EXECUTE carries no ``resource`` at all, which is a
-    different input from "a resource whose every target was excluded" — and for a
-    resource-OPTIONAL operation 0.8.2.24 (N7) makes them DIFFERENT REQUESTS with
-    different answers, not merely different inputs to one disposition.
-
-    ``None``-vs-``[]`` IS THE NON-LOSSY PROJECTION §3.3 REQUIRES ``[MUST]`` (0.8.2.25,
-    N11): *"where an implementation projects ``resource.targets`` onto the effective
-    set ahead of the handler, that projection MUST NOT be lossy about its own emptiness
-    — narrow when narrowing leaves something, and retain the raw pair when narrowing
-    would empty it."*  A function returning only a list cannot satisfy that: collapsing
-    ``[qA] exclude [qA]`` to ``[]`` would delete the two-empties discriminator before
-    any handler could read it, and the handler's refusal arm becomes dead code that
-    only a WIRE drive can detect.  Python carries the discriminator as the ``| None``
-    rather than as a second return value — the same property, spelled the way this
-    substrate spells "absent".
-
-    *"Every seam that narrows is exempted alike, inbound-wire and in-process
-    sub-dispatch, or one request receives two different answers according to which door
-    it arrived through."*  This peer has exactly ONE narrowing seam — this function,
-    called by the handler — and §6.5's dispatch chain does not project: ``_run_chain``
-    passes ``exec_e`` through untouched and ``check_permission`` reads ``resource`` for
-    itself.  So there is no second door to keep in step, and adding a projection at
-    dispatch would create one.
-
-    The caller-exclude arm is fail-OPEN on an unmatchable pattern (§5.4 rules it
-    separately from the grant arm): ``_canon`` answers the sentinel and
-    ``matches_pattern`` then answers False, so the target simply survives.
-
-    OPEN, AND BOTH VANGUARDS ANSWER IT THE SAME WAY WITHOUT TEXT BEHIND THEM: a
-    ``resource`` map carrying NO ``targets`` key at all is reported here as ABSENT, so
-    ``get`` serves it the root listing.  §3.2 says *"``targets`` — Array of paths or
-    patterns this operation accesses.  MUST contain at least one entry"*, which makes
-    that shape a MALFORMED resource rather than an absent one — and N10's whole point
-    is that a PRESENT ``resource`` must not be served the wider absent-case answer.
-    Left as shipped rather than decided in a sweep (the F86 precedent), because the
-    disposition a malformed ``resource`` earns — ``path_required`` or
-    ``invalid_request`` — is not pinned anywhere and nothing in the 778-check set
-    drives the shape.
-    """
-    r = exec_e.field("resource")
-    if not isinstance(r, dict):
-        return None
-    if "targets" not in r:
-        return None
-    # PRESENT-BUT-ILL-TYPED `targets` IS **PRESENT**, and this line used to say
-    # otherwise.  `if not isinstance(targets, list): return None` collapsed an absent
-    # `targets` key and a `targets` that is a number into one answer — which is N11's
-    # own defect (a projection "lossy about its own emptiness") one field over, and it
-    # put the two vanguards on opposite sides of the same cell: `go`'s `textElems` of a
-    # non-array yields an EMPTY effective list, so `{"targets": 42}` answers
-    # `400 path_required` there and returned the ROOT LISTING here — the wider-than-the-
-    # request answer §3.3 forbids.  Corrected toward `go`.
-    targets = r.get("targets")
-    targets = targets if isinstance(targets, list) else []
-    excl = r.get("exclude")
-    excl = [x for x in excl if isinstance(x, str)] if isinstance(excl, list) else []
-    out: list[str] = []
-    for t in targets:
-        if not isinstance(t, str):
-            continue
-        ct = _canon(local_peer, t)
-        if any(matches_pattern(ct, _canon(local_peer, x)) for x in excl):
-            continue
-        out.append(t)
-    return out
+    """§5.2 effective targets — the ONE derivation the authorizer and the handler share
+    (:func:`capability.effective_targets`). ``None`` is the absent case, kept distinct
+    from an empty list (§3.3's two empties)."""
+    return _cap_effective_targets(local_peer, exec_e)
 
 
 def _is_pattern_path(t: str) -> bool:
@@ -260,14 +210,15 @@ def _exec_resource_target(exec_e: Entity) -> str | None:
 
 
 def _path_flex_ok(target: str) -> bool:
-    """Validate a caller-supplied resource target (§1.4 / §5.4)."""
-    if "\x00" in target:
+    """Validate a caller-supplied resource target (§1.4 / §5.4): §1.4's path rules (no
+    control character, no empty segment), a peer-id first segment in its declared form
+    when absolute, and no ``.``/``..`` segment."""
+    if not path_rules_hold(target):
         return False
     segs = target.split("/")
     if target.startswith("/"):
-        # segs[0] == "" ; segs[1] must be a peer-id
         if len(segs) >= 2 and segs[0] == "":
-            if not is_peer_id(segs[1]):
+            if not is_peer_id(segs[1]) or _non_canonical_peer_segment(target):
                 return False
             body = segs[1:]
         else:
@@ -288,169 +239,150 @@ def _all_hex_lower(s: str) -> bool:
 
 # ── connect handler (§4.1, §4.6) ──────────────────────────────────────────────
 class ConnectHandler:
+    """`system/protocol/connect` (§4.2, §4.6, §4.7). Its one implemented operation is
+    `authenticate`; the responder's declaration is its first frame (§4.1), not an
+    operation."""
+
+    #: The connect operations this peer implements (§4.7 step 2).
+    OPERATIONS = ("authenticate", "renew")
+
     def __init__(self, p) -> None:
         self.p = p
 
     def handle_op(self, op: str, ctx: DispatchCtx) -> Outcome:
-        if op == "hello":
-            return self._hello(ctx)
+        """§4.7's order on a connect operation (member types, step 1a, ran at the
+        transport): an absent operation name -> 400; 2 — an operation this peer does
+        not implement -> 501, in any state; then the operation's own steps."""
+        if op == "":
+            return Outcome.err(400, "invalid_request", "connect: operation absent")
         if op == "authenticate":
             return self._authenticate(ctx)
-        # §4.7 row 10 (0.8.2.4): on the CONNECT handler an unknown operation is
-        # 400 invalid_request, not the 501 every other handler answers. The table
-        # separates a STATE conflict from an UNKNOWN operation because they select
-        # different remedies — "an unknown connect operation is not out of order at
-        # all; it exists in no state", so connection_sequence_error would point the
-        # caller at its ORDERING when the defect is its OPERATION NAME. Row 10 is
-        # scoped "in any state", so this arm covers pre-handshake AND established;
-        # the genuine sequence cases are refused in _hello/_authenticate, with 409.
-        #
-        # SCOPED TO THIS HANDLER DELIBERATELY. The generic registered-handler rule
-        # (§3.3's 501 row, §6.2) is a different contract and is separately gated;
-        # moving the shared op501 would trade one green check for another.
-        return Outcome.err(400, "invalid_request", f"connect: unknown operation {op}")
+        if op == "renew":
+            return self._renew(ctx)
+        return op501(op)
 
-    def _hello(self, ctx: DispatchCtx) -> Outcome:
-        p, c, exec_e = self.p, ctx.conn, ctx.exec
-        if c.established:
-            return Outcome.err(409, "connection_already_established")
-        # §4.7 out-of-order row + the 0.8.2.8 half-open note: a second hello on a
-        # HALF-OPEN connection (hello done, authenticate not yet) is an operation we
-        # implement arriving in a state that forbids it — the same class as
-        # connection_already_established above, taking the same 409. A half-open
-        # connection is NOT established, so the guard above cannot reach it; §4.7
-        # names this gap explicitly because two adjacent rules each look like they
-        # cover it and neither does.
-        if c.issued_nonce is not None:
-            return Outcome.err(409, "connection_sequence_error")
-        f = _str_array(exec_e, "hash_formats")
-        if f is not None and "ecfv1-sha256" not in f:
-            return Outcome.err(400, "incompatible_hash_format")
-        k = _str_array(exec_e, "key_types")
-        if k is not None and "ed25519" not in k:
-            return Outcome.err(400, "unsupported_key_type")
-        params = _params_entity(exec_e)
-        # §4.5 mutual verifiability, the direction that is NOT the array. `key_types`
-        # is an ACCEPT-SET; the initiator's OWN key_type is not in it — it rides in
-        # its `peer_id` — so a hello may advertise a perfectly good accept-set and
-        # still name an identity we cannot verify. Checking only the array leaves
-        # that MUST unenforced at hello, which is where §4.5 wants it; authenticate
-        # catches it one leg later, which is conformant but non-canonical.
-        #
-        # An UNPARSEABLE peer_id is deliberately left alone: that is a malformed
-        # field, not a key_type we lack, and authenticate already refuses it.
-        hello_pid = params.text("peer_id") if params is not None else None
-        if hello_pid:
-            from .identity import KEY_TYPE_ED25519
-            from ..peer_id import parse_peer_id
+    @staticmethod
+    def _structure(exec_e: Entity) -> Outcome | None:
+        """§4.7 step 4 on the EXECUTE's own members: a connect operation is the
+        session's own and carries no `author`, `capability`, `audience` or
+        `expires_at` (`once` is an unknown member and ignored)."""
+        d = exec_e.data if isinstance(exec_e.data, dict) else {}
+        for k in ("author", "capability", "audience", "expires_at"):
+            if k in d:
+                return Outcome.err(400, "invalid_request", f"a connect operation carries no {k}")
+        return None
 
-            try:
-                hp = parse_peer_id(hello_pid)
-            except Exception:  # noqa: BLE001
-                hp = None
-            if hp is not None and hp.key_type != KEY_TYPE_ED25519:
-                return Outcome.err(400, "unsupported_key_type")
-        # §4.5 `protocols` — the one negotiated field Required with NO default, so
-        # there is no floor to fall back to, and its two failure modes carry
-        # different codes on purpose (§4.5 table row / §4.7 row 1):
-        #
-        #   absent or empty     -> 400 invalid_request       (a malformed hello)
-        #   non-empty, disjoint -> 400 incompatible_protocol (we compared)
-        #
-        # "a caller that named no version cannot be told the comparison failed" —
-        # the remedies differ (send the field vs change the version) and §4.7 exists
-        # so the code selects the remedy. The vocabulary is §8.4's protocol version
-        # identifiers, today the single entity-core/1.0.
-        #
-        # ORDERED LAST AMONG THE NEGOTIATED FIELDS, DELIBERATELY. §4.5 states no
-        # precedence between the three, so a hello disjoint in more than one
-        # dimension may be refused on any of them — but the choice is OBSERVABLE, and
-        # the reference peer refuses key_types first. Checking protocols first is
-        # equally spec-legal and makes AGILITY-UNKNOWN-1 answer incompatible_protocol,
-        # because that probe's own hello carries protocols ["entity-core/v7"] — a
-        # spec-line name, not a §8.4 identifier (F56).
-        protos = _str_array(exec_e, "protocols")
-        if not protos:
-            return Outcome.err(400, "invalid_request", "hello: protocols absent or empty")
-        if "entity-core/1.0" not in protos:
-            return Outcome.err(400, "incompatible_protocol")
-        if params is not None:
-            c.hello_peer_id = params.text("peer_id") or ""
-        nonce = p.random_bytes(32)
-        c.issued_nonce = nonce
-        return Outcome.ok(Entity.make("system/protocol/connect/hello", {
-            "peer_id": p.local_peer,
-            "nonce": nonce,
-            "protocols": ["entity-core/1.0"],
-            "timestamp": p.now_millis(),
-            "hash_formats": ["ecfv1-sha256"],
-            "key_types": ["ed25519"],
-        }))
+    def _renew(self, ctx: DispatchCtx) -> Outcome:
+        """`connect:renew` (§4.4): on an established session only, returning what the
+        `authenticate` exchange would deliver now, minted as the handshake mints. A
+        mint revokes nothing. Its params are empty and not evaluated."""
+        p, c = self.p, ctx.conn
+        if not c.established or c.remote_peer is None:
+            return Outcome.err(401, "authentication_failed")
+        bad = self._structure(ctx.exec)
+        if bad is not None:
+            return bad
+        token, sig = p.mint_handshake_token(c.remote_peer, c.remote_peer_id)
+        return Outcome.ok(
+            Entity.make("system/capability/grant", {"token": bytes(token.hash)}),
+            token,
+            p.identity.peer_entity,
+            sig,
+        )
 
     def _authenticate(self, ctx: DispatchCtx) -> Outcome:
+        from ..peer_id import format_peer_id, parse_peer_id
+        from .handshake import AUTH_TYPE, PROOF_TYPE, proof_signed_by_key
+        from .identity import KEY_TYPE_ED25519, peer_entity_of_public_key, peer_id_of_public_key
+
         p, c, exec_e = self.p, ctx.conn, ctx.exec
+        # 3 — session state: a second `authenticate` (params not evaluated).
         if c.established:
-            # RT-6 (§4.6, 0.8.1): a replayed authenticate re-presents the consumed
-            # single-use nonce. The anti-replay property is the MUST and the mechanism
-            # (established-state tracking) is impl-defined, but the STATUS is pinned to
-            # 401 invalid_nonce — a 409 state-conflict under-signals the replay.
-            return Outcome.err(401, "invalid_nonce")
-        if c.issued_nonce is None:
-            return Outcome.err(401, "invalid_nonce")  # authenticate before hello
+            return Outcome.err(409, "connection_already_established")
+        # 4 — structure. A connect EXECUTE carries none of author / capability /
+        # audience / expires_at (§4.2a).
+        bad = self._structure(exec_e)
+        if bad is not None:
+            return bad
         auth = _params_entity(exec_e)
-        if auth is None:
-            return Outcome.err(401, "authentication_failed")
-        kt = auth.text("key_type")
-        if kt is not None and kt != "ed25519":
+        if auth is None or auth.type != AUTH_TYPE:
+            return Outcome.err(400, "invalid_request", "authenticate: params is not an authenticate")
+        d = auth.data if isinstance(auth.data, dict) else {}
+
+        def is_text_list(v: Any) -> bool:
+            return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+        pid, pub, kt = d.get("peer_id"), d.get("public_key"), d.get("key_type")
+        protos, ts = d.get("protocols"), d.get("timestamp")
+        if not isinstance(pid, str) or not isinstance(pub, bytes) or not isinstance(kt, str):
+            return Outcome.err(400, "invalid_request", "authenticate: a required member is absent or mistyped")
+        if not is_text_list(protos) or not protos:
+            return Outcome.err(400, "invalid_request", "authenticate: protocols absent or empty")
+        if not isinstance(ts, int) or isinstance(ts, bool) or ts < 0:
+            return Outcome.err(400, "invalid_request", "authenticate: timestamp absent or not a uint")
+        for k in ("hash_formats", "key_types"):
+            if k in d and not is_text_list(d[k]):
+                return Outcome.err(400, "invalid_request", f"authenticate: {k} is not a text array")
+        if "grant" in d:
+            # §3.8: a system/capability/grant RECORD, {token: system/hash} — not an
+            # entity wrapper, and its token a hash that decodes (§1.2).
+            g = d["grant"]
+            tok = g.get("token") if isinstance(g, dict) else None
+            if not isinstance(tok, bytes) or len(tok) != 33 or tok[0] != 0x00:
+                return Outcome.err(400, "invalid_request", "authenticate: grant is not a system/capability/grant")
+            received_grant = g
+        else:
+            received_grant = None
+        if auth.hash[:1] != b"\x00":
+            # §4.5a item 1b: authored under a supported format other than the floor.
+            return Outcome.err(400, "invalid_request", "authenticate: not authored under the floor format")
+        try:
+            parts = parse_peer_id(pid)
+        except Exception:  # noqa: BLE001 — decode_peer_id cannot decode it
+            return Outcome.err(400, "invalid_request", "authenticate: peer_id does not decode")
+        # 5 — protocols.
+        if "entity-core/1.0" not in protos:
+            return Outcome.err(400, "incompatible_protocol")
+        # 6 — hash_formats (absent: the floor).
+        if "ecfv1-sha256" not in d.get("hash_formats", ["ecfv1-sha256"]):
+            return Outcome.err(400, "incompatible_hash_format")
+        # 7 — key types: the key type the peer_id encodes and its form (§1.5), the
+        # accept-set (mutual verifiability), and authenticate.key_type itself.
+        canonical = False
+        try:
+            canonical = format_peer_id(parts.key_type, parts.hash_type, parts.digest) == pid
+        except Exception:  # noqa: BLE001
+            pass
+        if (parts.key_type != KEY_TYPE_ED25519 or parts.hash_type != 0x00 or len(parts.digest) != 32
+                or not canonical):
             return Outcome.err(400, "unsupported_key_type")
-        pub = auth.bytes_("public_key")
-        if pub is not None and len(pub) != 32:
+        if "ed25519" not in d.get("key_types", ["ed25519"]):
             return Outcome.err(400, "unsupported_key_type")
-        echoed = auth.bytes_("nonce")
-        claimed = auth.text("peer_id") or ""
-        # §4.6 / §7.1 crypto-agility: a peer_id whose embedded key_type is not
-        # Ed25519 (e.g. an unknown 0xFD) is an unsupported algorithm, not an
-        # identity mismatch — reject 400 unsupported_key_type BEFORE the identity
-        # binding (AGILITY-UNKNOWN-1).
-        if claimed:
-            from .identity import KEY_TYPE_ED25519
-            from ..peer_id import parse_peer_id
-
-            try:
-                parts = parse_peer_id(claimed)
-            except Exception:  # noqa: BLE001
-                parts = None
-            if parts is not None and parts.key_type != KEY_TYPE_ED25519:
-                return Outcome.err(400, "unsupported_key_type")
-        if echoed != c.issued_nonce:
-            return Outcome.err(401, "invalid_nonce")
-        if pub is None:
+        if kt != "ed25519" or len(pub) != 32:
+            return Outcome.err(400, "unsupported_key_type")
+        # §4.6 step 1 — session binding: exactly one session-proof, bound to this session.
+        proofs = [e for e in ctx.included.values() if e.type == PROOF_TYPE]
+        if len(proofs) != 1:
+            return Outcome.err(401, "authentication_failed", "not exactly one session-proof")
+        proof = proofs[0]
+        if (proof.text("role") != "initiator" or proof.text("peer_id") != pid
+                or proof.bytes_("binding") != bytes(c.binding) or not c.binding
+                or proof.text("channel") != c.channel
+                or proof.bytes_("declarations") != bytes(auth.hash)):
+            return Outcome.err(401, "authentication_failed", "session-proof does not bind this session")
+        # step 2 — proof of possession.
+        if not proof_signed_by_key(proof, pub, ctx.included):
             return Outcome.err(401, "authentication_failed")
-        # proof of possession
-        sgn = _find_sig(auth.hash, ctx.included)
-        sig_ok = False
-        if sgn is not None:
-            sb = sgn.bytes_("signature")
-            if sb is not None:
-                from ..signature import verify_ed25519
-
-                sig_ok = verify_ed25519(pub, sb, auth.hash)
-        if not sig_ok:
-            return Outcome.err(401, "authentication_failed")
-        # identity binding
-        from .identity import peer_id_of_public_key
-
-        if claimed == "" or claimed != peer_id_of_public_key(pub):
+        # step 3 — identity binding.
+        if pid != peer_id_of_public_key(pub):
             return Outcome.err(401, "identity_mismatch")
-        if c.hello_peer_id and c.hello_peer_id != claimed:
-            return Outcome.err(401, "identity_mismatch")
-        # success: mint the §4.4 / §6.9a initial capability for the remote.
-        from .identity import peer_entity_of_public_key
-
+        # success: mint the §4.4 / §6.9a initial capability for the remote, recorded.
         remote_peer = peer_entity_of_public_key(pub)
-        grants = p.derive_seed_grants(remote_peer, claimed)
-        token, sig = p.mint_token(remote_peer.hash, grants, None)
+        token, sig = p.mint_handshake_token(remote_peer, pid)
         c.established = True
+        c.remote_peer_id = pid
+        c.remote_peer = remote_peer
+        c.received_grant = received_grant
         return Outcome.ok(
             Entity.make("system/capability/grant", {"token": bytes(token.hash)}),
             token,
@@ -521,6 +453,9 @@ def _admit_put(v: Any) -> Entity | Outcome:
         format_code, n = decode_varint(carried)
     except Exception:
         return refuse("invalid_request", "put: entity.content_hash is not a well-formed system/hash")
+    if n >= len(carried):
+        # A format code with no digest does not decode (malformed wins, §6.3 put step 1).
+        return refuse("invalid_request", "put: entity.content_hash is not a well-formed system/hash")
     digest_len = _hash_digest_len(format_code)
     if digest_len is None:
         # §1.2 / §4.7 row 5 — well-formed, but this peer cannot interpret it.
@@ -536,6 +471,30 @@ def _admit_put(v: Any) -> Entity | Outcome:
 
 
 # ── tree handler (§6.3) ───────────────────────────────────────────────────────
+def check_caller_path(local_peer: str, principal_frame: str, operation: str, path: str,
+                      principal: Entity, ceiling: list, handler_pattern: str) -> bool:
+    """§6.3 check_caller_path: the principal's capability (its patterns in its
+    granter's frame) AND the handler's serve bound (local frame) both cover ``path``."""
+    if not check_path_permission(operation, path, principal, handler_pattern, local_peer,
+                                 grant_frame=principal_frame):
+        return False
+    bound = Entity.make("system/capability/token", {"grants": ceiling})
+    return check_path_permission(operation, path, bound, handler_pattern, local_peer)
+
+
+def _caller_excludes(exec_e: Entity) -> list[str]:
+    r = exec_e.field("resource")
+    if not isinstance(r, dict):
+        return []
+    x = r.get("exclude")
+    return [t for t in x if isinstance(t, str)] if isinstance(x, list) else []
+
+
+def _covered_by_caller_exclude(local_peer: str, path: str, excl: list[str]) -> bool:
+    cp = _canon(local_peer, path)
+    return any(matches_pattern(cp, _canon(local_peer, x)) for x in excl)
+
+
 class TreeHandler:
     def __init__(self, p) -> None:
         self.p = p
@@ -547,97 +506,79 @@ class TreeHandler:
             return self._put(ctx)
         return op501(op)
 
-    def _is_deletion_marker(self, hex_hash: str) -> bool:
-        try:
-            raw = bytes.fromhex(hex_hash)
-        except ValueError:
-            return False
-        e = self.p.store.get_by_hash(raw)
-        return e is not None and e.type == "system/deletion-marker"
-
-    def _entry_visible(self, ctx: DispatchCtx | None, dir_path: str, segment: str) -> bool:
-        """§6.3's per-entry listing check for one child segment.
-
-        An unauthenticated context is the bootstrap/internal path and is not
-        filtered: the filter's subject is "the caller's verified capability", and
-        where there is none there is no caller to narrow.
-        """
+    def _caller_path_allowed(self, ctx: DispatchCtx | None, operation: str, path: str) -> bool:
+        """§6.3 / §6.8 row 1: the caller's capability and the serve bound."""
         if ctx is None or not ctx.has_cap or ctx.caller_cap is None:
             return True
+        p = self.p
+        bound = p.serve_bound(ctx.handler_pattern)
+        if bound is None:
+            return False
+        frame, ok = _link_granter_peer(cap_resolve(ctx.included, p.store), p.local_peer, ctx.caller_cap)
+        if not ok or not frame:
+            return False
+        return check_caller_path(p.local_peer, frame, operation, path, ctx.caller_cap, bound, ctx.handler_pattern)
+
+    def _entry_visible(self, ctx: DispatchCtx | None, dir_path: str, segment: str) -> bool:
+        if ctx is None:
+            return True
         child = dir_path if dir_path.endswith("/") else dir_path + "/"
-        return check_path_permission(
-            "get", child + segment, ctx.caller_cap, ctx.handler_pattern, self.p.local_peer
-        )
+        child += segment
+        if _covered_by_caller_exclude(self.p.local_peer, child, _caller_excludes(ctx.exec)):
+            return False
+        return self._caller_path_allowed(ctx, "get", child)
 
     def _build_listing(self, path: str, ctx: DispatchCtx | None = None) -> Outcome:
-        """Render a directory listing, FILTERED per §6.3 (0.8.2.21/.22).
-
-        "When any handler returns a multi-entry result whose entries are tree
-        paths, each entry MUST be individually checked using
-        check_path_permission.  Entries for which check_path_permission returns
-        DENY MUST be omitted.  The result's ``count`` field MUST reflect the
-        filtered entry count, not the source tree's total count."
-
-        This is the read path at its highest volume and it is the reason 0.8.2.21
-        refused to carve reads out of the caller-specified-path rule: an
-        unfiltered listing discloses the EXISTENCE of every binding under a
-        prefix to a caller whose capability covers none of them.
-
-        The DIRECTORY itself is deliberately not checked — §6.3 makes each ENTRY
-        the subject, and testing the prefix would deny a listing to a caller
-        whose grant covers children but not the node above them, which is the
-        ordinary shape of a narrowed grant.
-        """
-        rows = self.p.store.listing(path)
+        """A directory listing FILTERED per §6.3 (each entry checked; ``count`` is the
+        filtered count), paged by ``limit``/``offset``. An entry is the bare
+        ``system/tree/listing-entry`` map, never wrapped as an entity (NTS §2.8)."""
+        limit: int | None = None
+        offset = 0
+        if ctx is not None:
+            params = _params_entity(ctx.exec)
+            d = params.data if params is not None and isinstance(params.data, dict) else {}
+            for k in ("limit", "offset"):
+                v = d.get(k)
+                if v is None:
+                    continue
+                if not (isinstance(v, int) and not isinstance(v, bool) and v >= 0):
+                    return Outcome.err(400, "invalid_params", "get: " + k + " is a primitive/uint")
+                if k == "limit":
+                    limit = v
+                else:
+                    offset = v
         entries: dict[str, Any] = {}
         count = 0
-        for row in rows:
-            if row.hash and not row.has_children and self._is_deletion_marker(row.hash):
-                continue
+        for row in self.p.store.listing(path):
             if not self._entry_visible(ctx, path, row.segment):
                 continue
             if row.hash:
                 data = {"has_children": row.has_children, "hash": bytes.fromhex(row.hash)}
             else:
                 data = {"has_children": row.has_children}
-            entries[row.segment] = Entity.make("system/tree/listing-entry", data).to_cbor()
+            idx = count
             count += 1
+            if idx < offset or (limit is not None and idx - offset >= limit):
+                continue
+            entries[row.segment] = data
         return Outcome.ok(Entity.make("system/tree/listing", {
             "path": path,
             "entries": entries,
             "count": count,
-            "offset": 0,
+            "offset": offset,
         }))
 
     def _get(self, ctx: DispatchCtx) -> Outcome:
         p, exec_e = self.p, ctx.exec
-        # §3.3's ladder runs on the EFFECTIVE list (0.8.2.20), never on
-        # resource.targets: a handler that counts the effective list and then
-        # indexes targets[0] has implemented the arithmetic completely and is
-        # still reading a path no authorization covered.
         eff = _effective_targets(p.local_peer, exec_e)
         if eff is None:
-            # THE TWO EMPTIES ARE DISTINCT HERE, AND THE OPERATION'S OWN SPECIFICATION
-            # IS WHAT SAYS SO.  §3.3's "an empty effective list IS the absent case" is
-            # scoped "for an operation that REQUIRES a resource" (0.8.2.24, N7); `get`
-            # does not.  For a resource-OPTIONAL operation 0.8.2.25 (N10) decides the
-            # present-but-empty case by whether the absent case is WIDER than the
-            # request — BROAD-RESULT refuses it, OPTIONAL-FILTER answers it empty — and
-            # requires the operation to declare which it is.
-            #
-            # EXTENSION-TREE §2.2a (v4.11) is that declaration: `get` is
-            # resource-OPTIONAL and BROAD-RESULT, absent-case answer "the root listing",
-            # self-excluded case "400 path_required".  So both arms here are pinned by
-            # text and neither is this peer's choice.  (This branch previously carried
-            # an ambiguity note arguing the absent case might owe `path_required` too;
-            # it was routed as F86 and §2.2a answers it — the behaviour is unchanged and
-            # the justification is no longer ours.)
-            return self._build_listing("/" + p.local_peer + "/", ctx)
+            # BROAD-RESULT (EXTENSION-TREE §2.2a): the absent case is the root listing,
+            # checked on its prefix, the root, as naming it is.
+            root = "/" + p.local_peer + "/"
+            if not self._caller_path_allowed(ctx, "get", root):
+                return Outcome.err(403, "capability_denied", root)
+            return self._build_listing(root, ctx)
         if len(eff) == 0:
-            # `resource` PRESENT, every target carved out by the caller's own exclude.
-            # Serving it the absent case "answers a request for one excluded path with
-            # a listing of the tree" (EXTENSION-TREE §2.2a) — the root listing is wider
-            # than what was asked for, which is what BROAD-RESULT means.
             return Outcome.err(400, "path_required", "tree: effective target list is empty")
         if len(eff) > 1:
             return Outcome.err(400, "ambiguous_resource", "tree: more than one effective target")
@@ -649,39 +590,26 @@ class TreeHandler:
             return self._build_listing(c, ctx)
         if _is_pattern_path(target):
             return Outcome.err(400, "malformed_resource", target)
-        path = canonicalize(p.local_peer, target)
-        if path is None:
-            return Outcome.err(400, "invalid_path", target)
-        # §6.3: the handler MUST verify the CALLER's capability covers the path
-        # it is about to read.  Not a secondary check — the dispatch-level check
-        # never saw this path if the caller excluded it.
-        if ctx.has_cap and ctx.caller_cap is not None and not check_path_permission(
-            "get", path, ctx.caller_cap, ctx.handler_pattern, p.local_peer
-        ):
+        path = canonicalize(p.local_peer, target) or target
+        if not self._caller_path_allowed(ctx, "get", path):
             return Outcome.err(403, "capability_denied", path)
+        mode = "entity"
+        params = _params_entity(exec_e)
+        d = params.data if params is not None and isinstance(params.data, dict) else {}
+        if d.get("mode") is not None:
+            v = d["mode"]
+            if v not in ("entity", "hash"):
+                return Outcome.err(400, "invalid_params", 'get: mode is "entity" or "hash"')
+            mode = v
         e = p.store.get_at(path)
         if e is None:
             return Outcome.err(404, "not_found", path)
-        params = _params_entity(exec_e)
-        mode = params.text("mode") if params is not None else None
         if mode == "hash":
-            return Outcome.ok(Entity.make("system/hash", {"hash": bytes(e.hash)}))
+            return Outcome.ok(Entity.make("system/hash", bytes(e.hash)))
         return Outcome.ok(e)
 
     def _put(self, ctx: DispatchCtx) -> Outcome:
         p, exec_e = self.p, ctx.exec
-        # Same ladder as `_get`, with the two empties COLLAPSED rather than split:
-        # EXTENSION-TREE §2.2a (v4.11) declares `put` resource-REQUIRED, so §3.3's "an
-        # empty effective list IS the absent case" applies in its unscoped form and both
-        # empties answer `path_required`.  That is the same table `_get`'s branch cites,
-        # read one row down — the field is per-operation and neither answer is derivable
-        # from this handler's source.
-        #
-        # Note the code change 0.8.2.20 forced: this branch answered
-        # `ambiguous_resource` for a MISSING target, which 0.8.2.20 names as the exact
-        # inversion it forbids ("answering ambiguous_resource for an absent resource
-        # inverts them").  The remedies differ — *supply a resource* is not *disambiguate
-        # your request* — and the code selects.
         eff = _effective_targets(p.local_peer, exec_e)
         if eff is None or len(eff) == 0:
             return Outcome.err(400, "path_required", "tree: put requires a resource target")
@@ -690,36 +618,146 @@ class TreeHandler:
         target = eff[0]
         if not _path_flex_ok(target):
             return Outcome.err(400, "invalid_path", target)
-        if _is_pattern_path(target):
+        if _is_pattern_path(target) or target.endswith("/"):
             return Outcome.err(400, "malformed_resource", target)
-        path = canonicalize(p.local_peer, target)
-        if path is not None and ctx.has_cap and ctx.caller_cap is not None and not check_path_permission(
-            "put", path, ctx.caller_cap, ctx.handler_pattern, p.local_peer
-        ):
+        path = canonicalize(p.local_peer, target) or target
+        if not self._caller_path_allowed(ctx, "put", path):
             return Outcome.err(403, "capability_denied", path)
         params = _params_entity(exec_e)
-        raw_entity = params.field("entity") if params is not None else None
-        expected = params.bytes_("expected_hash") if params is not None else None
+        d = params.data if params is not None and isinstance(params.data, dict) else {}
+        raw_entity = d.get("entity")
+        removal = raw_entity is None
+        entity: Entity | None = None
+        if not removal:
+            admitted = _admit_put(raw_entity)
+            if isinstance(admitted, Outcome):
+                return admitted
+            entity = admitted
         current = p.store.hash_at(path)
-        cas_ok = True
-        if expected is not None:
-            if expected == bytes(33):
-                cas_ok = current == ""
+        if "expected_hash" in d:
+            ev = d["expected_hash"]
+            create = False
+            if ev is None:
+                create = True
+            elif not isinstance(ev, (bytes, bytearray)):
+                return Outcome.err(400, "invalid_params", "put: expected_hash is not a system/hash")
+            elif bytes(ev) == bytes(33):
+                create = True
             else:
-                cas_ok = current != "" and current == expected.hex()
-        if not cas_ok:
-            return Outcome.err(409, "hash_mismatch", path)
-        if raw_entity is None:
-            return Outcome.err(400, "unexpected_params", "put: missing entity")
-        admitted = _admit_put(raw_entity)
-        if isinstance(admitted, Outcome):
-            return admitted
-        entity = admitted
+                c = classify_hash(ev)
+                if c in (HASH_MALFORMED, HASH_WRONG_WIDTH):
+                    return Outcome.err(400, "invalid_params", "put: expected_hash is not a well-formed system/hash")
+                if c == HASH_UNRUN:
+                    return Outcome.err(400, "unsupported_content_hash_format", "put: expected_hash")
+            if create and current != "":
+                return Outcome.err(409, "hash_mismatch", path)
+            if not create and (current == "" or current != bytes(ev).hex()):
+                return Outcome.err(409, "hash_mismatch", path)
+        if removal:
+            if current == "":
+                return Outcome.err(404, "not_found", path)
+            p.store.unbind(path, ctx.exec_context())
+            return Outcome.ok(Entity.make("system/tree/put-result", {"removed": True}))
+        assert entity is not None
         p.store.bind(path, entity, ctx.exec_context())
         return Outcome.ok(Entity.make("system/hash", {"hash": bytes(entity.hash)}))
 
 
 # ── capability handler (§6.2) ─────────────────────────────────────────────────
+def _is_zero_hash(h: bytes) -> bool:
+    return all(b == 0 for b in h)
+
+
+def _mint_readability_refusal(grants: Any) -> Outcome | None:
+    """§3.6 rule 1 at mint: a requested grant any of whose dimensions is unreadable, or
+    whose ``constraints``/``allowances`` is present, not null and not a map -> 400."""
+    def bad(why: str) -> Outcome:
+        return Outcome.err(400, "invalid_request", why)
+
+    if not isinstance(grants, list):
+        return bad("grants: absent or not an array")
+    for g in grants:
+        if not isinstance(g, dict):
+            return bad("grant is not a map")
+        r = GrantRec(g)
+        if r.handlers.ill_typed:
+            return bad("handlers: unreadable scope")
+        if r.resources.ill_typed:
+            return bad("resources: unreadable scope")
+        if r.operations.ill_typed:
+            return bad("operations: unreadable scope")
+        if r.peers is not None and r.peers.ill_typed:
+            return bad("peers: unreadable scope")
+        for k in ("constraints", "allowances"):
+            if g.get(k) is not None and not isinstance(g[k], dict):
+                return bad(k + ": not a map")
+    return None
+
+
+def _mint_peers_refusal(grants: Any) -> Outcome | None:
+    """A ``peers`` value that is not ``*`` and not a canonical peer-id: 400
+    unsupported_key_type when it decodes in a form §1.5 does not admit, else 400
+    invalid_request."""
+    for g in grants if isinstance(grants, list) else []:
+        pv = g.get("peers") if isinstance(g, dict) else None
+        if not isinstance(pv, dict):
+            continue
+        for side in ("include", "exclude"):
+            if side not in pv or (side == "exclude" and pv[side] is None):
+                continue
+            vs = pv[side]
+            if not isinstance(vs, list):
+                return Outcome.err(400, "invalid_request", "peers: " + side + " is not an array")
+            for v in vs:
+                if not isinstance(v, str):
+                    return Outcome.err(400, "invalid_request", "peers: not a text value")
+                if v == "*" or is_canonical_peer_id(v):
+                    continue
+                if not peer_id_decodes(v):
+                    return Outcome.err(400, "invalid_request", "peers: " + v)
+                return Outcome.err(400, "unsupported_key_type", "peers: " + v)
+    return None
+
+
+def _grants_within_framed(local_peer: str, parent_frame: str, grants: Any, parent_grants: list) -> bool:
+    for cg in grants if isinstance(grants, list) else []:
+        c = GrantRec(cg)
+        if not any(_grant_subset(local_peer, local_peer, parent_frame, c, pg) for pg in parent_grants):
+            return False
+    return True
+
+
+def _grants_within_capability(local_peer: str, grants: Any, caller_cap: Entity | None, resolve) -> bool:
+    if caller_cap is None:
+        return False
+    frame, ok = _link_granter_peer(resolve, local_peer, caller_cap)
+    if not ok:
+        return False
+    return _grants_within_framed(local_peer, frame, grants, _grants_of_token(caller_cap))
+
+
+def _own_put(p, ctx: DispatchCtx, path: str) -> bool:
+    """§6.8 row 2: a write the handler makes on its own behalf is covered by its own
+    grant (a handler with no grant covers nothing)."""
+    if ctx is None or not ctx.has_cap:
+        return True
+    g = ctx.handler_grant
+    return g is not None and check_path_permission("put", path, g, "system/tree", p.local_peer)
+
+
+def _retain_chain(p, ctx: DispatchCtx) -> bool:
+    """Persist the presented authority's chain links, so an entry minted under it
+    resolves its authority later (§6.2 rule 3). False when the chain does not collect."""
+    if not ctx.has_cap or ctx.caller_cap is None:
+        return True
+    chain = collect_chain(ctx.caller_cap, cap_resolve(ctx.included, p.store))
+    if chain is None:
+        return False
+    for link in chain:
+        p.store.put_entity(link)
+    return True
+
+
 class CapabilityHandler:
     def __init__(self, p) -> None:
         self.p = p
@@ -735,54 +773,38 @@ class CapabilityHandler:
             return self._configure(ctx)
         return op501(op)
 
-    def _req_grants(self, params: Entity | None) -> list:
-        if params is not None:
-            g = params.field("grants")
-            if isinstance(g, list):
-                return g
-        return []
+    @staticmethod
+    def _req_grants(params: Entity | None) -> Any:
+        return params.field("grants") if params is not None else None
 
-    def _mint_bounded(
-        self, ctx: DispatchCtx, req_grants: list, grantee_hash, parent, params=None
-    ) -> Outcome:
+    def _mint_bounded(self, ctx: DispatchCtx, req_grants: Any, grantee_hash: bytes, parent: bytes | None,
+                      ceiling: tuple[list, Entity | None] | None, within, parent_term: int | None) -> Outcome:
+        """§6.2 rule 2/3, §5.6 MIN_DEFINED: refuse an unreadable grant (400), a grant
+        beyond the caller's capability or its policy entry (403 scope_exceeds_authority);
+        clamp the expiry to MIN_DEFINED of every defined term; refuse an already-empty
+        interval on a root (403 capability_expired); record a root."""
         p = self.p
-        bounded = False
-        if ctx.has_cap and ctx.caller_cap is not None:
-            parent_grants = _grants_of_token(ctx.caller_cap)
-            bounded = True
-            for cg in req_grants:
-                c = GrantRec(cg)
-                hit = any(
-                    _grant_subset(p.local_peer, p.local_peer, p.local_peer, c, pg)
-                    for pg in parent_grants
-                )
-                if not hit:
-                    bounded = False
-                    break
-        if not bounded:
+        bad = _mint_readability_refusal(req_grants) or _mint_peers_refusal(req_grants)
+        if bad is not None:
+            return bad
+        if not ctx.has_cap or not within(req_grants):
             return Outcome.err(403, "scope_exceeds_authority")
-        # §6.2 CAP-5 / §5.6 MIN_DEFINED. `request` mints a ROOT token (parent: null), so
-        # §5.6's parent-child attenuation rule never reaches it — without this bound,
-        # temporal attenuation is the one dimension a requester can escape.
-        #
-        #   expires_at = MIN_DEFINED(
-        #       caller_capability.expires_at,      # ABSOLUTE — enters directly
-        #       created_at + policy_entry.ttl_ms,  # DURATION — converted first
-        #       created_at + request.ttl_ms)       # DURATION — converted first
-        #
-        # Term SHAPE is the trap: mixing a duration in unconverted yields a timestamp
-        # near the epoch and clamps every token to already-expired. The disposition is a
-        # CLAMP, never a rejection — an over-long request from a bounded caller mints at
-        # 200 with the clamped value; rejecting it is explicitly non-conformant.
+        if ceiling is not None and not _grants_within_framed(p.local_peer, p.local_peer, req_grants, ceiling[0]):
+            return Outcome.err(403, "scope_exceeds_authority")
         created_at = p.now_millis()
-        terms = [
-            ctx.caller_cap.uint("expires_at") if ctx.caller_cap is not None else None,
-            _duration_term(created_at, p.policy_ttl_ms(bytes(grantee_hash))),
-            _duration_term(created_at, params.uint("ttl_ms") if params is not None else None),
-        ]
+        params = _params_entity(ctx.exec)
+        terms = [parent_term, ctx.caller_cap.uint("expires_at") if ctx.caller_cap is not None else None]
+        entry = ceiling[1] if ceiling is not None else None
+        if entry is not None and entry.type == "system/capability/policy-entry" and p.policy_entry_live(entry):
+            terms.append(_duration_term(created_at, entry.uint("ttl_ms")))
+            terms.append(entry.uint("expires_at"))
+        terms.append(_duration_term(created_at, params.uint("ttl_ms") if params is not None else None))
         defined = [t for t in terms if t is not None]
         expires_at = min(defined) if defined else None
-        token, sig = p.mint_token(grantee_hash, req_grants, parent, created_at, expires_at)
+        if parent is None and expires_at is not None and expires_at <= created_at:
+            return Outcome.err(403, "capability_expired", "request: the minted interval is empty")
+        token, sig = p.mint_token(grantee_hash, req_grants, parent, created_at, expires_at,
+                                  record=parent is None)
         return Outcome.ok(
             Entity.make("system/capability/grant", {"token": bytes(token.hash)}),
             token,
@@ -790,13 +812,30 @@ class CapabilityHandler:
             sig,
         )
 
+    def _request_ceiling(self, ctx: DispatchCtx, author: bytes) -> tuple[list, Entity | None] | None:
+        p = self.p
+        sp = cap_resolve(ctx.included, p.store)(author)
+        who = sp if sp is not None and sp.type == "system/peer" else Entity(type="", data=None, hash=author)
+        pid = peer_id_of(sp) if sp is not None and sp.type == "system/peer" else ""
+        entry, matched = p.matched_policy_entry(who, pid or "")
+        if not matched:
+            return None
+        g = p._seed_entry_grants(entry)
+        return [GrantRec(x) for x in g] if isinstance(g, list) else [], entry
+
     def _request(self, ctx: DispatchCtx) -> Outcome:
-        exec_e = ctx.exec
+        p, exec_e = self.p, ctx.exec
         params = _params_entity(exec_e)
         author = exec_e.bytes_("author")
         if author is None:
             return Outcome.err(403, "capability_denied")
-        return self._mint_bounded(ctx, self._req_grants(params), author, None, params)
+        resolve = cap_resolve(ctx.included, p.store)
+
+        def within(g: Any) -> bool:
+            return _grants_within_capability(p.local_peer, g, ctx.caller_cap, resolve)
+
+        return self._mint_bounded(ctx, self._req_grants(params), author, None,
+                                  self._request_ceiling(ctx, author), within, None)
 
     def _delegate(self, ctx: DispatchCtx) -> Outcome:
         p, exec_e = self.p, ctx.exec
@@ -805,39 +844,96 @@ class CapabilityHandler:
         ph = params.bytes_("parent") if params is not None else None
         if ph is None:
             return Outcome.err(400, "unexpected_params", "delegate: parent required")
-        if ph == bytes(len(ph)):
+        if _is_zero_hash(ph):
             return Outcome.err(400, "unexpected_params", "delegate: zero parent")
         if author != p.identity.identity_hash:
             return Outcome.err(501, "unsupported_operation", "delegate: same-peer-only in v1")
-        return self._mint_bounded(ctx, self._req_grants(params), author, ph, params)
+        resolve = cap_resolve(ctx.included, p.store)
+        parent = resolve(ph)
+        if parent is None or parent.type != "system/capability/token":
+            return Outcome.err(403, "capability_denied", "delegate: the parent does not resolve")
+        if parent.bytes_("grantee") != author:
+            return Outcome.err(403, "capability_denied", "delegate: the caller does not hold the parent")
+        frame, ok = _link_granter_peer(resolve, p.local_peer, parent)
+        if not ok or not frame:
+            return Outcome.err(403, "capability_denied", "delegate: the parent's granter does not resolve")
+        pgrants = _grants_of_token(parent)
+
+        def within(g: Any) -> bool:
+            return _grants_within_framed(p.local_peer, frame, g, pgrants)
+
+        return self._mint_bounded(ctx, self._req_grants(params), author, ph, None, within,
+                                  parent.uint("expires_at"))
 
     def _revoke(self, ctx: DispatchCtx) -> Outcome:
+        """Authorized on the marker it writes (§6.2): check_grant_covers over
+        ``system/capability/revocations/{hex}``; written under the handler's own grant."""
         p, exec_e = self.p, ctx.exec
         params = _params_entity(exec_e)
         token_h = params.bytes_("token") if params is not None else None
         if token_h is None:
             return Outcome.err(400, "unexpected_params", "revoke: missing token")
-        if token_h == bytes(len(token_h)):
+        if _is_zero_hash(token_h):
             return Outcome.err(400, "unexpected_params", "revoke: zero token")
-        marker = Entity.make("system/capability/revocation", {
-            "token": bytes(token_h),
-            "revoked_at": p.now_millis(),
-        })
-        p.store.bind(
-            "/" + p.local_peer + "/system/capability/revocations/" + token_h.hex(), marker
-        )
+        marker_rel = "system/capability/revocations/" + token_h.hex()
+        if not p.check_grant_covers("system/capability", "revoke", resource_target(marker_rel),
+                                    ctx.caller_cap if ctx.has_cap else None, cap_resolve(ctx.included, p.store)):
+            return Outcome.err(403, "capability_denied", "revoke: the capability does not cover " + marker_rel)
+        path = "/" + p.local_peer + "/" + marker_rel
+        if not _own_put(p, ctx, path):
+            return Outcome.err(403, "permission_denied", "revoke: outside the capability handler's own grant")
+        if p.store.hash_at(path) == "":
+            p.store.bind(path, Entity.make("system/capability/revocation", {
+                "token": bytes(token_h),
+                "revoked_at": p.now_millis(),
+            }), ctx.exec_context())
         return Outcome.ok(empty_params())
 
     def _configure(self, ctx: DispatchCtx) -> Outcome:
+        """§6.2 configure: a peer_pattern of one of §6.2's forms; authorized on the
+        policy path it writes; the entry grants no more than the caller's capability,
+        carries its expiry and ``minted_under`` (rule 3); written under the handler's own
+        grant, the presented chain persisted."""
         p, exec_e = self.p, ctx.exec
         params = _params_entity(exec_e)
         pp = params.text("peer_pattern") if params is not None else None
         if pp is None:
             return Outcome.err(400, "unexpected_params", "configure: missing peer_pattern")
-        is_hex = len(pp) == 66 and _all_hex_lower(pp)
-        if pp != "default" and not is_hex and not is_peer_id(pp):
-            return Outcome.err(400, "invalid_peer_pattern", pp)
-        p.store.bind("/" + p.local_peer + "/system/capability/policy/" + pp, params)
+        if pp == "default" or is_canonical_peer_id(pp):
+            pass
+        elif pp != "" and _all_hex_lower(pp):
+            if not (len(pp) == 66 and pp.startswith("00")):
+                return Outcome.err(400, "invalid_request", "configure: a hex peer_pattern is 00 + 64 lowercase hex")
+        else:
+            if peer_id_decodes(pp):
+                return Outcome.err(400, "unsupported_key_type", "configure: peer_pattern")
+            return Outcome.err(400, "invalid_request", "configure: peer_pattern is none of section 6.2's forms")
+        policy_rel = "system/capability/policy/" + pp
+        resolve = cap_resolve(ctx.included, p.store)
+        if not p.check_grant_covers("system/capability", "configure", resource_target(policy_rel),
+                                    ctx.caller_cap if ctx.has_cap else None, resolve):
+            return Outcome.err(403, "capability_denied", "configure: the capability does not cover " + policy_rel)
+        g = self._req_grants(params)
+        bad = _mint_readability_refusal(g) or _mint_peers_refusal(g)
+        if bad is not None:
+            return bad
+        if ctx.has_cap and not _grants_within_capability(p.local_peer, g, ctx.caller_cap, resolve):
+            return Outcome.err(403, "scope_exceeds_authority",
+                               "configure: the entry grants more than the caller's capability covers")
+        data = {k: v for k, v in params.data.items() if k not in ("expires_at", "parent", "minted_under")}
+        if ctx.has_cap and ctx.caller_cap is not None:
+            ex = ctx.caller_cap.uint("expires_at")
+            if ex is not None:
+                if ex <= p.now_millis():
+                    return Outcome.err(403, "capability_expired",
+                                       "configure: the presented capability's expires_at is not later than the mint")
+                data["expires_at"] = ex
+            data["minted_under"] = bytes(ctx.caller_cap.hash)
+        entry = Entity.make("system/capability/policy-entry", data)
+        path = "/" + p.local_peer + "/" + policy_rel
+        if not _retain_chain(p, ctx) or not _own_put(p, ctx, path):
+            return Outcome.err(403, "permission_denied", "configure: outside the capability handler's own grant")
+        p.store.bind(path, entry, ctx.exec_context())
         return Outcome.ok(empty_params())
 
 
@@ -854,16 +950,20 @@ class HandlersHandler:
         return op501(op)
 
     def _register_pattern(self, exec_e: Entity) -> tuple[str | None, Outcome | None]:
-        target = _exec_resource_target(exec_e)
-        if target is None:
-            return None, Outcome.err(
-                400, "ambiguous_resource", "register/unregister require one resource target"
-            )
-        prefix = "system/handler/"
-        if not target.startswith(prefix) or len(target) == len(prefix):
-            return None, Outcome.err(
-                400, "invalid_resource", "resource target MUST be system/handler/{pattern}"
-            )
+        """The install pattern is the resource's: one effective target, concrete,
+        ``system/handler/{pattern}`` (§6.2)."""
+        p = self.p
+        eff = _effective_targets(p.local_peer, exec_e)
+        if eff is None or len(eff) == 0:
+            return None, Outcome.err(400, "path_required", "register/unregister require a resource target")
+        if len(eff) > 1:
+            return None, Outcome.err(400, "ambiguous_resource", "register/unregister require exactly one resource target")
+        if _is_pattern_path(eff[0]) or eff[0].endswith("/"):
+            return None, Outcome.err(400, "malformed_resource", eff[0])
+        prefix = "/" + p.local_peer + "/system/handler/"
+        target = canonicalize(p.local_peer, eff[0])
+        if target is None or not target.startswith(prefix) or len(target) == len(prefix):
+            return None, Outcome.err(400, "invalid_resource", "resource target MUST be system/handler/{pattern}")
         return target[len(prefix):], None
 
     @staticmethod
@@ -876,18 +976,15 @@ class HandlersHandler:
         pattern, bad = self._register_pattern(exec_e)
         if bad is not None:
             return bad
+        assert pattern is not None
         if self._is_reserved_system_pattern(pattern):
-            return Outcome.err(
-                403, "forbidden_pattern",
-                "§6.2: user-installed handlers MUST NOT register at system/* paths: " + pattern,
-            )
+            return Outcome.err(403, "forbidden_pattern",
+                               "section 6.2: user-installed handlers MUST NOT register at system/* paths: " + pattern)
         req = _params_entity(exec_e)
         if req is None:
             return Outcome.err(400, "unexpected_params", "register: missing params")
         if req.type != "system/handler/register-request":
-            return Outcome.err(
-                400, "unexpected_params", "register expects register-request, got " + req.type
-            )
+            return Outcome.err(400, "unexpected_params", "register expects register-request, got " + req.type)
 
         def absp(rel: str) -> str:
             return "/" + p.local_peer + "/" + rel
@@ -895,69 +992,94 @@ class HandlersHandler:
         interface_rel = "system/handler/" + pattern
         manifest = req.field("manifest")
         manifest = manifest if isinstance(manifest, dict) else {}
-        name = pattern
-        if isinstance(manifest.get("name"), str):
-            name = manifest["name"]
-        operations = manifest.get("operations") if isinstance(manifest.get("operations"), dict) else {}
+        mp = manifest.get("pattern")
+        if mp is not None and mp != pattern:
+            return Outcome.err(400, "manifest_pattern_mismatch",
+                               "register: manifest.pattern is not the resource's pattern " + pattern)
+        name = manifest["name"] if isinstance(manifest.get("name"), str) else pattern
+        operations = manifest.get("operations", {})
         expr_path = manifest.get("expression_path")
+        has_internal = "internal_scope" in manifest
         internal_scope = manifest.get("internal_scope")
-
-        grant_scope: list = []
+        max_scope = manifest.get("max_scope")
         rs = req.field("requested_scope")
         if isinstance(rs, list):
             grant_scope = rs
         elif isinstance(internal_scope, list):
             grant_scope = internal_scope
-
-        # (1) handler manifest at the pattern path.
+        else:
+            grant_scope = []
+        authority = ctx.caller_cap if ctx.has_cap else None
+        if authority is None:
+            return Outcome.err(403, "capability_denied", "register: a mint at no authority")
+        if not _grants_within_capability(p.local_peer, grant_scope, authority, cap_resolve(ctx.included, p.store)):
+            return Outcome.err(403, "scope_exceeds_authority",
+                               "register: the handler's grant exceeds the authority of this access")
+        created_at = p.now_millis()
+        expiry = authority.uint("expires_at")
+        if expiry is not None and expiry <= created_at:
+            return Outcome.err(403, "capability_expired",
+                               "register: the presented capability's expires_at is not later than the mint")
+        # A `register` at a caller's request always performs all five writes (§6.2): the
+        # grant's `minted_under` is the link back to the token that authorized it.
+        token, sig = p.mint_token(p.identity.identity_hash, grant_scope, authority.hash, created_at, expiry,
+                                  link_key="minted_under")
+        writes = [absp(pattern), absp(interface_rel), absp("system/capability/grants/" + pattern)]
+        types = req.field("types")
+        if isinstance(types, dict):
+            writes += [absp("system/type/" + k) for k in types if isinstance(k, str)]
+        if not _retain_chain(p, ctx) or not all(_own_put(p, ctx, w) for w in writes):
+            return Outcome.err(403, "permission_denied", "register: outside the handlers handler's own grant")
+        ec = ctx.exec_context()
         handler_data: dict[str, Any] = {"interface": interface_rel}
         if isinstance(expr_path, str):
             handler_data["expression_path"] = expr_path
-        if internal_scope is not None:
+        if has_internal:
             handler_data["internal_scope"] = internal_scope
-        p.store.bind(absp(pattern), Entity.make("system/handler", handler_data))
-
-        # (2) associated types at system/type/{type_name}.
-        types = req.field("types")
+        if isinstance(max_scope, list):
+            handler_data["max_scope"] = max_scope
+        if isinstance(manifest.get("constraint_keys"), list):
+            handler_data["constraint_keys"] = manifest["constraint_keys"]
+        p.store.bind(absp(pattern), Entity.make("system/handler", handler_data), ec)
         if isinstance(types, dict):
             for tname, tval in types.items():
                 if not isinstance(tname, str):
                     continue
                 data = tval if isinstance(tval, dict) else {"def": tval}
-                p.store.bind(absp("system/type/" + tname), Entity.make("system/type", data))
-
-        # (3)+(4) self-issued signed handler grant + signature at §3.5.
-        token, sig = p.mint_token(p.identity.identity_hash, grant_scope, None)
-        p.store.bind(absp("system/capability/grants/" + pattern), token)
-        p.store.bind(absp("system/signature/" + token.hash.hex()), sig)
-
-        # (5) handler interface entity (discovery index).
+                p.store.bind(absp("system/type/" + tname), Entity.make("system/type", data), ec)
+        p.store.bind(absp("system/capability/grants/" + pattern), token, ec)
+        p.store.bind(absp("system/signature/" + token.hash.hex()), sig, ec)
         p.store.bind(absp(interface_rel), Entity.make("system/handler/interface", {
             "pattern": pattern,
             "name": name,
             "operations": operations,
-        }))
-
+        }), ec)
         return Outcome.ok(Entity.make("system/handler/register-result", {
             "pattern": pattern,
             "grant": token.data,
         }))
 
     def _unregister(self, ctx: DispatchCtx) -> Outcome:
+        """Removes the handler, its interface and its grant; NOT the grant's signature
+        (rev 5: unregister removes no signature)."""
         p, exec_e = self.p, ctx.exec
         pattern, bad = self._register_pattern(exec_e)
         if bad is not None:
             return bad
+        assert pattern is not None
 
         def absp(rel: str) -> str:
             return "/" + p.local_peer + "/" + rel
 
-        g = p.store.get_at(absp("system/capability/grants/" + pattern))
-        if g is not None:
-            p.store.unbind(absp("system/signature/" + g.hash.hex()))
-            p.store.unbind(absp("system/capability/grants/" + pattern))
-        p.store.unbind(absp(pattern))
-        p.store.unbind(absp("system/handler/" + pattern))
+        h = p.store.get_at(absp(pattern))
+        if h is None or h.type != "system/handler":
+            return Outcome.err(404, "not_registered", "unregister: no system/handler at " + pattern)
+        paths = [absp("system/capability/grants/" + pattern), absp(pattern), absp("system/handler/" + pattern)]
+        if not all(_own_put(p, ctx, w) for w in paths):
+            return Outcome.err(403, "permission_denied", "unregister: outside the handlers handler's own grant")
+        ec = ctx.exec_context()
+        for w in paths:
+            p.store.unbind(w, ec)
         return Outcome.ok(empty_params())
 
 
@@ -1022,6 +1144,14 @@ class DispatchOutboundHandler:
         if n_present not in (0, 3):
             return Outcome.err(400, "invalid_params", "dispatch-outbound reentry authority is all-or-none")
         has_cred = n_present == 3
+        # §7a.1: `reentry_ancestors` carries the credential's chain above the leaf (a
+        # delegated target-minted credential); presented arm only.
+        ancestors = params.sub_entities("reentry_ancestors")
+        if params.field("reentry_ancestors") is not None and ancestors is None:
+            return Outcome.err(400, "invalid_params", "reentry_ancestors must be an array of capability entities")
+        if ancestors and not has_cred:
+            return Outcome.err(400, "invalid_params", "reentry_ancestors belongs to the presented arm")
+        ancestors = ancestors or []
         inner = Entity.make("primitive/any", value)
         # `target` arrives as any of §1.4's three spellings and the validator sends the
         # SCHEMED ABSOLUTE form. Both the handler-pattern dimension and the resource
@@ -1062,15 +1192,17 @@ class DispatchOutboundHandler:
         # not double-carry would have been refused.
         bundle = Included(ctx.included)
         if has_cred:
-            for e in [capability, *granter_peers, *cap_sigs]:
+            for e in [capability, *granter_peers, *cap_sigs, *ancestors]:
                 bundle.add(e)
         # §1.4: target_peer = extract_peer(uri, local_peer_id). The validator sends the
         # absolute form, so the URI names the target. Where the uri is PEER-RELATIVE
         # there is no peer in it and the §6.11 seam's destination is the connection's
         # remote, so that is the fallback — without it Dimension 4 passes vacuously.
         target_peer = extract_peer(p.local_peer, target)
-        if target_peer == p.local_peer and ctx.conn.hello_peer_id:
-            target_peer = ctx.conn.hello_peer_id
+        if target_peer == NO_PEER:
+            return Outcome.err(400, "invalid_path", target)
+        if target_peer == p.local_peer and ctx.conn.remote_peer_id:
+            target_peer = ctx.conn.remote_peer_id
         if not check_outbound_sub_dispatch(
             p.local_peer, target_peer, rel_target, operation,
             p.store, own_grant, resource, capability if has_cred else None, bundle,
@@ -1083,12 +1215,17 @@ class DispatchOutboundHandler:
                                "outbound sub-dispatch not authorized by the handler grant")
         env = p.outbound_dispatch(
             ctx.conn, target, operation, inner, capability,
-            granter_peers if has_cred else [], cap_sigs if has_cred else [], resource,
+            [*ancestors, *granter_peers] if has_cred else [], cap_sigs if has_cred else [], resource,
         )
         if env is None:
-            return Outcome.err(503, "no_outbound_seam", "no live section 6.11 reentry connection")
-        status = env.root.uint("status") or 0
+            if getattr(ctx.conn, "outbound", None) is None:
+                return Outcome.err(503, "service_unavailable", "no live section 6.11 reentry connection")
+            return Outcome.err(503, "connection_broken", "the section 6.11 reentry connection closed before the response")
+        status = env.root.uint("status")
         result_cbor = env.root.field("result")
-        if not isinstance(result_cbor, dict):
-            result_cbor = {}
+        code_ok = isinstance(result_cbor, dict) and isinstance(result_cbor.get("data"), dict) \
+            and isinstance(result_cbor["data"].get("code"), str)
+        if status is None or not isinstance(result_cbor, dict) or not isinstance(env.root.field("request_id"), str) \
+                or (status >= 400 and not code_ok):
+            return Outcome.err(502, "protocol_error", "the reentry response is malformed")
         return Outcome.ok(Entity.make("primitive/any", {"status": status, "result": result_cbor}))

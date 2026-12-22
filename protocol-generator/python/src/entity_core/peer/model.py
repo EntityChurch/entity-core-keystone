@@ -59,6 +59,51 @@ class HashMismatchError(BadEntityError):
     """
 
 
+class UnsupportedHashFormatError(BadEntityError):
+    """A ``content_hash`` or ``included`` key under a format code this peer does not
+    run (§1.2; §4.11's row): ``400 unsupported_content_hash_format``, decided before any
+    recompute — nothing was mis-hashed, the address names an algorithm we do not run."""
+
+
+# ── how a system/hash reads (§1.2, §4.11 "within hash format, malformed wins") ─────
+HASH_OK = "ok"
+HASH_MALFORMED = "malformed"      # does not decode: empty, truncated varint, empty digest
+HASH_UNRUN = "unrun"              # decodes, under a format this peer does not run
+HASH_WRONG_WIDTH = "wrong_width"  # a format this peer runs, at the wrong length
+
+
+def classify_hash(h: Any) -> str:
+    """Classify a ``system/hash`` value. Only ``0x00`` (ecfv1-sha256, 32-byte digest)
+    is run here."""
+    from .._varint import decode_varint
+
+    if not isinstance(h, (bytes, bytearray)):
+        return HASH_MALFORMED
+    h = bytes(h)
+    try:
+        code, n = decode_varint(h)
+    except Exception:  # noqa: BLE001 — truncated / non-minimal varint
+        return HASH_MALFORMED
+    if n >= len(h):
+        return HASH_MALFORMED
+    if code != FORMAT_ECFV1_SHA256:
+        return HASH_UNRUN
+    if len(h) != n + 32:
+        return HASH_WRONG_WIDTH
+    return HASH_OK
+
+
+def _wire_entity_shape(v: Any) -> bool:
+    """§3.1's closed wrapper + core/entity's test: an entity map directly in a frame's
+    envelope holds exactly ``type`` (non-empty text), ``data`` and ``content_hash``
+    (a byte string), and nothing else."""
+    if not isinstance(v, dict) or len(v) != 3:
+        return False
+    t = v.get("type")
+    return (isinstance(t, str) and t != "" and "data" in v
+            and isinstance(v.get("content_hash"), (bytes, bytearray)))
+
+
 @dataclass(frozen=True, slots=True)
 class Entity:
     """A materialized entity: declared type, arbitrary-ECF data, content_hash.
@@ -183,6 +228,9 @@ def entity_of_cbor(m: Any) -> Entity:
         raise BadEntityError("entity missing data")
     e = Entity.make(typ, m["data"])
     carried = m.get("content_hash")
+    if isinstance(carried, (bytes, bytearray)) and classify_hash(carried) == HASH_UNRUN:
+        # §1.2: a code in an address this peer does not run is named, never recomputed.
+        raise UnsupportedHashFormatError("content_hash under a format this peer does not run")
     if isinstance(carried, (bytes, bytearray)) and bytes(carried) != e.hash:
         # Resolution integrity, not structure: 400 hash_mismatch (§5.2a, §4.11).
         raise HashMismatchError("content_hash mismatch (§1.8)")
@@ -216,44 +264,80 @@ class Envelope:
             inc.add(e)
         return Envelope(root=root, included=inc)
 
+    def name(self) -> bytes:
+        """§3.3's name of an envelope, a response's ``request``: SHA-256 over the ECF
+        array ``[root.content_hash, every included key in ECF §1.3 order (encoded length
+        first, then bytewise)]``, as a ``system/hash`` under ``0x00``. It reuses the
+        hashes the envelope carries; one function for the caller (over the envelope it
+        writes) and the responder (over the envelope it received)."""
+        import hashlib
+
+        keys = sorted((bytes(e.hash) for e in self.included.values()), key=lambda k: (len(k), k))
+        pre = _cbor.encode([bytes(self.root.hash), *keys])
+        return b"\x00" + hashlib.sha256(pre).digest()
+
     def to_cbor(self) -> dict:
         from .. import ByteKey  # byte-string map keys (major type 2)
 
         inc = {ByteKey(bytes.fromhex(k)): e.to_cbor() for k, e in self.included.items()}
+        # §3.1: an `included` with no entries is written ABSENT — absent and empty are
+        # one fact with one spelling. A frame carrying nothing beside its root (a
+        # connect operation, any unauthored request) is `{root}` alone.
+        if not inc:
+            return {"root": self.root.to_cbor()}
         return {"root": self.root.to_cbor(), "included": inc}
 
 
 def envelope_of_cbor(m: Any) -> Envelope:
-    """Parse a wire envelope map, validating each included entity's content_hash
-    equals its map key (§3.1)."""
+    """Parse a FRAME's envelope map — the receive boundary after the whole-frame
+    canonical decode — refusing, cause-major (§4.11's order):
+
+    * the closed wrapper (§3.1): ``root`` and, only with entries, ``included``, nothing
+      else; every entity map directly in it exactly ``type``/``data``/``content_hash``
+      (``type`` non-empty text, ``content_hash`` bytes) -> :class:`BadEntityError`;
+    * hash format over every ``content_hash`` and ``included`` key, malformed winning
+      over unsupported -> :class:`BadEntityError` / :class:`UnsupportedHashFormatError`;
+    * the root's binding, then the ``included`` key bindings -> :class:`HashMismatchError`.
+
+    What passes is an envelope :meth:`Envelope.name` identifies (§3.3). A
+    ``system/envelope`` held inside ``data`` is content and is never parsed here.
+    """
     if not isinstance(m, dict):
         raise BadEntityError("envelope is not a map")
     root_c = m.get("root")
-    if not isinstance(root_c, dict):
-        raise BadEntityError("envelope missing root map")
+    has_inc = "included" in m
+    inc_c = m.get("included")
+    if "root" not in m or len(m) != 1 + int(has_inc) or not _wire_entity_shape(root_c):
+        raise BadEntityError("the wire wrapper is not closed (§3.1)")
+    if has_inc and (not isinstance(inc_c, dict) or len(inc_c) == 0):
+        raise BadEntityError("included is present only with entries (§3.1)")
+    pairs = list(inc_c.items()) if has_inc else []
+    for key, val in pairs:
+        if not isinstance(key, (bytes, bytearray)) or not _wire_entity_shape(val):
+            raise BadEntityError("an included entry is not an entity under a byte-string key")
+    hashes = [root_c["content_hash"]]
+    for key, val in pairs:
+        hashes += [key, val["content_hash"]]
+    verdict = None
+    for h in hashes:
+        c = classify_hash(h)
+        if c in (HASH_MALFORMED, HASH_WRONG_WIDTH):
+            verdict = "malformed"
+        elif c == HASH_UNRUN and verdict is None:
+            verdict = "unrun"
+    if verdict == "malformed":
+        raise BadEntityError("a content_hash or included key does not decode")
+    if verdict == "unrun":
+        raise UnsupportedHashFormatError("a content_hash or included key under an unrun format")
     root = entity_of_cbor(root_c)
     included = Included()
-    inc_c = m.get("included")
-    if isinstance(inc_c, dict):
-        for key, val in inc_c.items():
-            if not isinstance(key, (bytes, bytearray)):
-                # STRUCTURAL, not integrity: §3.1 shapes `included` as
-                # {byte-string -> entity}, so a text key means the envelope was never
-                # the right shape. It is arguably §4.11's mis-keyed row too — a text
-                # key is certainly "not content_hash({type, data})" — and the two
-                # readings give different codes. Taking the shape reading: the key is
-                # not a hash at all, so there is nothing for hash_mismatch to be about.
-                # Reported as an ambiguity; the wire cannot distinguish it from any
-                # other malformed envelope without a vector.
-                raise BadEntityError("included key is not a byte string")
-            e = entity_of_cbor(val)
-            if bytes(key) != e.hash:
-                # §3.1 key != content_hash — §1.8's resolution-integrity obligation,
-                # mechanism (a) "bind the key", failing the envelope closed at ONE
-                # site. §5.2a's code for this arm is hash_mismatch, not the structural
-                # invalid_request beside it.
-                raise HashMismatchError("included key != content_hash (§3.1)")
-            included.add(e)
+    for key, val in pairs:
+        e = entity_of_cbor(val)
+        if bytes(key) != e.hash:
+            # §3.1 key != content_hash — §1.8's resolution-integrity obligation; §5.2a's
+            # code for this arm is hash_mismatch.
+            raise HashMismatchError("included key != content_hash (§3.1)")
+        included.add(e)
     return Envelope(root=root, included=included)
 
 

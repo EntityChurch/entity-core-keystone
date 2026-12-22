@@ -20,6 +20,12 @@ ec_status ec_make_execute(const char *request_id, const char *uri, const char *o
                           ec_entity *params, const uint8_t *author, const uint8_t *capability,
                           ec_value *resource, ec_entity **out);
 
+/* EXECUTE with §3.2's `audience` (the receiving peer) and `expires_at` (NULL = absent). */
+ec_status ec_make_execute_ex(const char *request_id, const char *uri, const char *operation,
+                             ec_entity *params, const uint8_t *author, const uint8_t *capability,
+                             ec_value *resource, const char *audience, const uint64_t *expires_at,
+                             ec_entity **out);
+
 /* EXECUTE_RESPONSE (§3.3). +1 ref out. */
 ec_status ec_make_response(const char *request_id, uint64_t status, ec_entity *result,
                            ec_entity **out);
@@ -32,5 +38,9 @@ ec_status ec_empty_params(ec_entity **out);
 
 /* a resource cbor-map {targets:[t]} (single target). owned value out (caller frees). */
 ec_status ec_resource_target(const char *target, ec_value **out);
+
+/* §5.2 member types (§4.7 step 1a): every declared EXECUTE member, where present, has
+ * its declared type. */
+bool ec_execute_fields_typed(const ec_entity *exec);
 
 #endif /* EC_WIRE_H */

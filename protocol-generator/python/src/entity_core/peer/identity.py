@@ -93,7 +93,6 @@ class Identity:
             {
                 "target": bytes(target.hash),
                 "signer": bytes(self.identity_hash),
-                "algorithm": "ed25519",
                 "signature": sig,
             },
         )

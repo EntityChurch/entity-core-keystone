@@ -60,7 +60,12 @@ if [ "$#" -eq 0 ]; then
   set -- -profile core -json-out "$JSON_OUT"
 fi
 
-podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
+# SESSION (core 0.8.4.11 §4.0: the reference peer and the validator speak only the
+# session; refpeer.sh reads it) and REFPEER cross the container boundary as given, or
+# not at all -- the ${VAR:+...} form forwards a caller's value and sets no policy.
+podman run $PODMAN_RUN_CAPS --rm --network=none \
+  ${SESSION:+-e SESSION="$SESSION"} ${REFPEER:+-e REFPEER="$REFPEER"} \
+  -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
   bash -c '
     set -eu
     PORT="'"$PORT"'"; ORACLE="'"$ORACLE"'"; VFLAG="'"$VALIDATE_FLAG"'"; NOBUILD="'"$NOBUILD"'"

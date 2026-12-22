@@ -1,0 +1,15 @@
+{
+  "peer": "python",
+  "axis": "s3",
+  "result": "GREEN",
+  "rc": 0,
+  "seconds": 4,
+  "oracle_commit": "227ca862a37a865df1c3bf910a2a4a0d6e01522f",
+  "tree_digest": "c4cb89fed8eed3c12276a295f7c652bf80a833c31dfe365bc98a583e0b233e9d",
+  "taken_at": "2026-12-09T01:17:24Z",
+  "log_tail": [
+    "........................................................................ [ 81%]",
+    "................                                                         [100%]",
+    "88 passed in 2.78s"
+  ]
+}

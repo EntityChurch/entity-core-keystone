@@ -1,26 +1,24 @@
 /*
- * dispatch.c — the peer protocol brain (L1–L4): bootstrap (§6.9 / §6.9a), the four MUST
- * system handlers (§6.2: connect, tree, handler, capability), the §6.5 dispatch chain,
- * §6.6 backward handler resolution, §6.9a seed-policy derivation, the §7a conformance
- * handlers (behind --validate), and the §6.13(b) outbound seam.
+ * dispatch.c — the peer protocol brain (ENTITY-CORE-PROTOCOL 0.8.4.11): bootstrap (§6.9 /
+ * §6.9a), the system handlers (§6.2: connect, tree, handler, capability; §9.5 type), the
+ * §6.5 dispatch chain, §6.6 backward handler resolution, §6.8 the handler's own grant,
+ * §6.9a seed-policy derivation, the §7a conformance handlers (behind --validate), and the
+ * §6.13(b) outbound seam.
  *
- * Idiom (the C return-code / single-dispatch-via-switch axis): a handler is a function
- * pointer `ec_handler_fn(ec_peer*, ec_conn*, const ec_envelope*, const ec_entity* exec,
- * ec_outcome*)` that switches over the operation string — the procedural analogue of the
- * Java single-dispatch `switch(op)` ladder (and the contrast with CL's CLOS multiple
- * dispatch). Each MUST handler is one such function, registered in a flat pattern→fn
- * table (the C namespace is flat; the table IS the §6.6 instance map).
+ * Catch-up step 1 (0.8.2.31 -> 0.8.4.11): the chain, the mint, the policy and the four
+ * handlers are TRANSLATED from the python peer's peer.py / handlers.py (same lineage as
+ * this peer; themselves from the M1 go peer's peer.go runChain / handlers.go /
+ * serve_bound.go). The §9.5 type:validate body is this peer's own, kept.
  *
- * An outcome carries (status, result entity, included list). The dispatcher wraps it in
- * an EXECUTE_RESPONSE envelope. Errors are NEVER unwound — every fallible step returns a
- * status int and the handler returns an error Outcome (the inverse of Java's checked
- * exceptions; the §5.2 trichotomy 401/403/401-unresolvable maps a verdict → wire status).
- *
+ * Idiom: a handler is a function pointer over one dispatch context (ec_dctx) that
+ * switches on the operation; an outcome carries (status, result entity, included list),
+ * and errors are never unwound — every fallible step returns a status.
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "peer_internal.h"
 #include "capability.h"
 #include "core_typedefs.h"
+#include "handshake.h"
 #include "transport.h"
 #include "wire.h"
 
@@ -37,35 +35,30 @@ typedef struct ec_outcome {
     size_t included_len, included_cap;
 } ec_outcome;
 
-static void outcome_init(ec_outcome *o)
-{
-    memset(o, 0, sizeof(*o));
-}
+static void outcome_init(ec_outcome *o) { memset(o, 0, sizeof(*o)); }
 
 static void outcome_clear(ec_outcome *o)
 {
     ec_entity_unref(o->result);
-    for (size_t i = 0; i < o->included_len; i++) {
-        ec_entity_unref(o->included[i]);
-    }
+    for (size_t i = 0; i < o->included_len; i++) { ec_entity_unref(o->included[i]); }
     free(o->included);
     memset(o, 0, sizeof(*o));
 }
 
-/* Set the outcome to OK with the given result (takes the +1 ref on result). */
+/* OK with `result` (takes the +1 ref). */
 static void outcome_ok(ec_outcome *o, ec_entity *result)
 {
     o->status = 200;
     o->result = result;
 }
 
-/* Set the outcome to an error (status + code[/message]). Owns nothing on input. */
 static void outcome_err(ec_outcome *o, uint64_t status, const char *code, const char *msg)
 {
+    ec_entity_unref(o->result);
+    o->result = NULL;
     ec_entity *r = NULL;
     if (ec_error_result(code, msg, &r) != EC_OK) {
         o->status = 500;
-        o->result = NULL;
         return;
     }
     o->status = status;
@@ -77,9 +70,7 @@ static ec_status outcome_add_included(ec_outcome *o, ec_entity *e)
     if (o->included_len == o->included_cap) {
         size_t cap = o->included_cap ? o->included_cap * 2 : 4;
         ec_entity **grown = realloc(o->included, cap * sizeof(*grown));
-        if (!grown) {
-            return EC_ERR_OOM;
-        }
+        if (!grown) { return EC_ERR_OOM; }
         o->included = grown;
         o->included_cap = cap;
     }
@@ -87,23 +78,36 @@ static ec_status outcome_add_included(ec_outcome *o, ec_entity *e)
     return EC_OK;
 }
 
-/* ── peer struct + handler table ─────────────────────────────────────────────── */
+static void op501(ec_outcome *o, const char *op)
+{
+    outcome_err(o, 501, "unsupported_operation", op);
+}
+
+/* ── the dispatch context + handler table ─────────────────────────────────────── */
 
 struct ec_peer;
 
-/* `pattern` is the OWNING handler's pattern (§6.3, 0.8.2.23) — §6.3's
- * check_path_permission needs it and the caller's capability, and the dispatch-level
- * check has already computed both. They are CARRIED rather than recomputed:
- * recomputing invites the two to drift, and §6.8 is explicit that the authority is
- * selected by who named the path. For the tree handler owner and runner coincide, so
- * the distinction is not observable, but the argument means the owner. */
-typedef void (*ec_handler_fn)(struct ec_peer *p, ec_conn *conn, const ec_envelope *env,
-                              const ec_entity *exec, const ec_entity *caller_cap,
-                              const char *op, const char *handler_pattern, ec_outcome *out);
+typedef struct ec_dctx {
+    const ec_envelope *env;          /* the request (its `included`) */
+    const ec_entity *exec;
+    ec_conn *conn;
+    const char *op;
+    const ec_entity *caller_cap;     /* borrowed; NULL on the connect path */
+    bool has_cap;
+    const char *handler_pattern;     /* the peer-relative pattern, e.g. "system/tree" */
+    const ec_entity *handler_grant;  /* the handler's own grant (§6.8), or NULL */
+    const char *granter_peer;        /* the frame the presented capability is read in */
+    const ec_value *matched;         /* the grant entry dispatch matched (-G G4) */
+} ec_dctx;
+
+typedef void (*ec_handler_fn)(struct ec_peer *p, const ec_dctx *ctx, ec_outcome *out);
 
 typedef struct handler_row {
     char *pattern;              /* relative pattern e.g. "system/tree" */
     ec_handler_fn fn;
+    const char *const *ops;     /* §6.5 operation existence */
+    size_t nops;
+    bool no_grant;              /* declares no own scope (§6.8: runs with none) */
 } handler_row;
 
 struct ec_peer {
@@ -120,87 +124,97 @@ const char *ec_peer_local(const ec_peer *p) { return p->local; }
 ec_store *ec_peer_store(ec_peer *p) { return p->store; }
 const ec_identity *ec_peer_identity(const ec_peer *p) { return p->identity; }
 
-static ec_handler_fn lookup_handler(ec_peer *p, const char *pattern)
+static const handler_row *lookup_handler(const ec_peer *p, const char *pattern)
 {
     for (size_t i = 0; i < p->handlers_len; i++) {
-        if (strcmp(p->handlers[i].pattern, pattern) == 0) {
-            return p->handlers[i].fn;
-        }
+        if (strcmp(p->handlers[i].pattern, pattern) == 0) { return &p->handlers[i]; }
     }
     return NULL;
 }
 
-static ec_status register_handler(ec_peer *p, const char *pattern, ec_handler_fn fn)
+static ec_status register_handler(ec_peer *p, const char *pattern, ec_handler_fn fn,
+                                  const char *const *ops, size_t nops)
 {
     if (p->handlers_len == p->handlers_cap) {
         size_t cap = p->handlers_cap ? p->handlers_cap * 2 : 8;
         handler_row *grown = realloc(p->handlers, cap * sizeof(*grown));
-        if (!grown) {
-            return EC_ERR_OOM;
-        }
+        if (!grown) { return EC_ERR_OOM; }
         p->handlers = grown;
         p->handlers_cap = cap;
     }
-    p->handlers[p->handlers_len].pattern = strdup(pattern);
-    if (!p->handlers[p->handlers_len].pattern) {
-        return EC_ERR_OOM;
-    }
-    p->handlers[p->handlers_len].fn = fn;
+    handler_row *r = &p->handlers[p->handlers_len];
+    r->pattern = strdup(pattern);
+    if (!r->pattern) { return EC_ERR_OOM; }
+    r->fn = fn;
+    r->ops = ops;
+    r->nops = nops;
+    r->no_grant = false;
     p->handlers_len++;
     return EC_OK;
 }
 
 /* ── small value builders ────────────────────────────────────────────────────── */
 
-/* "/{local}/{rel}" → malloc'd. */
-static char *abs_path(ec_peer *p, const char *rel)
+/* "/{local}/{rel}" -> malloc'd. */
+static char *abs_path(const ec_peer *p, const char *rel)
 {
     size_t n = strlen(p->local) + strlen(rel) + 3;
     char *s = malloc(n);
-    if (s) {
-        snprintf(s, n, "/%s/%s", p->local, rel);
-    }
+    if (s) { snprintf(s, n, "/%s/%s", p->local, rel); }
     return s;
 }
 
-/* scope map {include:[...]} (or {include,exclude}). owned value out. */
+/* "/{local}/{dir}{hex(h)}" -> malloc'd. */
+static char *hex_path(const ec_peer *p, const char *dir, const uint8_t h[33])
+{
+    char *hex = ec_hex(h, 33);
+    if (!hex) { return NULL; }
+    size_t n = strlen(p->local) + strlen(dir) + strlen(hex) + 4;
+    char *s = malloc(n);
+    if (s) { snprintf(s, n, "/%s/%s%s", p->local, dir, hex); }
+    free(hex);
+    return s;
+}
+
+static bool kv(ec_value *m, const char *key, ec_value *val)
+{
+    ec_value *k = ec_text(key);
+    if (!m || !k || !val || ec_map_put(m, k, val) != EC_OK) {
+        ec_value_free(k);
+        ec_value_free(val);
+        return false;
+    }
+    return true;
+}
+
+/* scope map {include:[...]}. owned value out. */
 static ec_value *scope_cbor(const char *const *incl, size_t nincl)
 {
     ec_value *m = ec_map();
-    if (!m) { return NULL; }
-    ec_value *k = ec_text("include");
-    ec_value *arr = ec_v_text_array(incl, nincl);
-    if (!k || !arr || ec_map_put(m, k, arr) != EC_OK) {
-        ec_value_free(k); ec_value_free(arr); ec_value_free(m);
-        return NULL;
-    }
+    if (!kv(m, "include", ec_v_text_array(incl, nincl))) { ec_value_free(m); return NULL; }
     return m;
 }
 
-/* a grant map {handlers,resources,operations[,peers]} — each dim is an include list. */
+/* a grant map {handlers,resources,operations[,peers]} — each dim an include list. */
 static ec_value *grant_cbor(const char *const *h, size_t nh, const char *const *r, size_t nr,
                             const char *const *o, size_t no, const char *const *pe, size_t npe)
 {
     ec_value *m = ec_map();
-    if (!m) { return NULL; }
-    struct { const char *key; const char *const *list; size_t n; bool present; } dims[] = {
-        { "handlers",   h,  nh,  true },
-        { "resources",  r,  nr,  true },
-        { "operations", o,  no,  true },
-        { "peers",      pe, npe, pe != NULL },
-    };
-    for (size_t i = 0; i < 4; i++) {
-        if (!dims[i].present) {
-            continue;
-        }
-        ec_value *k = ec_text(dims[i].key);
-        ec_value *sc = scope_cbor(dims[i].list, dims[i].n);
-        if (!k || !sc || ec_map_put(m, k, sc) != EC_OK) {
-            ec_value_free(k); ec_value_free(sc); ec_value_free(m);
-            return NULL;
-        }
-    }
+    bool ok = kv(m, "handlers", scope_cbor(h, nh)) && kv(m, "resources", scope_cbor(r, nr)) &&
+              kv(m, "operations", scope_cbor(o, no)) && (!pe || kv(m, "peers", scope_cbor(pe, npe)));
+    if (!ok) { ec_value_free(m); return NULL; }
     return m;
+}
+
+static ec_value *one_grant_array(ec_value *g)
+{
+    ec_value *arr = ec_array();
+    if (!arr || !g || ec_array_push(arr, g) != EC_OK) {
+        ec_value_free(g);
+        ec_value_free(arr);
+        return NULL;
+    }
+    return arr;
 }
 
 /* the §4.4 discovery floor (two grants). owned array value out. */
@@ -214,11 +228,11 @@ static ec_value *discovery_floor(void)
     ec_value *arr = ec_array();
     ec_value *g1 = grant_cbor(h1, 1, r1, 2, o1, 1, NULL, 0);
     ec_value *g2 = grant_cbor(h2, 1, NULL, 0, o2, 1, NULL, 0);
-    if (!arr || !g1 || !g2 ||
-        ec_array_push(arr, g1) != EC_OK || ec_array_push(arr, g2) != EC_OK) {
+    if (!arr || !g1 || !g2 || ec_array_push(arr, g1) != EC_OK) {
         ec_value_free(g1); ec_value_free(g2); ec_value_free(arr);
         return NULL;
     }
+    if (ec_array_push(arr, g2) != EC_OK) { ec_value_free(g2); ec_value_free(arr); return NULL; }
     return arr;
 }
 
@@ -227,152 +241,68 @@ static ec_value *open_grants_scope(void)
 {
     const char *star[] = { "*" };
     const char *res[] = { "*", "/*/*" };
-    ec_value *arr = ec_array();
-    ec_value *g = grant_cbor(star, 1, res, 2, star, 1, star, 1);
-    if (!arr || !g || ec_array_push(arr, g) != EC_OK) {
-        ec_value_free(g); ec_value_free(arr);
-        return NULL;
-    }
-    return arr;
+    return one_grant_array(grant_cbor(star, 1, res, 2, star, 1, star, 1));
 }
 
 /* full owner authority over the local namespace (§6.9a). owned array value out. */
-static ec_value *owner_grants(ec_peer *p)
+static ec_value *owner_grants(const ec_peer *p)
 {
     const char *star[] = { "*" };
     const char *peers[] = { p->local };
-    ec_value *arr = ec_array();
-    ec_value *g = grant_cbor(star, 1, star, 1, star, 1, peers, 1);
-    if (!arr || !g || ec_array_push(arr, g) != EC_OK) {
-        ec_value_free(g); ec_value_free(arr);
-        return NULL;
-    }
-    return arr;
+    return one_grant_array(grant_cbor(star, 1, star, 1, star, 1, peers, 1));
 }
 
-/* ── token mint (§4.4 / §6.9a) ───────────────────────────────────────────────── */
+static bool is_uint_v(const ec_value *v) { return v && v->kind == EC_INT && !v->as.i.negative; }
 
-/* Mint a token + its signature at a caller-supplied instant. `grants` is an owned
- * array value (CONSUMED). On EC_OK *token and *sig are +1 refs the caller unrefs.
- *
- * expires_at carries §5.6's MIN_DEFINED ceiling: NULL means no term was defined and
- * the token genuinely has no expiry (the ONLY "no bound" spelling), while a non-NULL
- * value is emitted verbatim — including a value equal to created_at, which §5.6
- * rule 2 requires for ttl_ms == 0 and which means "already expired at every
- * observable instant", not "unbounded".
- *
- * created_at is supplied rather than sampled here so a computed expires_at is
- * guaranteed to be relative to the SAME instant that lands in the token; sampling
- * the clock twice skews the two. */
-static ec_status mint_token_at(ec_peer *p, uint64_t created_at, const uint8_t grantee[33],
-                               ec_value *grants, const uint8_t *parent,
-                               const uint64_t *expires_at, ec_entity **token, ec_entity **sig)
+static const ec_value *params_field(const ec_entity *params, const char *key)
 {
-    ec_status st = EC_ERR_OOM;
+    return params ? ec_ent_field(params, key) : NULL;
+}
+
+/* "present and not null" */
+static const ec_value *present(const ec_value *v) { return (v && v->kind != EC_NULL) ? v : NULL; }
+
+/* ── token mint (§4.4 / §6.9a / §6.2) ────────────────────────────────────────── */
+
+/* Mint + sign a capability token. Every token carries a fresh `nonce` (0.8.3.34).
+ * `link_key` is "parent" (a delegation) or "minted_under" (a grant minted at a caller's
+ * request, §6.2 rule 3). `record` writes the root's issuance record at
+ * system/capability/issued/{hex(h)} (§5.2 step 4b) before the token is returned.
+ * `grants` is CONSUMED. On EC_OK *token and *sig are +1 refs. */
+static ec_status mint_token_ex(ec_peer *p, const uint8_t grantee[33], ec_value *grants,
+                               const uint8_t *parent, const char *link_key,
+                               uint64_t created_at, const uint64_t *expires_at, bool record,
+                               ec_entity **token, ec_entity **sig)
+{
+    uint8_t nonce[16];
+    if (ec_random_bytes(nonce, sizeof nonce) != EC_OK) { ec_value_free(grants); return EC_ERR_CRYPTO; }
     ec_value *m = ec_map();
-    if (!m) {
-        ec_value_free(grants);
-        return EC_ERR_OOM;
-    }
-    ec_value *k;
-    k = ec_text("granter");
-    if (!k || ec_map_put(m, k, ec_bytes(p->identity->identity_hash, 33)) != EC_OK) {
-        ec_value_free(k); goto cleanup;
-    }
-    k = ec_text("grantee");
-    if (!k || ec_map_put(m, k, ec_bytes(grantee, 33)) != EC_OK) {
-        ec_value_free(k); goto cleanup;
-    }
-    k = ec_text("grants");
-    if (!k || ec_map_put(m, k, grants) != EC_OK) {
-        ec_value_free(k);
-        goto cleanup;            /* grants consumed-or-freed by put */
-    }
-    grants = NULL;
-    k = ec_text("created_at");
-    if (!k || ec_map_put(m, k, ec_int_u(created_at)) != EC_OK) {
-        ec_value_free(k); goto cleanup;
-    }
-    if (expires_at) {
-        k = ec_text("expires_at");
-        if (!k || ec_map_put(m, k, ec_int_u(*expires_at)) != EC_OK) {
-            ec_value_free(k); goto cleanup;
-        }
-    }
-    if (parent) {
-        k = ec_text("parent");
-        if (!k || ec_map_put(m, k, ec_bytes(parent, 33)) != EC_OK) {
-            ec_value_free(k); goto cleanup;
-        }
-    }
+    bool ok = kv(m, "granter", ec_bytes(p->identity->identity_hash, 33)) &&
+              kv(m, "grantee", ec_bytes(grantee, 33));
+    if (ok) { ok = kv(m, "grants", grants); } else { ec_value_free(grants); }
+    ok = ok && kv(m, "created_at", ec_int_u(created_at)) && kv(m, "nonce", ec_bytes(nonce, 16)) &&
+         (!expires_at || kv(m, "expires_at", ec_int_u(*expires_at))) &&
+         (!parent || kv(m, link_key ? link_key : "parent", ec_bytes(parent, 33)));
+    if (!ok) { ec_value_free(m); return EC_ERR_OOM; }
     ec_entity *tok = NULL;
-    st = ec_entity_make_owning("system/capability/token", m, &tok);
-    m = NULL;
-    if (st != EC_OK) {
-        return st;
-    }
+    ec_status st = ec_entity_make_owning("system/capability/token", m, &tok);
+    if (st != EC_OK) { return st; }
     ec_entity *s = NULL;
     st = ec_identity_sign(p->identity, tok, &s);
-    if (st != EC_OK) {
-        ec_entity_unref(tok);
-        return st;
+    if (st != EC_OK) { ec_entity_unref(tok); return st; }
+    if (record) {
+        char *ip = ec_cap_issued_path(p->local, tok->hash);
+        if (ip) { ec_store_bind(p->store, ip, tok); free(ip); }
     }
     *token = tok;
     *sig = s;
     return EC_OK;
-cleanup:
-    ec_value_free(grants);
-    ec_value_free(m);
-    return st;
 }
 
-/* mint_token_at at the current instant, with no §5.6 ceiling. Used by the paths that
- * mint a self-issued grant from local authority (bootstrap, handler registration,
- * §4.4 handshake), where no MIN_DEFINED term is in play. */
 static ec_status mint_token(ec_peer *p, const uint8_t grantee[33], ec_value *grants,
-                            const uint8_t *parent, ec_entity **token, ec_entity **sig)
+                            ec_entity **token, ec_entity **sig)
 {
-    return mint_token_at(p, ec_now_ms(), grantee, grants, parent, NULL, token, sig);
-}
-
-/* ── §5.6 temporal ceiling (CAP-5 / CAP-6) ───────────────────────────────────── */
-
-/* Convert a DURATION term to an absolute timestamp, reporting whether it
- * contributes a ceiling at all.
- *
- * §5.6 rule 3: a term whose conversion created_at+ttl is not representable is
- * treated as ABSENT, exactly as a null term is. It MUST NOT wrap and MUST NOT
- * saturate to a representable maximum — saturation encodes differently from absence
- * and manufactures expires_at == 2^64-1, a finite bound no reader can distinguish
- * from a deliberate one.
- *
- * ttl == 0 is NOT a special case here and deliberately so: §5.6 rule 2 makes 0 a
- * DEFINED value yielding created_at (expire immediately). The absent field is the
- * only "no bound" spelling. Falling out of the arithmetic naturally is what keeps
- * the two from ever collapsing into each other. */
-static bool add_ttl(uint64_t created_at, uint64_t ttl, uint64_t *out)
-{
-    uint64_t sum = created_at + ttl;
-    if (sum < created_at) {          /* uint64 wrap => not representable => drop */
-        return false;
-    }
-    *out = sum;
-    return true;
-}
-
-/* Fold one term into the running MIN_DEFINED (§5.6): the minimum over the DEFINED
- * terms only, with no expiry at all if no term is defined. Callers pass each term
- * already shaped — absolute timestamps (parent.expires_at,
- * caller_capability.expires_at) enter directly; durations (ttl_ms) MUST be
- * converted with add_ttl first. Mixing a duration in unconverted yields a timestamp
- * near the epoch and silently clamps every token to already-expired, the failure
- * mode §5.6 calls out by name. */
-static void min_defined(uint64_t v, uint64_t *acc, bool *have)
-{
-    if (!*have || v < *acc) {
-        *acc = v;
-        *have = true;
-    }
+    return mint_token_ex(p, grantee, grants, NULL, NULL, ec_now_ms(), NULL, true, token, sig);
 }
 
 /* Attach the cap {token, peer-identity, signature} to an outcome's included (§5.8). */
@@ -381,966 +311,711 @@ static ec_status outcome_attach_cap(ec_peer *p, ec_outcome *o, ec_entity *token,
     ec_status st;
     if ((st = outcome_add_included(o, token)) != EC_OK) { return st; }
     if ((st = outcome_add_included(o, p->identity->peer_entity)) != EC_OK) { return st; }
-    if ((st = outcome_add_included(o, sig)) != EC_OK) { return st; }
-    return EC_OK;
+    return outcome_add_included(o, sig);
 }
 
-/* ── §6.9a seed-policy derivation ────────────────────────────────────────────── */
-
-/* Append the grants from a policy entry (a cap token w/ a verified sig, or a
- * policy-entry) into `out_arr`. */
-static void append_entry_grants(ec_peer *p, ec_entity *entry, ec_value *out_arr)
+/* system/capability/grant {token: h} + the cap triple */
+static void outcome_grant(ec_peer *p, ec_outcome *o, ec_entity *token, ec_entity *sig)
 {
-    const ec_value *grants = NULL;
-    if (strcmp(entry->type, "system/capability/token") == 0) {
-        char *hex = ec_hex(entry->hash, 33);
-        if (!hex) { return; }
-        size_t n = strlen(p->local) + strlen(hex) + 32;
-        char *path = malloc(n);
-        if (path) {
-            snprintf(path, n, "/%s/system/signature/%s", p->local, hex);
-            ec_entity *sgn = ec_store_get_at(p->store, path);
-            if (sgn && ec_verify_signature(sgn, p->identity->peer_entity)) {
-                grants = ec_ent_field(entry, "grants");
-            }
-            ec_entity_unref(sgn);
-            free(path);
-        }
-        free(hex);
-    } else if (strcmp(entry->type, "system/capability/policy-entry") == 0) {
-        grants = ec_ent_field(entry, "grants");
-    }
-    if (grants && grants->kind == EC_ARRAY) {
-        for (size_t i = 0; i < grants->as.arr.len; i++) {
-            ec_value *c = ec_value_clone(grants->as.arr.items[i]);
-            if (c) { ec_array_push(out_arr, c); }
-        }
+    ec_value *gm = ec_map();
+    ec_entity *grant = NULL;
+    if (kv(gm, "token", ec_bytes(token->hash, 33)) &&
+        ec_entity_make_owning("system/capability/grant", gm, &grant) == EC_OK) {
+        outcome_ok(o, grant);
+        outcome_attach_cap(p, o, token, sig);
+    } else {
+        outcome_err(o, 500, "internal_error", NULL);
     }
 }
 
-/* Dual-form lookup (hex → Base58 → default) then UNION with the discovery floor.
- * Returns an owned grants array (the §4.4 floor UNION policy). */
-static ec_value *derive_seed_grants(ec_peer *p, const ec_entity *remote_peer,
-                                    const char *remote_peer_id)
+/* ── §3.5 signature pointer, §6.8 stored authority ────────────────────────── */
+
+/* This peer's signature over `target` at its pointer, verifying. */
+static bool signature_at_pointer(ec_peer *p, const uint8_t target[33])
 {
-    ec_value *floor = discovery_floor();
-    if (!floor) {
-        return NULL;
-    }
-    char *rhex = ec_hex(remote_peer->hash, 33);
-    ec_entity *entry = NULL;
-    if (rhex) {
-        size_t n = strlen(p->local) + strlen(rhex) + 48;
-        char *path = malloc(n);
-        if (path) {
-            snprintf(path, n, "/%s/system/capability/policy/%s", p->local, rhex);
-            entry = ec_store_get_at(p->store, path);
-            free(path);
-        }
-        free(rhex);
-    }
-    if (!entry && remote_peer_id) {
-        size_t n = strlen(p->local) + strlen(remote_peer_id) + 48;
-        char *path = malloc(n);
-        if (path) {
-            snprintf(path, n, "/%s/system/capability/policy/%s", p->local, remote_peer_id);
-            entry = ec_store_get_at(p->store, path);
-            free(path);
-        }
-    }
-    if (!entry) {
-        char *path = abs_path(p, "system/capability/policy/default");
-        if (path) {
-            entry = ec_store_get_at(p->store, path);
-            free(path);
-        }
-    }
-    if (entry) {
-        append_entry_grants(p, entry, floor);
-        ec_entity_unref(entry);
-    }
-    return floor;
+    char *path = hex_path(p, "system/signature/", target);
+    ec_entity *sig = path ? ec_store_get_at(p->store, path) : NULL;
+    free(path);
+    size_t n = 0;
+    const uint8_t *t = sig ? ec_ent_bytes(sig, "target", &n) : NULL;
+    bool ok = t && n == 33 && memcmp(t, target, 33) == 0 &&
+              ec_verify_signature(sig, p->identity->peer_entity);
+    ec_entity_unref(sig);
+    return ok;
 }
 
-/* ── handler resolution (§6.6) backward tree-walk ────────────────────────────── */
-
-/* Longest prefix of `path` bound to a system/handler entity, or NULL (caller frees). */
-static char *resolve_handler_path(ec_peer *p, const char *path)
+/* (hop, bad): the minted_under or parent a stored grant rests on. */
+static const ec_value *stored_hop(const ec_entity *e, bool *bad)
 {
-    char *work = strdup(path);
-    if (!work) {
-        return NULL;
-    }
-    char *result = NULL;
-    /* walk from the full path back, trimming a trailing segment each time */
-    for (;;) {
-        ec_entity *e = ec_store_get_at(p->store, work);
-        if (e) {
-            bool is_handler = strcmp(e->type, "system/handler") == 0;
-            ec_entity_unref(e);
-            if (is_handler) {
-                result = strdup(work);
-                break;
-            }
-        }
-        char *slash = strrchr(work, '/');
-        if (!slash || slash == work) {
-            break;
-        }
-        *slash = 0;
-    }
-    free(work);
-    return result;
-}
-
-/* Strip the /{local}/ prefix from a resolved absolute pattern → the registration key. */
-static const char *strip_local(ec_peer *p, const char *pattern)
-{
-    size_t n = strlen(p->local) + 2;
-    char prefix[512];
-    snprintf(prefix, sizeof(prefix), "/%s/", p->local);
-    if (ec_startswith(prefix, pattern)) {
-        return pattern + n;
-    }
-    return pattern;
-}
-
-/* ── §6.5 dispatcher-level signature ingestion ───────────────────────────────── */
-
-static void ingest_signatures(ec_peer *p, const ec_envelope *env)
-{
-    for (size_t i = 0; i < env->included_len; i++) {
-        ec_entity *e = env->included[i].entity;
-        if (strcmp(e->type, "system/signature") != 0) {
-            continue;
-        }
-        ec_store_put(p->store, e);
-        size_t sl = 0;
-        const uint8_t *signer_h = ec_ent_bytes(e, "signer", &sl);
-        if (!signer_h || sl != 33) {
-            continue;
-        }
-        ec_entity *signer_peer = ec_env_get(env, signer_h);
-        if (!signer_peer) {
-            continue;
-        }
-        ec_store_put(p->store, signer_peer);
-        size_t tl = 0, pl = 0;
-        const uint8_t *target = ec_ent_bytes(e, "target", &tl);
-        const uint8_t *pk = ec_ent_bytes(signer_peer, "public_key", &pl);
-        if (target && tl == 33 && pk && pl == 32) {
-            char *pid = NULL;
-            char *thex = ec_hex(target, 33);
-            if (ec_peer_id_of_pubkey32(pk, &pid) == EC_OK && pid && thex) {
-                size_t n = strlen(pid) + strlen(thex) + 32;
-                char *path = malloc(n);
-                if (path) {
-                    snprintf(path, n, "/%s/system/signature/%s", pid, thex);
-                    ec_store_bind(p->store, path, e);
-                    free(path);
-                }
-            }
-            free(pid);
-            free(thex);
-        }
-    }
-}
-
-/* ── handler helpers ─────────────────────────────────────────────────────────── */
-
-/* The single resource target string off an EXECUTE (borrow into the exec's value tree). */
-/* Borrow the first resource target as a C string. If out_len is non-NULL it also reports
- * the raw byte length (which differs from strlen when the segment carries an embedded NUL —
- * a §1.4 R1 violation the C-string view would otherwise hide). */
-static const char *exec_resource_target_n(const ec_entity *exec, size_t *out_len)
-{
-    if (out_len) { *out_len = 0; }
-    const ec_value *r = ec_ent_map_field(exec, "resource");
-    if (!r) {
-        return NULL;
-    }
-    const ec_value *targets = ec_v_get(r, "targets");
-    if (targets && targets->kind == EC_ARRAY && targets->as.arr.len > 0) {
-        const ec_value *t = targets->as.arr.items[0];
-        if (t && t->kind == EC_TEXT) {
-            if (out_len) { *out_len = t->as.bytes.len; }
-            return (const char *)t->as.bytes.p;
-        }
+    *bad = false;
+    static const char *const keys[2] = { "minted_under", "parent" };
+    for (int i = 0; i < 2; i++) {
+        const ec_value *v = present(ec_ent_field(e, keys[i]));
+        if (!v) { continue; }
+        if (v->kind != EC_BYTES) { *bad = true; return NULL; }
+        return v;
     }
     return NULL;
 }
 
-static const char *exec_resource_target(const ec_entity *exec)
+/* §6.8 / §6.2 rule 3: walk a stored grant's authority (store only); every link valid now,
+ * none revoked. */
+static ec_req_verdict stored_authority_verdict(ec_peer *p, const ec_entity *e)
 {
-    return exec_resource_target_n(exec, NULL);
+    uint64_t now = ec_now_ms();
+    ec_entity **walk = NULL;
+    size_t nw = 0;
+    ec_req_verdict v = EC_REQ_ALLOW;
+    ec_entity *current = ec_entity_ref((ec_entity *)e);
+    for (;;) {
+        bool seen = false;
+        for (size_t i = 0; i < nw && !seen; i++) { seen = memcmp(walk[i]->hash, current->hash, 33) == 0; }
+        if (seen) { v = EC_REQ_REVOKED; ec_entity_unref(current); break; }
+        ec_entity **g = realloc(walk, (nw + 1) * sizeof(*g));
+        if (!g) { v = EC_REQ_AUTHZ_DENY; ec_entity_unref(current); break; }
+        walk = g;
+        walk[nw++] = current;
+        if (!ec_cap_temporal_fields_representable(current)) { v = EC_REQ_AUTHZ_DENY; break; }
+        uint64_t cr = 0;
+        if (ec_ent_uint(current, "created_at", &cr) && cr > now + EC_VALIDITY_SKEW_MS) {
+            v = EC_REQ_NOT_YET_VALID;
+            break;
+        }
+        v = ec_cap_validity_verdict(current, now);
+        if (v != EC_REQ_ALLOW) { break; }
+        bool bad = false;
+        const ec_value *hop = stored_hop(current, &bad);
+        if (bad) { v = EC_REQ_AUTHZ_DENY; break; }
+        if (!hop) { break; }
+        ec_entity *parent = ec_cap_resolve(NULL, p->store, hop->as.bytes.p, hop->as.bytes.len);
+        if (!parent) { v = EC_REQ_REVOKED; break; }
+        if (strcmp(parent->type, "system/capability/token") != 0) {
+            ec_entity_unref(parent);
+            v = EC_REQ_AUTHZ_DENY;
+            break;
+        }
+        current = parent;
+    }
+    if (v == EC_REQ_ALLOW) {
+        for (size_t i = 0; i < nw; i++) {
+            if (ec_cap_is_revoked(p->local, p->store, walk[i], NULL)) { v = EC_REQ_REVOKED; break; }
+        }
+    }
+    for (size_t i = 0; i < nw; i++) { ec_entity_unref(walk[i]); }
+    free(walk);
+    return v;
 }
 
-static bool path_flex_ok_n(const char *target, size_t raw_len)
-{
-    if (!target) {
-        return false;
-    }
-    /* §1.4 R1: a NUL byte is not valid in any path segment. When the wire text carried an
-     * embedded NUL, raw_len (the value-node byte length) exceeds strlen(target) — the
-     * C-string view stops at the NUL and would otherwise hide the violation. */
-    if (raw_len != 0 && raw_len != strlen(target)) {
-        return false;
-    }
-    /* §1.4 R1: reject empty segments (consecutive // — strtok_r collapses them, so detect
-     * the literal "//" before tokenizing). A single trailing '/' is allowed (listing). */
-    {
-        size_t L = strlen(target);
-        for (size_t i = 0; i + 1 < L; i++) {
-            if (target[i] == '/' && target[i + 1] == '/') {
-                return false;
-            }
-        }
-        if (L == 1 && target[0] == '/') {
-            return false;        /* bare "/" is not a valid put target */
-        }
-    }
-    /* split, validate each segment is non-empty / not . / not .. ; allow a trailing / */
-    char *work = strdup(target);
-    if (!work) {
-        return false;
-    }
-    bool ok = true;
-    const char *body = work;
-    if (work[0] == '/') {
-        /* absolute: /{peer}/... — the first segment must be a peer_id */
-        char *second = strchr(work + 1, '/');
-        char saved = 0;
-        char *seg1 = work + 1;
-        if (second) {
-            saved = *second;
-            *second = 0;
-        }
-        if (!ec_is_peer_id(seg1)) {
-            ok = false;
-        }
-        if (second) {
-            *second = saved;
-            body = second + 1;
-        } else {
-            body = work + strlen(work);   /* just "/{peer}" */
-        }
-    }
-    if (ok) {
-        char *seg = strdup(body);
-        if (!seg) {
-            free(work);
-            return false;
-        }
-        /* strip a single trailing slash */
-        size_t L = strlen(seg);
-        if (L > 0 && seg[L - 1] == '/') {
-            seg[L - 1] = 0;
-        }
-        char *save = NULL;
-        for (char *tok = strtok_r(seg, "/", &save); tok; tok = strtok_r(NULL, "/", &save)) {
-            if (tok[0] == 0 || strcmp(tok, ".") == 0 || strcmp(tok, "..") == 0) {
-                ok = false;
-                break;
-            }
-        }
-        free(seg);
-    }
-    free(work);
-    return ok;
-}
+/* ── §6.9a seed policy (authenticate-time grant derivation) ─────────────────── */
 
-static bool is_zero_hash(const uint8_t *h, size_t n)
+static bool policy_entry_decodes(const ec_entity *e)
 {
-    for (size_t i = 0; i < n; i++) {
-        if (h[i]) { return false; }
+    if (!e || !e->data || e->data->kind != EC_MAP) { return false; }
+    const ec_value *mu = present(ec_ent_field(e, "minted_under"));
+    if (strcmp(e->type, "system/capability/policy-entry") == 0) {
+        const ec_value *g = ec_ent_field(e, "grants"), *pp = ec_ent_field(e, "peer_pattern");
+        const ec_value *ex = present(ec_ent_field(e, "expires_at")), *ttl = present(ec_ent_field(e, "ttl_ms"));
+        return g && g->kind == EC_ARRAY && pp && pp->kind == EC_TEXT && (!ex || is_uint_v(ex)) &&
+               (!ttl || is_uint_v(ttl)) && (!mu || mu->kind == EC_BYTES);
     }
-    return true;
-}
-
-/* ── connect handler (§4.1/§4.6) ─────────────────────────────────────────────── */
-
-/*
- * §4.5 negotiation: does the initiator's advertised text-array `key` overlap with our
- * supported `want` token? An ABSENT or empty advertisement means "no constraint" (accept
- * — back-compat with pre-v7.69 hellos). A non-empty advertisement that EXCLUDES `want` is
- * a disjoint set → the caller rejects the hello (NEGOTIATE-FORMAT-1b / KEYTYPE-1b).
- */
-static bool advertised_excludes(const ec_entity *params, const char *key, const char *want)
-{
-    const ec_value *arr = params ? ec_ent_field(params, key) : NULL;
-    if (!arr || arr->kind != EC_ARRAY || arr->as.arr.len == 0) {
-        return false;   /* absent/empty advertisement = no constraint */
-    }
-    for (size_t i = 0; i < arr->as.arr.len; i++) {
-        const ec_value *it = arr->as.arr.items[i];
-        if (it && it->kind == EC_TEXT && it->as.bytes.p &&
-            strcmp((const char *)it->as.bytes.p, want) == 0) {
-            return false;   /* overlap found */
-        }
-    }
-    return true;            /* non-empty + no overlap = disjoint */
-}
-
-/* §4.5 `protocols`: is it present at all — a non-empty array carrying at least one
- * text? Separates the MALFORMED-hello case from the we-compared-and-disagreed case,
- * which take different §4.7 codes. */
-static bool protocols_present(const ec_entity *params)
-{
-    const ec_value *arr = params ? ec_ent_field(params, "protocols") : NULL;
-    if (!arr || arr->kind != EC_ARRAY) { return false; }
-    for (size_t i = 0; i < arr->as.arr.len; i++) {
-        const ec_value *it = arr->as.arr.items[i];
-        if (it && it->kind == EC_TEXT && it->as.bytes.p) { return true; }
+    if (strcmp(e->type, "system/capability/token") == 0) {
+        return !mu || mu->kind == EC_BYTES;
     }
     return false;
 }
 
-/* §4.5 `protocols`: does it name a version we speak? */
-static bool protocols_accept(const ec_entity *params)
+static bool policy_entry_live(ec_peer *p, const ec_entity *e)
 {
-    const ec_value *arr = params ? ec_ent_field(params, "protocols") : NULL;
-    if (!arr || arr->kind != EC_ARRAY) { return false; }
-    for (size_t i = 0; i < arr->as.arr.len; i++) {
-        const ec_value *it = arr->as.arr.items[i];
-        if (it && it->kind == EC_TEXT && it->as.bytes.p &&
-            strcmp((const char *)it->as.bytes.p, "entity-core/1.0") == 0) {
+    if (!policy_entry_decodes(e)) { return false; }
+    if (strcmp(e->type, "system/capability/policy-entry") == 0) {
+        return stored_authority_verdict(p, e) == EC_REQ_ALLOW;
+    }
+    if (present(ec_ent_field(e, "minted_under"))) {
+        return stored_authority_verdict(p, e) == EC_REQ_ALLOW;
+    }
+    return true;
+}
+
+/* The entry's grants as a BORROWED array; *dead = true for a dead entry (matches,
+ * grants nothing); NULL with !dead = not usable. */
+static const ec_value *seed_entry_grants(ec_peer *p, const ec_entity *e, bool *dead)
+{
+    *dead = false;
+    if (!policy_entry_live(p, e)) { *dead = true; return NULL; }
+    const ec_value *g = ec_ent_field(e, "grants");
+    if (strcmp(e->type, "system/capability/token") == 0) {
+        if (signature_at_pointer(p, e->hash) && g && g->kind == EC_ARRAY) { return g; }
+    } else if (strcmp(e->type, "system/capability/policy-entry") == 0) {
+        if (g && g->kind == EC_ARRAY) { return g; }
+    }
+    return NULL;
+}
+
+/* The dual-form lookup (hex -> Base58 -> default). +1 ref or NULL; *matched. */
+static ec_entity *matched_policy_entry(ec_peer *p, const uint8_t peer_hash[33],
+                                       const char *remote_peer_id, bool *matched)
+{
+    *matched = false;
+    char *hex = peer_hash ? ec_hex(peer_hash, 33) : NULL;
+    const char *keys[3] = { hex, remote_peer_id, "default" };
+    ec_entity *found = NULL;
+    for (int i = 0; i < 3 && !*matched; i++) {
+        if (!keys[i] || !keys[i][0]) { continue; }
+        size_t n = strlen(p->local) + strlen(keys[i]) + 48;
+        char *path = malloc(n);
+        if (!path) { continue; }
+        snprintf(path, n, "/%s/system/capability/policy/%s", p->local, keys[i]);
+        found = ec_store_get_at(p->store, path);
+        if (found) {
+            *matched = true;
+        } else {
+            char *h = NULL;
+            if (ec_store_hash_at(p->store, path, &h) == EC_OK) { *matched = true; }   /* bound, not held */
+            free(h);
+        }
+        free(path);
+    }
+    free(hex);
+    return found;
+}
+
+/* §6.9a: the floor UNION the matched entry's grants. owned array out. */
+static ec_value *derive_seed_grants(ec_peer *p, const uint8_t peer_hash[33], const char *remote_peer_id)
+{
+    ec_value *floor = discovery_floor();
+    if (!floor) { return NULL; }
+    bool matched = false, dead = false;
+    ec_entity *entry = matched_policy_entry(p, peer_hash, remote_peer_id, &matched);
+    if (matched && entry) {
+        const ec_value *g = seed_entry_grants(p, entry, &dead);
+        for (size_t i = 0; g && i < g->as.arr.len; i++) {
+            ec_value *c = ec_value_clone(g->as.arr.items[i]);
+            if (c && ec_array_push(floor, c) != EC_OK) { ec_value_free(c); }
+        }
+    }
+    ec_entity_unref(entry);
+    return floor;
+}
+
+/* authenticate's / renew's capability (§4.4 / §6.9a): the floor UNION the matched
+ * entry's grants, carrying the matched entry's lifetime (MIN_DEFINED(created_at +
+ * ttl_ms, live entry's expires_at)), recorded before it is returned. A mint revokes
+ * nothing. */
+static ec_status mint_handshake_token(ec_peer *p, const ec_entity *remote_peer,
+                                      const char *remote_peer_id, ec_entity **token, ec_entity **sig)
+{
+    bool matched = false;
+    ec_entity *entry = matched_policy_entry(p, remote_peer->hash, remote_peer_id, &matched);
+    ec_value *grants = derive_seed_grants(p, remote_peer->hash, remote_peer_id);
+    if (!grants) { ec_entity_unref(entry); return EC_ERR_OOM; }
+    uint64_t created_at = ec_now_ms(), exp = 0;
+    bool have = false;
+    if (matched && entry && strcmp(entry->type, "system/capability/policy-entry") == 0) {
+        uint64_t ttl = 0, ex = 0;
+        if (ec_ent_uint(entry, "ttl_ms", &ttl) && ttl <= UINT64_MAX - created_at) {
+            exp = created_at + ttl;
+            have = true;
+        }
+        if (policy_entry_live(p, entry) && ec_ent_uint(entry, "expires_at", &ex)) {
+            if (!have || ex < exp) { exp = ex; }
+            have = true;
+        }
+    }
+    ec_entity_unref(entry);
+    return mint_token_ex(p, remote_peer->hash, grants, NULL, NULL, created_at, have ? &exp : NULL,
+                         true, token, sig);
+}
+
+/* ── handler resolution (§6.6) backward tree-walk ────────────────────────────── */
+
+/* The longest prefix of `path` bound to a system/handler. malloc'd or NULL. */
+static char *resolve_handler_path(ec_peer *p, const char *path)
+{
+    char *buf = strdup(path);
+    if (!buf) { return NULL; }
+    for (;;) {
+        ec_entity *e = ec_store_get_at(p->store, buf);
+        bool hit = e && strcmp(e->type, "system/handler") == 0;
+        ec_entity_unref(e);
+        if (hit) { return buf; }
+        char *slash = strrchr(buf, '/');
+        if (!slash || slash == buf) { free(buf); return NULL; }
+        *slash = 0;
+    }
+}
+
+static const char *strip_local(const ec_peer *p, const char *pattern)
+{
+    size_t n = strlen(p->local);
+    if (pattern[0] == '/' && strncmp(pattern + 1, p->local, n) == 0 && pattern[n + 1] == '/') {
+        return pattern + n + 2;
+    }
+    return pattern;
+}
+
+/* The target handler's `constraint_keys` (S-13): a built-in declares none. +1 owned
+ * array value (possibly empty). */
+static ec_value *declared_constraint_keys(ec_peer *p, const char *pattern)
+{
+    ec_value *out = ec_array();
+    if (!out || lookup_handler(p, strip_local(p, pattern))) { return out; }
+    ec_entity *he = ec_store_get_at(p->store, pattern);
+    const ec_value *v = he ? ec_ent_field(he, "constraint_keys") : NULL;
+    for (size_t i = 0; v && v->kind == EC_ARRAY && i < v->as.arr.len; i++) {
+        const ec_value *it = v->as.arr.items[i];
+        if (it->kind == EC_TEXT) {
+            ec_value *c = ec_value_clone(it);
+            if (c && ec_array_push(out, c) != EC_OK) { ec_value_free(c); }
+        }
+    }
+    ec_entity_unref(he);
+    return out;
+}
+
+/* §5.2 check_grant_covers — the check §6.2 names for `revoke` and `configure`
+ * (authorized on the path they write). */
+static bool check_grant_covers(ec_peer *p, const char *handler_path, const char *operation,
+                               const ec_value *resource, const ec_entity *capability,
+                               const ec_envelope *env)
+{
+    if (!capability || strcmp(capability->type, "system/capability/token") != 0) { return false; }
+    char *target_peer = NULL;
+    if (ec_extract_peer(p->local, handler_path, &target_peer) != EC_OK) { return false; }
+    char *frame = NULL;
+    size_t gn = 0;
+    if (!ec_ent_bytes(capability, "granter", &gn)) {
+        frame = strdup(p->local);
+    } else {
+        frame = ec_cap_resolve_granter_peer_id(env, p->store, capability);
+    }
+    ec_value *declared = NULL;
+    if (frame && strcmp(target_peer, p->local) == 0) {
+        char *path = ec_dispatch_path(p->local, handler_path);
+        char *pattern = path ? resolve_handler_path(p, path) : NULL;
+        if (pattern) { declared = declared_constraint_keys(p, pattern); }
+        free(path);
+        free(pattern);
+    }
+    bool ok = frame && ec_cap_grants_cover_match(p->local, frame, operation, handler_path, target_peer,
+                                                 resource, resource && resource->kind == EC_MAP,
+                                                 capability, declared) != NULL;
+    ec_value_free(declared);
+    free(frame);
+    free(target_peer);
+    return ok;
+}
+
+/* ── §6.8 the handler's own grant ──────────────────────────────────────────── */
+
+static bool absent_grant_admitted(ec_peer *p, const char *rel)
+{
+    const handler_row *r = lookup_handler(p, rel);
+    if (r) { return r->no_grant; }
+    char *path = abs_path(p, rel);
+    ec_entity *he = path ? ec_store_get_at(p->store, path) : NULL;
+    free(path);
+    bool ok = false;
+    if (he && strcmp(he->type, "system/handler") == 0 && !present(ec_ent_field(he, "expression_path"))) {
+        const ec_value *is = present(ec_ent_field(he, "internal_scope"));
+        const ec_value *rs = present(ec_ent_field(he, "requested_scope"));
+        ok = (!is || (is->kind == EC_ARRAY && is->as.arr.len == 0)) &&
+             (!rs || (rs->kind == EC_ARRAY && rs->as.arr.len == 0));
+    }
+    ec_entity_unref(he);
+    return ok;
+}
+
+/* §6.8: the handler's grant exists at its path, is a token this peer granted, is signed
+ * at its §3.5 pointer, and its stored authority holds — else 403 permission_denied. A
+ * built-in declaring no scope runs with none. *grant +1 ref or NULL; false = refuse. */
+static bool validate_own_grant(ec_peer *p, const char *pattern, ec_entity **grant)
+{
+    *grant = NULL;
+    char *gp = NULL;
+    if (ec_cap_grant_path_for(p->local, pattern, &gp) != EC_OK) { return false; }
+    ec_entity *g = ec_store_get_at(p->store, gp);
+    free(gp);
+    if (!g) { return absent_grant_admitted(p, strip_local(p, pattern)); }
+    size_t n = 0;
+    const uint8_t *gr = ec_ent_bytes(g, "granter", &n);
+    bool ok = strcmp(g->type, "system/capability/token") == 0 && gr && n == 33 &&
+              memcmp(gr, p->identity->identity_hash, 33) == 0 && signature_at_pointer(p, g->hash) &&
+              stored_authority_verdict(p, g) == EC_REQ_ALLOW;
+    if (!ok) { ec_entity_unref(g); return false; }
+    *grant = g;
+    return true;
+}
+
+/* §6.3's serve bound: the handler entity's `max_scope`, else its own grant's `grants`.
+ * Owned clone or NULL. */
+static ec_value *serve_bound(ec_peer *p, const char *pattern)
+{
+    const char *rel = strip_local(p, pattern);
+    char *hp = abs_path(p, rel);
+    ec_entity *h = hp ? ec_store_get_at(p->store, hp) : NULL;
+    free(hp);
+    const ec_value *ms = h ? ec_ent_field(h, "max_scope") : NULL;
+    ec_value *out = (ms && ms->kind == EC_ARRAY) ? ec_value_clone(ms) : NULL;
+    ec_entity_unref(h);
+    if (out) { return out; }
+    char *gp = NULL;
+    if (ec_cap_grant_path_for(p->local, rel, &gp) != EC_OK) { return NULL; }
+    ec_entity *g = ec_store_get_at(p->store, gp);
+    free(gp);
+    const ec_value *gs = g ? ec_ent_field(g, "grants") : NULL;
+    out = (gs && gs->kind == EC_ARRAY) ? ec_value_clone(gs) : NULL;
+    ec_entity_unref(g);
+    return out;
+}
+
+/* a token-shaped entity {grants: bound} (for check_path_permission over the bound) */
+static ec_entity *bound_token(ec_value *bound /* consumed */)
+{
+    ec_value *m = ec_map();
+    ec_entity *t = NULL;
+    if (!kv(m, "grants", bound)) { ec_value_free(m); return NULL; }
+    if (ec_entity_make_owning("system/capability/token", m, &t) != EC_OK) { return NULL; }
+    return t;
+}
+
+/* ── connect handler (§4.4/§4.6/§4.7) ─────────────────────────────────────────── */
+
+/* The nonce legs and `hello` are gone (0.8.4.11): the channel's binding value, which each
+ * session proof signs, replaces the issued nonce (§4.7 "Retired"). */
+
+static bool is_text_list(const ec_value *v)
+{
+    if (!v || v->kind != EC_ARRAY) { return false; }
+    for (size_t i = 0; i < v->as.arr.len; i++) {
+        if (!v->as.arr.items[i] || v->as.arr.items[i]->kind != EC_TEXT) { return false; }
+    }
+    return true;
+}
+
+static bool text_list_has(const ec_value *v, const char *want)
+{
+    for (size_t i = 0; v && i < v->as.arr.len; i++) {
+        const char *t = ec_text_of(v->as.arr.items[i]);
+        if (t && strcmp(t, want) == 0) { return true; }
+    }
+    return false;
+}
+
+/* §4.7 step 4 on the EXECUTE's own members: a connect operation is the session's own and
+ * carries no `author`, `capability`, `audience` or `expires_at` (`once` is an unknown
+ * member and ignored). */
+static bool connect_structure_bad(const ec_entity *exec, ec_outcome *out)
+{
+    static const char *const forbidden[] = { "author", "capability", "audience", "expires_at" };
+    for (size_t i = 0; i < 4; i++) {
+        if (ec_ent_field(exec, forbidden[i])) {
+            outcome_err(out, 400, "invalid_request",
+                        "a connect operation carries none of author, capability, audience, expires_at");
             return true;
         }
     }
     return false;
 }
 
-static void h_connect(ec_peer *p, ec_conn *conn, const ec_envelope *env,
-                      const ec_entity *exec, const ec_entity *caller_cap,
-                      const char *op, const char *handler_pattern, ec_outcome *out)
+static void connect_renew(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
 {
-    (void)handler_pattern;   /* §6.3's path check is the tree handler's; carried for the interface */
-    (void)caller_cap;
-    if (strcmp(op, "hello") == 0) {
-        if (conn->established) {
-            outcome_err(out, 409, "connection_already_established", NULL);
-            return;
-        }
-        /* §4.7 out-of-order row + the 0.8.2.8 half-open note: a second hello on a
-         * HALF-OPEN connection (hello done, authenticate not yet) is an operation we
-         * implement arriving in a state that forbids it — the same class as
-         * connection_already_established above, taking the same 409. A half-open
-         * connection is NOT established, so the guard above cannot reach it; §4.7
-         * names this gap explicitly because two adjacent rules each look like they
-         * cover it and neither does. */
-        if (conn->have_nonce) {
-            outcome_err(out, 409, "connection_sequence_error", NULL);
-            return;
-        }
-        ec_entity *params = ec_ent_entity_field(exec, "params");
-        const char *initiator = params ? ec_ent_text(params, "peer_id") : NULL;
-        /* §4.5 format/key-type negotiation: reject a hello whose advertised accept-set is
-         * disjoint from our floor (ecfv1-sha256 / ed25519). */
-        if (advertised_excludes(params, "hash_formats", "ecfv1-sha256")) {
-            ec_entity_unref(params);
-            outcome_err(out, 400, "incompatible_hash_format", NULL);
-            return;
-        }
-        if (advertised_excludes(params, "key_types", "ed25519")) {
-            ec_entity_unref(params);
-            outcome_err(out, 400, "unsupported_key_type", NULL);
-            return;
-        }
-        /* §4.5 mutual verifiability, the direction that is NOT the array. `key_types`
-         * is an ACCEPT-SET; the initiator's OWN key_type is not in it — it rides in its
-         * `peer_id` — so a hello may advertise a perfectly good accept-set and still
-         * name an identity we cannot verify. Checking only the array leaves that MUST
-         * unenforced at hello, which is where §4.5 wants it; authenticate catches it
-         * one leg later, which is conformant but non-canonical.
-         *
-         * An UNPARSEABLE peer_id is deliberately left alone: that is a malformed field,
-         * not a key_type we lack, and authenticate already refuses it. */
-        if (initiator) {
-            uint64_t hkt = 0, hht = 0;
-            uint8_t *hdig = NULL;
-            size_t hdlen = 0;
-            if (ec_peer_id_parse(initiator, &hkt, &hht, &hdig, &hdlen) == EC_OK) {
-                free(hdig);
-                if (hkt != EC_KEY_TYPE_ED25519) {
-                    ec_entity_unref(params);
-                    outcome_err(out, 400, "unsupported_key_type", NULL);
-                    return;
-                }
-            }
-        }
-        /* §4.5 `protocols` — the one negotiated field Required with NO default, so
-         * there is no floor to fall back to, and its two failure modes carry different
-         * codes on purpose (§4.5 table row / §4.7 row 1):
-         *
-         *   absent or empty     -> 400 invalid_request       (a malformed hello)
-         *   non-empty, disjoint -> 400 incompatible_protocol (we compared)
-         *
-         * "a caller that named no version cannot be told the comparison failed" — the
-         * remedies differ (send the field vs change the version) and §4.7 exists so the
-         * code selects the remedy. The vocabulary is §8.4's protocol version
-         * identifiers, today the single entity-core/1.0.
-         *
-         * ORDERED LAST AMONG THE NEGOTIATED FIELDS, DELIBERATELY. §4.5 states no
-         * precedence between the three, so a hello disjoint in more than one dimension
-         * may be refused on any of them — but the choice is OBSERVABLE, and the
-         * reference peer refuses key_types first. Checking protocols first is equally
-         * spec-legal and makes AGILITY-UNKNOWN-1 answer incompatible_protocol, because
-         * that probe's own hello carries protocols ["entity-core/v7"] — a spec-line
-         * name, not a §8.4 identifier (F56). */
-        if (!protocols_present(params)) {
-            ec_entity_unref(params);
-            outcome_err(out, 400, "invalid_request", "hello: protocols absent or empty");
-            return;
-        }
-        if (!protocols_accept(params)) {
-            ec_entity_unref(params);
-            outcome_err(out, 400, "incompatible_protocol", NULL);
-            return;
-        }
-        /* issue a fresh CSPRNG 32-byte nonce, bound to THIS connection (F12: a clock-
-         * derived nonce collides across connections opened in the same millisecond, so a
-         * valid authenticate captured on one connection replays on another — the §4.6
-         * cross-connection replay. A per-connection random nonce makes the challenge
-         * unique, so the replay's echoed nonce fails the conn->issued_nonce check). */
-        uint8_t nonce[32];
-        if (ec_random_bytes(nonce, 32) != EC_OK) {
-            outcome_err(out, 500, "internal_error", NULL);
-            ec_entity_unref(params);
-            return;
-        }
-        memcpy(conn->issued_nonce, nonce, 32);
-        conn->have_nonce = true;
-        free(conn->hello_peer_id);
-        conn->hello_peer_id = initiator ? strdup(initiator) : NULL;
-        ec_entity_unref(params);
-
-        ec_value *m = ec_map();
-        if (!m) { outcome_err(out, 500, "internal_error", NULL); return; }
-        ec_value *k;
-        bool bad = false;
-        k = ec_text("peer_id");
-        bad |= !k || ec_map_put(m, k, ec_text(p->local)) != EC_OK;
-        k = ec_text("nonce");
-        bad |= !k || ec_map_put(m, k, ec_bytes(nonce, 32)) != EC_OK;
-        const char *protos[] = { "entity-core/1.0" };
-        k = ec_text("protocols");
-        bad |= !k || ec_map_put(m, k, ec_v_text_array(protos, 1)) != EC_OK;
-        k = ec_text("timestamp");
-        bad |= !k || ec_map_put(m, k, ec_int_u(ec_now_ms())) != EC_OK;
-        const char *hf[] = { "ecfv1-sha256" };
-        k = ec_text("hash_formats");
-        bad |= !k || ec_map_put(m, k, ec_v_text_array(hf, 1)) != EC_OK;
-        const char *kt[] = { "ed25519" };
-        k = ec_text("key_types");
-        bad |= !k || ec_map_put(m, k, ec_v_text_array(kt, 1)) != EC_OK;
-        if (bad) { ec_value_free(m); outcome_err(out, 500, "internal_error", NULL); return; }
-        ec_entity *result = NULL;
-        if (ec_entity_make_owning("system/protocol/connect/hello", m, &result) != EC_OK) {
-            outcome_err(out, 500, "internal_error", NULL);
-            return;
-        }
-        outcome_ok(out, result);
+    ec_conn *c = ctx->conn;
+    if (!c || !c->established || !c->remote_peer) {
+        outcome_err(out, 401, "authentication_failed", NULL);
         return;
     }
-    if (strcmp(op, "authenticate") == 0) {
-        if (conn->established) {
-            /* RT-6 (§4.6, 0.8.1): a replayed authenticate re-presents the consumed
-             * single-use nonce. The anti-replay property is the MUST and the
-             * mechanism (established-state tracking) is impl-defined, but the
-             * STATUS is pinned to 401 invalid_nonce — a 409 state-conflict
-             * under-signals the replay. */
-            outcome_err(out, 401, "invalid_nonce", NULL);
-            return;
-        }
-        if (!conn->have_nonce) {
-            outcome_err(out, 401, "invalid_nonce", NULL);   /* authenticate before hello */
-            return;
-        }
-        ec_entity *auth = ec_ent_entity_field(exec, "params");
-        if (!auth) {
-            outcome_err(out, 401, "authentication_failed", NULL);
-            return;
-        }
-        const char *ktf = ec_ent_text(auth, "key_type");
-        bool bad_kt = (ktf && strcmp(ktf, "ed25519") != 0);
-        size_t publ = 0;
-        const uint8_t *pub = ec_ent_bytes(auth, "public_key", &publ);
-        if (!bad_kt && pub && publ != 32) {
-            bad_kt = true;
-        }
-        const char *claimed = ec_ent_text(auth, "peer_id");
-        if (!bad_kt && claimed) {
-            uint64_t kt = 0, ht = 0;
-            uint8_t *dig = NULL;
-            size_t dlen = 0;
-            if (ec_peer_id_parse(claimed, &kt, &ht, &dig, &dlen) == EC_OK) {
-                if (kt != EC_KEY_TYPE_ED25519) { bad_kt = true; }
-                free(dig);
-            }
-        }
-        if (bad_kt) { ec_entity_unref(auth); outcome_err(out, 400, "unsupported_key_type", NULL); return; }
-        size_t nl = 0;
-        const uint8_t *echoed = ec_ent_bytes(auth, "nonce", &nl);
-        if (!(echoed && nl == 32 && memcmp(echoed, conn->issued_nonce, 32) == 0)) {
-            ec_entity_unref(auth); outcome_err(out, 401, "invalid_nonce", NULL); return;
-        }
-        if (!pub) { ec_entity_unref(auth); outcome_err(out, 401, "authentication_failed", NULL); return; }
-        /* step 2: proof of possession — find sig over auth, verify against pub */
-        bool sig_ok = false;
-        for (size_t i = 0; i < env->included_len; i++) {
-            ec_entity *sg = env->included[i].entity;
-            if (strcmp(sg->type, "system/signature") != 0) { continue; }
-            size_t tl = 0;
-            const uint8_t *tg = ec_ent_bytes(sg, "target", &tl);
-            if (tg && tl == 33 && memcmp(tg, auth->hash, 33) == 0) {
-                size_t sl = 0;
-                const uint8_t *sb = ec_ent_bytes(sg, "signature", &sl);
-                if (sb && sl == EC_ED25519_SIG_LEN &&
-                    ec_ed25519_verify(pub, 32, sb, sl, auth->hash, 33) == EC_OK) {
-                    sig_ok = true;
-                }
-                break;
-            }
-        }
-        if (!sig_ok) { ec_entity_unref(auth); outcome_err(out, 401, "authentication_failed", NULL); return; }
-        /* Copy the pubkey + claimed peer_id OUT of the auth entity before we free it
-         * (they are borrowed views into auth's value tree — using them after unref is a
-         * use-after-free). */
-        uint8_t pub_copy[32];
-        memcpy(pub_copy, pub, 32);
-        char *claimed_copy = claimed ? strdup(claimed) : NULL;
+    if (connect_structure_bad(ctx->exec, out)) { return; }
+    ec_entity *token = NULL, *sig = NULL;
+    if (mint_handshake_token(p, c->remote_peer, c->remote_peer_id, &token, &sig) != EC_OK) {
+        outcome_err(out, 500, "internal_error", NULL);
+        return;
+    }
+    outcome_grant(p, out, token, sig);
+    ec_entity_unref(token);
+    ec_entity_unref(sig);
+}
+
+static void connect_authenticate(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
+{
+    ec_conn *conn = ctx->conn;
+    const ec_entity *exec = ctx->exec;
+    const ec_envelope *env = ctx->env;
+    /* 3 — session state: a second `authenticate` (params not evaluated). */
+    if (conn->established) {
+        outcome_err(out, 409, "connection_already_established", NULL);
+        return;
+    }
+    /* 4 — structure. */
+    if (connect_structure_bad(exec, out)) { return; }
+    ec_entity *auth = ec_ent_entity_field(exec, "params");
+    if (!auth || strcmp(auth->type, EC_HS_AUTH_TYPE) != 0) {
         ec_entity_unref(auth);
-        /* step 3: identity binding */
-        char *derived = NULL;
-        ec_peer_id_of_pubkey32(pub_copy, &derived);
-        bool bound = derived && claimed_copy && strcmp(derived, claimed_copy) == 0;
-        if (bound && conn->hello_peer_id && strcmp(conn->hello_peer_id, claimed_copy) != 0) {
-            bound = false;
-        }
-        free(derived);
-        if (!bound) { free(claimed_copy); outcome_err(out, 401, "identity_mismatch", NULL); return; }
-
-        /* success: mint the initial capability (§4.4 / §6.9a) */
-        ec_entity *remote_peer = NULL;
-        if (ec_peer_entity_of_pubkey(pub_copy, &remote_peer) != EC_OK) {
-            free(claimed_copy);
-            outcome_err(out, 500, "internal_error", NULL); return;
-        }
-        ec_value *grants = derive_seed_grants(p, remote_peer, claimed_copy);
-        free(claimed_copy);
-        if (!grants) { ec_entity_unref(remote_peer); outcome_err(out, 500, "internal_error", NULL); return; }
-        ec_entity *token = NULL, *sig = NULL;
-        ec_status st = mint_token(p, remote_peer->hash, grants, NULL, &token, &sig);
-        ec_entity_unref(remote_peer);
-        if (st != EC_OK) { outcome_err(out, 500, "internal_error", NULL); return; }
-        conn->established = true;
-
-        /* result = system/capability/grant {token: token.hash} */
-        ec_value *gm = ec_map();
-        ec_value *gk = gm ? ec_text("token") : NULL;
-        ec_entity *grant_ent = NULL;
-        if (gm && gk && ec_map_put(gm, gk, ec_bytes(token->hash, 33)) == EC_OK &&
-            ec_entity_make_owning("system/capability/grant", gm, &grant_ent) == EC_OK) {
-            outcome_ok(out, grant_ent);
-            outcome_attach_cap(p, out, token, sig);
-        } else {
-            ec_value_free(gk);
-            ec_value_free(gm);
-            outcome_err(out, 500, "internal_error", NULL);
-        }
-        ec_entity_unref(token);
-        ec_entity_unref(sig);
+        outcome_err(out, 400, "invalid_request", "authenticate: params is not an authenticate");
         return;
     }
-    /* §4.7 row 10 (0.8.2.4): on the CONNECT handler an unknown operation is
-     * 400 invalid_request, not the 501 every other handler answers. The table
-     * separates a STATE conflict from an UNKNOWN operation because they select
-     * different remedies — "an unknown connect operation is not out of order at all;
-     * it exists in no state", so connection_sequence_error would point the caller at
-     * its ORDERING when the defect is its OPERATION NAME. Row 10 is scoped "in any
-     * state", so this arm covers pre-handshake AND established; the genuine sequence
-     * cases are refused in the two branches above, with 409.
-     *
-     * SCOPED TO THIS HANDLER DELIBERATELY. The generic registered-handler rule
-     * (§3.3's 501 row, §6.2) is a different contract and is separately gated; moving
-     * the other handlers' 501 would trade one green check for another. */
-    outcome_err(out, 400, "invalid_request", op);
+    const ec_value *pidv = ec_ent_field(auth, "peer_id");
+    const ec_value *pubv = ec_ent_field(auth, "public_key");
+    const ec_value *ktv = ec_ent_field(auth, "key_type");
+    const ec_value *protos = ec_ent_field(auth, "protocols");
+    const ec_value *ts = ec_ent_field(auth, "timestamp");
+    const ec_value *hfs = ec_ent_field(auth, "hash_formats");
+    const ec_value *kts = ec_ent_field(auth, "key_types");
+    const ec_value *grant = ec_ent_field(auth, "grant");
+    const char *why = NULL;
+    if (!pidv || pidv->kind != EC_TEXT || !pubv || pubv->kind != EC_BYTES ||
+        !ktv || ktv->kind != EC_TEXT) {
+        why = "authenticate: a required member is absent or mistyped";
+    } else if (!is_text_list(protos) || protos->as.arr.len == 0) {
+        why = "authenticate: protocols absent or empty";
+    } else if (!is_uint_v(ts)) {
+        why = "authenticate: timestamp absent or not a uint";
+    } else if ((hfs && !is_text_list(hfs)) || (kts && !is_text_list(kts))) {
+        why = "authenticate: hash_formats / key_types is not a text array";
+    } else if (grant) {
+        /* §3.8: a system/capability/grant RECORD {token: system/hash}, its token a hash
+         * that decodes (§1.2). */
+        const ec_value *tok = grant->kind == EC_MAP ? ec_map_get(grant, "token") : NULL;
+        if (!tok || tok->kind != EC_BYTES || tok->as.bytes.len != 33 || tok->as.bytes.p[0] != 0x00) {
+            why = "authenticate: grant is not a system/capability/grant";
+        }
+    }
+    if (!why && auth->hash[0] != 0x00) {
+        why = "authenticate: not authored under the floor format";   /* §4.5a item 1b */
+    }
+    uint64_t pkt = 0, pht = 0;
+    uint8_t *pdig = NULL;
+    size_t pdl = 0;
+    const char *pid = ec_text_of(pidv);
+    if (!why && (!pid || ec_peer_id_parse(pid, &pkt, &pht, &pdig, &pdl) != EC_OK)) {
+        why = "authenticate: peer_id does not decode";
+    }
+    free(pdig);
+    if (why) {
+        ec_entity_unref(auth);
+        outcome_err(out, 400, "invalid_request", why);
+        return;
+    }
+    /* 5 — protocols. */
+    if (!text_list_has(protos, EC_HS_PROTOCOL)) {
+        ec_entity_unref(auth);
+        outcome_err(out, 400, "incompatible_protocol", NULL);
+        return;
+    }
+    /* 6 — hash_formats (absent: the floor). */
+    if (hfs && !text_list_has(hfs, EC_HS_HASH_FORMAT)) {
+        ec_entity_unref(auth);
+        outcome_err(out, 400, "incompatible_hash_format", NULL);
+        return;
+    }
+    /* 7 — key types: the key type the peer_id encodes and its form (§1.5), the
+     * accept-set (mutual verifiability), and authenticate.key_type itself. */
+    const char *kt = ec_text_of(ktv);
+    if (pkt != EC_KEY_TYPE_ED25519 || pht != EC_HASH_TYPE_IDENTITY || pdl != 32 ||
+        !ec_hs_peer_id_canonical(pid) || (kts && !text_list_has(kts, EC_HS_KEY_TYPE)) ||
+        !kt || strcmp(kt, EC_HS_KEY_TYPE) != 0 || pubv->as.bytes.len != 32) {
+        ec_entity_unref(auth);
+        outcome_err(out, 400, "unsupported_key_type", NULL);
+        return;
+    }
+    /* §4.6 step 1 — session binding: exactly one session-proof, bound to this session. */
+    const ec_entity *proof = ec_hs_single_proof(env);
+    size_t bl = 0, dl = 0;
+    const uint8_t *pb = proof ? ec_ent_bytes(proof, "binding", &bl) : NULL;
+    const uint8_t *pd = proof ? ec_ent_bytes(proof, "declarations", &dl) : NULL;
+    const char *prole = proof ? ec_ent_text(proof, "role") : NULL;
+    const char *ppid = proof ? ec_ent_text(proof, "peer_id") : NULL;
+    const char *pch = proof ? ec_ent_text(proof, "channel") : NULL;
+    if (!proof || !conn->have_binding || !prole || strcmp(prole, "initiator") != 0 ||
+        !ppid || strcmp(ppid, pid) != 0 || !pb || bl != 32 || memcmp(pb, conn->binding, 32) != 0 ||
+        !pch || !conn->channel || strcmp(pch, conn->channel) != 0 ||
+        !pd || dl != 33 || memcmp(pd, auth->hash, 33) != 0) {
+        ec_entity_unref(auth);
+        outcome_err(out, 401, "authentication_failed", NULL);
+        return;
+    }
+    /* step 2 — proof of possession. */
+    uint8_t pub[32];
+    memcpy(pub, pubv->as.bytes.p, 32);
+    if (!ec_hs_proof_signed_by_key(proof, pub, env)) {
+        ec_entity_unref(auth);
+        outcome_err(out, 401, "authentication_failed", NULL);
+        return;
+    }
+    /* step 3 — identity binding. */
+    char *derived = NULL;
+    bool bound = ec_peer_id_of_pubkey32(pub, &derived) == EC_OK && strcmp(derived, pid) == 0;
+    free(derived);
+    char *pid_copy = strdup(pid);
+    ec_entity_unref(auth);
+    if (!bound || !pid_copy) {
+        free(pid_copy);
+        outcome_err(out, 401, "identity_mismatch", NULL);
+        return;
+    }
+    /* success: mint the §4.4 / §6.9a initial capability for the remote, recorded. */
+    ec_entity *remote_peer = NULL;
+    ec_entity *token = NULL, *sig = NULL;
+    if (ec_peer_entity_of_pubkey(pub, &remote_peer) != EC_OK ||
+        mint_handshake_token(p, remote_peer, pid_copy, &token, &sig) != EC_OK) {
+        free(pid_copy);
+        ec_entity_unref(remote_peer);
+        outcome_err(out, 500, "internal_error", NULL);
+        return;
+    }
+    conn->established = true;
+    free(conn->remote_peer_id);
+    conn->remote_peer_id = pid_copy;
+    ec_entity_unref(conn->remote_peer);
+    conn->remote_peer = remote_peer;
+    outcome_grant(p, out, token, sig);
+    ec_entity_unref(token);
+    ec_entity_unref(sig);
+}
+
+static void h_connect(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
+{
+    /* §4.7's order on a connect operation (member types, step 1a, ran at the
+     * transport): an absent operation name -> 400; 2 — an operation this peer does not
+     * implement -> 501, in any state; then the operation's own steps. */
+    const char *op = ctx->op;
+    if (!op || !op[0]) {
+        outcome_err(out, 400, "invalid_request", "connect: operation absent");
+        return;
+    }
+    if (strcmp(op, "authenticate") == 0) { connect_authenticate(p, ctx, out); return; }
+    if (strcmp(op, "renew") == 0) { connect_renew(p, ctx, out); return; }
+    op501(out, op);
+}
+
+bool ec_peer_is_connect_uri(ec_peer *p, const char *uri)
+{
+    if (!uri) { return false; }
+    if (strcmp(uri, "system/protocol/connect") == 0) { return true; }
+    char *path = NULL;
+    bool yes = false;
+    if (ec_canonicalize(p->local, uri, &path) == EC_OK) {
+        char *want = abs_path(p, "system/protocol/connect");
+        yes = want && strcmp(path, want) == 0;
+        free(want);
+    }
+    free(path);
+    return yes;
 }
 
 /* ── tree handler (§6.3) ─────────────────────────────────────────────────────── */
 
-static void build_listing(ec_peer *p, const char *path, const ec_entity *caller_cap,
-                          const char *pattern, ec_outcome *out);
+static ec_entity *params_entity(const ec_entity *exec) { return ec_ent_entity_field(exec, "params"); }
 
-/* A §5.4 PATTERN rather than a concrete path. A resource-requiring operation takes a
- * CONCRETE path (0.8.2.20); a trailing '/' is a listing request rather than a pattern —
- * only a '*' makes it one. */
-static bool is_pattern_path(const char *t)
-{
-    return strchr(t, '*') != NULL;
-}
+static bool is_pattern_path(const char *t) { return strchr(t, '*') != NULL; }
 
-/* Digest byte length for a content_hash_format code per the §1.2 seed table, or 0
- * when this peer cannot VERIFY that code. The total wire length is this plus the
- * varint prefix, which is not a constant of the code (§7.3): codes >= 0x80 occupy
- * more than one byte. This peer's ec_entity carries a fixed uint8_t hash[33], so
- * the SHA-256 floor is the only code it can hold, let alone verify. */
-static size_t hash_digest_len(uint64_t format_code)
-{
-    return format_code == 0x00 ? 32 : 0;
-}
+static bool ends_with_slash(const char *t) { size_t n = strlen(t); return n > 0 && t[n - 1] == '/'; }
 
-/* §6.3's `put` admission ladder (normative, 0.8.2.11).
- *
- * `put` is a RECEIPT path: the submitter authors the entity, the peer validates
- * what it received (§1.8 item 1) and MUST NOT author a submitted entity's
- * content_hash on the submitter's behalf. Two ordered steps:
- *
- *   1. STRUCTURE — a map carrying a non-empty text `type`, a PRESENT `data` (any
- *      CBOR value; null is a legal payload), and a `content_hash` that is a
- *      well-formed system/hash whose total byte length matches its format code
- *      (§1.2). Any failure -> 400 invalid_request. A well-formed hash naming a
- *      format code this peer cannot verify is the separate §1.2 ingest-dispatch
- *      case -> 400 unsupported_content_hash_format.
- *   2. HASH — carried content_hash vs content_hash({type, data}). Disagreement ->
- *      400 hash_mismatch.
- *
- * Step 1 strictly precedes step 2 as a DATA DEPENDENCY, not a choice: step 2's
- * inputs are exactly what step 1 establishes, so a submission that is both
- * malformed and mis-hashed is step 1's and answers invalid_request.
- *
- * Structural admission is not semantic validation: `data` is never checked against
- * the type named by `type`.
- *
- * On success returns true and *out is a +1 reference the caller unrefs. On refusal
- * returns false with *code / *message set to static strings. */
-static bool admit_put(const ec_value *v, ec_entity **out,
-                      const char **code, const char **message)
+/* Validate a caller-supplied resource target (§1.4 / §5.4): §1.4's path rules (no
+ * control character, no empty segment), a peer-id first segment in its declared form
+ * when absolute, and no `.`/`..` segment. */
+static bool path_flex_ok(const char *target)
 {
-    *out = NULL;
-    if (!v || v->kind != EC_MAP) {
-        *code = "invalid_request"; *message = "put: entity is not a map";
-        return false;
+    if (!ec_path_rules_hold(target)) { return false; }
+    const char *body = target;
+    if (target[0] == '/') {
+        char *seg = ec_first_segment(target);
+        bool ok = seg && ec_is_peer_id(seg) && !ec_non_canonical_peer_segment(target);
+        free(seg);
+        if (!ok) { return false; }
+        body = target + 1;
     }
-    const ec_value *type_v = ec_v_get(v, "type");
-    if (!type_v || type_v->kind != EC_TEXT || type_v->as.bytes.len == 0) {
-        *code = "invalid_request";
-        *message = "put: entity.type absent, empty or not a text string";
-        return false;
+    /* every segment of body; one trailing empty segment is a listing, allowed */
+    size_t blen = strlen(body);
+    if (blen && body[blen - 1] == '/') { blen--; }
+    if (blen == 0) { return body[0] != '/'; }
+    size_t st = 0;
+    for (;;) {
+        size_t e = st;
+        while (e < blen && body[e] != '/') { e++; }
+        size_t n = e - st;
+        if (n == 0 || (n == 1 && body[st] == '.') || (n == 2 && body[st] == '.' && body[st + 1] == '.')) {
+            return false;
+        }
+        if (e >= blen) { break; }
+        st = e + 1;
     }
-    /* Presence, not truthiness: a CBOR null is a legal `data` payload and is a
-     * NODE here, so a non-NULL lookup is exactly the presence test §6.3 wants. */
-    const ec_value *data_v = ec_v_get(v, "data");
-    if (!data_v) {
-        *code = "invalid_request"; *message = "put: entity.data absent";
-        return false;
-    }
-    const ec_value *ch = ec_v_get(v, "content_hash");
-    if (!ch || ch->kind != EC_BYTES || ch->as.bytes.len == 0) {
-        *code = "invalid_request";
-        *message = "put: entity.content_hash absent or not a byte string";
-        return false;
-    }
-    uint64_t format_code = 0;
-    size_t consumed = 0;
-    if (ec_varint_decode(ch->as.bytes.p, ch->as.bytes.len, &format_code, &consumed) != EC_OK) {
-        *code = "invalid_request";
-        *message = "put: entity.content_hash is not a well-formed system/hash";
-        return false;
-    }
-    size_t digest_len = hash_digest_len(format_code);
-    if (digest_len == 0) {
-        /* §1.2 / §4.7 row 5 — well-formed, but this peer cannot interpret it. NOT
-         * invalid_request: the shape is fine, the algorithm is what we lack. */
-        *code = "unsupported_content_hash_format";
-        *message = "put: unsupported content_hash_format";
-        return false;
-    }
-    if (ch->as.bytes.len != consumed + digest_len) {
-        *code = "invalid_request";
-        *message = "put: content_hash length does not match its format code";
-        return false;
-    }
-    /* Step 2. ec_entity_of_cbor recomputes {type, data} and refuses on a carried
-     * mismatch — it VERIFIES the submitter's hash rather than authoring one, which
-     * is what §6.3 forbids here. At the only code this peer verifies (0x00) the
-     * verified value and the carried bytes are the same 33 bytes, so binding the
-     * recomputed hash binds the submitted address. */
-    ec_entity *e = NULL;
-    if (ec_entity_of_cbor(v, &e) != EC_OK) {
-        *code = "hash_mismatch";
-        *message = "put: content_hash does not match content_hash({type, data})";
-        return false;
-    }
-    *out = e;
     return true;
 }
 
-/* The `system/tree` handler (§6.3).
- *
- * RESOLVE THE OPERATION FIRST; only then run the §3.3 resource ladder. The `op`
- * comparisons below are what make that true: a handler that validates the resource
- * first answers a RESOURCE fault for an unknown-OPERATION request, so
- * `system/tree:bogusop` with no resource would report `ambiguous_resource` where §3.3
- * pins `501 unsupported_operation` (measured as X9/F52 on peers that had the arms the
- * other way round). Every resource branch here is INSIDE a known-operation arm, so the
- * ladder is unreachable for an unknown op. */
-static void h_tree(ec_peer *p, ec_conn *conn, const ec_envelope *env,
-                   const ec_entity *exec, const ec_entity *caller_cap,
-                   const char *op, const char *handler_pattern, ec_outcome *out)
+/* §6.3 / §6.8 row 1: the caller's capability (its patterns in its granter's frame) AND
+ * the handler's serve bound (local frame) both cover `path`. */
+static bool caller_path_allowed(ec_peer *p, const ec_dctx *ctx, const char *operation, const char *path)
 {
-    (void)conn; (void)env;
-    if (strcmp(op, "get") == 0) {
-        /* §3.3's ladder runs on the EFFECTIVE list (0.8.2.20), never on
-         * `resource.targets`: a handler that counts the effective list and then indexes
-         * targets[0] has implemented the arithmetic completely and is still reading a
-         * path no authorization covered. */
-        ec_effective eff;
-        if (ec_cap_effective_targets(p->local, exec, &eff) != EC_OK) {
-            outcome_err(out, 500, "internal_error", NULL);
-            return;
-        }
-        if (!eff.had_resource) {
-            /* THE TWO EMPTIES ARE DISTINCT HERE, AND THE OPERATION'S OWN SPECIFICATION
-             * IS WHAT SAYS SO. §3.3's "an empty effective list IS the absent case" is
-             * scoped "for an operation that REQUIRES a resource" (0.8.2.24, N7); `get`
-             * does not. For a resource-OPTIONAL operation 0.8.2.25 (N10) decides the
-             * present-but-empty case by whether the absent case is WIDER than the
-             * request — BROAD-RESULT refuses it, OPTIONAL-FILTER answers it empty.
-             *
-             * EXTENSION-TREE §2.2a (v4.11) is that declaration: `get` is
-             * resource-OPTIONAL and BROAD-RESULT, absent-case answer "the root
-             * listing", self-excluded case "400 path_required". Both arms are pinned by
-             * text and neither is this peer's choice. */
-            ec_cap_effective_free(&eff);
-            char *root = abs_path(p, "");
-            if (root) {
-                /* abs_path("") gives "/{local}/" */
-                build_listing(p, root, caller_cap, handler_pattern, out);
-                free(root);
-            } else {
-                outcome_err(out, 500, "internal_error", NULL);
-            }
-            return;
-        }
-        if (eff.len == 0) {
-            /* The self-excluded request: `resource` PRESENT, every target carved out by
-             * the caller's own exclude. Serving it the absent case "answers a request
-             * for one excluded path with a listing of the tree" (EXTENSION-TREE §2.2a)
-             * — the root listing is WIDER than what was asked for, which is what
-             * BROAD-RESULT means. */
-            ec_cap_effective_free(&eff);
-            outcome_err(out, 400, "path_required", "tree: effective target list is empty");
-            return;
-        }
-        if (eff.len > 1) {
-            ec_cap_effective_free(&eff);
-            outcome_err(out, 400, "ambiguous_resource", "tree: more than one effective target");
-            return;
-        }
-        const char *target = eff.items[0].s;
-        size_t target_len = eff.items[0].len;
-        ec_cap_effective_free(&eff);   /* `target` BORROWS the exec tree, not this array */
-        if (!path_flex_ok_n(target, target_len)) {
-            outcome_err(out, 400, "invalid_path", target);
-            return;
-        }
-        size_t tlen = strlen(target);
-        if (tlen == 0 || target[tlen - 1] == '/') {
-            char *path = NULL;
-            if (ec_canonicalize(p->local, target, &path) != EC_OK) {
-                outcome_err(out, 400, "invalid_path", target);
-                return;
-            }
-            build_listing(p, path, caller_cap, handler_pattern, out);
-            free(path);
-            return;
-        }
-        if (is_pattern_path(target)) {
-            outcome_err(out, 400, "malformed_resource", target);
-            return;
-        }
-        char *path = NULL;
-        if (ec_canonicalize(p->local, target, &path) != EC_OK) {
-            outcome_err(out, 400, "invalid_path", target);
-            return;
-        }
-        /* §6.3: the handler MUST verify the CALLER's capability covers the path it is
-         * about to read. NOT a secondary check — the dispatch-level check never saw
-         * this path if the caller excluded it. */
-        if (caller_cap &&
-            !ec_cap_check_path_permission(p->local, "get", path, caller_cap, handler_pattern)) {
-            outcome_err(out, 403, "capability_denied", path);
-            free(path);
-            return;
-        }
-        ec_entity *e = ec_store_get_at(p->store, path);
-        free(path);
-        if (!e) {
-            outcome_err(out, 404, "not_found", target);
-            return;
-        }
-        ec_entity *params = ec_ent_entity_field(exec, "params");
-        const char *mode = params ? ec_ent_text(params, "mode") : NULL;
-        if (mode && strcmp(mode, "hash") == 0) {
-            ec_value *m = ec_map();
-            ec_value *k = m ? ec_text("hash") : NULL;
-            ec_entity *r = NULL;
-            if (m && k && ec_map_put(m, k, ec_bytes(e->hash, 33)) == EC_OK &&
-                ec_entity_make_owning("system/hash", m, &r) == EC_OK) {
-                outcome_ok(out, r);
-            } else {
-                ec_value_free(k); ec_value_free(m);
-                outcome_err(out, 500, "internal_error", NULL);
-            }
-        } else {
-            outcome_ok(out, ec_entity_ref(e));
-        }
-        ec_entity_unref(params);
-        ec_entity_unref(e);
-        return;
-    }
-    if (strcmp(op, "put") == 0) {
-        /* §6.3 put admission — see admit_put() below.
-         *
-         * Same ladder as `get`, with the two empties COLLAPSED rather than split:
-         * EXTENSION-TREE §2.2a (v4.11) declares `put` resource-REQUIRED, so §3.3's "an
-         * empty effective list IS the absent case" applies in its unscoped form and
-         * both empties answer `path_required`.
-         *
-         * Note the code change 0.8.2.20 forced: this branch answered
-         * `ambiguous_resource` for a MISSING target, which 0.8.2.20 names as the exact
-         * inversion it forbids. The remedies differ — *supply a resource* is not
-         * *disambiguate your request* — and the code is what selects between them. */
-        ec_effective eff;
-        if (ec_cap_effective_targets(p->local, exec, &eff) != EC_OK) {
-            outcome_err(out, 500, "internal_error", NULL);
-            return;
-        }
-        if (!eff.had_resource || eff.len == 0) {
-            ec_cap_effective_free(&eff);
-            outcome_err(out, 400, "path_required", "tree: put requires a resource target");
-            return;
-        }
-        if (eff.len > 1) {
-            ec_cap_effective_free(&eff);
-            outcome_err(out, 400, "ambiguous_resource", "tree: more than one effective target");
-            return;
-        }
-        const char *target = eff.items[0].s;
-        size_t target_len = eff.items[0].len;
-        ec_cap_effective_free(&eff);   /* `target` BORROWS the exec tree, not this array */
-        if (!path_flex_ok_n(target, target_len)) {
-            outcome_err(out, 400, "invalid_path", target);
-            return;
-        }
-        if (is_pattern_path(target)) {
-            outcome_err(out, 400, "malformed_resource", target);
-            return;
-        }
-        char *path = NULL;
-        if (ec_canonicalize(p->local, target, &path) != EC_OK) {
-            outcome_err(out, 400, "invalid_path", target);
-            return;
-        }
-        if (caller_cap &&
-            !ec_cap_check_path_permission(p->local, "put", path, caller_cap, handler_pattern)) {
-            outcome_err(out, 403, "capability_denied", path);
-            free(path);
-            return;
-        }
-        ec_entity *params = ec_ent_entity_field(exec, "params");
-        const ec_value *raw_entity = params ? ec_ent_field(params, "entity") : NULL;
-        size_t exl = 0;
-        const uint8_t *expected = params ? ec_ent_bytes(params, "expected_hash", &exl) : NULL;
-        char *current = NULL;
-        bool have_current = (ec_store_hash_at(p->store, path, &current) == EC_OK);
-        bool cas_ok;
-        if (!expected) {
-            cas_ok = true;
-        } else if (exl == 33 && is_zero_hash(expected, exl)) {
-            cas_ok = !have_current;
-        } else {
-            char *ehex = ec_hex(expected, exl);
-            cas_ok = have_current && ehex && strcmp(current, ehex) == 0;
-            free(ehex);
-        }
-        free(current);
-        if (!cas_ok) {
-            free(path); ec_entity_unref(params);
-            outcome_err(out, 409, "hash_mismatch", target);
-            return;
-        }
-        if (!raw_entity) {
-            free(path); ec_entity_unref(params);
-            outcome_err(out, 400, "unexpected_params", "put: missing entity");
-            return;
-        }
-        ec_entity *entity = NULL;
-        const char *refuse_code = NULL, *refuse_msg = NULL;
-        if (!admit_put(raw_entity, &entity, &refuse_code, &refuse_msg)) {
-            free(path); ec_entity_unref(params);
-            outcome_err(out, 400, refuse_code, refuse_msg);
-            return;
-        }
-        ec_store_bind(p->store, path, entity);
-        ec_value *m = ec_map();
-        ec_value *k = m ? ec_text("hash") : NULL;
-        ec_entity *r = NULL;
-        if (m && k && ec_map_put(m, k, ec_bytes(entity->hash, 33)) == EC_OK &&
-            ec_entity_make_owning("system/hash", m, &r) == EC_OK) {
-            outcome_ok(out, r);
-        } else {
-            ec_value_free(k); ec_value_free(m);
-            outcome_err(out, 500, "internal_error", NULL);
-        }
-        free(path);
-        ec_entity_unref(params);
-        ec_entity_unref(entity);
-        return;
-    }
-    outcome_err(out, 501, "unsupported_operation", op);
+    if (!ctx || !ctx->has_cap || !ctx->caller_cap) { return true; }
+    ec_value *bound = serve_bound(p, ctx->handler_pattern);
+    if (!bound) { return false; }
+    ec_entity *bt = bound_token(bound);
+    bool ok = bt && ctx->granter_peer &&
+              ec_cap_check_path_permission_framed(p->local, operation, path, ctx->caller_cap,
+                                                  ctx->handler_pattern, ctx->granter_peer) &&
+              ec_cap_check_path_permission(p->local, operation, path, bt, ctx->handler_pattern);
+    ec_entity_unref(bt);
+    return ok;
 }
 
-static bool is_deletion_marker(ec_peer *p, const char *hex)
+static bool covered_by_caller_exclude(ec_peer *p, const ec_entity *exec, const char *path)
 {
-    /* hex is the 66-char content hash; resolve via the content store */
-    if (strlen(hex) != 66) {
-        return false;
+    const ec_value *r = ec_ent_field(exec, "resource");
+    const ec_value *x = (r && r->kind == EC_MAP) ? ec_map_get(r, "exclude") : NULL;
+    if (!x || x->kind != EC_ARRAY) { return false; }
+    char *cp = ec_canon(p->local, path);
+    bool hit = false;
+    for (size_t i = 0; cp && i < x->as.arr.len && !hit; i++) {
+        const char *t = ec_text_of(x->as.arr.items[i]);
+        if (!t) { continue; }
+        char *ct = ec_canon(p->local, t);
+        hit = ct && ec_matches_pattern(cp, ct);
+        free(ct);
     }
-    uint8_t h[33];
-    for (size_t i = 0; i < 33; i++) {
-        char b[3] = { hex[i * 2], hex[i * 2 + 1], 0 };
-        h[i] = (uint8_t)strtol(b, NULL, 16);
-    }
-    ec_entity *e = ec_store_get_by_hash(p->store, h);
-    bool dm = e && strcmp(e->type, "system/deletion-marker") == 0;
-    ec_entity_unref(e);
-    return dm;
+    free(cp);
+    return hit;
 }
 
-/* Render a directory listing, FILTERED per §6.3 (0.8.2.21/.22).
- *
- * "When any handler returns a multi-entry result whose entries are tree paths, each
- * entry MUST be individually checked using check_path_permission. Entries for which
- * check_path_permission returns DENY MUST be omitted. The result's `count` field MUST
- * reflect the filtered entry count, not the source tree's total count."
- *
- * This is the read path at its highest volume and it is the reason 0.8.2.21 refused to
- * carve reads out of the caller-specified-path rule: an unfiltered listing discloses the
- * EXISTENCE of every binding under a prefix to a caller whose capability covers none of
- * them.
- *
- * The DIRECTORY itself is deliberately NOT checked — §6.3 makes each ENTRY the subject,
- * and testing the prefix would deny a listing to a caller whose grant covers children
- * but not the node above them, which is the ordinary shape of a narrowed grant.
- *
- * An UNAUTHENTICATED context (caller_cap == NULL) is NOT filtered: the filter's subject
- * is "the caller's verified capability", and where there is none there is no caller to
- * narrow. That is the bootstrap/internal path. */
-static void build_listing(ec_peer *p, const char *path, const ec_entity *caller_cap,
-                          const char *pattern, ec_outcome *out)
+static bool entry_visible(ec_peer *p, const ec_dctx *ctx, const char *dir, const char *segment)
 {
+    size_t n = strlen(dir) + strlen(segment) + 2;
+    char *child = malloc(n);
+    if (!child) { return false; }
+    snprintf(child, n, "%s%s%s", dir, ends_with_slash(dir) ? "" : "/", segment);
+    bool ok = !covered_by_caller_exclude(p, ctx->exec, child) && caller_path_allowed(p, ctx, "get", child);
+    free(child);
+    return ok;
+}
+
+static void hex_to_bytes(const char *hex, uint8_t *out, size_t n)
+{
+    for (size_t j = 0; j < n; j++) {
+        char b[3] = { hex[j * 2], hex[j * 2 + 1], 0 };
+        out[j] = (uint8_t)strtol(b, NULL, 16);
+    }
+}
+
+/* A directory listing FILTERED per §6.3 (each entry checked; `count` is the filtered
+ * count), paged by `limit`/`offset`. An entry is the bare system/tree/listing-entry map,
+ * never wrapped as an entity (NTS §2.8). */
+static void build_listing(ec_peer *p, const ec_dctx *ctx, const char *path, ec_outcome *out)
+{
+    uint64_t limit = 0, offset = 0;
+    bool has_limit = false;
+    ec_entity *params = params_entity(ctx->exec);
+    static const char *const keys[2] = { "limit", "offset" };
+    for (int i = 0; i < 2; i++) {
+        const ec_value *v = present(params_field(params, keys[i]));
+        if (!v) { continue; }
+        if (!is_uint_v(v)) {
+            ec_entity_unref(params);
+            outcome_err(out, 400, "invalid_params", i == 0 ? "get: limit is a primitive/uint"
+                                                           : "get: offset is a primitive/uint");
+            return;
+        }
+        if (i == 0) { limit = v->as.i.u; has_limit = true; } else { offset = v->as.i.u; }
+    }
+    ec_entity_unref(params);
     ec_list_entry *rows = NULL;
     size_t nrows = 0;
     if (ec_store_listing(p->store, path, &rows, &nrows) != EC_OK) {
@@ -1348,84 +1023,29 @@ static void build_listing(ec_peer *p, const char *path, const ec_entity *caller_
         return;
     }
     ec_value *entries = ec_map();
-    ec_value *m = ec_map();
-    if (!entries || !m) {
-        ec_value_free(entries); ec_value_free(m);
-        ec_store_listing_free(rows, nrows);
-        outcome_err(out, 500, "internal_error", NULL);
-        return;
-    }
-    size_t count = 0;
-    for (size_t i = 0; i < nrows; i++) {
-        if (rows[i].hash_hex[0] && !rows[i].has_children &&
-            is_deletion_marker(p, rows[i].hash_hex)) {
-            continue;
-        }
-        /* §6.3's per-entry check (0.8.2.21/.22). `path` already carries the trailing
-         * '/' on every call site that reaches here (abs_path("") and a listing target
-         * both end in one), but the join is built defensively because a child path
-         * missing its separator would silently DENY every entry — a filter that
-         * over-denies is as wrong as one that discloses, and it would look like a
-         * working filter. */
-        if (caller_cap) {
-            size_t pl = strlen(path);
-            bool has_slash = pl > 0 && path[pl - 1] == '/';
-            size_t need = pl + (has_slash ? 0 : 1) + strlen(rows[i].segment) + 1;
-            char *child = malloc(need);
-            if (!child) {
-                continue;
-            }
-            snprintf(child, need, "%s%s%s", path, has_slash ? "" : "/", rows[i].segment);
-            bool allowed = ec_cap_check_path_permission(p->local, "get", child,
-                                                        caller_cap, pattern);
-            free(child);
-            if (!allowed) {
-                continue;
-            }
-        }
-        /* listing-entry {has_children[, hash]} */
+    uint64_t count = 0;
+    for (size_t i = 0; entries && i < nrows; i++) {
+        if (!entry_visible(p, ctx, path, rows[i].segment)) { continue; }
+        uint64_t idx = count++;
+        if (idx < offset || (has_limit && idx - offset >= limit)) { continue; }
         ec_value *data = ec_map();
-        ec_value *hk = ec_text("has_children");
-        if (!data || !hk || ec_map_put(data, hk, ec_bool(rows[i].has_children)) != EC_OK) {
-            ec_value_free(hk); ec_value_free(data);
-            continue;
-        }
-        if (rows[i].hash_hex[0]) {
+        bool ok = kv(data, "has_children", ec_bool(rows[i].has_children));
+        if (ok && rows[i].hash_hex[0]) {
             uint8_t h[33];
-            for (size_t j = 0; j < 33; j++) {
-                char b[3] = { rows[i].hash_hex[j * 2], rows[i].hash_hex[j * 2 + 1], 0 };
-                h[j] = (uint8_t)strtol(b, NULL, 16);
-            }
-            ec_value *bk = ec_text("hash");
-            if (bk) { ec_map_put(data, bk, ec_bytes(h, 33)); }
+            hex_to_bytes(rows[i].hash_hex, h, 33);
+            ok = kv(data, "hash", ec_bytes(h, 33));
         }
-        ec_entity *le = NULL;
-        if (ec_entity_make_owning("system/tree/listing-entry", data, &le) == EC_OK) {
-            ec_value *seg = ec_text(rows[i].segment);
-            ec_value *lev = NULL;
-            if (seg && ec_entity_to_cbor(le, &lev) == EC_OK) {
-                ec_map_put(entries, seg, lev);
-                count++;
-            } else {
-                ec_value_free(seg);
-            }
-            ec_entity_unref(le);
+        if (!ok || !kv(entries, rows[i].segment, data)) {
+            if (!ok) { ec_value_free(data); }
         }
     }
     ec_store_listing_free(rows, nrows);
-    bool bad = false;
-    ec_value *k;
-    k = ec_text("path"); bad |= !k || ec_map_put(m, k, ec_text(path)) != EC_OK;
-    k = ec_text("entries"); bad |= !k || ec_map_put(m, k, entries) != EC_OK;
-    entries = NULL;
-    k = ec_text("count"); bad |= !k || ec_map_put(m, k, ec_int_u(count)) != EC_OK;
-    k = ec_text("offset"); bad |= !k || ec_map_put(m, k, ec_int_u(0)) != EC_OK;
-    if (bad) {
-        ec_value_free(entries); ec_value_free(m);
-        outcome_err(out, 500, "internal_error", NULL);
-        return;
-    }
+    ec_value *m = ec_map();
     ec_entity *r = NULL;
+    bool ok = kv(m, "path", ec_text(path));
+    if (ok) { ok = kv(m, "entries", entries); } else { ec_value_free(entries); }
+    ok = ok && kv(m, "count", ec_int_u(count)) && kv(m, "offset", ec_int_u(offset));
+    if (!ok) { ec_value_free(m); outcome_err(out, 500, "internal_error", NULL); return; }
     if (ec_entity_make_owning("system/tree/listing", m, &r) == EC_OK) {
         outcome_ok(out, r);
     } else {
@@ -1433,437 +1053,881 @@ static void build_listing(ec_peer *p, const char *path, const ec_entity *caller_
     }
 }
 
-/* ── capability handler (§6.2) ───────────────────────────────────────────────── */
-
-static const ec_value *req_grants(const ec_entity *params)
+/* §6.3's `put` admission ladder: STRUCTURE (a non-empty text type, a PRESENT data, a
+ * content_hash that is a well-formed system/hash of its format's width) -> 400
+ * invalid_request, an unrun format -> 400 unsupported_content_hash_format; then HASH ->
+ * 400 hash_mismatch. The carried hash IS the entity's address. +1 ref out or NULL. */
+static ec_entity *admit_put(const ec_value *v, ec_outcome *out)
 {
-    if (!params) {
+    const char *why = NULL;
+    const ec_value *tv = (v && v->kind == EC_MAP) ? ec_map_get(v, "type") : NULL;
+    const ec_value *dv = (v && v->kind == EC_MAP) ? ec_map_get(v, "data") : NULL;
+    const ec_value *hv = (v && v->kind == EC_MAP) ? ec_map_get(v, "content_hash") : NULL;
+    if (!v || v->kind != EC_MAP) { why = "put: entity is not a map"; }
+    else if (!tv || tv->kind != EC_TEXT || tv->as.bytes.len == 0) { why = "put: entity.type absent, empty or not a text string"; }
+    else if (!dv) { why = "put: entity.data absent"; }
+    else if (!hv || hv->kind != EC_BYTES || hv->as.bytes.len == 0) { why = "put: entity.content_hash absent or not a byte string"; }
+    if (why) { outcome_err(out, 400, "invalid_request", why); return NULL; }
+    ec_hash_class c = ec_classify_hash(hv->as.bytes.p, hv->as.bytes.len);
+    if (c == EC_HASH_MALFORMED) {
+        outcome_err(out, 400, "invalid_request", "put: entity.content_hash is not a well-formed system/hash");
         return NULL;
     }
-    const ec_value *g = ec_ent_field(params, "grants");
-    return (g && g->kind == EC_ARRAY) ? g : NULL;
+    if (c == EC_HASH_UNRUN) {
+        outcome_err(out, 400, "unsupported_content_hash_format", "put: unsupported content_hash_format");
+        return NULL;
+    }
+    if (c == EC_HASH_WRONG_WIDTH) {
+        outcome_err(out, 400, "invalid_request", "put: content_hash length does not match its format code");
+        return NULL;
+    }
+    char *type = strndup((const char *)tv->as.bytes.p, tv->as.bytes.len);
+    ec_entity *e = NULL;
+    if (!type || ec_entity_make(type, dv, &e) != EC_OK) {
+        free(type);
+        outcome_err(out, 500, "internal_error", NULL);
+        return NULL;
+    }
+    free(type);
+    if (memcmp(e->hash, hv->as.bytes.p, 33) != 0) {
+        ec_entity_unref(e);
+        outcome_err(out, 400, "hash_mismatch", "put: content_hash does not match content_hash({type, data})");
+        return NULL;
+    }
+    return e;
 }
 
-/* mint a bounded token: requested grants ⊆ caller's cap grants (self-issued frame),
- * with the §5.6 MIN_DEFINED temporal ceiling applied to the minted token. */
-static void mint_bounded(ec_peer *p, const ec_envelope *env, const ec_entity *caller_cap,
-                         const ec_entity *params, const ec_value *requested,
-                         const uint8_t grantee[33], const uint8_t *parent, ec_outcome *out)
+/* one effective target, or an outcome. `put` refuses the absent case like the empty one. */
+static char *single_target(ec_peer *p, const ec_dctx *ctx, bool absent_ok, bool *absent, ec_outcome *out)
 {
-    bool bounded = false;
-    if (caller_cap) {
-        const ec_value *parent_grants = NULL;
-        const ec_value *pg = ec_ent_field(caller_cap, "grants");
-        parent_grants = (pg && pg->kind == EC_ARRAY) ? pg : NULL;
-        bounded = true;
-        if (requested) {
-            for (size_t i = 0; i < requested->as.arr.len && bounded; i++) {
-                bool some = false;
-                if (parent_grants) {
-                    for (size_t j = 0; j < parent_grants->as.arr.len; j++) {
-                        if (ec_cap_grant_subset(p->local, p->local, p->local,
-                                                requested->as.arr.items[i],
-                                                parent_grants->as.arr.items[j])) {
-                            some = true;
-                            break;
-                        }
-                    }
-                }
-                if (!some) { bounded = false; }
+    ec_effective eff;
+    *absent = false;
+    if (ec_cap_effective_targets(p->local, ctx->exec, &eff) != EC_OK) {
+        ec_cap_effective_free(&eff);
+        outcome_err(out, 500, "internal_error", NULL);
+        return NULL;
+    }
+    if (!eff.had_resource && absent_ok) { *absent = true; return NULL; }
+    if (!eff.had_resource || eff.len == 0) {
+        ec_cap_effective_free(&eff);
+        outcome_err(out, 400, "path_required", "tree: effective target list is empty");
+        return NULL;
+    }
+    if (eff.len > 1) {
+        ec_cap_effective_free(&eff);
+        outcome_err(out, 400, "ambiguous_resource", "tree: more than one effective target");
+        return NULL;
+    }
+    char *t = strdup(eff.items[0].s);
+    ec_cap_effective_free(&eff);
+    if (!t) { outcome_err(out, 500, "internal_error", NULL); }
+    return t;
+}
+
+static void tree_get(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
+{
+    bool absent = false;
+    char *target = single_target(p, ctx, true, &absent, out);
+    if (absent) {
+        /* BROAD-RESULT (EXTENSION-TREE §2.2a): the absent case is the root listing,
+         * checked on its prefix, the root, as naming it is. */
+        char *root = abs_path(p, "");
+        if (!root) { outcome_err(out, 500, "internal_error", NULL); return; }
+        if (!caller_path_allowed(p, ctx, "get", root)) {
+            outcome_err(out, 403, "capability_denied", root);
+        } else {
+            build_listing(p, ctx, root, out);
+        }
+        free(root);
+        return;
+    }
+    if (!target) { return; }
+    if (!path_flex_ok(target)) { outcome_err(out, 400, "invalid_path", target); free(target); return; }
+    char *path = NULL;
+    if (ec_canonicalize(p->local, target, &path) != EC_OK) { path = strdup(target); }
+    if (!target[0] || ends_with_slash(target)) {
+        build_listing(p, ctx, path, out);
+        free(path); free(target);
+        return;
+    }
+    if (is_pattern_path(target)) {
+        outcome_err(out, 400, "malformed_resource", target);
+        free(path); free(target);
+        return;
+    }
+    free(target);
+    if (!caller_path_allowed(p, ctx, "get", path)) {
+        outcome_err(out, 403, "capability_denied", path);
+        free(path);
+        return;
+    }
+    bool hash_mode = false;
+    ec_entity *params = params_entity(ctx->exec);
+    const ec_value *mode = present(params_field(params, "mode"));
+    if (mode) {
+        const char *m = ec_text_of(mode);
+        if (!m || (strcmp(m, "entity") != 0 && strcmp(m, "hash") != 0)) {
+            ec_entity_unref(params);
+            free(path);
+            outcome_err(out, 400, "invalid_params", "get: mode is \"entity\" or \"hash\"");
+            return;
+        }
+        hash_mode = strcmp(m, "hash") == 0;
+    }
+    ec_entity_unref(params);
+    ec_entity *e = ec_store_get_at(p->store, path);
+    if (!e) { outcome_err(out, 404, "not_found", path); free(path); return; }
+    free(path);
+    if (hash_mode) {
+        ec_entity *h = NULL;
+        ec_value *b = ec_bytes(e->hash, 33);
+        ec_entity_unref(e);
+        if (b && ec_entity_make_owning("system/hash", b, &h) == EC_OK) { outcome_ok(out, h); }
+        else { outcome_err(out, 500, "internal_error", NULL); }
+        return;
+    }
+    outcome_ok(out, e);
+}
+
+static void tree_put(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
+{
+    bool absent = false;
+    char *target = single_target(p, ctx, false, &absent, out);
+    if (!target) { return; }
+    if (!path_flex_ok(target)) { outcome_err(out, 400, "invalid_path", target); free(target); return; }
+    if (is_pattern_path(target) || ends_with_slash(target)) {
+        outcome_err(out, 400, "malformed_resource", target);
+        free(target);
+        return;
+    }
+    char *path = NULL;
+    if (ec_canonicalize(p->local, target, &path) != EC_OK) { path = strdup(target); }
+    free(target);
+    if (!path) { outcome_err(out, 500, "internal_error", NULL); return; }
+    if (!caller_path_allowed(p, ctx, "put", path)) {
+        outcome_err(out, 403, "capability_denied", path);
+        free(path);
+        return;
+    }
+    ec_entity *params = params_entity(ctx->exec);
+    const ec_value *raw = present(params_field(params, "entity"));
+    ec_entity *entity = NULL;
+    if (raw) {
+        entity = admit_put(raw, out);
+        if (!entity) { ec_entity_unref(params); free(path); return; }
+    }
+    char *current = NULL;
+    if (ec_store_hash_at(p->store, path, &current) != EC_OK) { current = NULL; }
+    const ec_value *ev = params ? ec_ent_field(params, "expected_hash") : NULL;
+    const char *refuse_code = NULL, *refuse_msg = NULL;
+    uint64_t refuse_status = 0;
+    if (ev) {
+        bool create = false;
+        char *evhex = NULL;
+        if (ev->kind == EC_NULL) {
+            create = true;
+        } else if (ev->kind != EC_BYTES) {
+            refuse_status = 400; refuse_code = "invalid_params"; refuse_msg = "put: expected_hash is not a system/hash";
+        } else if (ev->as.bytes.len == 33 && memcmp(ev->as.bytes.p, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 33) == 0) {
+            create = true;
+        } else {
+            ec_hash_class c = ec_classify_hash(ev->as.bytes.p, ev->as.bytes.len);
+            if (c == EC_HASH_MALFORMED || c == EC_HASH_WRONG_WIDTH) {
+                refuse_status = 400; refuse_code = "invalid_params"; refuse_msg = "put: expected_hash is not a well-formed system/hash";
+            } else if (c == EC_HASH_UNRUN) {
+                refuse_status = 400; refuse_code = "unsupported_content_hash_format"; refuse_msg = "put: expected_hash";
+            } else {
+                evhex = ec_hex(ev->as.bytes.p, ev->as.bytes.len);
+            }
+        }
+        if (!refuse_code) {
+            if (create && current) {
+                refuse_status = 409; refuse_code = "hash_mismatch"; refuse_msg = path;
+            } else if (!create && (!current || !evhex || strcmp(current, evhex) != 0)) {
+                refuse_status = 409; refuse_code = "hash_mismatch"; refuse_msg = path;
+            }
+        }
+        free(evhex);
+    }
+    ec_entity_unref(params);
+    if (refuse_code) {
+        outcome_err(out, refuse_status, refuse_code, refuse_msg);
+    } else if (!entity) {
+        if (!current) {
+            outcome_err(out, 404, "not_found", path);
+        } else {
+            ec_store_unbind(p->store, path);
+            ec_value *m = ec_map();
+            ec_entity *r = NULL;
+            if (kv(m, "removed", ec_bool(true)) && ec_entity_make_owning("system/tree/put-result", m, &r) == EC_OK) {
+                outcome_ok(out, r);
+            } else {
+                outcome_err(out, 500, "internal_error", NULL);
+            }
+        }
+    } else {
+        ec_store_bind(p->store, path, entity);
+        ec_value *m = ec_map();
+        ec_entity *r = NULL;
+        if (kv(m, "hash", ec_bytes(entity->hash, 33)) && ec_entity_make_owning("system/hash", m, &r) == EC_OK) {
+            outcome_ok(out, r);
+        } else {
+            outcome_err(out, 500, "internal_error", NULL);
+        }
+    }
+    ec_entity_unref(entity);
+    free(current);
+    free(path);
+}
+
+static void h_tree(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
+{
+    if (strcmp(ctx->op, "get") == 0) { tree_get(p, ctx, out); return; }
+    if (strcmp(ctx->op, "put") == 0) { tree_put(p, ctx, out); return; }
+    op501(out, ctx->op);
+}
+
+/* ── capability handler (§6.2) ───────────────────────────────────────────────── */
+
+static bool is_zero_bytes(const uint8_t *h, size_t n)
+{
+    for (size_t i = 0; i < n; i++) { if (h[i]) { return false; } }
+    return true;
+}
+
+/* §3.6 rule 1 at mint: a requested grant any of whose dimensions is unreadable, or whose
+ * constraints/allowances is present, not null and not a map -> 400. */
+static bool mint_readability_refusal(const ec_value *grants, ec_outcome *out)
+{
+    const char *why = NULL;
+    if (!grants || grants->kind != EC_ARRAY) {
+        why = "grants: absent or not an array";
+    }
+    for (size_t i = 0; !why && i < grants->as.arr.len; i++) {
+        const ec_value *g = grants->as.arr.items[i];
+        if (g->kind != EC_MAP) { why = "grant is not a map"; break; }
+        if (!ec_cap_scope_readable(ec_map_get(g, "handlers"))) { why = "handlers: unreadable scope"; }
+        else if (!ec_cap_scope_readable(ec_map_get(g, "resources"))) { why = "resources: unreadable scope"; }
+        else if (!ec_cap_scope_readable(ec_map_get(g, "operations"))) { why = "operations: unreadable scope"; }
+        else if (present(ec_map_get(g, "peers")) && !ec_cap_scope_readable(ec_map_get(g, "peers"))) {
+            why = "peers: unreadable scope";
+        } else {
+            const ec_value *c = present(ec_map_get(g, "constraints")), *a = present(ec_map_get(g, "allowances"));
+            if (c && c->kind != EC_MAP) { why = "constraints: not a map"; }
+            else if (a && a->kind != EC_MAP) { why = "allowances: not a map"; }
+        }
+    }
+    if (why) { outcome_err(out, 400, "invalid_request", why); return true; }
+    return false;
+}
+
+/* A peers value that is not "*" and not a canonical peer-id: 400 unsupported_key_type
+ * when it decodes in a form §1.5 does not admit, else 400 invalid_request. */
+static bool mint_peers_refusal(const ec_value *grants, ec_outcome *out)
+{
+    for (size_t i = 0; grants && grants->kind == EC_ARRAY && i < grants->as.arr.len; i++) {
+        const ec_value *g = grants->as.arr.items[i];
+        const ec_value *pv = g->kind == EC_MAP ? ec_map_get(g, "peers") : NULL;
+        if (!pv || pv->kind != EC_MAP) { continue; }
+        static const char *const sides[2] = { "include", "exclude" };
+        for (int s = 0; s < 2; s++) {
+            const ec_value *vs = ec_map_get(pv, sides[s]);
+            if (!vs || (s == 1 && vs->kind == EC_NULL)) { continue; }
+            if (vs->kind != EC_ARRAY) {
+                outcome_err(out, 400, "invalid_request", "peers: not an array");
+                return true;
+            }
+            for (size_t k = 0; k < vs->as.arr.len; k++) {
+                const char *v = ec_text_of(vs->as.arr.items[k]);
+                if (!v) { outcome_err(out, 400, "invalid_request", "peers: not a text value"); return true; }
+                if (strcmp(v, "*") == 0 || ec_is_canonical_peer_id(v)) { continue; }
+                if (!ec_peer_id_decodes(v)) { outcome_err(out, 400, "invalid_request", "peers"); return true; }
+                outcome_err(out, 400, "unsupported_key_type", "peers");
+                return true;
             }
         }
     }
-    if (!bounded) {
+    return false;
+}
+
+static bool grants_within_framed(const ec_peer *p, const char *parent_frame, const ec_value *grants,
+                                 const ec_value *parent_grants)
+{
+    for (size_t i = 0; grants && grants->kind == EC_ARRAY && i < grants->as.arr.len; i++) {
+        bool hit = false;
+        for (size_t j = 0; parent_grants && parent_grants->kind == EC_ARRAY &&
+                           j < parent_grants->as.arr.len && !hit; j++) {
+            hit = ec_cap_grant_subset(p->local, p->local, parent_frame, grants->as.arr.items[i],
+                                      parent_grants->as.arr.items[j]);
+        }
+        if (!hit) { return false; }
+    }
+    return true;
+}
+
+/* the per-link frame of a capability: its granter's peer_id (malloc'd) or NULL */
+static char *cap_frame(ec_peer *p, const ec_envelope *env, const ec_entity *cap)
+{
+    size_t n = 0;
+    if (!ec_ent_bytes(cap, "granter", &n)) { return strdup(p->local); }
+    return ec_cap_resolve_granter_peer_id(env, p->store, cap);
+}
+
+static bool grants_within_capability(ec_peer *p, const ec_value *grants, const ec_entity *cap,
+                                     const ec_envelope *env)
+{
+    if (!cap) { return false; }
+    char *frame = cap_frame(p, env, cap);
+    bool ok = frame && grants_within_framed(p, frame, grants, ec_ent_field(cap, "grants"));
+    free(frame);
+    return ok;
+}
+
+/* §6.8 row 2: a write the handler makes on its own behalf is covered by its own grant (a
+ * handler with no grant covers nothing). */
+static bool own_put(ec_peer *p, const ec_dctx *ctx, const char *path)
+{
+    if (!ctx->has_cap) { return true; }
+    return ctx->handler_grant &&
+           ec_cap_check_path_permission(p->local, "put", path, ctx->handler_grant, "system/tree");
+}
+
+/* Persist the presented authority's chain links, so an entry minted under it resolves its
+ * authority later (§6.2 rule 3). False when the chain does not collect. */
+static bool retain_chain(ec_peer *p, const ec_dctx *ctx)
+{
+    if (!ctx->has_cap || !ctx->caller_cap) { return true; }
+    ec_entity **links = NULL;
+    size_t n = 0;
+    if (ec_cap_collect_chain(ctx->caller_cap, ctx->env, p->store, &links, &n) != EC_OK) { return false; }
+    for (size_t i = 0; i < n; i++) {
+        ec_store_put(p->store, links[i]);
+        ec_entity_unref(links[i]);
+    }
+    free(links);
+    return true;
+}
+
+typedef bool (*within_fn)(ec_peer *p, const ec_dctx *ctx, const ec_value *grants, const void *arg);
+
+/* §6.2 rule 2/3, §5.6 MIN_DEFINED: refuse an unreadable grant (400), a grant beyond the
+ * caller's capability or its policy entry (403 scope_exceeds_authority); clamp the expiry
+ * to MIN_DEFINED of every defined term; refuse an already-empty interval on a root (403
+ * capability_expired); record a root. */
+static void mint_bounded(ec_peer *p, const ec_dctx *ctx, const ec_value *req_grants,
+                         const uint8_t grantee[33], const uint8_t *parent,
+                         bool has_ceiling, const ec_value *ceiling_grants, const ec_entity *entry,
+                         within_fn within, const void *within_arg, const uint64_t *parent_term,
+                         ec_outcome *out)
+{
+    if (mint_readability_refusal(req_grants, out) || mint_peers_refusal(req_grants, out)) { return; }
+    if (!ctx->has_cap || !within(p, ctx, req_grants, within_arg)) {
         outcome_err(out, 403, "scope_exceeds_authority", NULL);
         return;
     }
-    /* clone the requested grants into an owned array for the mint */
-    ec_value *grants = ec_array();
-    if (!grants) { outcome_err(out, 500, "internal_error", NULL); return; }
-    if (requested) {
-        for (size_t i = 0; i < requested->as.arr.len; i++) {
-            ec_value *c = ec_value_clone(requested->as.arr.items[i]);
-            if (c) { ec_array_push(grants, c); }
-        }
+    if (has_ceiling && !grants_within_framed(p, p->local, req_grants, ceiling_grants)) {
+        outcome_err(out, 403, "scope_exceeds_authority", NULL);
+        return;
     }
-    /* §5.6 MIN_DEFINED temporal ceiling (CAP-5 / CAP-6). Sample created_at ONCE and
-     * convert the duration terms against that same instant.
-     *
-     * Note what this is NOT: an authorization decision. An over-long ttl_ms from a
-     * bounded caller MINTS a clamped token and returns 200 — "rejecting it is
-     * non-conformant" (§5.6). The bound exists because `request` mints a ROOT token
-     * (parent: null), so §5.6's parent-child attenuation never reaches it; without
-     * this clamp, temporal attenuation is the one dimension a requester could
-     * escape, and policy withdrawal would have no bounded latency. */
-    uint64_t created_at = ec_now_ms();
-    uint64_t ceiling = 0;
-    bool have_ceiling = false;
-    uint64_t parent_exp = 0, caller_exp = 0, ttl = 0, ttl_abs = 0;
-    if (ec_cap_parent_expiry(env, p->store, parent, &parent_exp)) {          /* absolute */
-        min_defined(parent_exp, &ceiling, &have_ceiling);
+    uint64_t created_at = ec_now_ms(), exp = 0, t = 0;
+    bool have = false;
+#define TERM(v) do { uint64_t v_ = (v); if (!have || v_ < exp) { exp = v_; } have = true; } while (0)
+    if (parent_term) { TERM(*parent_term); }
+    if (ctx->caller_cap && ec_ent_uint(ctx->caller_cap, "expires_at", &t)) { TERM(t); }
+    if (entry && strcmp(entry->type, "system/capability/policy-entry") == 0 && policy_entry_live(p, entry)) {
+        if (ec_ent_uint(entry, "ttl_ms", &t) && t <= UINT64_MAX - created_at) { TERM(created_at + t); }
+        if (ec_ent_uint(entry, "expires_at", &t)) { TERM(t); }
     }
-    if (caller_cap && ec_ent_uint(caller_cap, "expires_at", &caller_exp)) {  /* absolute */
-        min_defined(caller_exp, &ceiling, &have_ceiling);
+    ec_entity *params = params_entity(ctx->exec);
+    if (params && ec_ent_uint(params, "ttl_ms", &t) && t <= UINT64_MAX - created_at) { TERM(created_at + t); }
+    ec_entity_unref(params);
+#undef TERM
+    if (!parent && have && exp <= created_at) {
+        outcome_err(out, 403, "capability_expired", "request: the minted interval is empty");
+        return;
     }
-    if (params && ec_ent_uint(params, "ttl_ms", &ttl)                       /* duration */
-        && add_ttl(created_at, ttl, &ttl_abs)) {
-        min_defined(ttl_abs, &ceiling, &have_ceiling);
-    }
-
+    ec_value *g = ec_value_clone(req_grants);
     ec_entity *token = NULL, *sig = NULL;
-    if (mint_token_at(p, created_at, grantee, grants, parent,
-                      have_ceiling ? &ceiling : NULL, &token, &sig) != EC_OK) {
+    if (!g || mint_token_ex(p, grantee, g, parent, "parent", created_at, have ? &exp : NULL,
+                            parent == NULL, &token, &sig) != EC_OK) {
         outcome_err(out, 500, "internal_error", NULL);
         return;
     }
-    ec_value *gm = ec_map();
-    ec_value *gk = gm ? ec_text("token") : NULL;
-    ec_entity *grant_ent = NULL;
-    if (gm && gk && ec_map_put(gm, gk, ec_bytes(token->hash, 33)) == EC_OK &&
-        ec_entity_make_owning("system/capability/grant", gm, &grant_ent) == EC_OK) {
-        outcome_ok(out, grant_ent);
-        outcome_attach_cap(p, out, token, sig);
-    } else {
-        ec_value_free(gk); ec_value_free(gm);
-        outcome_err(out, 500, "internal_error", NULL);
-    }
+    outcome_grant(p, out, token, sig);
     ec_entity_unref(token);
     ec_entity_unref(sig);
 }
 
-static void h_capability(ec_peer *p, ec_conn *conn, const ec_envelope *env,
-                         const ec_entity *exec, const ec_entity *caller_cap,
-                         const char *op, const char *handler_pattern, ec_outcome *out)
+static bool within_capability(ec_peer *p, const ec_dctx *ctx, const ec_value *grants, const void *arg)
 {
-    (void)handler_pattern;   /* §6.3's path check is the tree handler's; carried for the interface */
-    (void)conn;
-    ec_entity *params = ec_ent_entity_field(exec, "params");
-    if (strcmp(op, "request") == 0) {
-        size_t al = 0;
-        const uint8_t *author = ec_ent_bytes(exec, "author", &al);
-        if (!author || al != 33) {
-            ec_entity_unref(params);
-            outcome_err(out, 403, "capability_denied", NULL);
-            return;
-        }
-        mint_bounded(p, env, caller_cap, params, req_grants(params), author, NULL, out);
-        ec_entity_unref(params);
-        return;
+    (void)arg;
+    return grants_within_capability(p, grants, ctx->caller_cap, ctx->env);
+}
+
+typedef struct framed_arg { const char *frame; const ec_value *parent_grants; } framed_arg;
+
+static bool within_framed(ec_peer *p, const ec_dctx *ctx, const ec_value *grants, const void *arg)
+{
+    (void)ctx;
+    const framed_arg *a = arg;
+    return grants_within_framed(p, a->frame, grants, a->parent_grants);
+}
+
+static void cap_request(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
+{
+    size_t an = 0;
+    const uint8_t *author = ec_ent_bytes(ctx->exec, "author", &an);
+    if (!author || an != 33) { outcome_err(out, 403, "capability_denied", NULL); return; }
+    ec_entity *params = params_entity(ctx->exec);
+    const ec_value *req_grants = params_field(params, "grants");
+    /* the policy-entry ceiling for THIS caller (§6.2 step 3) */
+    ec_entity *sp = ec_cap_resolve(ctx->env, p->store, author, an);
+    bool is_peer = sp && strcmp(sp->type, "system/peer") == 0;
+    char *pid = is_peer ? ec_cap_peer_id_of(sp) : NULL;
+    ec_entity_unref(sp);
+    bool matched = false, dead = false;
+    ec_entity *entry = matched_policy_entry(p, author, pid ? pid : "", &matched);
+    free(pid);
+    const ec_value *ceiling = NULL;
+    ec_value *empty = ec_array();
+    if (matched) {
+        ceiling = entry ? seed_entry_grants(p, entry, &dead) : NULL;
+        if (!ceiling) { ceiling = empty; }
     }
-    if (strcmp(op, "delegate") == 0) {
-        size_t al = 0, phl = 0;
-        const uint8_t *author = ec_ent_bytes(exec, "author", &al);
-        /* §2.6 closeout F1: delegate is SAME-PEER-ONLY in v1 — a remote caller (author is
-         * not this peer's identity) MUST receive 501 unsupported_operation (NOT 403/400),
-         * checked BEFORE any params validation so the verdict is shape-independent. */
-        if (!(author && al == 33 && memcmp(author, p->identity->identity_hash, 33) == 0)) {
-            ec_entity_unref(params);
-            outcome_err(out, 501, "unsupported_operation", "delegate: same-peer-only in v1");
-            return;
-        }
-        const uint8_t *ph = params ? ec_ent_bytes(params, "parent", &phl) : NULL;
-        if (!ph || phl != 33) {
-            ec_entity_unref(params);
-            outcome_err(out, 400, "unexpected_params", "delegate: parent required");
-            return;
-        }
-        if (is_zero_hash(ph, phl)) {
-            ec_entity_unref(params);
-            outcome_err(out, 400, "unexpected_params", "delegate: zero parent");
-            return;
-        }
-        mint_bounded(p, env, caller_cap, params, req_grants(params), author, ph, out);
-        ec_entity_unref(params);
-        return;
-    }
-    if (strcmp(op, "revoke") == 0) {
-        size_t tl = 0;
-        const uint8_t *tok = params ? ec_ent_bytes(params, "token", &tl) : NULL;
-        if (!tok || tl != 33) {
-            ec_entity_unref(params);
-            outcome_err(out, 400, "unexpected_params", "revoke: missing token");
-            return;
-        }
-        if (is_zero_hash(tok, tl)) {
-            ec_entity_unref(params);
-            outcome_err(out, 400, "unexpected_params", "revoke: zero token");
-            return;
-        }
-        ec_value *m = ec_map();
-        ec_value *k1 = m ? ec_text("token") : NULL;
-        ec_value *k2 = m ? ec_text("revoked_at") : NULL;
-        ec_entity *marker = NULL;
-        char *thex = ec_hex(tok, 33);
-        if (m && k1 && k2 && thex &&
-            ec_map_put(m, k1, ec_bytes(tok, 33)) == EC_OK &&
-            ec_map_put(m, k2, ec_int_u(ec_now_ms())) == EC_OK &&
-            ec_entity_make_owning("system/capability/revocation", m, &marker) == EC_OK) {
-            size_t n = strlen(p->local) + strlen(thex) + 48;
-            char *path = malloc(n);
-            if (path) {
-                snprintf(path, n, "/%s/system/capability/revocations/%s", p->local, thex);
-                ec_store_bind(p->store, path, marker);
-                free(path);
-            }
-            ec_entity_unref(marker);
-            ec_entity *ep = NULL;
-            if (ec_empty_params(&ep) == EC_OK) { outcome_ok(out, ep); }
-            else { outcome_err(out, 500, "internal_error", NULL); }
-        } else {
-            ec_value_free(k1); ec_value_free(k2); ec_value_free(m);
-            outcome_err(out, 500, "internal_error", NULL);
-        }
-        free(thex);
-        ec_entity_unref(params);
-        return;
-    }
-    if (strcmp(op, "configure") == 0) {
-        const char *pp = params ? ec_ent_text(params, "peer_pattern") : NULL;
-        if (!pp) {
-            ec_entity_unref(params);
-            outcome_err(out, 400, "unexpected_params", "configure: missing peer_pattern");
-            return;
-        }
-        bool is_hex = strlen(pp) == 66;
-        if (is_hex) {
-            for (const char *c = pp; *c; c++) {
-                if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f'))) { is_hex = false; break; }
-            }
-        }
-        if (!(strcmp(pp, "default") == 0 || is_hex || ec_is_peer_id(pp))) {
-            ec_entity_unref(params);
-            outcome_err(out, 400, "invalid_peer_pattern", pp);
-            return;
-        }
-        size_t n = strlen(p->local) + strlen(pp) + 48;
-        char *path = malloc(n);
-        if (path) {
-            snprintf(path, n, "/%s/system/capability/policy/%s", p->local, pp);
-            ec_store_bind(p->store, path, params);
-            free(path);
-        }
-        ec_entity_unref(params);
-        ec_entity *ep = NULL;
-        if (ec_empty_params(&ep) == EC_OK) { outcome_ok(out, ep); }
-        else { outcome_err(out, 500, "internal_error", NULL); }
-        return;
-    }
+    mint_bounded(p, ctx, req_grants, author, NULL, matched, ceiling, entry, within_capability, NULL,
+                 NULL, out);
+    ec_value_free(empty);
+    ec_entity_unref(entry);
     ec_entity_unref(params);
-    outcome_err(out, 501, "unsupported_operation", op);
 }
 
-/* ── handlers handler (§6.2 / §6.13(a) register/unregister) ──────────────────── */
-
-/* the register pattern off the resource target, or NULL. */
-static char *register_pattern(const ec_entity *exec)
+static void cap_delegate(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
 {
-    const char *target = exec_resource_target(exec);
-    if (!target) {
-        return NULL;
+    ec_entity *params = params_entity(ctx->exec);
+    size_t an = 0, pn = 0;
+    const uint8_t *author = ec_ent_bytes(ctx->exec, "author", &an);
+    const uint8_t *ph = params ? ec_ent_bytes(params, "parent", &pn) : NULL;
+    ec_entity *parent = NULL;
+    char *frame = NULL;
+    if (!ph) {
+        outcome_err(out, 400, "unexpected_params", "delegate: parent required");
+    } else if (is_zero_bytes(ph, pn)) {
+        outcome_err(out, 400, "unexpected_params", "delegate: zero parent");
+    } else if (!author || an != 33 || memcmp(author, p->identity->identity_hash, 33) != 0) {
+        outcome_err(out, 501, "unsupported_operation", "delegate: same-peer-only in v1");
+    } else if (!(parent = ec_cap_resolve(ctx->env, p->store, ph, pn)) ||
+               strcmp(parent->type, "system/capability/token") != 0) {
+        outcome_err(out, 403, "capability_denied", "delegate: the parent does not resolve");
+    } else {
+        size_t gn = 0;
+        const uint8_t *pg = ec_ent_bytes(parent, "grantee", &gn);
+        if (!pg || gn != an || memcmp(pg, author, an) != 0) {
+            outcome_err(out, 403, "capability_denied", "delegate: the caller does not hold the parent");
+        } else if (!(frame = cap_frame(p, ctx->env, parent))) {
+            outcome_err(out, 403, "capability_denied", "delegate: the parent's granter does not resolve");
+        } else {
+            framed_arg a = { frame, ec_ent_field(parent, "grants") };
+            uint64_t pt = 0;
+            bool hpt = ec_ent_uint(parent, "expires_at", &pt);
+            uint8_t ph33[33];
+            memcpy(ph33, ph, 33);
+            mint_bounded(p, ctx, params_field(params, "grants"), author, ph33, false, NULL, NULL,
+                         within_framed, &a, hpt ? &pt : NULL, out);
+        }
     }
-    const char *prefix = "system/handler/";
-    size_t pl = strlen(prefix);
-    if (!ec_startswith(prefix, target) || strlen(target) == pl) {
-        return NULL;
-    }
-    return strdup(target + pl);
+    free(frame);
+    ec_entity_unref(parent);
+    ec_entity_unref(params);
 }
 
-/* §6.2: user-installed handlers MUST NOT register at reserved "system/" paths. */
+/* revoke is authorized on the marker it writes (§6.2): check_grant_covers over
+ * system/capability/revocations/{hex}; written under the handler's own grant. */
+static void cap_revoke(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
+{
+    ec_entity *params = params_entity(ctx->exec);
+    size_t tn = 0;
+    const uint8_t *th = params ? ec_ent_bytes(params, "token", &tn) : NULL;
+    if (!th) { outcome_err(out, 400, "unexpected_params", "revoke: missing token"); ec_entity_unref(params); return; }
+    if (is_zero_bytes(th, tn)) { outcome_err(out, 400, "unexpected_params", "revoke: zero token"); ec_entity_unref(params); return; }
+    char *hex = ec_hex(th, tn);
+    size_t rn = (hex ? strlen(hex) : 0) + 48;
+    char *marker_rel = malloc(rn);
+    if (hex && marker_rel) { snprintf(marker_rel, rn, "system/capability/revocations/%s", hex); }
+    free(hex);
+    ec_value *res = NULL;
+    if (!marker_rel || ec_resource_target(marker_rel, &res) != EC_OK) {
+        free(marker_rel); ec_entity_unref(params);
+        outcome_err(out, 500, "internal_error", NULL);
+        return;
+    }
+    if (!check_grant_covers(p, "system/capability", "revoke", res, ctx->has_cap ? ctx->caller_cap : NULL, ctx->env)) {
+        outcome_err(out, 403, "capability_denied", "revoke: the capability does not cover the marker");
+    } else {
+        char *path = abs_path(p, marker_rel);
+        if (!path || !own_put(p, ctx, path)) {
+            outcome_err(out, 403, "permission_denied", "revoke: outside the capability handler's own grant");
+        } else {
+            char *cur = NULL;
+            if (ec_store_hash_at(p->store, path, &cur) != EC_OK) {
+                ec_value *m = ec_map();
+                ec_entity *mk = NULL;
+                if (kv(m, "token", ec_bytes(th, tn)) && kv(m, "revoked_at", ec_int_u(ec_now_ms())) &&
+                    ec_entity_make_owning("system/capability/revocation", m, &mk) == EC_OK) {
+                    ec_store_bind(p->store, path, mk);
+                    ec_entity_unref(mk);
+                }
+            }
+            free(cur);
+            ec_entity *empty = NULL;
+            if (ec_empty_params(&empty) == EC_OK) { outcome_ok(out, empty); }
+            else { outcome_err(out, 500, "internal_error", NULL); }
+        }
+        free(path);
+    }
+    ec_value_free(res);
+    free(marker_rel);
+    ec_entity_unref(params);
+}
+
+static bool all_hex_lower(const char *s)
+{
+    for (; *s; s++) { if (!strchr("0123456789abcdef", *s)) { return false; } }
+    return true;
+}
+
+/* §6.2 configure: a peer_pattern of one of §6.2's forms; authorized on the policy path it
+ * writes; the entry grants no more than the caller's capability, carries its expiry and
+ * `minted_under` (rule 3); written under the handler's own grant, the chain persisted. */
+static void cap_configure(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
+{
+    ec_entity *params = params_entity(ctx->exec);
+    const char *pp = params ? ec_text_of(ec_ent_field(params, "peer_pattern")) : NULL;
+    char *policy_rel = NULL, *path = NULL;
+    ec_value *res = NULL;
+    if (!pp) { outcome_err(out, 400, "unexpected_params", "configure: missing peer_pattern"); goto done; }
+    if (strcmp(pp, "default") == 0 || ec_is_canonical_peer_id(pp)) {
+        /* ok */
+    } else if (pp[0] && all_hex_lower(pp)) {
+        if (!(strlen(pp) == 66 && pp[0] == '0' && pp[1] == '0')) {
+            outcome_err(out, 400, "invalid_request", "configure: a hex peer_pattern is 00 + 64 lowercase hex");
+            goto done;
+        }
+    } else {
+        if (ec_peer_id_decodes(pp)) { outcome_err(out, 400, "unsupported_key_type", "configure: peer_pattern"); }
+        else { outcome_err(out, 400, "invalid_request", "configure: peer_pattern is none of section 6.2's forms"); }
+        goto done;
+    }
+    size_t n = strlen(pp) + 32;
+    policy_rel = malloc(n);
+    if (!policy_rel) { outcome_err(out, 500, "internal_error", NULL); goto done; }
+    snprintf(policy_rel, n, "system/capability/policy/%s", pp);
+    if (ec_resource_target(policy_rel, &res) != EC_OK) { outcome_err(out, 500, "internal_error", NULL); goto done; }
+    if (!check_grant_covers(p, "system/capability", "configure", res, ctx->has_cap ? ctx->caller_cap : NULL, ctx->env)) {
+        outcome_err(out, 403, "capability_denied", "configure: the capability does not cover the policy path");
+        goto done;
+    }
+    const ec_value *g = ec_ent_field(params, "grants");
+    if (mint_readability_refusal(g, out) || mint_peers_refusal(g, out)) { goto done; }
+    if (ctx->has_cap && !grants_within_capability(p, g, ctx->caller_cap, ctx->env)) {
+        outcome_err(out, 403, "scope_exceeds_authority", "configure: the entry grants more than the caller's capability covers");
+        goto done;
+    }
+    /* the entry: params' data less expires_at / parent / minted_under */
+    ec_value *data = ec_map();
+    for (size_t i = 0; data && params->data->kind == EC_MAP && i < params->data->as.map.len; i++) {
+        const char *k = ec_text_of(params->data->as.map.entries[i].key);
+        if (k && (strcmp(k, "expires_at") == 0 || strcmp(k, "parent") == 0 || strcmp(k, "minted_under") == 0)) {
+            continue;
+        }
+        ec_value *ck = ec_value_clone(params->data->as.map.entries[i].key);
+        ec_value *cv = ec_value_clone(params->data->as.map.entries[i].val);
+        if (!ck || !cv || ec_map_put(data, ck, cv) != EC_OK) { ec_value_free(ck); ec_value_free(cv); }
+    }
+    if (ctx->has_cap && ctx->caller_cap) {
+        uint64_t ex = 0;
+        if (ec_ent_uint(ctx->caller_cap, "expires_at", &ex)) {
+            if (ex <= ec_now_ms()) {
+                ec_value_free(data);
+                outcome_err(out, 403, "capability_expired",
+                            "configure: the presented capability's expires_at is not later than the mint");
+                goto done;
+            }
+            kv(data, "expires_at", ec_int_u(ex));
+        }
+        kv(data, "minted_under", ec_bytes(ctx->caller_cap->hash, 33));
+    }
+    ec_entity *entry = NULL;
+    if (!data || ec_entity_make_owning("system/capability/policy-entry", data, &entry) != EC_OK) {
+        outcome_err(out, 500, "internal_error", NULL);
+        goto done;
+    }
+    path = abs_path(p, policy_rel);
+    if (!path || !retain_chain(p, ctx) || !own_put(p, ctx, path)) {
+        ec_entity_unref(entry);
+        outcome_err(out, 403, "permission_denied", "configure: outside the capability handler's own grant");
+        goto done;
+    }
+    ec_store_bind(p->store, path, entry);
+    ec_entity_unref(entry);
+    ec_entity *empty = NULL;
+    if (ec_empty_params(&empty) == EC_OK) { outcome_ok(out, empty); }
+    else { outcome_err(out, 500, "internal_error", NULL); }
+done:
+    free(path);
+    free(policy_rel);
+    ec_value_free(res);
+    ec_entity_unref(params);
+}
+
+static void h_capability(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
+{
+    const char *op = ctx->op;
+    if (strcmp(op, "request") == 0) { cap_request(p, ctx, out); return; }
+    if (strcmp(op, "delegate") == 0) { cap_delegate(p, ctx, out); return; }
+    if (strcmp(op, "revoke") == 0) { cap_revoke(p, ctx, out); return; }
+    if (strcmp(op, "configure") == 0) { cap_configure(p, ctx, out); return; }
+    op501(out, op);
+}
+
+/* ── handlers handler (§6.2 / §6.13(a)) — register/unregister ────────────────── */
+
+/* The install pattern is the resource's: one effective target, concrete,
+ * system/handler/{pattern} (§6.2). malloc'd or NULL with an outcome. */
+static char *register_pattern(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
+{
+    ec_effective eff;
+    if (ec_cap_effective_targets(p->local, ctx->exec, &eff) != EC_OK) {
+        ec_cap_effective_free(&eff);
+        outcome_err(out, 500, "internal_error", NULL);
+        return NULL;
+    }
+    char *r = NULL;
+    if (!eff.had_resource || eff.len == 0) {
+        outcome_err(out, 400, "path_required", "register/unregister require a resource target");
+    } else if (eff.len > 1) {
+        outcome_err(out, 400, "ambiguous_resource", "register/unregister require exactly one resource target");
+    } else if (is_pattern_path(eff.items[0].s) || ends_with_slash(eff.items[0].s)) {
+        outcome_err(out, 400, "malformed_resource", eff.items[0].s);
+    } else {
+        char *prefix = abs_path(p, "system/handler/");
+        char *target = NULL;
+        if (prefix && ec_canonicalize(p->local, eff.items[0].s, &target) == EC_OK &&
+            ec_startswith(prefix, target) && strlen(target) > strlen(prefix)) {
+            r = strdup(target + strlen(prefix));
+        } else {
+            outcome_err(out, 400, "invalid_resource", "resource target MUST be system/handler/{pattern}");
+        }
+        free(prefix);
+        free(target);
+    }
+    ec_cap_effective_free(&eff);
+    return r;
+}
+
 static bool is_reserved_system_pattern(const char *pattern)
 {
     return strcmp(pattern, "system") == 0 || ec_startswith("system/", pattern);
 }
 
-static void h_handlers(ec_peer *p, ec_conn *conn, const ec_envelope *env,
-                       const ec_entity *exec, const ec_entity *caller_cap,
-                       const char *op, const char *handler_pattern, ec_outcome *out)
+static char *rel2(const char *dir, const char *rest)
 {
-    (void)handler_pattern;   /* §6.3's path check is the tree handler's; carried for the interface */
-    (void)conn; (void)env; (void)caller_cap;
-    bool is_register = strcmp(op, "register") == 0;
-    bool is_unregister = strcmp(op, "unregister") == 0;
-    if (!is_register && !is_unregister) {
-        outcome_err(out, 501, "unsupported_operation", op);
-        return;
-    }
-    char *pattern = register_pattern(exec);
-    if (!pattern) {
-        const char *target = exec_resource_target(exec);
-        if (!target) {
-            outcome_err(out, 400, "ambiguous_resource",
-                        "register/unregister require exactly one resource target");
-        } else {
-            outcome_err(out, 400, "invalid_resource",
-                        "resource target MUST be system/handler/{pattern}");
-        }
-        return;
-    }
+    size_t n = strlen(dir) + strlen(rest) + 1;
+    char *s = malloc(n);
+    if (s) { snprintf(s, n, "%s%s", dir, rest); }
+    return s;
+}
 
-    if (is_register && is_reserved_system_pattern(pattern)) {
-        char msg[320];
-        snprintf(msg, sizeof msg,
-                 "\xc2\xa7" "6.2: user-installed handlers MUST NOT register at system/* paths: %s",
-                 pattern); /* U+00A7 SECTION SIGN, UTF-8 */
-        free(pattern);
-        outcome_err(out, 403, "forbidden_pattern", msg);
-        return;
+static void handlers_register(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
+{
+    char *pattern = register_pattern(p, ctx, out);
+    if (!pattern) { return; }
+    ec_entity *req = NULL;
+    char *interface_rel = NULL, *grants_rel = NULL;
+    char **writes = NULL;
+    size_t nwrites = 0;
+    ec_entity *token = NULL, *sig = NULL;
+    if (is_reserved_system_pattern(pattern)) {
+        outcome_err(out, 403, "forbidden_pattern",
+                    "section 6.2: user-installed handlers MUST NOT register at system/* paths");
+        goto done;
     }
-
-    if (is_unregister) {
-        char *grants_path = NULL;
-        size_t gn = strlen(pattern) + 64;
-        grants_path = malloc(strlen(p->local) + gn);
-        if (grants_path) {
-            snprintf(grants_path, strlen(p->local) + gn,
-                     "/%s/system/capability/grants/%s", p->local, pattern);
-            ec_entity *g = ec_store_get_at(p->store, grants_path);
-            if (g) {
-                char *ghex = ec_hex(g->hash, 33);
-                if (ghex) {
-                    size_t n = strlen(p->local) + strlen(ghex) + 32;
-                    char *sig_path = malloc(n);
-                    if (sig_path) {
-                        snprintf(sig_path, n, "/%s/system/signature/%s", p->local, ghex);
-                        ec_store_unbind(p->store, sig_path);
-                        free(sig_path);
-                    }
-                    free(ghex);
-                }
-                ec_store_unbind(p->store, grants_path);
-                ec_entity_unref(g);
-            }
-            free(grants_path);
-        }
-        char *pat_path = abs_path(p, pattern);
-        if (pat_path) { ec_store_unbind(p->store, pat_path); free(pat_path); }
-        size_t hn = strlen(p->local) + strlen(pattern) + 32;
-        char *iface_path = malloc(hn);
-        if (iface_path) {
-            snprintf(iface_path, hn, "/%s/system/handler/%s", p->local, pattern);
-            ec_store_unbind(p->store, iface_path);
-            free(iface_path);
-        }
-        free(pattern);
-        ec_entity *ep = NULL;
-        if (ec_empty_params(&ep) == EC_OK) { outcome_ok(out, ep); }
-        else { outcome_err(out, 500, "internal_error", NULL); }
-        return;
-    }
-
-    /* register */
-    ec_entity *req = ec_ent_entity_field(exec, "params");
-    if (!req) {
-        free(pattern);
-        outcome_err(out, 400, "unexpected_params", "register: missing params");
-        return;
-    }
+    req = params_entity(ctx->exec);
+    if (!req) { outcome_err(out, 400, "unexpected_params", "register: missing params"); goto done; }
     if (strcmp(req->type, "system/handler/register-request") != 0) {
-        free(pattern); ec_entity_unref(req);
         outcome_err(out, 400, "unexpected_params", "register expects register-request");
-        return;
+        goto done;
     }
-    const ec_value *manifest = ec_ent_map_field(req, "manifest");
-    const char *name = manifest ? ec_v_text(manifest, "name") : NULL;
+    interface_rel = rel2("system/handler/", pattern);
+    grants_rel = rel2("system/capability/grants/", pattern);
+    const ec_value *manifest = ec_ent_field(req, "manifest");
+    if (manifest && manifest->kind != EC_MAP) { manifest = NULL; }
+    const ec_value *mp = present(manifest ? ec_map_get(manifest, "pattern") : NULL);
+    if (mp && !(ec_text_of(mp) && strcmp(ec_text_of(mp), pattern) == 0)) {
+        outcome_err(out, 400, "manifest_pattern_mismatch", "register: manifest.pattern is not the resource's pattern");
+        goto done;
+    }
+    const char *name = manifest ? ec_text_of(ec_map_get(manifest, "name")) : NULL;
     if (!name) { name = pattern; }
-    const ec_value *operations = manifest ? ec_v_get(manifest, "operations") : NULL;
-    if (!operations || operations->kind != EC_MAP) { operations = NULL; }
-
-    /* (1) handler manifest at the pattern path */
-    {
-        ec_value *hm = ec_map();
-        ec_value *k = hm ? ec_text("interface") : NULL;
-        size_t n = strlen("system/handler/") + strlen(pattern) + 1;
-        char *iface_rel = malloc(n);
-        if (iface_rel) { snprintf(iface_rel, n, "system/handler/%s", pattern); }
-        ec_entity *he = NULL;
-        if (hm && k && iface_rel &&
-            ec_map_put(hm, k, ec_text(iface_rel)) == EC_OK &&
-            ec_entity_make_owning("system/handler", hm, &he) == EC_OK) {
-            char *path = abs_path(p, pattern);
-            if (path) { ec_store_bind(p->store, path, he); free(path); }
-            ec_entity_unref(he);
+    const ec_value *operations = manifest ? ec_map_get(manifest, "operations") : NULL;
+    const ec_value *expr_path = manifest ? ec_map_get(manifest, "expression_path") : NULL;
+    const ec_value *internal_scope = manifest ? ec_map_get(manifest, "internal_scope") : NULL;
+    const ec_value *max_scope = manifest ? ec_map_get(manifest, "max_scope") : NULL;
+    const ec_value *ckeys = manifest ? ec_map_get(manifest, "constraint_keys") : NULL;
+    const ec_value *rs = ec_ent_field(req, "requested_scope");
+    const ec_value *grant_scope = NULL;
+    ec_value *empty_scope = ec_array();
+    if (rs && rs->kind == EC_ARRAY) { grant_scope = rs; }
+    else if (internal_scope && internal_scope->kind == EC_ARRAY) { grant_scope = internal_scope; }
+    else { grant_scope = empty_scope; }
+    const ec_entity *authority = ctx->has_cap ? ctx->caller_cap : NULL;
+    if (!authority) {
+        ec_value_free(empty_scope);
+        outcome_err(out, 403, "capability_denied", "register: a mint at no authority");
+        goto done;
+    }
+    if (!grants_within_capability(p, grant_scope, authority, ctx->env)) {
+        ec_value_free(empty_scope);
+        outcome_err(out, 403, "scope_exceeds_authority", "register: the handler's grant exceeds the authority of this access");
+        goto done;
+    }
+    uint64_t created_at = ec_now_ms(), expiry = 0;
+    bool hexp = ec_ent_uint(authority, "expires_at", &expiry);
+    if (hexp && expiry <= created_at) {
+        ec_value_free(empty_scope);
+        outcome_err(out, 403, "capability_expired", "register: the presented capability's expires_at is not later than the mint");
+        goto done;
+    }
+    /* A `register` at a caller's request performs all five writes (§6.2): the grant's
+     * `minted_under` is the link back to the token that authorized it. */
+    ec_value *gs = ec_value_clone(grant_scope);
+    ec_value_free(empty_scope);
+    if (!gs || mint_token_ex(p, p->identity->identity_hash, gs, authority->hash, "minted_under",
+                             created_at, hexp ? &expiry : NULL, false, &token, &sig) != EC_OK) {
+        outcome_err(out, 500, "internal_error", NULL);
+        goto done;
+    }
+    const ec_value *types = ec_ent_field(req, "types");
+    size_t ntypes = (types && types->kind == EC_MAP) ? types->as.map.len : 0;
+    writes = calloc(3 + ntypes, sizeof(char *));
+    if (!writes) { outcome_err(out, 500, "internal_error", NULL); goto done; }
+    writes[nwrites++] = abs_path(p, pattern);
+    writes[nwrites++] = abs_path(p, interface_rel);
+    writes[nwrites++] = abs_path(p, grants_rel);
+    for (size_t i = 0; i < ntypes; i++) {
+        const char *tn = ec_text_of(types->as.map.entries[i].key);
+        if (!tn) { continue; }
+        char *r = rel2("system/type/", tn);
+        writes[nwrites++] = r ? abs_path(p, r) : NULL;
+        free(r);
+    }
+    bool ok = retain_chain(p, ctx);
+    for (size_t i = 0; ok && i < nwrites; i++) { ok = writes[i] && own_put(p, ctx, writes[i]); }
+    if (!ok) {
+        outcome_err(out, 403, "permission_denied", "register: outside the handlers handler's own grant");
+        goto done;
+    }
+    /* the handler entity */
+    ec_value *hd = ec_map();
+    bool hok = kv(hd, "interface", ec_text(interface_rel));
+    if (hok && expr_path && expr_path->kind == EC_TEXT) { hok = kv(hd, "expression_path", ec_value_clone(expr_path)); }
+    if (hok && internal_scope) { hok = kv(hd, "internal_scope", ec_value_clone(internal_scope)); }
+    if (hok && max_scope && max_scope->kind == EC_ARRAY) { hok = kv(hd, "max_scope", ec_value_clone(max_scope)); }
+    if (hok && ckeys && ckeys->kind == EC_ARRAY) { hok = kv(hd, "constraint_keys", ec_value_clone(ckeys)); }
+    ec_entity *he = NULL;
+    if (!hok || ec_entity_make_owning("system/handler", hd, &he) != EC_OK) {
+        if (!hok) { ec_value_free(hd); }
+        outcome_err(out, 500, "internal_error", NULL);
+        goto done;
+    }
+    ec_store_bind(p->store, writes[0], he);
+    ec_entity_unref(he);
+    for (size_t i = 0, w = 3; i < ntypes; i++) {
+        const char *tn = ec_text_of(types->as.map.entries[i].key);
+        if (!tn) { continue; }
+        const ec_value *tv = types->as.map.entries[i].val;
+        ec_value *data;
+        if (tv->kind == EC_MAP) {
+            data = ec_value_clone(tv);
         } else {
-            ec_value_free(k); ec_value_free(hm);
+            data = ec_map();
+            if (!kv(data, "def", ec_value_clone(tv))) { ec_value_free(data); data = NULL; }
         }
-        free(iface_rel);
-    }
-    /* (3)+(4) self-issued signed grant + grant signature at §3.5 */
-    {
-        const ec_value *scope = NULL;
-        const ec_value *rs = ec_ent_field(req, "requested_scope");
-        if (rs && rs->kind == EC_ARRAY) { scope = rs; }
-        ec_value *grants = ec_array();
-        if (grants) {
-            if (scope) {
-                for (size_t i = 0; i < scope->as.arr.len; i++) {
-                    ec_value *c = ec_value_clone(scope->as.arr.items[i]);
-                    if (c) { ec_array_push(grants, c); }
-                }
-            }
-            ec_entity *token = NULL, *sig = NULL;
-            if (mint_token(p, p->identity->identity_hash, grants, NULL, &token, &sig) == EC_OK) {
-                size_t gpn = strlen(p->local) + strlen(pattern) + 48;
-                char *gpath = malloc(gpn);
-                if (gpath) {
-                    snprintf(gpath, gpn, "/%s/system/capability/grants/%s", p->local, pattern);
-                    ec_store_bind(p->store, gpath, token);
-                    free(gpath);
-                }
-                char *thex = ec_hex(token->hash, 33);
-                if (thex) {
-                    size_t spn = strlen(p->local) + strlen(thex) + 32;
-                    char *spath = malloc(spn);
-                    if (spath) {
-                        snprintf(spath, spn, "/%s/system/signature/%s", p->local, thex);
-                        ec_store_bind(p->store, spath, sig);
-                        free(spath);
-                    }
-                    free(thex);
-                }
-                ec_entity_unref(token);
-                ec_entity_unref(sig);
-            }
+        ec_entity *te = NULL;
+        if (data && ec_entity_make_owning("system/type", data, &te) == EC_OK) {
+            ec_store_bind(p->store, writes[w], te);
+            ec_entity_unref(te);
         }
+        w++;
     }
-    /* (5) handler interface entity (discovery index) */
-    {
-        ec_value *im = ec_map();
-        bool bad = !im;
-        ec_value *k;
-        k = ec_text("pattern"); bad |= !k || ec_map_put(im, k, ec_text(pattern)) != EC_OK;
-        k = ec_text("name"); bad |= !k || ec_map_put(im, k, ec_text(name)) != EC_OK;
-        k = ec_text("operations");
-        bad |= !k || ec_map_put(im, k, operations ? ec_value_clone(operations) : ec_map()) != EC_OK;
-        ec_entity *ie = NULL;
-        if (!bad && ec_entity_make_owning("system/handler/interface", im, &ie) == EC_OK) {
-            size_t n = strlen(p->local) + strlen(pattern) + 32;
-            char *path = malloc(n);
-            if (path) {
-                snprintf(path, n, "/%s/system/handler/%s", p->local, pattern);
-                ec_store_bind(p->store, path, ie);
-                free(path);
-            }
-            ec_entity_unref(ie);
-        } else {
-            ec_value_free(im);
-        }
+    ec_store_bind(p->store, writes[2], token);
+    char *sp = hex_path(p, "system/signature/", token->hash);
+    if (sp) { ec_store_bind(p->store, sp, sig); free(sp); }
+    ec_value *im = ec_map();
+    ec_entity *ie = NULL;
+    bool iok = kv(im, "pattern", ec_text(pattern)) && kv(im, "name", ec_text(name)) &&
+               kv(im, "operations", operations ? ec_value_clone(operations) : ec_map());
+    if (iok && ec_entity_make_owning("system/handler/interface", im, &ie) == EC_OK) {
+        ec_store_bind(p->store, writes[1], ie);
+        ec_entity_unref(ie);
+    } else if (!iok) {
+        ec_value_free(im);
     }
-    /* result */
-    {
-        ec_value *m = ec_map();
-        ec_value *k = m ? ec_text("pattern") : NULL;
-        ec_entity *r = NULL;
-        if (m && k && ec_map_put(m, k, ec_text(pattern)) == EC_OK &&
-            ec_entity_make_owning("system/handler/register-result", m, &r) == EC_OK) {
-            outcome_ok(out, r);
-        } else {
-            ec_value_free(k); ec_value_free(m);
-            outcome_err(out, 500, "internal_error", NULL);
-        }
+    ec_value *rm = ec_map();
+    ec_entity *rr = NULL;
+    if (kv(rm, "pattern", ec_text(pattern)) && kv(rm, "grant", ec_value_clone(token->data)) &&
+        ec_entity_make_owning("system/handler/register-result", rm, &rr) == EC_OK) {
+        outcome_ok(out, rr);
+    } else {
+        outcome_err(out, 500, "internal_error", NULL);
     }
-    free(pattern);
+done:
+    for (size_t i = 0; i < nwrites; i++) { free(writes[i]); }
+    free(writes);
+    ec_entity_unref(token);
+    ec_entity_unref(sig);
+    free(interface_rel);
+    free(grants_rel);
     ec_entity_unref(req);
+    free(pattern);
+}
+
+/* Removes the handler, its interface and its grant; NOT the grant's signature (rev 5:
+ * unregister removes no signature). */
+static void handlers_unregister(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
+{
+    char *pattern = register_pattern(p, ctx, out);
+    if (!pattern) { return; }
+    char *hp = abs_path(p, pattern);
+    ec_entity *h = hp ? ec_store_get_at(p->store, hp) : NULL;
+    if (!h || strcmp(h->type, "system/handler") != 0) {
+        outcome_err(out, 404, "not_registered", "unregister: no system/handler at the pattern");
+    } else {
+        char *g = rel2("system/capability/grants/", pattern), *i = rel2("system/handler/", pattern);
+        char *paths[3] = { g ? abs_path(p, g) : NULL, abs_path(p, pattern), i ? abs_path(p, i) : NULL };
+        bool ok = true;
+        for (int k = 0; k < 3 && ok; k++) { ok = paths[k] && own_put(p, ctx, paths[k]); }
+        if (!ok) {
+            outcome_err(out, 403, "permission_denied", "unregister: outside the handlers handler's own grant");
+        } else {
+            for (int k = 0; k < 3; k++) { ec_store_unbind(p->store, paths[k]); }
+            ec_entity *empty = NULL;
+            if (ec_empty_params(&empty) == EC_OK) { outcome_ok(out, empty); }
+            else { outcome_err(out, 500, "internal_error", NULL); }
+        }
+        for (int k = 0; k < 3; k++) { free(paths[k]); }
+        free(g);
+        free(i);
+    }
+    ec_entity_unref(h);
+    free(hp);
+    free(pattern);
+}
+
+static void h_handlers(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
+{
+    if (strcmp(ctx->op, "register") == 0) { handlers_register(p, ctx, out); return; }
+    if (strcmp(ctx->op, "unregister") == 0) { handlers_unregister(p, ctx, out); return; }
+    op501(out, ctx->op);
 }
 
 /* ── §9.5 type registry (render-from-model) + system/type:validate ───────────── */
@@ -1878,8 +1942,12 @@ static void h_handlers(ec_peer *p, ec_conn *conn, const ec_envelope *env,
  */
 static ec_status publish_core_types(ec_peer *p)
 {
-    for (size_t i = 0; i < ec_core_typedefs_count; i++) {
-        ec_value *data = ec_core_typedefs[i].build();
+    size_t total = ec_core_typedefs_count + ec_type_handler_typedefs_count;
+    for (size_t k = 0; k < total; k++) {
+        const ec_core_typedef *td = k < ec_core_typedefs_count
+                                    ? &ec_core_typedefs[k]
+                                    : &ec_type_handler_typedefs[k - ec_core_typedefs_count];
+        ec_value *data = td->build();
         if (!data) {
             return EC_ERR_OOM;
         }
@@ -1887,13 +1955,13 @@ static ec_status publish_core_types(ec_peer *p)
         if (ec_entity_make_owning("system/type", data, &e) != EC_OK) {
             return EC_ERR_OOM;       /* data consumed by make_owning */
         }
-        size_t n = strlen(p->local) + strlen(ec_core_typedefs[i].name) + 32;
+        size_t n = strlen(p->local) + strlen(td->name) + 32;
         char *path = malloc(n);
         if (!path) {
             ec_entity_unref(e);
             return EC_ERR_OOM;
         }
-        snprintf(path, n, "/%s/system/type/%s", p->local, ec_core_typedefs[i].name);
+        snprintf(path, n, "/%s/system/type/%s", p->local, td->name);
         ec_store_bind(p->store, path, e);
         free(path);
         ec_entity_unref(e);
@@ -1909,9 +1977,9 @@ static ec_status publish_core_types(ec_peer *p)
  * TypeHandler. An unknown type is a verdict (valid:false, kind:unknown_type), not a 4xx —
  * the request itself is well-formed.
  */
-static void h_type(ec_peer *p, ec_conn *conn, const ec_envelope *env,
-                   const ec_entity *exec, const ec_entity *caller_cap,
-                   const char *op, const char *handler_pattern, ec_outcome *out)
+static void type_validate(ec_peer *p, ec_conn *conn, const ec_envelope *env,
+                          const ec_entity *exec, const ec_entity *caller_cap,
+                          const char *op, const char *handler_pattern, ec_outcome *out)
 {
     (void)handler_pattern;   /* §6.3's path check is the tree handler's; carried for the interface */
     (void)conn; (void)env; (void)caller_cap;
@@ -1930,7 +1998,8 @@ static void h_type(ec_peer *p, ec_conn *conn, const ec_envelope *env,
         outcome_err(out, 400, "unexpected_params", "validate-request missing entity");
         return;
     }
-    const char *type_path = ec_ent_text(req, "type_path");
+    /* §3.10 validate-request: {entity, type_name?} */
+    const char *type_path = ec_ent_text(req, "type_name");
     const char *type_name = type_path ? type_path : subject->type;
 
     /* resolve the type definition from the local registry */
@@ -1953,7 +2022,7 @@ static void h_type(ec_peer *p, ec_conn *conn, const ec_envelope *env,
             ec_value *k;
             k = ec_text("kind"); bad |= !k || ec_map_put(v, k, ec_text("unknown_type")) != EC_OK;
             k = ec_text("field"); bad |= !k || ec_map_put(v, k, ec_text(type_name)) != EC_OK;
-            k = ec_text("message"); bad |= !k || ec_map_put(v, k, ec_text("no registered type definition")) != EC_OK;
+            k = ec_text("reason"); bad |= !k || ec_map_put(v, k, ec_text("no registered type definition")) != EC_OK;
         }
         ec_entity *r = NULL;
         if (!bad && ec_array_push(vs, v) == EC_OK) {
@@ -2007,7 +2076,7 @@ static void h_type(ec_peer *p, ec_conn *conn, const ec_envelope *env,
                 bool vb = !viol;
                 k = ec_text("kind"); vb |= !k || ec_map_put(viol, k, ec_text("missing_required_field")) != EC_OK;
                 k = ec_text("field"); vb |= !k || ec_map_put(viol, k, ec_text(fname)) != EC_OK;
-                k = ec_text("message"); vb |= !k || ec_map_put(viol, k, ec_text("required field absent")) != EC_OK;
+                k = ec_text("reason"); vb |= !k || ec_map_put(viol, k, ec_text("required field absent")) != EC_OK;
                 if (vb || ec_array_push(violations, viol) != EC_OK) {
                     ec_value_free(viol);
                     bad = true;
@@ -2069,121 +2138,76 @@ static void h_type(ec_peer *p, ec_conn *conn, const ec_envelope *env,
     ec_entity_unref(req);
 }
 
-/* ── §7a conformance handlers ────────────────────────────────────────────────── */
-
-static void h_validate_echo(ec_peer *p, ec_conn *conn, const ec_envelope *env,
-                            const ec_entity *exec, const ec_entity *caller_cap,
-                            const char *op, const char *handler_pattern, ec_outcome *out)
+static void h_type(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
 {
-    (void)handler_pattern;   /* §6.3's path check is the tree handler's; carried for the interface */
-    (void)p; (void)conn; (void)env; (void)caller_cap;
-    if (strcmp(op, "echo") != 0) {
-        outcome_err(out, 501, "unsupported_operation", op);
-        return;
-    }
-    ec_entity *params = ec_ent_entity_field(exec, "params");
-    if (params) {
-        outcome_ok(out, params);   /* transfers the +1 ref */
-    } else {
-        outcome_err(out, 400, "invalid_params", "echo requires a params entity");
-    }
+    type_validate(p, ctx->conn, ctx->env, ctx->exec, ctx->caller_cap, ctx->op, ctx->handler_pattern, out);
 }
 
-/*
- * §6.13(b) handler-facing outbound dispatch: originate an EXECUTE back to the caller
- * (validator-as-B) over the SAME inbound connection (§6.11 reentry; NOT a fresh dial) and
- * await its response. The reentry capability + granter + cap-signature travel in `included`
- * exactly as a session EXECUTE carries its §5.8 authority chain. *out_resp is the response
- * envelope (+1 ref; caller frees) or NULL. The whole authority is caller-supplied (the
- * validator minted the reentry cap); we sign the EXECUTE with our own identity.
- */
-/* granters/cap_sigs are PLURAL (GUIDE-CONFORMANCE §7a.1, 0.8.2.19) so a K-of-N root can
- * present every granter identity and every link signature; the ordinary single-granter
- * case is a list of one. Every member goes into `included` because §5.5's chain walk
- * resolves granters and signers BY HASH out of that map — a granter left out is a link the
- * verifier cannot reach, which fails closed and reads as the peer refusing the credential
- * form rather than as a carrier we truncated.
- *
- * capability == NULL is the AMBIENT arm: the EXECUTE carries no `capability` field at all.
- * An empty hash would NOT do — that is a present field resolving to nothing, which §5.2
- * reads as an unresolvable capability rather than as its absence. */
-static ec_status outbound_dispatch(ec_peer *p, ec_conn *conn, const char *uri,
-                                   const char *operation, ec_entity *params,
-                                   ec_entity *capability,
-                                   ec_entity **granters, size_t n_granters,
-                                   ec_entity **cap_sigs, size_t n_cap_sigs,
-                                   ec_value *resource,
-                                   ec_envelope **out_resp)
+/* ── §7a conformance handlers ────────────────────────────────────────────────── */
+
+static void h_validate_echo(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
 {
-    *out_resp = NULL;
-    if (!conn || !conn->io) {
-        return EC_ERR_BAD_INPUT;     /* no live reentry seam */
-    }
+    (void)p;
+    if (strcmp(ctx->op, "echo") != 0) { op501(out, ctx->op); return; }
+    ec_entity *params = params_entity(ctx->exec);
+    if (params) { outcome_ok(out, params); }
+    else { outcome_err(out, 400, "invalid_params", "echo requires a params entity"); }
+}
+
+/* §6.11 handler-facing outbound dispatch over the SAME inbound connection (the reentry
+ * seam). `carried` go in `included` (§5.5 resolves granters and signers by hash out of
+ * it). capability == NULL is the AMBIENT arm: the EXECUTE carries no `capability`. The
+ * EXECUTE carries `audience` = the session's peer (§3.2: required with author). */
+static ec_envelope *outbound_dispatch(ec_peer *p, ec_conn *conn, const char *uri, const char *operation,
+                                      ec_entity *params, const ec_entity *capability,
+                                      ec_entity **carried, size_t ncarried, ec_value *resource)
+{
+    if (!conn || !conn->io) { ec_value_free(resource); return NULL; }
     pthread_mutex_lock(&conn->lock);
     int n = ++conn->out_counter;
     pthread_mutex_unlock(&conn->lock);
     char rid[32];
     snprintf(rid, sizeof(rid), "out-%d", n);
-
     ec_entity *exec = NULL;
-    ec_status st = ec_make_execute(rid, uri, operation, params,
-                                   p->identity->identity_hash,
-                                   capability ? capability->hash : NULL, resource, &exec);
-    if (st != EC_OK) {
-        return st;                   /* resource consumed by make_execute on success only */
+    if (ec_make_execute_ex(rid, uri, operation, params, p->identity->identity_hash,
+                           capability ? capability->hash : NULL, resource,
+                           conn->remote_peer_id, NULL, &exec) != EC_OK) {
+        return NULL;
     }
     ec_entity *exec_sig = NULL;
-    st = ec_identity_sign(p->identity, exec, &exec_sig);
-    if (st != EC_OK) {
-        ec_entity_unref(exec);
-        return st;
-    }
     ec_envelope *req = NULL;
-    st = ec_env_new(exec, &req);
-    ec_entity_unref(exec);
-    if (st != EC_OK) {
+    if (ec_identity_sign(p->identity, exec, &exec_sig) != EC_OK || ec_env_new(exec, &req) != EC_OK) {
+        ec_entity_unref(exec);
         ec_entity_unref(exec_sig);
-        return st;
+        return NULL;
     }
-    /* §5.8 authority chain travels in included (reentry cap + granters + our peer + sigs) */
-    if (capability) {
-        ec_env_add(req, capability);
-        for (size_t i = 0; i < n_granters; i++) { ec_env_add(req, granters[i]); }
-        for (size_t i = 0; i < n_cap_sigs; i++) { ec_env_add(req, cap_sigs[i]); }
-    }
+    ec_entity_unref(exec);
+    if (capability) { ec_env_add(req, (ec_entity *)capability); }
+    for (size_t i = 0; i < ncarried; i++) { ec_env_add(req, carried[i]); }
     ec_env_add(req, p->identity->peer_entity);
     ec_env_add(req, exec_sig);
     ec_entity_unref(exec_sig);
-
-    *out_resp = ec_io_outbound(conn->io, req);
+    ec_envelope *resp = ec_io_outbound(conn->io, req);
     ec_env_free(req);
-    return EC_OK;
+    return resp;
 }
 
-
-/* Decode an ARRAY of nested entities at `key`, falling back to the SINGULAR spelling as a
- * list of one (the §7a.1 transitional carriers). Returns false when the key is absent or
- * not a list AND the singular is absent too; the caller reads *out_len == 0 as "no
- * credential here".
- *
- * An array whose members do not all decode is a MALFORMED carrier and yields false with
- * an EMPTY list, never a silently shorter one, because the caller's all-or-none test
- * would then read a partial credential as a complete one. */
+/* An ARRAY of nested entities at `key` (plural carrier), falling back to the SINGULAR
+ * spelling as a list of one. *present_out: the key held an array or the singular held an
+ * entity. false = malformed (a member that does not decode). */
 static bool entity_list_field(const ec_entity *e, const char *key, const char *singular,
-                              ec_entity ***out, size_t *out_len)
+                              ec_entity ***out, size_t *out_len, bool *present_out)
 {
     *out = NULL;
     *out_len = 0;
+    *present_out = false;
     const ec_value *v = ec_ent_field(e, key);
     if (v && v->kind == EC_ARRAY) {
+        *present_out = true;
         size_t n = v->as.arr.len;
-        if (n == 0) {
-            return true;    /* present, empty -> partial; the caller's count sees 0 */
-        }
+        if (n == 0) { return true; }
         ec_entity **items = calloc(n, sizeof(*items));
-        if (!items) {
-            return false;
-        }
+        if (!items) { return false; }
         for (size_t i = 0; i < n; i++) {
             if (ec_entity_of_cbor(v->as.arr.items[i], &items[i]) != EC_OK || !items[i]) {
                 for (size_t j = 0; j < i; j++) { ec_entity_unref(items[j]); }
@@ -2195,575 +2219,536 @@ static bool entity_list_field(const ec_entity *e, const char *key, const char *s
         *out_len = n;
         return true;
     }
+    if (v && v->kind != EC_NULL && !singular) { return false; }
+    if (!singular) { return true; }
     ec_entity *one = ec_ent_entity_field(e, singular);
-    if (!one) {
-        return false;
-    }
+    if (!one) { return true; }
     ec_entity **items = calloc(1, sizeof(*items));
     if (!items) { ec_entity_unref(one); return false; }
     items[0] = one;
     *out = items;
     *out_len = 1;
+    *present_out = true;
     return true;
 }
 
-static void entity_list_free(ec_entity **items, size_t len)
+static void entity_list_free(ec_entity **items, size_t n)
 {
-    if (!items) { return; }
-    for (size_t i = 0; i < len; i++) { ec_entity_unref(items[i]); }
+    for (size_t i = 0; i < n; i++) { ec_entity_unref(items[i]); }
     free(items);
 }
 
-/*
- * dispatch-outbound (§6.13(b)/§6.11) — the real reentry relay (S4). A *generic relay*: the
- * params carry {target, operation, value, reentry_capability, reentry_granter,
- * reentry_cap_signature}. `value` is the downstream's params data and MUST be forwarded
- * VERBATIM (never re-wrapped/inspected — re-wrapping double-nests it, the keystone matrix
- * non-conformance, RULINGS-CONCURRENCY-GATE-7b-MATRIX-2026-06-13 #2). We originate an
- * EXECUTE back to the caller over the inbound connection (system/handler/{target}:{op})
- * with the caller-minted reentry authority, and return {status, result} from the
- * downstream response. With no live reentry seam → honest 503. OFF by default (--validate).
- */
-static void h_validate_dispatch_outbound(ec_peer *p, ec_conn *conn, const ec_envelope *env,
-                                         const ec_entity *exec, const ec_entity *caller_cap,
-                                         const char *op, const char *handler_pattern, ec_outcome *out)
+static void h_validate_dispatch_outbound(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
 {
-    (void)caller_cap;
-    if (strcmp(op, "dispatch") != 0) {
-        outcome_err(out, 501, "unsupported_operation", op);
-        return;
-    }
-    ec_entity *params = ec_ent_entity_field(exec, "params");
-    if (!params) {
-        outcome_err(out, 400, "invalid_params", "dispatch-outbound requires a params entity");
-        return;
-    }
-    const char *target = ec_ent_text(params, "target");
-    const char *operation = ec_ent_text(params, "operation");
-    const ec_value *value = ec_ent_field(params, "value");
+    if (strcmp(ctx->op, "dispatch") != 0) { op501(out, ctx->op); return; }
+    ec_entity *params = params_entity(ctx->exec);
+    if (!params) { outcome_err(out, 400, "invalid_params", "dispatch-outbound requires params"); return; }
+    const char *target = ec_text_of(ec_ent_field(params, "target"));
+    const char *operation = ec_text_of(ec_ent_field(params, "operation"));
     if (!target) { target = ""; }
     if (!operation) { operation = ""; }
-
-    /* GUIDE-CONFORMANCE §7a.1: PLURAL carriers [0.8.2.19]. Arrays, and the single-granter
-     * case is an array of ONE. They were singular, which made §1.4's multi-signature-root
-     * rule ungateable on the wire: driving it needs two granter identities and two
-     * signatures, and a single-credential carrier cannot express that input.
-     *
-     * TRANSITIONAL: the SINGULAR spellings are still accepted, as a list of one, because
-     * THE RENAME IS NOT INDEPENDENT OF THE ORACLE PIN. The pinned oracle is what all 46
-     * tracked reports are measured against and it sends the SINGULAR names; a plural-only
-     * peer reads the triple as absent there, takes the ambient arm and refuses — measured
-     * on the `go` vanguard as 2 of 778 severities moving PASS -> FAIL. Accepting both
-     * keeps the cohort 0-FAIL at BOTH check sets. REMOVE THIS FALLBACK AT THE ORACLE
-     * RE-PIN, and not before: the exit condition is that tools/oracle-pin.env's `ref`
-     * names an oracle whose dispatch-outbound probe sends the plural carriers. */
+    const ec_value *value = present(ec_ent_field(params, "value"));
     ec_entity *capability = ec_ent_entity_field(params, "reentry_capability");
-    ec_entity **granters = NULL; size_t n_granters = 0;
-    ec_entity **cap_sigs = NULL; size_t n_cap_sigs = 0;
-    bool granters_ok = entity_list_field(params, "reentry_granters", "reentry_granter",
-                                         &granters, &n_granters);
-    bool sigs_ok = entity_list_field(params, "reentry_cap_signatures", "reentry_cap_signature",
-                                     &cap_sigs, &n_cap_sigs);
-
-    /* The triple is ALL-OR-NONE (§7a.1): all three present selects the PRESENTED arm, all
-     * three absent selects the AMBIENT arm, and a PARTIAL set is 400 invalid_params — a
-     * partial credential is malformed, not ambient. An empty array is partial, not
-     * present: it carries no credential. A MALFORMED array (a member that does not decode)
-     * is also partial, never a silently shorter list. */
-    int n_present = (capability ? 1 : 0)
-                  + ((granters_ok && n_granters > 0) ? 1 : 0)
-                  + ((sigs_ok && n_cap_sigs > 0) ? 1 : 0);
-    if (!value) {
-        ec_entity_unref(capability);
-        entity_list_free(granters, n_granters); entity_list_free(cap_sigs, n_cap_sigs);
-        ec_entity_unref(params);
-        outcome_err(out, 400, "invalid_params", "dispatch-outbound requires value");
-        return;
-    }
-    if (n_present != 0 && n_present != 3) {
-        ec_entity_unref(capability);
-        entity_list_free(granters, n_granters); entity_list_free(cap_sigs, n_cap_sigs);
-        ec_entity_unref(params);
-        outcome_err(out, 400, "invalid_params",
-                    "dispatch-outbound reentry authority is all-or-none");
-        return;
-    }
-    bool has_cred = (n_present == 3);
-    ec_entity *cred = has_cred ? capability : NULL;
-    if (!conn || !conn->io) {
-        ec_entity_unref(capability);
-        entity_list_free(granters, n_granters); entity_list_free(cap_sigs, n_cap_sigs);
-        ec_entity_unref(params);
-        outcome_err(out, 503, "no_outbound_seam", "no live §6.11 reentry connection");
-        return;
-    }
-
-    /* generic relay: forward `value` verbatim as the downstream EXECUTE's params data.
-     * The validator already shapes it as the echo {value: X} params map; pass it through. */
-    ec_entity *inner = NULL;
-    if (ec_entity_make("primitive/any", value, &inner) != EC_OK) {
-        ec_entity_unref(capability);
-        entity_list_free(granters, n_granters); entity_list_free(cap_sigs, n_cap_sigs);
-        ec_entity_unref(params);
-        outcome_err(out, 500, "internal_error", NULL);
-        return;
-    }
-
-    /* `target` arrives as any of §1.4's three spellings and the validator sends the
-     * SCHEMED ABSOLUTE form. Both the handler-pattern dimension and the resource target
-     * want the PEER-RELATIVE path — §1.4's PD-2 block says so for Dimension 1, and a
-     * resource target carrying a scheme is not a path at all. */
-    char *rel_target = NULL;
-    if (ec_cap_peer_relative_of(target, &rel_target) != EC_OK || !rel_target) {
-        ec_entity_unref(inner); ec_entity_unref(capability);
-        entity_list_free(granters, n_granters); entity_list_free(cap_sigs, n_cap_sigs);
-        ec_entity_unref(params);
-        outcome_err(out, 500, "internal_error", NULL);
-        return;
-    }
-
-    /* resource target = the downstream handler path */
-    size_t tn = strlen("system/handler/") + strlen(rel_target) + 1;
-    char *rt = malloc(tn);
+    ec_entity **granters = NULL, **sigs = NULL, **ancestors = NULL;
+    size_t ng = 0, ns = 0, na = 0;
+    bool pg = false, ps = false, pa = false;
+    char *rel_target = NULL, *target_peer = NULL, *gp = NULL;
+    ec_envelope *bundle = NULL, *resp = NULL;
+    ec_entity *inner = NULL, *own_grant = NULL;
     ec_value *resource = NULL;
-    if (rt) {
-        snprintf(rt, tn, "system/handler/%s", rel_target);
-        if (ec_resource_target(rt, &resource) != EC_OK) { resource = NULL; }
+    bool g_ok = entity_list_field(params, "reentry_granters", "reentry_granter", &granters, &ng, &pg);
+    bool s_ok = entity_list_field(params, "reentry_cap_signatures", "reentry_cap_signature", &sigs, &ns, &ps);
+    if (!value) { outcome_err(out, 400, "invalid_params", "dispatch-outbound requires value"); goto done; }
+    /* The triple is ALL-OR-NONE (§7a.1); an empty array is partial, not present. */
+    int n_present = (capability ? 1 : 0) + (g_ok && ng ? 1 : 0) + (s_ok && ns ? 1 : 0);
+    if (!g_ok || !s_ok || (n_present != 0 && n_present != 3)) {
+        outcome_err(out, 400, "invalid_params", "dispatch-outbound reentry authority is all-or-none");
+        goto done;
+    }
+    bool has_cred = n_present == 3;
+    /* §7a.1: `reentry_ancestors` carries the credential's chain above the leaf. */
+    const ec_value *av = present(ec_ent_field(params, "reentry_ancestors"));
+    if (av && (av->kind != EC_ARRAY || !entity_list_field(params, "reentry_ancestors", NULL, &ancestors, &na, &pa))) {
+        outcome_err(out, 400, "invalid_params", "reentry_ancestors must be an array of capability entities");
+        goto done;
+    }
+    if (na && !has_cred) {
+        outcome_err(out, 400, "invalid_params", "reentry_ancestors belongs to the presented arm");
+        goto done;
+    }
+    if (ec_entity_make("primitive/any", value, &inner) != EC_OK) { outcome_err(out, 500, "internal_error", NULL); goto done; }
+    if (ec_cap_peer_relative_of(target, &rel_target) != EC_OK) { outcome_err(out, 500, "internal_error", NULL); goto done; }
+    {
+        char *rt = rel2("system/handler/", rel_target);
+        if (!rt || ec_resource_target(rt, &resource) != EC_OK) {
+            free(rt);
+            outcome_err(out, 500, "internal_error", NULL);
+            goto done;
+        }
         free(rt);
     }
-
-    /* §1.4 PD-2: check_permission runs BEFORE the sub-dispatch leaves the peer, all four
-     * dimensions, on THIS handler's own grant — with a target-minted credential relaxing
-     * Dimension 4 and nothing else. Consulting only the presented credential here is the
-     * §6.8 confused-deputy bypass.
-     *
-     * §7a.2a: the credential, its granters and its signatures arrive NESTED IN PARAMS
-     * (ratified shape (a), in-band), so they are NOT in `env` and a verifier handed that
-     * alone cannot resolve a single link. The bundle merges them in. */
-    ec_envelope *bundle = NULL;
-    bool gate_ok = false;
-    char *gpath = NULL;
-    ec_entity *own_grant = NULL;
-    if (ec_cap_grant_path_for(p->local, handler_pattern, &gpath) == EC_OK && gpath) {
-        own_grant = ec_store_get_at(p->store, gpath);
-        free(gpath);
+    /* §1.4 PD-2 on THIS handler's own grant (the one §6.5 resolved), never the credential. */
+    if (ctx->handler_grant) {
+        own_grant = ec_entity_ref((ec_entity *)ctx->handler_grant);
+    } else if (ec_cap_grant_path_for(p->local, ctx->handler_pattern, &gp) == EC_OK) {
+        own_grant = ec_store_get_at(p->store, gp);
     }
     if (!own_grant) {
-        /* §6.8: a handler with no valid grant does not run. Fail closed rather than
-         * falling back to the credential, which is the substitution §6.8 forbids. */
-        ec_value_free(resource); free(rel_target);
-        ec_entity_unref(inner); ec_entity_unref(capability);
-        entity_list_free(granters, n_granters); entity_list_free(cap_sigs, n_cap_sigs);
-        ec_entity_unref(params);
-        outcome_err(out, 403, "capability_denied", "no handler grant for this pattern");
-        return;
+        outcome_err(out, 403, "capability_denied", "no handler grant");
+        goto done;
     }
-    if (ec_env_new((ec_entity *)exec, &bundle) == EC_OK && bundle) {
-        if (env) {
-            for (size_t i = 0; i < env->included_len; i++) {
-                ec_env_add(bundle, env->included[i].entity);
-            }
+    /* §7a.2a: verify against a bundle merged from the parent envelope's included and the
+     * credential nested in params. */
+    if (ec_env_new((ec_entity *)ctx->exec, &bundle) != EC_OK) { outcome_err(out, 500, "internal_error", NULL); goto done; }
+    for (size_t i = 0; i < ctx->env->included_len; i++) { ec_env_add(bundle, ctx->env->included[i].entity); }
+    if (has_cred) {
+        ec_env_add(bundle, capability);
+        for (size_t i = 0; i < ng; i++) { ec_env_add(bundle, granters[i]); }
+        for (size_t i = 0; i < ns; i++) { ec_env_add(bundle, sigs[i]); }
+        for (size_t i = 0; i < na; i++) { ec_env_add(bundle, ancestors[i]); }
+    }
+    if (ec_extract_peer(p->local, target, &target_peer) != EC_OK) { outcome_err(out, 500, "internal_error", NULL); goto done; }
+    if (strcmp(target_peer, EC_NO_PEER) == 0) { outcome_err(out, 400, "invalid_path", target); goto done; }
+    if (strcmp(target_peer, p->local) == 0 && ctx->conn && ctx->conn->remote_peer_id) {
+        free(target_peer);
+        target_peer = strdup(ctx->conn->remote_peer_id);
+        if (!target_peer) { outcome_err(out, 500, "internal_error", NULL); goto done; }
+    }
+    if (!ec_cap_check_outbound_sub_dispatch(p->local, target_peer, rel_target, operation, p->store,
+                                            own_grant, resource, has_cred ? capability : NULL, bundle)) {
+        outcome_err(out, 403, "capability_denied", "outbound sub-dispatch not authorized by the handler grant");
+        goto done;
+    }
+    {
+        size_t nc = has_cred ? na + ng + ns : 0;
+        ec_entity **carried = nc ? calloc(nc, sizeof(*carried)) : NULL;
+        size_t k = 0;
+        for (size_t i = 0; carried && i < na; i++) { carried[k++] = ancestors[i]; }
+        for (size_t i = 0; carried && i < ng; i++) { carried[k++] = granters[i]; }
+        for (size_t i = 0; carried && i < ns; i++) { carried[k++] = sigs[i]; }
+        resp = outbound_dispatch(p, ctx->conn, target, operation, inner, has_cred ? capability : NULL,
+                                 carried, k, resource);
+        resource = NULL;   /* consumed */
+        free(carried);
+    }
+    if (!resp) {
+        if (!ctx->conn || !ctx->conn->io) {
+            outcome_err(out, 503, "service_unavailable", "no live section 6.11 reentry connection");
+        } else {
+            outcome_err(out, 503, "connection_broken", "the section 6.11 reentry connection closed before the response");
         }
-        if (has_cred) {
-            ec_env_add(bundle, cred);
-            for (size_t i = 0; i < n_granters; i++) { ec_env_add(bundle, granters[i]); }
-            for (size_t i = 0; i < n_cap_sigs; i++) { ec_env_add(bundle, cap_sigs[i]); }
+        goto done;
+    }
+    {
+        const ec_value *sv = ec_ent_field(resp->root, "status");
+        const ec_value *rv = ec_ent_field(resp->root, "result");
+        const ec_value *ridv = ec_ent_field(resp->root, "request_id");
+        const ec_value *rdata = (rv && rv->kind == EC_MAP) ? ec_map_get(rv, "data") : NULL;
+        bool code_ok = rdata && rdata->kind == EC_MAP && ec_text_of(ec_map_get(rdata, "code"));
+        if (!is_uint_v(sv) || !rv || rv->kind != EC_MAP || !ridv || ridv->kind != EC_TEXT ||
+            (sv->as.i.u >= 400 && !code_ok)) {
+            outcome_err(out, 502, "protocol_error", "the reentry response is malformed");
+            goto done;
         }
-        /* §1.4: target_peer = extract_peer(uri, local_peer_id). The validator sends the
-         * absolute form, so the URI names the target. Where the uri is PEER-RELATIVE there
-         * is no peer in it and the §6.11 seam's destination is the connection's remote, so
-         * that is the fallback — without it Dimension 4 passes vacuously. */
-        char *uri_peer = NULL;
-        const char *target_peer = p->local;
-        if (ec_extract_peer(p->local, target, &uri_peer) == EC_OK && uri_peer) {
-            target_peer = (strcmp(uri_peer, p->local) == 0 && conn->hello_peer_id)
-                        ? conn->hello_peer_id : uri_peer;
+        ec_value *m = ec_map();
+        ec_entity *r = NULL;
+        if (kv(m, "status", ec_int_u(sv->as.i.u)) && kv(m, "result", ec_value_clone(rv)) &&
+            ec_entity_make_owning("primitive/any", m, &r) == EC_OK) {
+            outcome_ok(out, r);
+        } else {
+            outcome_err(out, 500, "internal_error", NULL);
         }
-        gate_ok = ec_cap_check_outbound_sub_dispatch(p->local, target_peer, rel_target,
-                                                     operation, p->store, own_grant,
-                                                     resource, cred, bundle);
-        free(uri_peer);
     }
-    ec_env_free(bundle);
-    ec_entity_unref(own_grant);
-    if (!gate_ok) {
-        /* §7a.1a: the surfaced code is the AUTHORIZATION domain's code. A generic
-         * transport- or gateway-class code would launder an authorization verdict into a
-         * route fault, and the ambient and presented branches would then disagree about
-         * what the same gate decided. */
-        ec_value_free(resource); free(rel_target);
-        ec_entity_unref(inner); ec_entity_unref(capability);
-        entity_list_free(granters, n_granters); entity_list_free(cap_sigs, n_cap_sigs);
-        ec_entity_unref(params);
-        outcome_err(out, 403, "capability_denied",
-                    "outbound sub-dispatch not authorized by the handler grant");
-        return;
-    }
-    free(rel_target);
-
-    ec_envelope *resp = NULL;
-    ec_status st = outbound_dispatch(p, conn, target, operation, inner,
-                                     cred, granters, n_granters, cap_sigs, n_cap_sigs,
-                                     resource, &resp);
-    ec_entity_unref(inner);
-    ec_entity_unref(capability);
-    entity_list_free(granters, n_granters);
-    entity_list_free(cap_sigs, n_cap_sigs);
-    ec_entity_unref(params);
-
-    if (st != EC_OK || !resp) {
-        ec_env_free(resp);
-        outcome_err(out, 503, "no_outbound_seam", "reentry dispatch produced no response");
-        return;
-    }
-
-    /* return {status, result} from the downstream response, verbatim */
-    uint64_t dstatus = 0;
-    ec_ent_uint(resp->root, "status", &dstatus);
-    const ec_value *dresult = ec_ent_field(resp->root, "result");
-    ec_value *m = ec_map();
-    ec_value *k1 = m ? ec_text("status") : NULL;
-    ec_value *k2 = m ? ec_text("result") : NULL;
-    ec_value *result_copy = dresult ? ec_value_clone(dresult) : ec_map();
-    ec_entity *r = NULL;
-    if (m && k1 && k2 && result_copy &&
-        ec_map_put(m, k1, ec_int_u(dstatus)) == EC_OK &&
-        ec_map_put(m, k2, result_copy) == EC_OK &&
-        ec_entity_make_owning("primitive/any", m, &r) == EC_OK) {
-        outcome_ok(out, r);
-    } else {
-        ec_value_free(k1); ec_value_free(k2); ec_value_free(result_copy); ec_value_free(m);
-        outcome_err(out, 500, "internal_error", NULL);
-    }
+done:
     ec_env_free(resp);
+    ec_env_free(bundle);
+    ec_value_free(resource);
+    ec_entity_unref(own_grant);
+    ec_entity_unref(inner);
+    free(gp);
+    free(rel_target);
+    free(target_peer);
+    entity_list_free(granters, ng);
+    entity_list_free(sigs, ns);
+    entity_list_free(ancestors, na);
+    ec_entity_unref(capability);
+    ec_entity_unref(params);
+}
+
+/* ── entity-native dispatch (§6.13(a)) ─────────────────────────────────────────── */
+
+/* §6.1 *No runnable body*: no expression_path, one naming nothing, or an expression this
+ * peer cannot evaluate answers 501 unsupported_operation. The built-in compute/literal
+ * floor answers. */
+static void entity_native_dispatch(ec_peer *p, const char *handler_path, ec_outcome *out)
+{
+    ec_entity *he = ec_store_get_at(p->store, handler_path);
+    if (!he) { outcome_err(out, 404, "handler_not_found", handler_path); return; }
+    const char *expr_path = ec_text_of(ec_ent_field(he, "expression_path"));
+    if (!expr_path) {
+        ec_entity_unref(he);
+        outcome_err(out, 501, "unsupported_operation", "no runnable body");
+        return;
+    }
+    char *ap = NULL;
+    if (ec_canonicalize(p->local, expr_path, &ap) != EC_OK) { ap = strdup(expr_path); }
+    ec_entity *expr = ap ? ec_store_get_at(p->store, ap) : NULL;
+    free(ap);
+    ec_entity_unref(he);
+    if (!expr) { outcome_err(out, 501, "unsupported_operation", "expression_path names nothing"); return; }
+    if (strcmp(expr->type, "compute/literal") == 0) {
+        const ec_value *v = ec_ent_field(expr, "value");
+        if (v) {
+            ec_value *m = ec_map();
+            ec_entity *r = NULL;
+            if (kv(m, "value", ec_value_clone(v)) && kv(m, "expression", ec_bytes(expr->hash, 33)) &&
+                ec_entity_make_owning("compute/result", m, &r) == EC_OK) {
+                outcome_ok(out, r);
+            } else {
+                outcome_err(out, 500, "internal_error", NULL);
+            }
+        } else {
+            outcome_err(out, 400, "unexpected_params", "compute/literal missing value");
+        }
+        ec_entity_unref(expr);
+        return;
+    }
+    ec_entity_unref(expr);
+    outcome_err(out, 501, "unsupported_operation", "unsupported expression kind");
 }
 
 /* ── §6.5 dispatch chain ─────────────────────────────────────────────────────── */
 
-/* Wrap an outcome in an EXECUTE_RESPONSE envelope (+1 ref out). */
-static ec_status build_response_envelope(const char *request_id, ec_outcome *o,
-                                         ec_envelope **out)
+static ec_status build_response_envelope(const char *request_id, ec_outcome *o, ec_envelope **out)
 {
     ec_entity *result = o->result;
     bool made_empty = false;
     if (!result) {
-        if (ec_empty_params(&result) != EC_OK) {
-            return EC_ERR_OOM;
-        }
+        if (ec_empty_params(&result) != EC_OK) { return EC_ERR_OOM; }
         made_empty = true;
     }
     ec_entity *resp = NULL;
     ec_status st = ec_make_response(request_id, o->status, result, &resp);
-    if (made_empty) {
-        ec_entity_unref(result);
-    }
-    if (st != EC_OK) {
-        return st;
-    }
+    if (made_empty) { ec_entity_unref(result); }
+    if (st != EC_OK) { return st; }
     ec_envelope *env = NULL;
     st = ec_env_new(resp, &env);
     ec_entity_unref(resp);
-    if (st != EC_OK) {
-        return st;
-    }
-    for (size_t i = 0; i < o->included_len; i++) {
-        ec_env_add(env, o->included[i]);
-    }
+    if (st != EC_OK) { return st; }
+    for (size_t i = 0; i < o->included_len; i++) { ec_env_add(env, o->included[i]); }
     *out = env;
     return EC_OK;
 }
 
-ec_status ec_peer_dispatch(ec_peer *p, ec_conn *conn, const ec_envelope *env,
-                           ec_envelope **out)
+/* §6.5 resource admission: no entry of resource.targets or resource.exclude, normalized,
+ * breaks §1.4's path rules or canonicalizes to NEVER_MATCH -> 400 invalid_path, before 404
+ * and 403. The first segment is NOT tested here (scope). */
+static bool resource_targets_admissible(ec_peer *p, const ec_entity *exec)
 {
-    ec_entity *exec = env->root;
-    const char *request_id = ec_ent_text(exec, "request_id");
-    if (!request_id) { request_id = ""; }
-    if (strcmp(exec->type, "system/protocol/execute") != 0) {
-        /* §6.5's "Other type?" arm, as rewritten at 0.8.2.25 (N12/N17): "400
-         * invalid_request, coded frame; MAY then close. NOT a bare close — that is
-         * indistinguishable from a network fault."
-         *
-         * §3.3 read "the connection MUST be closed", assigning no code and requiring no
-         * frame, and this peer did something weaker still: it returned *out = NULL, the
-         * transport wrote NOTHING, and the connection stayed open — which is §4.11's
-         * OTHER non-conformant behaviour, the silent drop, "the weaker of the two
-         * precisely because nothing surfaces it". This is a PRE-ADMISSION refusal: the
-         * root is not an EXECUTE, so nothing was ever admitted and §4.9(c) does not
-         * reach it. §9.1's floor row that used to MANDATE the bare close was REPLACED
-         * at the same revision (N18).
-         *
-         * `request_id` is read best-effort — an arbitrary root type is under no
-         * obligation to carry one, and §4.11 licenses the uncorrelated frame exactly
-         * there. We do NOT close: on a multiplexed connection that would cost every
-         * ADMITTED in-flight request its response, and §4.11 leaves the close to us. */
-        ec_outcome no;
-        outcome_init(&no);
-        outcome_err(&no, 400, "invalid_request",
-                    "root entity is neither EXECUTE nor EXECUTE_RESPONSE");
-        ec_status st = build_response_envelope(request_id, &no, out);
-        outcome_clear(&no);
-        return st;
+    const ec_value *r = ec_ent_field(exec, "resource");
+    if (!r || r->kind != EC_MAP) { return true; }
+    static const char *const keys[2] = { "targets", "exclude" };
+    for (int k = 0; k < 2; k++) {
+        const ec_value *lv = ec_map_get(r, keys[k]);
+        for (size_t i = 0; lv && lv->kind == EC_ARRAY && i < lv->as.arr.len; i++) {
+            const char *t = ec_text_of(lv->as.arr.items[i]);
+            if (!t) { continue; }
+            char *n = NULL, *c = NULL;
+            bool ok = ec_normalize_uri(t, &n) == EC_OK && ec_path_rules_hold(n) &&
+                      ec_canonicalize(p->local, n, &c) == EC_OK;
+            free(n);
+            free(c);
+            if (!ok) { return false; }
+        }
     }
-    const char *uri = ec_ent_text(exec, "uri");
-    const char *operation = ec_ent_text(exec, "operation");
-    if (!uri) { uri = ""; }
-    if (!operation) { operation = ""; }
+    return true;
+}
 
+static bool op_known(const handler_row *r, const char *op)
+{
+    for (size_t i = 0; i < r->nops; i++) { if (strcmp(r->ops[i], op) == 0) { return true; } }
+    return false;
+}
+
+/* §6.6 resolution -> §5.2 check_permission -> the deferred verdicts -> the handler's
+ * grant -> operation existence -> body selection. */
+static void route(ec_peer *p, ec_conn *conn, const ec_envelope *env, const ec_entity *exec,
+                  const char *path, const ec_entity *caller_cap, const char *deferred_code,
+                  ec_outcome *out)
+{
+    const char *op = ec_text_of(ec_ent_field(exec, "operation"));
+    if (!op) { op = ""; }
+    char *pattern = resolve_handler_path(p, path);
+    if (!pattern) { outcome_err(out, 404, "handler_not_found", path); return; }
+    char *granter_peer = NULL;
+    ec_value *declared = NULL;
+    ec_entity *handler_grant = NULL;
+    if (!caller_cap) { outcome_err(out, 403, "capability_denied", NULL); goto done; }
+    granter_peer = cap_frame(p, env, caller_cap);
+    if (!granter_peer || !granter_peer[0]) { outcome_err(out, 403, "capability_denied", NULL); goto done; }
+    declared = declared_constraint_keys(p, pattern);
+    const ec_value *matched = ec_cap_check_permission_match(p->local, granter_peer, exec, caller_cap,
+                                                            pattern, declared);
+    if (!matched) { outcome_err(out, 403, "capability_denied", NULL); goto done; }
+    if (deferred_code) { outcome_err(out, 403, deferred_code, NULL); goto done; }
+    if (!validate_own_grant(p, pattern, &handler_grant)) {
+        outcome_err(out, 403, "permission_denied", NULL);
+        goto done;
+    }
+    const char *stripped = strip_local(p, pattern);
+    const handler_row *row = lookup_handler(p, stripped);
+    if (row) {
+        if (!op_known(row, op)) { op501(out, op); goto done; }
+        ec_dctx ctx = {
+            .env = env, .exec = exec, .conn = conn, .op = op, .caller_cap = caller_cap,
+            .has_cap = true, .handler_pattern = stripped, .handler_grant = handler_grant,
+            .granter_peer = granter_peer, .matched = matched,
+        };
+        row->fn(p, &ctx, out);
+        goto done;
+    }
+    entity_native_dispatch(p, pattern, out);
+done:
+    ec_entity_unref(handler_grant);
+    ec_value_free(declared);
+    free(granter_peer);
+    free(pattern);
+}
+
+/* §6.5 / §5.2's order: the address (invalid_path, foreign namespace, audience) ->
+ * structure (expires_at) -> the session rules (§4.2a) -> the signature (401) -> the
+ * author's deadline (403 request_expired) -> the chain -> resource admission (400
+ * invalid_path) -> handler resolution (404) -> scope (403) -> the deferred validity /
+ * revocation / issuance verdicts -> the handler's grant (403 permission_denied) ->
+ * operation existence (501) -> the handler. */
+static void run_chain(ec_peer *p, ec_conn *conn, const ec_envelope *env, const ec_entity *exec,
+                      const char *uri, ec_outcome *out)
+{
+    const char *op = ec_text_of(ec_ent_field(exec, "operation"));
+    if (ec_peer_is_connect_uri(p, uri)) {
+        ec_dctx ctx = { .env = env, .exec = exec, .conn = conn, .op = op ? op : "",
+                        .handler_pattern = "system/protocol/connect" };
+        h_connect(p, &ctx, out);
+        return;
+    }
+    char *addr = ec_dispatch_path(p->local, uri);
+    if (!addr) { outcome_err(out, 400, "invalid_path", uri); return; }
+    char *first = ec_first_segment(addr);
+    bool foreign = !first || strcmp(first, p->local) != 0;
+    free(first);
+    if (foreign) { free(addr); outcome_err(out, 400, "invalid_request", "not local peer"); return; }
+    size_t an = 0;
+    const uint8_t *author = ec_ent_bytes(exec, "author", &an);
+    const ec_value *aud = ec_ent_field(exec, "audience");
+    if (aud && aud->kind != EC_TEXT) { free(addr); outcome_err(out, 400, "invalid_request", "audience"); return; }
+    const char *audience = ec_text_of(aud);
+    if ((audience && strcmp(audience, p->local) != 0) || (conn->on_session && author && !audience)) {
+        free(addr);
+        outcome_err(out, 400, "invalid_request", "audience");
+        return;
+    }
+    const ec_value *exv = ec_ent_field(exec, "expires_at");
+    if (exv && !is_uint_v(exv)) { free(addr); outcome_err(out, 400, "invalid_request", "expires_at"); return; }
+    if (conn->on_session && author && !exv &&
+        (!conn->remote_peer || an != 33 || memcmp(author, conn->remote_peer->hash, 33) != 0)) {
+        free(addr);
+        outcome_err(out, 400, "invalid_request", "a carried request carries expires_at");
+        return;
+    }
+    if ((conn->on_session && !author) || !conn->established) {
+        free(addr);
+        outcome_err(out, 401, "authentication_failed", NULL);
+        return;
+    }
+    ec_req_verdict v = ec_cap_verify_request(p->local, p->store, env);
+    const char *deferred = NULL;
+    const char *code = NULL;
+    uint64_t status = 0;
+    if (v == EC_REQ_AUTHN_FAIL) { status = 401; code = "authentication_failed"; }
+    else if (v == EC_REQ_AUTHOR_UNSUPPORTED) { status = 400; code = "unsupported_content_hash_format"; }
+    else if (exv && ec_now_ms() >= exv->as.i.u &&
+             (exv->as.i.u > UINT64_MAX - EC_VALIDITY_SKEW_MS || ec_now_ms() >= exv->as.i.u + EC_VALIDITY_SKEW_MS)) {
+        status = 403; code = "request_expired";
+    }
+    else if (v == EC_REQ_UNRESOLVABLE) { status = 401; code = "unresolvable_grantee"; }
+    else if (v == EC_REQ_AUTHZ_DENY) { status = 403; code = "capability_denied"; }
+    else if (v == EC_REQ_CHAIN_TOO_DEEP) { status = 400; code = "chain_depth_exceeded"; }
+    else if (v == EC_REQ_UNSUPPORTED_FORMAT) { status = 400; code = "unsupported_content_hash_format"; }
+    else if (v == EC_REQ_EXPIRED) { deferred = "capability_expired"; }
+    else if (v == EC_REQ_NOT_YET_VALID) { deferred = "capability_not_yet_valid"; }
+    else if (v == EC_REQ_REVOKED) { deferred = "capability_revoked"; }
+    else if (v == EC_REQ_NO_ISSUANCE) { deferred = "capability_denied"; }
+    else if (v != EC_REQ_ALLOW) { status = 403; code = "capability_denied"; }
+    if (code) { free(addr); outcome_err(out, status, code, NULL); return; }
+    if (!resource_targets_admissible(p, exec)) {
+        free(addr);
+        outcome_err(out, 400, "invalid_path", "resource target");
+        return;
+    }
+    size_t cn = 0;
+    const uint8_t *cap_h = ec_ent_bytes(exec, "capability", &cn);
+    const ec_entity *caller_cap = (cap_h && cn == 33) ? ec_env_get(env, cap_h) : NULL;
+    route(p, conn, env, exec, addr, caller_cap, deferred, out);
+    free(addr);
+}
+
+ec_status ec_peer_dispatch(ec_peer *p, ec_conn *conn, const ec_envelope *env, ec_envelope **out)
+{
+    const ec_entity *exec = env->root;
+    const char *request_id = ec_text_of(ec_ent_field(exec, "request_id"));
+    if (!request_id) { request_id = ""; }
     ec_outcome o;
     outcome_init(&o);
-
-    /* connect path: unauthenticated */
-    if (strcmp(uri, "system/protocol/connect") == 0) {
-        ec_handler_fn fn = lookup_handler(p, "system/protocol/connect");
-        if (fn) {
-            fn(p, conn, env, exec, NULL, operation, "system/protocol/connect", &o);
-        } else {
-            outcome_err(&o, 500, "internal_error", NULL);
-        }
-        goto respond;
+    if (strcmp(exec->type, "system/protocol/execute") != 0) {
+        outcome_err(&o, 400, "invalid_request", "root entity is neither EXECUTE nor EXECUTE_RESPONSE");
+    } else {
+        const char *uri = ec_text_of(ec_ent_field(exec, "uri"));
+        run_chain(p, conn, env, exec, uri ? uri : "", &o);
     }
-
-    /* §6.5 signature ingestion */
-    ingest_signatures(p, env);
-    /*
-     * §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate used to
-     * sit below the verdict, so a pre-establishment EXECUTE naming a FOREIGN namespace took
-     * the 401 an unauthenticated request takes. §4.7's own reason: "a 401 directs the caller
-     * to authenticate and retry, and for a foreign-namespace address that retry cannot
-     * succeed at any authentication state — so the 401 names a remedy that does not exist."
-     * §6.5 step 3 calls it "a gate, not an ordering preference" and §1.4 makes the downstream
-     * permission check unreachable here.
-     */
-    {
-        char *anorm = NULL, *apath = NULL, *atp = NULL;
-        if (ec_normalize_uri(uri, &anorm) == EC_OK &&
-            ec_canonicalize(p->local, anorm, &apath) == EC_OK) {
-            int foreign = (ec_extract_peer(p->local, apath, &atp) != EC_OK ||
-                           strcmp(atp, p->local) != 0);
-            free(atp); free(apath); free(anorm);
-            if (foreign) { outcome_err(&o, 400, "invalid_request", "not local peer"); goto respond; }
-        } else {
-            free(anorm);   /* malformed path keeps its 400 invalid_path disposition below */
-        }
-    }
-
-    /* §5.2 verify */
-    ec_req_verdict v = ec_cap_verify_request(p->local, p->store, env);
-    switch (v) {
-        case EC_REQ_AUTHN_FAIL:    outcome_err(&o, 401, "authentication_failed", NULL); goto respond;
-        case EC_REQ_AUTHZ_DENY:    outcome_err(&o, 403, "capability_denied", NULL); goto respond;
-        case EC_REQ_CHAIN_TOO_DEEP:outcome_err(&o, 400, "chain_depth_exceeded", NULL); goto respond;
-        case EC_REQ_UNRESOLVABLE:  outcome_err(&o, 401, "unresolvable_grantee", NULL); goto respond;
-        case EC_REQ_ALLOW:         break;
-    }
-
-    /* §1.4 path resolution + local-peer gate */
-    {
-        char *norm = NULL, *path = NULL, *target_peer = NULL;
-        if (ec_normalize_uri(uri, &norm) != EC_OK ||
-            ec_canonicalize(p->local, norm, &path) != EC_OK) {
-            free(norm);
-            outcome_err(&o, 400, "invalid_path", uri);
-            goto respond;
-        }
-        free(norm);
-        /*
-         * (The §1.4 address gate that used to sit here has moved ABOVE the verdict — §4.7
-         * 0.8.2.6 orders it before authentication. Reaching this line means the path is local.)
-         */
-        (void)target_peer;
-
-        char *pattern = resolve_handler_path(p, path);
-        free(path);
-        if (!pattern) {
-            outcome_err(&o, 404, "handler_not_found", uri);
-            goto respond;
-        }
-
-        /* resolve the caller cap from the envelope */
-        size_t cl = 0;
-        const uint8_t *cap_h = ec_ent_bytes(exec, "capability", &cl);
-        ec_entity *caller_cap = (cap_h && cl == 33) ? ec_env_get(env, cap_h) : NULL;
-        if (!caller_cap) {
-            free(pattern);
-            outcome_err(&o, 403, "capability_denied", NULL);
-            goto respond;
-        }
-        ec_entity_ref(caller_cap);
-
-        /* §PR-8 granter frame */
-        char *granter_peer = NULL;
-        if (ec_cap_resolve_granter_peer(env, p->store, caller_cap, &granter_peer) != EC_OK) {
-            granter_peer = NULL;
-        }
-        const char *gframe = granter_peer ? granter_peer : p->local;
-
-        ec_verdict perm = ec_cap_check_permission(p->local, gframe, exec, caller_cap, pattern);
-        free(granter_peer);
-        if (perm == EC_V_DENY) {
-            free(pattern);
-            ec_entity_unref(caller_cap);
-            outcome_err(&o, 403, "capability_denied", NULL);
-            goto respond;
-        }
-
-        const char *stripped = strip_local(p, pattern);
-        ec_handler_fn fn = lookup_handler(p, stripped);
-        if (fn) {
-            fn(p, conn, env, exec, caller_cap, operation, stripped, &o);
-        } else {
-            outcome_err(&o, 501, "no_handler_body", pattern);
-        }
-        free(pattern);
-        ec_entity_unref(caller_cap);
-    }
-
-respond:
-    {
-        ec_status st = build_response_envelope(request_id, &o, out);
-        outcome_clear(&o);
-        return st;
-    }
+    ec_status st = build_response_envelope(request_id, &o, out);
+    outcome_clear(&o);
+    return st;
 }
 
 /* ── bootstrap (§6.9 / §6.9a) ────────────────────────────────────────────────── */
 
-/* Bootstrap the handler-discovery entities (manifest + interface + empty grant). */
-/* Build the interface `operations` map: op-name → operation-spec (empty spec map; the
- * §6 operations-match check only requires the op-name keys to be present). owned out. */
-static ec_value *operations_map(const char *const *ops, size_t nops)
+typedef struct op_spec { const char *op; const char *in; const char *out; } op_spec;
+
+static ec_value *operations_map(const op_spec *ops, size_t nops)
 {
     ec_value *m = ec_map();
-    if (!m) { return NULL; }
-    for (size_t i = 0; i < nops; i++) {
-        ec_value *k = ec_text(ops[i]);
+    for (size_t i = 0; m && i < nops; i++) {
         ec_value *spec = ec_map();
-        if (!k || !spec || ec_map_put(m, k, spec) != EC_OK) {
-            ec_value_free(k); ec_value_free(spec); ec_value_free(m);
+        bool ok = spec && (!ops[i].in[0] || kv(spec, "input_type", ec_text(ops[i].in))) &&
+                  (!ops[i].out[0] || kv(spec, "output_type", ec_text(ops[i].out)));
+        if (!ok || !kv(m, ops[i].op, spec)) {
+            if (!ok) { ec_value_free(spec); }
+            ec_value_free(m);
             return NULL;
         }
     }
     return m;
 }
 
-/* A handler's OWN grant (§6.8) — the authority it spends when it dispatches onward, as
- * distinct from any capability a caller presents. §6.8 row 1: an access in service of a
- * caller's request needs the caller's verified capability AND this grant, and BOTH must
- * pass. Narrow for dispatch-outbound; an empty array for everything else. */
-static ec_value *scope_include_one(const char *v)
-{
-    ec_value *m = ec_map();
-    ec_value *arr = ec_array();
-    ec_value *k = ec_text("include");
-    if (!m || !arr || !k) { ec_value_free(m); ec_value_free(arr); ec_value_free(k); return NULL; }
-    if (ec_array_push(arr, ec_text(v)) != EC_OK || ec_map_put(m, k, arr) != EC_OK) {
-        ec_value_free(m); return NULL;
-    }
-    return m;
-}
+static ec_value *scope1(const char *v) { const char *a[1] = { v }; return scope_cbor(a, 1); }
 
+/* A handler's OWN grant (§6.8): the authority it spends when it acts onward. A handler
+ * declaring none runs with none (no grant is bound). NARROW BY DESIGN for
+ * dispatch-outbound (GUIDE-CONFORMANCE §7a.1). NULL = none. */
 static ec_value *own_grants_for(const char *pattern)
 {
-    ec_value *arr = ec_array();
-    if (!arr || strcmp(pattern, "system/validate/dispatch-outbound") != 0) {
-        return arr;
+    ec_value *g = NULL;
+    if (strcmp(pattern, "system/handler") == 0) {
+        g = ec_map();
+        if (!(kv(g, "handlers", scope1("system/tree")) && kv(g, "operations", scope1("put")) &&
+              kv(g, "resources", scope1("*")))) { ec_value_free(g); return NULL; }
+    } else if (strcmp(pattern, "system/capability") == 0) {
+        const char *res[2] = { "system/capability/policy/*", "system/capability/revocations/*" };
+        g = ec_map();
+        if (!(kv(g, "handlers", scope1("system/tree")) && kv(g, "operations", scope1("put")) &&
+              kv(g, "resources", scope_cbor(res, 2)))) { ec_value_free(g); return NULL; }
+    } else if (strcmp(pattern, "system/validate/dispatch-outbound") == 0) {
+        g = ec_map();
+        if (!(kv(g, "handlers", scope1("system/validate/echo")) && kv(g, "operations", scope1("echo")) &&
+              kv(g, "resources", scope1("system/handler/system/validate/echo")))) { ec_value_free(g); return NULL; }
+    } else {
+        return NULL;
     }
-    ec_value *g = ec_map();
-    ec_value *kh = ec_text("handlers"), *ko = ec_text("operations"), *kr = ec_text("resources");
-    ec_value *sh = scope_include_one("system/validate/echo");
-    ec_value *so = scope_include_one("echo");
-    ec_value *sr = scope_include_one("system/handler/system/validate/echo");
-    if (!g || !kh || !ko || !kr || !sh || !so || !sr ||
-        ec_map_put(g, kh, sh) != EC_OK ||
-        ec_map_put(g, ko, so) != EC_OK ||
-        ec_map_put(g, kr, sr) != EC_OK ||
-        ec_array_push(arr, g) != EC_OK) {
-        ec_value_free(g); ec_value_free(kh); ec_value_free(ko); ec_value_free(kr);
-        ec_value_free(sh); ec_value_free(so); ec_value_free(sr);
-        return ec_array();
-    }
-    return arr;
+    return one_grant_array(g);
 }
 
-static ec_status bootstrap_handler_entities(ec_peer *p, const char *pattern, const char *name,
-                                            const char *const *ops, size_t nops)
+/* The serve bound a handler's entity declares (§6.3 `max_scope`). */
+static ec_value *max_scope_for(const char *pattern)
 {
-    /* manifest at /{local}/{pattern} */
+    if (strcmp(pattern, "system/tree") != 0) { return NULL; }
+    const char *ops[2] = { "get", "put" };
+    const char *res[2] = { "*", "/*/*" };
+    ec_value *g = ec_map();
+    if (!(kv(g, "handlers", scope1("system/tree")) && kv(g, "operations", scope_cbor(ops, 2)) &&
+          kv(g, "resources", scope_cbor(res, 2)))) { ec_value_free(g); return NULL; }
+    return one_grant_array(g);
+}
+
+static ec_status bootstrap_handler(ec_peer *p, const char *pattern, const char *name, ec_handler_fn fn,
+                                   const op_spec *ops, size_t nops, const char *const *opnames)
+{
+    ec_status st = register_handler(p, pattern, fn, opnames, nops);
+    if (st != EC_OK) { return st; }
+    handler_row *row = &p->handlers[p->handlers_len - 1];
+    /* the handler entity at /{local}/{pattern} */
+    char *iface = rel2("system/handler/", pattern);
     ec_value *hm = ec_map();
-    if (!hm) { return EC_ERR_OOM; }
-    ec_value *k = ec_text("interface");
-    size_t n = strlen("system/handler/") + strlen(pattern) + 1;
-    char *iface_rel = malloc(n);
-    if (iface_rel) { snprintf(iface_rel, n, "system/handler/%s", pattern); }
+    bool ok = iface && kv(hm, "interface", ec_text(iface));
+    ec_value *ms = max_scope_for(pattern);
+    if (ok && ms) { ok = kv(hm, "max_scope", ms); } else { ec_value_free(ms); }
     ec_entity *he = NULL;
-    if (!k || !iface_rel || ec_map_put(hm, k, ec_text(iface_rel)) != EC_OK ||
-        ec_entity_make_owning("system/handler", hm, &he) != EC_OK) {
-        ec_value_free(k); ec_value_free(hm); free(iface_rel);
+    if (!ok || ec_entity_make_owning("system/handler", hm, &he) != EC_OK) {
+        if (!ok) { ec_value_free(hm); }
+        free(iface);
         return EC_ERR_OOM;
     }
-    free(iface_rel);
     char *path = abs_path(p, pattern);
     if (path) { ec_store_bind(p->store, path, he); free(path); }
     ec_entity_unref(he);
-
-    /* interface entity at /{local}/system/handler/{pattern} */
+    /* the interface entity at /{local}/system/handler/{pattern} */
     ec_value *im = ec_map();
-    bool bad = !im;
-    k = ec_text("pattern"); bad |= !k || ec_map_put(im, k, ec_text(pattern)) != EC_OK;
-    k = ec_text("name"); bad |= !k || ec_map_put(im, k, ec_text(name)) != EC_OK;
-    {
-        ec_value *opm = operations_map(ops, nops);
-        k = ec_text("operations");
-        bad |= !k || !opm || ec_map_put(im, k, opm) != EC_OK;
-        if (bad && opm && !k) { ec_value_free(opm); }
-    }
     ec_entity *ie = NULL;
-    if (bad || ec_entity_make_owning("system/handler/interface", im, &ie) != EC_OK) {
-        if (bad) { ec_value_free(im); }
+    ok = kv(im, "pattern", ec_text(pattern)) && kv(im, "name", ec_text(name)) &&
+         kv(im, "operations", operations_map(ops, nops));
+    if (!ok || ec_entity_make_owning("system/handler/interface", im, &ie) != EC_OK) {
+        if (!ok) { ec_value_free(im); }
+        free(iface);
         return EC_ERR_OOM;
     }
-    size_t hn = strlen(p->local) + strlen(pattern) + 32;
-    char *ipath = malloc(hn);
-    if (ipath) {
-        snprintf(ipath, hn, "/%s/system/handler/%s", p->local, pattern);
-        ec_store_bind(p->store, ipath, ie);
-        free(ipath);
-    }
+    char *ipath = abs_path(p, iface);
+    if (ipath) { ec_store_bind(p->store, ipath, ie); free(ipath); }
     ec_entity_unref(ie);
-
-    /* Self-grant. §6.8: the grant MUST exist at system/capability/grants/{pattern} and a
-     * handler with no valid grant does not run — so this bind is the ceiling row 1
-     * intersects against, not bookkeeping. EMPTY is the right default for a handler that
-     * never dispatches onward and the WRONG one for a handler that does, which is why
-     * dispatch-outbound gets a NARROW one: with a wide grant, consulting it and skipping
-     * it give the same answer on every input, so the confused-deputy discriminator cannot
-     * fire and a bypass reads as conformant (GUIDE-CONFORMANCE §7a.1 makes the narrowness
-     * a scaffold-contract requirement). */
+    free(iface);
+    /* the own grant (§6.8), recorded and signed at its pointer */
     ec_value *grants = own_grants_for(pattern);
+    if (!grants) { row->no_grant = true; return EC_OK; }
     ec_entity *token = NULL, *sig = NULL;
-    if (grants && mint_token(p, p->identity->identity_hash, grants, NULL, &token, &sig) == EC_OK) {
-        size_t gn = strlen(p->local) + strlen(pattern) + 48;
-        char *gpath = malloc(gn);
-        if (gpath) {
-            snprintf(gpath, gn, "/%s/system/capability/grants/%s", p->local, pattern);
-            ec_store_bind(p->store, gpath, token);
-            free(gpath);
-        }
-        ec_entity_unref(token);
-        ec_entity_unref(sig);
-    }
+    if (mint_token(p, p->identity->identity_hash, grants, &token, &sig) != EC_OK) { return EC_ERR_OOM; }
+    char *gp = NULL;
+    if (ec_cap_grant_path_for(p->local, pattern, &gp) == EC_OK) { ec_store_bind(p->store, gp, token); free(gp); }
+    char *sp = hex_path(p, "system/signature/", token->hash);
+    if (sp) { ec_store_bind(p->store, sp, sig); free(sp); }
+    ec_entity_unref(token);
+    ec_entity_unref(sig);
     return EC_OK;
 }
 
-ec_status ec_peer_create(const uint8_t seed[32], bool open_grants, bool conformance,
-                         ec_peer **out)
+static const op_spec OPS_TREE[] = { { "get", "", "" }, { "put", "", "" } };
+static const char *const OPN_TREE[] = { "get", "put" };
+static const op_spec OPS_HANDLER[] = {
+    { "register", "system/handler/register-request", "system/handler/register-result" },
+    { "unregister", "primitive/any", "" },
+};
+static const char *const OPN_HANDLER[] = { "register", "unregister" };
+static const op_spec OPS_CAP[] = {
+    { "request", "system/capability/request", "system/capability/grant" },
+    { "revoke", "system/capability/revoke-request", "" },
+    { "configure", "system/capability/policy-entry", "" },
+    { "delegate", "system/capability/delegate-request", "system/capability/grant" },
+};
+static const char *const OPN_CAP[] = { "request", "revoke", "configure", "delegate" };
+static const op_spec OPS_CONNECT[] = {
+    { "authenticate", "system/protocol/connect/authenticate", "system/capability/grant" },
+    { "renew", "", "system/capability/grant" },
+};
+static const char *const OPN_CONNECT[] = { "authenticate", "renew" };
+static const op_spec OPS_TYPE[] = { { "validate", "system/type/validate-request", "system/type/validate-result" } };
+static const char *const OPN_TYPE[] = { "validate" };
+static const op_spec OPS_ECHO[] = { { "echo", "", "" } };
+static const char *const OPN_ECHO[] = { "echo" };
+static const op_spec OPS_DISPATCH[] = { { "dispatch", "", "" } };
+static const char *const OPN_DISPATCH[] = { "dispatch" };
+
+ec_status ec_peer_create(const uint8_t seed[32], bool open_grants, bool conformance, ec_peer **out)
 {
     ec_status st;
     ec_peer *p = calloc(1, sizeof(*p));
-    if (!p) {
-        return EC_ERR_OOM;
-    }
+    if (!p) { return EC_ERR_OOM; }
     p->open_grants = open_grants;
     p->conformance = conformance;
     st = ec_identity_of_seed(seed, &p->identity);
@@ -2776,100 +2761,56 @@ ec_status ec_peer_create(const uint8_t seed[32], bool open_grants, bool conforma
     /* local identity entity in the store (root-granter resolution) */
     ec_store_put(p->store, p->identity->peer_entity);
 
-    /* register + bootstrap the MUST handlers + the §9.5 type-registry handler. The `ops`
-     * are the §6 operation names the interface entity advertises (operations-match gate). */
-    static const char *ops_tree[]    = { "get", "put" };
-    static const char *ops_handler[] = { "register", "unregister" };
-    static const char *ops_cap[]     = { "request", "revoke", "configure", "delegate" };
-    static const char *ops_connect[] = { "hello", "authenticate" };
-    static const char *ops_type[]    = { "validate" };
-    struct { const char *pattern; const char *name; ec_handler_fn fn;
-             const char *const *ops; size_t nops; } must[] = {
-        { "system/tree", "Tree", h_tree, ops_tree, 2 },
-        { "system/handler", "Handlers", h_handlers, ops_handler, 2 },
-        { "system/capability", "Capability", h_capability, ops_cap, 4 },
-        { "system/protocol/connect", "Connect", h_connect, ops_connect, 2 },
-        { "system/type", "Type", h_type, ops_type, 1 },
-    };
-    for (size_t i = 0; i < sizeof(must) / sizeof(must[0]); i++) {
-        st = register_handler(p, must[i].pattern, must[i].fn);
-        if (st != EC_OK) { goto fail; }
-        st = bootstrap_handler_entities(p, must[i].pattern, must[i].name, must[i].ops, must[i].nops);
-        if (st != EC_OK) { goto fail; }
+    if ((st = bootstrap_handler(p, "system/tree", "Tree", h_tree, OPS_TREE, 2, OPN_TREE)) != EC_OK ||
+        (st = bootstrap_handler(p, "system/handler", "Handlers", h_handlers, OPS_HANDLER, 2, OPN_HANDLER)) != EC_OK ||
+        (st = bootstrap_handler(p, "system/capability", "Capability", h_capability, OPS_CAP, 4, OPN_CAP)) != EC_OK ||
+        (st = bootstrap_handler(p, "system/protocol/connect", "Connect", h_connect, OPS_CONNECT, 2, OPN_CONNECT)) != EC_OK ||
+        (st = bootstrap_handler(p, "system/type", "Type", h_type, OPS_TYPE, 1, OPN_TYPE)) != EC_OK) {
+        goto fail;
     }
 
-    /* §6.9a Peer Authority Bootstrap: self-owner cap + default policy entry */
+    /* §9.5 core type-registry floor (system/type/{name}) */
+    st = publish_core_types(p);
+    if (st != EC_OK) { goto fail; }
+
+    /* §6.9a Peer Authority Bootstrap: the self-owner capability, recorded and signed. */
     {
-        ec_value *og = owner_grants(p);
         ec_entity *token = NULL, *sig = NULL;
-        if (og && mint_token(p, p->identity->identity_hash, og, NULL, &token, &sig) == EC_OK) {
-            char *ihex = ec_hex(p->identity->identity_hash, 33);
-            if (ihex) {
-                size_t n = strlen(p->local) + strlen(ihex) + 48;
-                char *path = malloc(n);
-                if (path) {
-                    snprintf(path, n, "/%s/system/capability/policy/%s", p->local, ihex);
-                    ec_store_bind(p->store, path, token);
-                    free(path);
-                }
-                char *thex = ec_hex(token->hash, 33);
-                if (thex) {
-                    size_t n2 = strlen(p->local) + strlen(thex) + 32;
-                    char *spath = malloc(n2);
-                    if (spath) {
-                        snprintf(spath, n2, "/%s/system/signature/%s", p->local, thex);
-                        ec_store_bind(p->store, spath, sig);
-                        free(spath);
-                    }
-                    free(thex);
-                }
-                free(ihex);
-            }
-            ec_entity_unref(token);
-            ec_entity_unref(sig);
-        } else {
-            ec_value_free(og);
+        ec_value *og = owner_grants(p);
+        if (!og || mint_token(p, p->identity->identity_hash, og, &token, &sig) != EC_OK) {
+            st = EC_ERR_OOM;
+            goto fail;
         }
-        /* default policy entry */
-        ec_value *def_grants = open_grants ? open_grants_scope() : discovery_floor();
+        char *pp = hex_path(p, "system/capability/policy/", p->identity->identity_hash);
+        if (pp) { ec_store_bind(p->store, pp, token); free(pp); }
+        char *sp = hex_path(p, "system/signature/", token->hash);
+        if (sp) { ec_store_bind(p->store, sp, sig); free(sp); }
+        ec_entity_unref(token);
+        ec_entity_unref(sig);
+        /* the default policy entry */
         ec_value *dm = ec_map();
-        ec_value *k1 = dm ? ec_text("peer_pattern") : NULL;
-        ec_value *k2 = dm ? ec_text("grants") : NULL;
         ec_entity *de = NULL;
-        if (def_grants && dm && k1 && k2 &&
-            ec_map_put(dm, k1, ec_text("default")) == EC_OK &&
-            ec_map_put(dm, k2, def_grants) == EC_OK &&
+        if (kv(dm, "peer_pattern", ec_text("default")) &&
+            kv(dm, "grants", open_grants ? open_grants_scope() : discovery_floor()) &&
             ec_entity_make_owning("system/capability/policy-entry", dm, &de) == EC_OK) {
             char *path = abs_path(p, "system/capability/policy/default");
             if (path) { ec_store_bind(p->store, path, de); free(path); }
             ec_entity_unref(de);
         } else {
-            ec_value_free(def_grants); ec_value_free(k1); ec_value_free(k2); ec_value_free(dm);
+            st = EC_ERR_OOM;
+            goto fail;
         }
     }
-
-    /* §9.5 53-type core floor — published for every peer (the type_system surface) */
-    st = publish_core_types(p);
-    if (st != EC_OK) { goto fail; }
 
     /* §7a conformance handlers — only under --validate */
     if (conformance) {
-        static const char *ops_echo[]     = { "echo" };
-        static const char *ops_dispatch[] = { "dispatch" };
-        struct { const char *pattern; const char *name; ec_handler_fn fn;
-                 const char *const *ops; size_t nops; } conf[] = {
-            { "system/validate/echo", "validate-echo", h_validate_echo, ops_echo, 1 },
-            { "system/validate/dispatch-outbound", "validate-dispatch-outbound",
-              h_validate_dispatch_outbound, ops_dispatch, 1 },
-        };
-        for (size_t i = 0; i < sizeof(conf) / sizeof(conf[0]); i++) {
-            st = register_handler(p, conf[i].pattern, conf[i].fn);
-            if (st != EC_OK) { goto fail; }
-            st = bootstrap_handler_entities(p, conf[i].pattern, conf[i].name, conf[i].ops, conf[i].nops);
-            if (st != EC_OK) { goto fail; }
+        if ((st = bootstrap_handler(p, "system/validate/echo", "validate-echo", h_validate_echo,
+                                    OPS_ECHO, 1, OPN_ECHO)) != EC_OK ||
+            (st = bootstrap_handler(p, "system/validate/dispatch-outbound", "validate-dispatch-outbound",
+                                    h_validate_dispatch_outbound, OPS_DISPATCH, 1, OPN_DISPATCH)) != EC_OK) {
+            goto fail;
         }
     }
-
     *out = p;
     return EC_OK;
 fail:
@@ -2879,15 +2820,11 @@ fail:
 
 void ec_peer_free(ec_peer *p)
 {
-    if (!p) {
-        return;
-    }
+    if (!p) { return; }
     ec_identity_free(p->identity);
     ec_store_free(p->store);
     free(p->local);
-    for (size_t i = 0; i < p->handlers_len; i++) {
-        free(p->handlers[i].pattern);
-    }
+    for (size_t i = 0; i < p->handlers_len; i++) { free(p->handlers[i].pattern); }
     free(p->handlers);
     free(p);
 }

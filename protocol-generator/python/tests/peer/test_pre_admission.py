@@ -40,13 +40,18 @@ from entity_core.peer.model import (
     Entity,
     Envelope,
     HashMismatchError,
+    UnsupportedHashFormatError,
     entity_of_cbor,
     envelope_of_cbor,
 )
+from tests.peer._session_client import established
 from entity_core.peer.wire import (
     FrameTooLargeError,
+    FramingError,
     MAX_FRAME,
+    NestingError,
     TruncatedFrameError,
+    decode_frame,
     envelope_of_frame,
     error_result,
     framing_refusal,
@@ -114,11 +119,15 @@ def test_pre_admission_code_is_the_causes() -> None:
         (TruncatedFrameError("x"), 400, "invalid_request"),
         (TruncatedError("x"), 400, "invalid_request"),
         (BadEntityError("x"), 400, "invalid_request"),
-        # The one that makes the subclass ordering load-bearing: a non-minimal head
-        # is "non-canonical CBOR" by name and is NOT the tag-policy arm.
-        (NonCanonicalEcfError("x"), 400, "invalid_request"),
+        # 0.8.4.11 §4.11: bytes that DO decode as CBOR and are not canonical — a
+        # non-minimal head, an indefinite length, key order, a tag — are ONE row,
+        # `non_canonical_ecf`. Bytes that are not well-formed are the framing row.
+        (NonCanonicalEcfError("x"), 400, "non_canonical_ecf"),
+        (FramingError("x"), 400, "invalid_request"),
+        (NestingError("x"), 400, "invalid_request"),
+        (UnsupportedHashFormatError("x"), 400, "unsupported_content_hash_format"),
     ]
-    assert len(rows) == 7  # examined-N, not merely "no failures"
+    assert len(rows) == 10  # examined-N, not merely "no failures"
     for exc, status, code in rows:
         got_status, got_code, message = pre_admission_refusal(exc)
         assert (got_status, got_code) == (status, code), f"{type(exc).__name__}: {got_code}"
@@ -153,7 +162,8 @@ def test_decode_boundary_cause_split() -> None:
     good, root = _good_entity(), _root_execute()
 
     # (a) MIS-KEYED included entry -> resolution integrity.
-    mis_keyed = {"root": root.to_cbor(), "included": {bytes([0x11] * 33): good.to_cbor()}}
+    # (keys under format 0x00, so the hash-format cause — judged first — passes)
+    mis_keyed = {"root": root.to_cbor(), "included": {b"\x00" + bytes([0x11] * 32): good.to_cbor()}}
     with pytest.raises(HashMismatchError):
         envelope_of_cbor(mis_keyed)
     assert pre_admission_refusal(HashMismatchError("x"))[1] == "hash_mismatch"
@@ -161,7 +171,7 @@ def test_decode_boundary_cause_split() -> None:
     # (b) A CORRECTLY keyed entry whose entity carries a wrong content_hash is the
     # same class (§1.8 item 1) and takes the same code.
     with pytest.raises(HashMismatchError):
-        entity_of_cbor({"type": good.type, "data": good.data, "content_hash": bytes([0x22] * 33)})
+        entity_of_cbor({"type": good.type, "data": good.data, "content_hash": b"\x00" + bytes([0x22] * 32)})
 
     # (c) STRUCTURAL faults stay BadEntityError -> invalid_request. THIS IS THE
     # DISCRIMINATOR: if both causes collapsed into one type the split above would
@@ -181,10 +191,11 @@ def test_decode_boundary_cause_split() -> None:
     assert good.hash.hex() in env.included
 
 
-def test_tag_is_the_only_non_canonical_ecf() -> None:
-    """``ENTITY-CBOR-ENCODING`` §6.3 is the sole definition of that code in the corpus
-    and assigns it to a major-type-6 item in a data-field position.  Everything else
-    this decoder calls non-canonical is §4.11's framing arm."""
+def test_non_canonical_is_one_row_and_framing_another() -> None:
+    """0.8.4.11 §4.11: *"Non-canonical ECF — bytes that DO decode as CBOR and are not
+    canonical"* (a tag anywhere, a non-minimal integer, …) answer ``non_canonical_ecf``;
+    bytes that are not RFC 8949 well-formed are the framing row, ``invalid_request``.
+    (Until the catch-up, a non-minimal head answered ``invalid_request`` here.)"""
     with pytest.raises(TagRejectedError):
         _cbor.decode(b"\xc1\x00")  # tag 1 over a uint
     try:
@@ -194,7 +205,10 @@ def test_tag_is_the_only_non_canonical_ecf() -> None:
     else:
         raise AssertionError("a non-minimal integer head must be refused")
     assert not isinstance(non_tag, TagRejectedError)
-    assert pre_admission_refusal(non_tag)[1] == "invalid_request"
+    assert pre_admission_refusal(non_tag)[1] == "non_canonical_ecf"
+    with pytest.raises(FramingError):
+        decode_frame(b"\xff\xff")  # a lone break: not well-formed
+    assert pre_admission_refusal(FramingError("x"))[1] == "invalid_request"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -205,18 +219,16 @@ def _framed(payload: bytes) -> bytes:
 
 
 def _hello_frame() -> bytes:
-    """A well-formed EXECUTE the peer MUST answer 200 — the positive control."""
-    ident = Identity.of_seed(bytes([0x2A] * 32))
-    hello = Entity.make("system/protocol/connect/hello", {
-        "peer_id": ident.peer_id,
-        "nonce": bytes([0x01] * 32),
-        "protocols": ["entity-core/1.0"],
-        "timestamp": 1,
-        "hash_formats": ["ecfv1-sha256"],
-        "key_types": ["ed25519"],
-    })
-    env = Envelope.of(make_execute("ctl-1", "system/protocol/connect", "hello", hello))
+    """The positive control on an established session: a second `authenticate`, which
+    the peer MUST answer, correlated, `409 connection_already_established` (§4.7 step
+    3 — its params are not evaluated). Any coded, correlated answer on the same session
+    says the session is still serving; this one is fixed by the text."""
+    env = Envelope.of(make_execute("ctl-1", "system/protocol/connect", "authenticate",
+                                   Entity.make("primitive/any", {})))
     return _framed(_cbor.encode(env.to_cbor()))
+
+
+CONTROL = (409, "connection_already_established", "ctl-1")
 
 
 def _tagged_execute_payload() -> bytes:
@@ -253,8 +265,7 @@ def _drive(frames: list[bytes], expect: int, port: int) -> list[tuple[int, str, 
     §4.11 silent drop and shows up as a socket timeout, which is the failure this
     whole file exists to catch — so it is raised, never swallowed.
     """
-    s = socket.create_connection(("127.0.0.1", port))
-    s.settimeout(5.0)
+    s = established(port)
     try:
         for f in frames:
             s.sendall(f)
@@ -281,10 +292,10 @@ def peer_port():
         ln.close()
 
 
-def test_positive_control_answers_200(peer_port) -> None:
+def test_positive_control_answers(peer_port) -> None:
     """The control on its own, first.  If this ever fails, nothing below is a reading
     about the peer — it is a reading about this file."""
-    assert _drive([_hello_frame()], 1, peer_port) == [(200, "", "ctl-1")]
+    assert _drive([_hello_frame()], 1, peer_port) == [CONTROL]
 
 
 def test_correlated_refusals_keep_the_connection_serving(peer_port) -> None:
@@ -297,7 +308,7 @@ def test_correlated_refusals_keep_the_connection_serving(peer_port) -> None:
     # (a) mis-keyed `included` entry -> 400 hash_mismatch, correlated (§5.2a).
     mis_keyed = _framed(_cbor.encode({
         "root": root.to_cbor(),
-        "included": {ByteKey(bytes([0x11] * 33)): good.to_cbor()},
+        "included": {ByteKey(b"\x00" + bytes([0x11] * 32)): good.to_cbor()},
     }))
     tagged = _framed(_tagged_execute_payload())
     # (c) a root that is neither EXECUTE nor EXECUTE_RESPONSE -> 400 invalid_request
@@ -309,7 +320,7 @@ def test_correlated_refusals_keep_the_connection_serving(peer_port) -> None:
     assert got[0] == (400, "hash_mismatch", "t1")
     assert got[1] == (400, "non_canonical_ecf", "tag-1")
     assert got[2] == (400, "invalid_request", "x-1")
-    assert got[3] == (200, "", "ctl-1"), "the connection is still serving after three refusals"
+    assert got[3] == CONTROL, "the connection is still serving after three refusals"
 
 
 def test_uncorrelated_refusals_are_best_effort_frames(peer_port) -> None:
@@ -323,7 +334,7 @@ def test_uncorrelated_refusals_are_best_effort_frames(peer_port) -> None:
     got = _drive([not_an_envelope, garbage, _hello_frame()], 3, peer_port)
     assert got[0] == (400, "invalid_request", "")
     assert got[1] == (400, "invalid_request", "")
-    assert got[2] == (200, "", "ctl-1"), "the connection is still serving"
+    assert got[2] == CONTROL, "the connection is still serving"
 
 
 def test_oversize_frame_is_answered_before_the_close(peer_port) -> None:
@@ -331,8 +342,7 @@ def test_oversize_frame_is_answered_before_the_close(peer_port) -> None:
     prefix with the connection intact and nothing spent, so the 413 goes out FIRST and
     the close comes after — the close is now in addition to the frame, not instead of
     it.  The peer's own listener is the control: it keeps serving other connections."""
-    s = socket.create_connection(("127.0.0.1", peer_port))
-    s.settimeout(5.0)
+    s = established(peer_port)
     try:
         s.sendall(struct.pack(">I", MAX_FRAME + 1))  # prefix only; no body ever sent
         env = envelope_of_frame(read_frame(s))
@@ -343,25 +353,24 @@ def test_oversize_frame_is_answered_before_the_close(peer_port) -> None:
     finally:
         s.close()
     # The listener survived the refusal (§4.10(a) "rejection is clean, not collapse").
-    assert _drive([_hello_frame()], 1, peer_port) == [(200, "", "ctl-1")]
+    assert _drive([_hello_frame()], 1, peer_port) == [CONTROL]
 
 
 def test_truncated_frame_is_answered(peer_port) -> None:
     """A length prefix that never completes — §4.11's framing arm names this input
     outright.  The write side is shut down so the peer sees EOF mid-frame rather than
     an idle connection; the ordinary-hangup arm is covered at the unit level above."""
-    s = socket.create_connection(("127.0.0.1", peer_port))
-    s.settimeout(5.0)
+    s = established(peer_port)
     try:
         s.sendall(struct.pack(">I", 4096) + b"\xa1")  # declared 4096, sent 1
-        s.shutdown(socket.SHUT_WR)
+        s.shutdown(socket.SHUT_WR)  # the transport ends with no CLOSE: a truncation
         env = envelope_of_frame(read_frame(s))
         res = response_result(env)
         assert response_status(env) == 400
         assert res is not None and res.text("code") == "invalid_request"
     finally:
         s.close()
-    assert _drive([_hello_frame()], 1, peer_port) == [(200, "", "ctl-1")]
+    assert _drive([_hello_frame()], 1, peer_port) == [CONTROL]
 
 
 def test_a_refusal_is_never_silence(peer_port) -> None:

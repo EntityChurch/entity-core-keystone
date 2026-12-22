@@ -12,6 +12,11 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 - CURRENT STATE 2026-08-21 — the `c1b0708` re-pin IS landed; M1 is 5/5 at 0-FAIL
 - BRING ONE OR TWO PEERS ALL THE WAY TO THE TARGET BEFORE SWEEPING 45 — IT IS THE ONLY THING THAT ANSWERS "IS THE TEXT IMPLEMENTABLE AS WRITTEN", AND IT PAYS FOR ITSELF IN ONE CORRECTION
+- A CATCH-UP'S SESSION STEP BREAKS EVERY HARNESS THAT DIALS THE PEER, NOT ONLY THE ORACLE — THE PEER-CONTRACT DRIVER STILL SPEAKS `0.8.2.31`, SO A CERTIFIED NON-M1 PEER'S REPORT GOES UNREPRODUCIBLE THE DAY IT CATCHES UP
+- A PORT CARRIES THE REFERENCE'S NON-TEXT ARTIFACTS ACROSS, AND FINDS ~NOTHING ABOUT THE TEXT — THE DISCOVERY CHANNEL IS A BLIND READ USED AS A COVERAGE INSTRUMENT
+- IN A CATCH-UP, PORT THE REFERENCE'S MODULE WHOLE, NOT ITS FAILING ROWS ONE BY ONE — ONE `capability` PORT CLOSED 91 OF 194
+- FIX THE EMPTY-`included` ENCODER IN THE SAME STEP AS THE SESSION — WITHOUT IT ~70 ROWS READ "NO ANSWER" AND THE SESSION CODE CANNOT BE VERIFIED AGAINST THE ORACLE AT ALL
+- A PEER BEHIND THE MANDATORY SESSION CANNOT BE MEASURED BY TODAY'S ORACLE AT ALL — ITS PRE-CONTROL IS "UNMEASURABLE", NEVER A FAIL COUNT, AND THE SESSION LAYER IS STEP ZERO OF ANY CATCH-UP
 - A CATCH-UP COSTS WHAT A FRESH BUILD COSTS WHEN IT FOLLOWS A SETTLED TEXT, AND 6-7x WHEN IT BUILDS AHEAD OF ONE — MEASURE IT WITH `make cost`, NEVER FROM MEMORY
 - RATIFIED, SECOND OCCURRENCE AND FIRST IN A GATE — A SELECTOR KEYED ON ONE SPELLING OF A CONVENTION ACCUSES THE COMMITS THAT DEVIATE FROM IT, AND THE DEVIANTS ARE THE ONES THAT HAD A REASON TO
 - THIRD OCCURRENCE, AND IT IS A MEASUREMENT RATHER THAN A SELECTOR — A COHORT GREP KEYED ON `<peer>/src/` EXAMINES 41 OF 46, AND THE FIVE IT CANNOT SEE ARE THE FIVE WITH AN IDIOMATIC SOURCE ROOT
@@ -134,15 +139,74 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   when `tier-status.py` and `check-set-gate.py --tracked` disagree about which peers are green,
   suspect the INPUT before the peers.** They disagreed here, and the tracked gate was right.
 
+- **A CATCH-UP'S SESSION STEP BREAKS EVERY HARNESS THAT DIALS THE PEER, NOT ONLY THE ORACLE — THE PEER-CONTRACT DRIVER STILL SPEAKS `0.8.2.31`, SO A CERTIFIED NON-M1 PEER'S REPORT GOES UNREPRODUCIBLE THE DAY IT CATCHES UP.** CANDIDATE 2026-12-08 (python pilot, step 0). **What happened:** python's session landed and
+  the oracle measured it, and `tools/peer-contract/run.sh python` into scratch then failed every case at dial:
+  the contract driver (`tools/peer-contract/driver/wire.go`) opens with the `0.8.2.31` `hello`/nonce raw-frame
+  handshake. python's committed `status/KEYSTONE-PEER-REPORT.json` (certified 35/35) describes the tree
+  BEFORE the session and cannot be re-measured. **Mechanism:** `report.py --check` in `make lint` recomputes the
+  verdict from the COMMITTED observations, so it stays green while nothing can reproduce them — a gate over a
+  record, not over the peer. rust and typescript hit the same wall when they catch up. **Enforcement point:
+  none yet.** Owed: the driver speaks the §4 session (once, for every peer), and a peer whose source moved
+  after its contract report is flagged stale the way `s3-gate` flags an S3 smoke against the current tree.
+  Until then a contract verdict for a caught-up peer is not cited.
+
+- **A PORT CARRIES THE REFERENCE'S NON-TEXT ARTIFACTS ACROSS, AND FINDS ~NOTHING ABOUT THE TEXT — THE DISCOVERY CHANNEL IS A BLIND READ USED AS A COVERAGE INSTRUMENT.** CANDIDATE 2026-12-08 (python and c pilots + blind reader). **What happened:** both ports reached
+  1044 · 0F and reported no text-vs-reference disagreement. A blind reader given only the two snapshots wrote 167
+  items and 22 gaps; mapped against the six peers and the reported checks it found 7 spec findings, 8 MUSTs no peer
+  implements, and 18 behaviours python's port skipped that no check sees. Both ports had also COPIED two things the
+  text does not contain: the validity floor `max(F, R)` with R fixed at 2026-10-08, and the code `forbidden_pattern`.
+  **Mechanism:** a port answers "does it pass the checks the reference passes", so it inherits whatever the reference
+  added beyond the text and cannot see what both omit; a blind read answers "what does the text oblige", and only
+  becomes useful when crossed against peers and checks. **Enforcement point:** a catch-up batch is paired with a blind
+  checklist of its delta, and a ported peer's `spec_pin` does not move until the checklist's list (c) for it is closed
+  or accepted by name (pilot log, the convergence section).
+
+- **IN A CATCH-UP, PORT THE REFERENCE'S MODULE WHOLE, NOT ITS FAILING ROWS ONE BY ONE — ONE `capability` PORT CLOSED 91 OF 194.** CANDIDATE 2026-12-08 (python pilot, step 1). **What happened:** python went 194F → 0F at go
+  `227ca862` in five milestones; the decisive one was porting `capability.py` whole from go's `capability.go` and
+  `peer_scope.go` (159 → 68 with the session remainder), because the `0.8.2.31` `verify_request` differed from `0.8.4.11` in ~15
+  places that no row-by-row reading would have enumerated. Whole cost of steps 0+1: ~0.18M output to python plus
+  ~0.08M around it — near a fresh build's median, not M1's 6-7x. **Mechanism:** a follow-mode catch-up is translation;
+  a row names a symptom, a module names the unit that changed. **Enforcement point:** the recipe is a module list keyed
+  by the reference's function names (pilot log, `docs/status/PILOT-2026-12-08-…`), and a brief says *port the module*.
+
+- **FIX THE EMPTY-`included` ENCODER IN THE SAME STEP AS THE SESSION — WITHOUT IT ~70 ROWS READ "NO ANSWER" AND THE SESSION CODE CANNOT BE VERIFIED AGAINST THE ORACLE AT ALL.** CANDIDATE 2026-12-08 (python pilot). **What happened:** python's first session-mode census
+  was 1044 · 387P/337W/194F/126S, and 72 of the 194 were one row: *"decode envelope … `included` is present
+  with no entries"* — the `0.8.2.31` encoder writes `included: {}`, and the 0.8.4.11 oracle cannot read an answer
+  that carries it, so every refusal the session code produced was unreadable. With the empty map omitted
+  (local experiment, reverted) the session's whole authenticate-refusal family passed. **Mechanism:** the
+  catch-up's step 0 is verified ONLY by the oracle reading its answers, and the envelope encoder sits under
+  every answer. **Enforcement point:** the recipe's step 0 names both; a step-0 census whose failures cite
+  `included` is not a measurement of the session.
+
+- **A PEER BEHIND THE MANDATORY SESSION CANNOT BE MEASURED BY TODAY'S ORACLE AT ALL — ITS PRE-CONTROL IS "UNMEASURABLE", NEVER A FAIL COUNT, AND THE SESSION LAYER IS STEP ZERO OF ANY CATCH-UP.** CANDIDATE 2026-12-08 (first occurrence). **What happened:** the catch-up pilots'
+  pre-build control (`tools/run-cohort-census.sh python c` at go `227ca862`) wrote NO report for either:
+  `refpeer: ERROR … entity-peer has no plaintext mode (session only)`, rc 3, the census flagging the
+  on-disk JSON as stale. **Mechanism:** go's reference peer and the oracle now speak only the §4.0 session
+  (`-channel ecs|tls13|plain`; even `plain` is the session's framing and `hello`/`authenticate` handshake, not
+  the raw frame stream), and every `0.8.2.31` peer speaks raw frames. So a `0.8.2.31` row's `778 · 0F` is reproducible
+  only against a retired oracle, and **there is no failing-row list to drive a catch-up until the peer can
+  open a session.** The text and the M1 code agree on what step zero is: an `ecs` channel (§4.0a, the floor:
+  X25519 + ML-KEM-768, ChaCha20-Poly1305) plus §4.1/§4.6's `hello` · `session-proof` · `authenticate`.
+  **What makes step zero cheaper than it looks:** the codec C-ABI ships the channel
+  (`ffi-generator/c-abi/entity-core-codec-ffi-c/src/session.c`, `entitycore_session_draft.h`; haskell compiles
+  it in place, ocaml/lean/swift bind it), libsodium ≥ 1.0.22 carries ML-KEM, and python's pinned
+  `cryptography` 48.0.0 (OpenSSL 4.0.0 in-wheel) exposes `MLKEM768PrivateKey`, X25519 and ChaCha20Poly1305 —
+  probed in `python-toolchain`, so a native python session needs no new dependency. **Enforcement point:** the
+  census's own rc-3 stale-JSON refusal (it already refuses to score a run that wrote nothing); a pilot's
+  pre-control is recorded as *unmeasurable at `<pin>`, reason*, and its first measured row is the one after
+  the session layer lands. **And a scratch census still stamps the roster:** `run-cohort-census.sh` rewrote
+  `tools/peer-tiers.tsv`'s measured-pin column for python (`78db4a9 → 227ca862`) on a scratch run while its tracked
+  report was the old one; the stamp was reverted. Review `git diff tools/peer-tiers.tsv` after every pilot census.
+
 - **A CATCH-UP COSTS WHAT A FRESH BUILD COSTS WHEN IT FOLLOWS A SETTLED TEXT, AND 6-7x WHEN IT BUILDS AHEAD OF ONE — MEASURE IT WITH `make cost`, NEVER FROM MEMORY.** 2026-12-05, measured from every
   Claude Code transcript this repo has (2026-07-11 on; the internal cost ledger `make cost` writes), output tokens
   per peer: **from-scratch second-wave builds ~0.3M** (median; assembly and wasm 1.2-1.7M), **the
-  September `.25 → .31` recipe sweep ~0.22M**, **M1's `.31 → 0.8.4` ~1.7-2.2M** — ⚠ *corrected
+  September `0.8.2.25 → 0.8.2.31` recipe sweep ~0.22M**, **M1's `0.8.2.31 → 0.8.4` ~1.7-2.2M** — ⚠ *corrected
   2026-12-06: that figure spreads the window's cohort-wide 5.92M evenly over five peers. Attributed
   directly, M1 cost go 1.60M · swift 1.12M · haskell 0.80M · ocaml 0.77M · lean 0.53M (window
   09-22 → 12-03), so ~1.2M of each "per-peer" figure is shared overhead, not peer work.*
   **What the patch WAS (git, `archive/dev-0.8.4`, base `548f703b` → tip, source only, tests apart):**
-  each peer grew 2.3-2.5x (haskell 4.9k → 11.3k lines); **69-85% of the `.31` lines survived**; net
+  each peer grew 2.3-2.5x (haskell 4.9k → 11.3k lines); **69-85% of the `0.8.2.31` lines survived**; net
   new code 6.5-9.8k lines = **65-72% of the final peer**; gross written 10-14k, of which **3.4-4.3k
   (~30%) was written and deleted again inside the window** — the leading tax; and the change sat in
   three hotspot files per peer (peer/handlers, capability, transport, each 3-5x) with ≤20% of their
@@ -241,7 +305,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   ROOT.** The three occurrences above are all *selectors* (a gate choosing commits, a harness
   choosing argv); this one is a **measurement**, which is worse, because a selector that misses
   prints a wrong verdict while a measurement that misses prints a **plausible number**. Measuring the
-  two name-is-the-property `.31` items (`deadline_ms`, `resolve_peer_scope`), the first cut walked
+  two name-is-the-property `0.8.2.31` items (`deadline_ms`, `resolve_peer_scope`), the first cut walked
   `protocol-generator/*/src/` and reported `0 of 46`. The true population was **41**: `swift` keeps
   source in `Sources/`, `elixir` / `ruby` / `dart` in `lib/`, `prolog` in `prolog/` + `c/`. **The
   answer did not change — both items really are 0 — which is exactly why this is worth an entry: a
