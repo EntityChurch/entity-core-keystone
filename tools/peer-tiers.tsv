@@ -61,7 +61,7 @@ swift	M1	e76822a4	0.8.4.15	sharpest string/grapheme instrument; adoption anchor
 common-lisp	M2	78db4a9	0.8.2.31	proven finder (A-CL-009); pure-language full crypto
 csharp	M2	78db4a9	0.8.2.31	major ecosystem
 elixir	M2	78db4a9	0.8.2.31	production BEAM; native agility
-java	M2	78db4a9	0.8.2.31	major ecosystem
+java	M2	e76822a4	0.8.2.31	major ecosystem
 kotlin	M2	78db4a9	0.8.2.31	JVM; sealed-Result + coroutines
 python	M2	227ca862	0.8.2.31	clean-room build; its 0.8.2.31 → 0.8.4.11 catch-up ported from go; large-ecosystem adoption
 rust	M2	227ca862	0.8.2.31	clean-room; compile-enforced store safety

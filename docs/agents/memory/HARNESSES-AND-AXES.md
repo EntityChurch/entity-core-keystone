@@ -867,5 +867,17 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   origination probe is unreached behind one `reference_ready` FAIL — 15 F that are not the peer). Plain: 0F ×5. tls13:
   haskell and ocaml fail `session_frame_cut_by_transport_end_invalid_request` 3/3 (the TLS close path ends the session
   instead of answering `400`). **Enforcement point owed:** the channel passes are probes, not part of `--to-status`; a re-pin
-  should run all three bindings. The 41 non-M1 harnesses carry no channel block.
+  should run all three bindings. The 41 non-M1 harnesses carry no channel block. **And a channel probe has no directory of
+  its own** (2026-12-10): `ORACLE_FLAGS="-channel …" run-cohort-census.sh` writes `output/scratch/census/`, which
+  `check-set-gate` reads for the publishable set. The 0.8.4.15 re-pin backed it up, ran both bindings, kept each result
+  under scratch and restored it (`diff -rq` identical). Owed: a `--probe`-style destination for channel passes. Measured
+  that day: `plain` 1078 and `tls13` 1080, only the declared draft FAILs, except swift `tls13`
+  `core_preadmission_multiplex_inflight_survives`, which failed 1 of 6 runs. **Traced the same day: the ROW races, not
+  swift** (it used to read "a §4.11 close under load, not bisected", and the handoff called it a swift TLS defect). The
+  row's in-flight witness is a `tree:get`; under load swift has answered it before reading the oversize prefix, so its
+  in-flight count is 0 and it takes the idle close §4.11 allows. A temporary stderr line at the decision printed the count:
+  quiet 10/10 PASS with count 1; a busy loop on every core, 6/8 FAIL with count 0 in every FAIL. Routed to go (our
+  `-10-b`, K-10b-1). **The method is the lesson: a load-dependent flake is reproduced WITH load (one capped busy-loop
+  container, ours, stopped after) and settled by printing the variable the peer decides on, at the decision.** Ten quiet
+  runs had shown nothing.
 

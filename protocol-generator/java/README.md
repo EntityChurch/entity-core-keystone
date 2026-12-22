@@ -7,18 +7,18 @@ Common-Lisp), derived **spec-first** (no sibling-language source) in the cohort'
 static-OO / JVM** idiom — records + sealed interfaces + pattern-matching switch, a checked-
 exception error model, and JDK-21 virtual-thread concurrency.
 
-**Conformance:** `validate-peer --profile core` — **PASS** · 573 total · 289 pass · 195 warn ·
-**0 fail** · 89 skip (machine-verified `summary.failed == 0`). Codec: 69/69 byte-identical to
-`conformance-vectors`, first run, 0 codec fixes. The 573 total is a **clean superset** of the
-OCaml/CL fixed point (568) — the +5 is the §7b concurrency category, which at the current oracle
-HEAD runs and gates under `--profile core` (it was a §9.0 drift-list carve-out at the older
-oracle); all 5 PASS on Java's virtual-thread transport. See
-[`status/CONFORMANCE-REPORT.md`](status/CONFORMANCE-REPORT.md). Plus origination-core 3/3 over
-real two-peer TCP and the §9.5 53-type floor 53/53 byte-identical.
+**Conformance:** being re-measured. The peer layer was rewritten to ENTITY-CORE-PROTOCOL `0.8.4.15`
+(the `ecs` encrypted session, signed responses that name their request, §5.2's verification order,
+§4.11's receive boundary) from the specification text alone; the earlier `573 · 0 fail` was measured
+against a retired check set on the code this replaced and does not describe it. The tracked report in
+[`status/CONFORMANCE-REPORT.md`](status/CONFORMANCE-REPORT.md) is refreshed only by a measured run.
+Unit level, measured: the ECF corpus 71/71, the session corpus replayed byte-exact from both ends, both
+strict-verification corpora (every verdict), the envelope-name vectors, and the §9.5 floor (57 types)
+byte-identical to the core render.
 
-**Status:** `0.1.0-pre` — publish-ready, **not yet published** (pending arch v0.1 sign-off +
-first external consumer, AND the Maven Central namespace-verification operator step — A-JAVA-005).
-Tracks V7 spec-data **v7.72 + the v7.73/v7.74 peer-surface closeout**; codec corpus v0.8.0.
+**Status:** `0.1.0-pre` — not published. Tracks ENTITY-CORE-PROTOCOL `0.8.4.15`. Every interpretive
+choice made on the way there is in [`status/SPEC-AMBIGUITY-LOG.md`](status/SPEC-AMBIGUITY-LOG.md),
+`A-JAVA-012` onward.
 
 ## What it is
 
@@ -26,8 +26,9 @@ A native Java peer with a **zero-runtime-dependency core**: canonical-CBOR (ECF)
 **and Ed448** identity + deterministic signatures, capability authorization with chain
 attenuation + §5.7 delegation caveats, the §4.1 handshake / §6.5–§6.6 dispatch machinery, the
 §9.5 53-type registry, the §9.5a CORE-TREE get/put/CAS/delete surface, and the v7.73/v7.74 peer
-surface (§6.13 register, §PR-8 granter frame, §6.9a owner-cap, §7a conformance handlers). No FFI,
-no BouncyCastle in the shipped artifact — `mvn` pulls nothing onto the runtime classpath.
+surface (§6.13 register, §PR-8 granter frame, §6.9a owner-cap, §7a conformance handlers). No FFI.
+**One runtime dependency, BouncyCastle, for ML-KEM-768 only** — the `ecs` channel's hybrid exchange
+needs it and JDK 21 does not ship it.
 
 - **Codec:** hand-rolled canonical CBOR (`...protocol.codec`) — shortest-float minimization
   (f16 ⊂ f32 ⊂ f64, narrowest bit-exact round-trip), length-then-lex map-key sort on encoded key
@@ -40,8 +41,10 @@ no BouncyCastle in the shipped artifact — `mvn` pulls nothing onto the runtime
   *signature* bar natively. **The one gap (A-JAVA-007):** SunEC exposes no seed→public-key API
   and the JDK ships **no SHAKE256** XOF, so the §1.5 identity-multihash *raw public key* needs a
   hand-rolled, KAT-verified FIPS-202 SHAKE256 + RFC-8032 scalar-mult derivation (~250 lines, pure
-  JDK, no FFI). BouncyCastle (`bcprov-jdk18on` 1.80) is `provided`-scope test-only cross-check —
-  the core build stays BouncyCastle-free. See
+  JDK, no FFI). Signature VERIFICATION is strict (§7.3): the exact refusal set is decided by the
+  peer itself (`crypto/EdStrict`), and the JDK only judges the cofactorless equation. BouncyCastle
+  (`bcprov-jdk18on` 1.80) supplies ML-KEM-768 for the `ecs` channel and remains the Ed448 cross-check
+  in the tests. See
   [`status/SPEC-AMBIGUITY-LOG.md`](status/SPEC-AMBIGUITY-LOG.md) (A-JAVA-002, A-JAVA-007).
 - **Identity / peer_id:** §1.5 canonical-form construction (Ed25519 → `hash_type=0x00`
   identity-multihash raw pubkey; Ed448 → `hash_type=0x01` SHA-256-of-pubkey), following the §1.5

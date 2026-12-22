@@ -698,7 +698,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   builder's diagnosis): a new dispatch-outbound row opened a listener nobody connected to, and at process exit the Lean
   runtime waits for every DEDICATED task, so one thread blocked in `accept` holds the exit forever. The log shows no
   marker, so it reads as "slow", not "hung". **Rule:** every listener a lean row opens is consumed or released before
-  the row returns. **Enforcement point, owed:** a wall-clock `timeout` around the selftest in `run-s2.sh` that fails S2
-  and names the last row started (`LEAN-PERF` brief goal 3). Same session: one S2 iteration costs ~12 min because
-  `Selftest.lean` (15,356 lines, one module) compiles to one C file: elaborate 84 s, **clang 623 s on one core**. First
-  occurrence of each; the brief for the fix is in the handoff.
+  the row returns. **Enforcement point (landed 2026-12-10, second session; this entry used to say it was owed):**
+  `selftest-floor.sh` runs the selftest under `timeout` (`SELFTEST_TIMEOUT_S`, default 600 s, about 10x a run). The
+  selftest names each group on stderr as it starts (`grp` in `Selftest.lean`), so a stop reports the group that hung,
+  or *"every row reported, then did not exit"*, which is this entry's case. Both were planted and both were caught.
+  **The S2 cost had one cause:** `Selftest.lean` (15,356 lines, one module) compiled to one C file at Lean's default
+  `-O3`, so clang spent 623 s on one core. The `selftest` exe now carries `moreLeancArgs := #["-O0"]` (test code only;
+  the shipping targets keep `-O3`): `Selftest:c.o` 623 s → 21 s, and S2 after a Selftest edit ~12 min → **153 s**
+  (elaborate 73, c.o 19, run 59; 2972/2972). **Not done:** splitting the module. What is left is elaboration, about 50 s
+  for a 15k-line move. **Transfers:** any peer whose test suite is one huge generated-C or LLVM unit compiled at the
+  release level pays this on every edit. Check a slow S2 for the one compile step before suspecting the tests.

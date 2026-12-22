@@ -2,70 +2,41 @@ package org.entitycore.protocol.peer;
 
 import java.util.Arrays;
 
+import org.entitycore.protocol.codec.EcfValue;
 import org.entitycore.protocol.crypto.Ed;
+import org.entitycore.protocol.crypto.EdStrict;
 import org.entitycore.protocol.crypto.EntityCryptoException;
-import org.entitycore.protocol.crypto.PeerId;
 import org.entitycore.protocol.crypto.PeerId.Curve;
 
 /**
- * A peer's identity (L1): an Ed25519 seed and everything derived from it (§1.5, §3.5,
- * §7.3).
- *
- * <pre>
- *   publicKey    = Ed25519 public key of seed                  (32 bytes)
- *   peerId       = §1.5 canonical-form (identity-multihash; A-JAVA-004)
- *   peerEntity   = system/peer {public_key, key_type}          (§3.5; v7.65 — NO
- *                  peer_id in the hashable basis)
- *   identityHash = content_hash(peerEntity)                    (33 bytes)
- * </pre>
- *
- * <p>Signing is over the full 33-byte content_hash (format byte + digest, §7.3), so a
- * signature is bound to the hash format. peer_id is the §1.5 identity-multihash form
- * (A-JAVA-004) — the §7.4 SHA-256 pseudocode is stale and fails the handshake; this
- * follows §1.5.
+ * A peer's Ed25519 identity (§1.5): the seed, the raw public key, the canonical peer-id
+ * (identity-multihash), and the {@code system/peer} entity — exactly {@code {public_key,
+ * key_type}} and authored at the floor on every connection (§3.5, §4.5a item 1a).
  */
 public final class Identity {
     private final byte[] seed;
     private final byte[] publicKey;
     private final String peerId;
     private final Entity peerEntity;
-    private final byte[] identityHash;
 
-    private Identity(byte[] seed, byte[] publicKey, String peerId,
-                     Entity peerEntity, byte[] identityHash) {
+    private Identity(byte[] seed, byte[] publicKey) {
         this.seed = seed;
         this.publicKey = publicKey;
-        this.peerId = peerId;
-        this.peerEntity = peerEntity;
-        this.identityHash = identityHash;
+        this.peerId = PeerIds.derive(publicKey, 0x01);
+        this.peerEntity = PeerIds.peerEntity(publicKey, "ed25519");
     }
 
-    /** Construct an identity from a 32-byte Ed25519 seed. */
     public static Identity ofSeed(byte[] seed) throws EntityCryptoException {
         byte[] s = seed.clone();
-        byte[] pub = Ed.rawPublicKeyFromSeed(s, Curve.ED25519);
-        Entity peerEntity = peerEntityOfPublicKey(pub);
-        String peerId = PeerId.fromPublicKey(pub, Curve.ED25519);
-        return new Identity(s, pub, peerId, peerEntity, peerEntity.rawHash());
-    }
-
-    /** The system/peer entity for a raw public key (v7.65: no peer_id field). */
-    public static Entity peerEntityOfPublicKey(byte[] publicKey) {
-        return Entity.make("system/peer",
-                Cbor.map("public_key", Cbor.bytes(publicKey), "key_type", "ed25519"));
-    }
-
-    /** The §1.5 canonical (identity-multihash) peer_id for a raw Ed25519 public key. */
-    public static String peerIdOfPublicKey(byte[] publicKey) {
-        return PeerId.fromPublicKey(publicKey, Curve.ED25519);
-    }
-
-    public byte[] publicKey() {
-        return publicKey.clone();
+        return new Identity(s, Ed.rawPublicKeyFromSeed(s, Curve.ED25519));
     }
 
     public String peerId() {
         return peerId;
+    }
+
+    public byte[] publicKey() {
+        return publicKey.clone();
     }
 
     public Entity peerEntity() {
@@ -73,47 +44,72 @@ public final class Identity {
     }
 
     public byte[] identityHash() {
-        return identityHash.clone();
+        return peerEntity.hash();
     }
 
     byte[] rawIdentityHash() {
-        return identityHash;
+        return peerEntity.rawHash();
     }
 
     /**
-     * Sign a target entity's content_hash, producing a system/signature entity (§3.5):
-     * {@code target} = the signed entity's hash, {@code signer} = our identity hash.
+     * Sign an entity's full content hash (§7.3): a {@code system/signature} {@code {target,
+     * signer, signature}} — no {@code algorithm} member (§3.5). A peer's key signs only the hash
+     * of an entity it built and decided to sign.
      */
-    public Entity sign(Entity target) throws EntityCryptoException {
-        byte[] sig = Ed.sign(seed, target.rawHash(), Curve.ED25519);
-        return Entity.make("system/signature",
-                Cbor.map(
-                        "target", Cbor.bytes(target.rawHash()),
-                        "signer", Cbor.bytes(identityHash),
-                        "algorithm", "ed25519",
-                        "signature", Cbor.bytes(sig)));
-    }
-
-    /**
-     * Verify a system/signature entity against the signer's system/peer entity. Reads
-     * public_key from the peer entity; the §5.2 signer-hash binding is the caller's
-     * responsibility.
-     */
-    public static boolean verifySignature(Entity signature, Entity signerPeer) {
-        byte[] target = signature.bytes("target");
-        byte[] sig = signature.bytes("signature");
-        byte[] pub = signerPeer.bytes("public_key");
-        if (target == null || sig == null || pub == null) {
-            return false;
-        }
+    public Entity sign(Entity target) {
         try {
-            return Ed.verify(pub, target, sig, Curve.ED25519);
+            byte[] sig = Ed.sign(seed, target.rawHash(), Curve.ED25519);
+            return Entity.make("system/signature", V.obj(
+                    "target", target.rawHash(), "signer", peerEntity.rawHash(), "signature", sig));
         } catch (EntityCryptoException e) {
-            return false;
+            throw new IllegalStateException("signing failed", e);
         }
     }
 
-    static boolean octetsEqual(byte[] a, byte[] b) {
-        return a != null && b != null && Arrays.equals(a, b);
+    // ── verification (§7.3, §5.2 signature_verifies) ──────────────────────────────────
+
+    /**
+     * Verify {@code sig}'s bytes over {@code target} under {@code signer}'s key, dispatched from
+     * the signer's {@code key_type}; strict (§7.3). The signature entity's own fields decide
+     * nothing (§3.5 *The key is the expected signer's*).
+     */
+    public static boolean verifyBytes(byte[] target, byte[] signatureBytes, Entity signer) {
+        if (signer == null || !"system/peer".equals(signer.type())) {
+            return false;
+        }
+        Long code = PeerIds.keyTypeCode(signer.text("key_type"));
+        byte[] pk = signer.bytes("public_key");
+        if (code == null || !PeerIds.verifies(code) || pk == null || signatureBytes == null) {
+            return false;
+        }
+        return EdStrict.verify(pk, target, signatureBytes, PeerIds.curve(code));
+    }
+
+    /**
+     * §5.2 {@code signature_verifies}: true when ANY {@code system/signature} the view carries
+     * with this target AND this signer verifies under the signer's key. Order-independent and
+     * fail-closed; no candidate is selected and then judged.
+     */
+    public static boolean signatureVerifies(byte[] target, byte[] signerId, Entity signer, Caps.Resolver view) {
+        for (Entity e : view.entities()) {
+            if (!"system/signature".equals(e.type())) {
+                continue;
+            }
+            if (!Arrays.equals(e.bytes("target"), target) || !Arrays.equals(e.bytes("signer"), signerId)) {
+                continue;
+            }
+            if (verifyBytes(target, e.bytes("signature"), signer)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The predicate {@link Caps#verifyChain} needs. */
+    public static final Caps.Crypto CRYPTO = Identity::signatureVerifies;
+
+    /** Read a signature's raw bytes. */
+    static byte[] signatureOf(EcfValue sig) {
+        return V.bytes(sig, "signature");
     }
 }

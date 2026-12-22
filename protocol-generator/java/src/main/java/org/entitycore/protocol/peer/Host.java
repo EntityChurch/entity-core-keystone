@@ -1,33 +1,69 @@
 package org.entitycore.protocol.peer;
 
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Base64;
 
 /**
- * Standalone S4-ready host: boots a peer on a localhost port and prints a
- * {@code LISTENING <port>} line so a harness can scrape the bound port. Flags:
+ * The runnable host: an {@code ecs} listener over TCP (§4.0a: a listening peer accepts {@code ecs}
+ * over TCP). Prints {@code LISTENING <port>} and {@code PEER <peer_id>}, then serves until killed.
  *
  * <pre>
- *   --port N               bind port (0 = auto, the default)
- *   --seed B               seed byte (repeated 32×) for a deterministic identity
- *   --name NAME            load a persistent Ed25519 identity from the standard
- *                          on-disk location ~/.entity/peers/NAME/keypair (the
- *                          entity-core PEM keypair: base64 of a 32-byte seed between
- *                          BEGIN/END ENTITY PRIVATE KEY lines — the same convention
- *                          the Go entity-peer --name and peer-manager use). Lets the
- *                          validator's multisig accept-path probe co-sign AS the peer
- *                          (crypto.LookupKeypairByPeerID finds the keypair).
- *   --debug-open-grants    degenerate [default → *] admin seed (non-conformant, F27)
- *   --validate             bootstrap the §7a system/validate/* conformance handlers
+ *   --port N             listen on 127.0.0.1:N (0 = any)
+ *   --name NAME          identity from ~/.entity/peers/NAME/keypair (base64 32-byte seed)
+ *   --seed B             identity from 32 bytes of value B (default 1)
+ *   --validate           install the GUIDE-CONFORMANCE §7a system/validate/* handlers (off by default)
+ *   --debug-open-grants  declare the seed policy default → * (§6.9a, a declared wide policy)
  * </pre>
- *
- * <p>The §7a handlers are OFF by default (a standing dispatch-outbound originator must
- * never ship live); {@code --validate} opts in (the keystone cohort mechanism).
  */
 public final class Host {
     private Host() { }
+
+    /** A running listener. */
+    public static final class Listener implements AutoCloseable {
+        private final ServerSocket server;
+
+        Listener(ServerSocket server) {
+            this.server = server;
+        }
+
+        public int port() {
+            return server.getLocalPort();
+        }
+
+        @Override public void close() {
+            try {
+                server.close();
+            } catch (IOException ignored) {
+                // best effort
+            }
+        }
+    }
+
+    /** Bind a loopback listener and serve each connection on its own virtual thread. */
+    public static Listener listen(Peer peer, int port) throws IOException {
+        ServerSocket server = new ServerSocket();
+        server.setReuseAddress(true);
+        server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), port), 256);
+        Thread.ofPlatform().name("ec-accept").daemon(true).start(() -> {
+            while (!server.isClosed()) {
+                Socket c;
+                try {
+                    c = server.accept();
+                } catch (IOException e) {
+                    break;
+                }
+                Thread.ofVirtual().start(() -> Session.serve(peer, c));
+            }
+        });
+        return new Listener(server);
+    }
 
     public static void main(String[] args) throws Exception {
         int port = 0;
@@ -42,7 +78,10 @@ public final class Host {
                 case "--name" -> name = args[++i];
                 case "--debug-open-grants" -> openGrants = true;
                 case "--validate" -> validate = true;
-                default -> { /* ignore unknown flags for forward-compat */ }
+                default -> {
+                    System.err.println("unknown flag: " + args[i]);
+                    System.exit(2);
+                }
             }
         }
         byte[] seed;
@@ -52,30 +91,21 @@ public final class Host {
             seed = new byte[32];
             Arrays.fill(seed, (byte) seedByte);
         }
-        Peer peer = Peer.create(seed, openGrants, validate);
-        Transport.Listener listener = Transport.startListener(peer, port);
-        System.out.println("LISTENING " + listener.port());
+        Peer.Config def = Peer.Config.defaults();
+        Peer peer = Peer.create(seed, new Peer.Config(openGrants, validate, def.skewMs(), def.maxFrame()));
+        Listener l = listen(peer, port);
+        System.out.println("LISTENING " + l.port());
         System.out.println("PEER " + peer.localPeer());
         System.out.flush();
-        // park forever (the harness kills the process)
         Thread.currentThread().join();
     }
 
-    /**
-     * Load the 32-byte Ed25519 seed from the standard on-disk keypair at
-     * {@code ~/.entity/peers/NAME/keypair} — an entity-core PEM whose body is
-     * base64(seed) between BEGIN/END ENTITY PRIVATE KEY lines (the Go entity-peer
-     * {@code --name} / peer-manager convention). Missing or malformed → exit 2.
-     */
-    private static byte[] loadSeedFromName(String name) {
+    static byte[] loadSeedFromName(String name) {
         String home = System.getProperty("user.home");
         if (home == null || home.isEmpty()) {
             home = System.getenv("HOME");
         }
-        if (home == null || home.isEmpty()) {
-            home = "/root";
-        }
-        Path path = Path.of(home, ".entity", "peers", name, "keypair");
+        Path path = Path.of(home == null || home.isEmpty() ? "/root" : home, ".entity", "peers", name, "keypair");
         try {
             StringBuilder body = new StringBuilder();
             for (String line : Files.readAllLines(path)) {
@@ -85,12 +115,11 @@ public final class Host {
             }
             byte[] seed = Base64.getDecoder().decode(body.toString());
             if (seed.length != 32) {
-                System.err.println("error: --name " + name + ": expected a 32-byte seed, got "
-                        + seed.length + " bytes");
+                System.err.println("error: --name " + name + ": expected a 32-byte seed, got " + seed.length);
                 System.exit(2);
             }
             return seed;
-        } catch (Exception e) {
+        } catch (IOException | IllegalArgumentException e) {
             System.err.println("error: --name " + name + ": " + e.getMessage());
             System.exit(2);
             throw new IllegalStateException("unreachable");

@@ -19,6 +19,10 @@ WHAT IT CHECKS (GATING):
        b. every row declared for that peer FAILs in the report       -> else ERROR (it passes, warns or left the
           oracle: delete the entry).
      A report not at the pinned set is reported and skipped here; check-set-gate --tracked is what fails it.
+  4. A peer OUTSIDE M1 may be named in `peers` once it is measured at the pin (the catch-up peers go to the M1 pin's
+     text, operator 2026-12-10; java was the first). It is held to 3a/3b like an M1 peer, its fold is judged against
+     the M1 snapshot (its own spec_pin names the text it was last swept to, which may not be vendored), and naming
+     one whose report is NOT at the pinned set is an ERROR: a declaration for a peer not measured there claims nothing.
 
   python3 tools/draft-rows-gate.py [--quiet]
   python3 tools/draft-rows-gate.py --self-test
@@ -110,9 +114,9 @@ def check(root):
         if not re.fullmatch(r"[a-z0-9_]+\.[A-Za-z0-9_]+", r["check"]):
             errs.append(f"draft-rows.toml row {i + 1}: check '{r['check']}' is not category.name")
         for peer in r["peers"]:
-            if peer not in m1:
-                errs.append(f"draft-rows.toml {r['check']}: peer '{peer}' is not an M1 peer")
             declared.setdefault(peer, {})[r["check"]] = r
+    others = sorted(set(declared) - set(m1))  # 4. peers outside M1, measured at the pin
+    m1_snapshots = sorted({pin for pin in m1.values() if pin})
 
     # 2. fold
     for peer, pin in sorted(m1.items()):
@@ -125,17 +129,29 @@ def check(root):
             if r["fold_marker"] in para:
                 errs.append(f"{peer}: {chk} is excluded as {r['draft']}, but v{pin}'s MANIFEST says "
                             f"{r['fold_marker']} is folded — it is text now: build it and delete the entry")
+    for peer in others:
+        for pin in m1_snapshots:
+            man = root / "protocol-generator" / "shared" / "spec-data" / f"v{pin}" / "MANIFEST.md"
+            para = spec_version_paragraph(man.read_text()) if man.exists() else ""
+            for chk, r in declared.get(peer, {}).items():
+                if r["fold_marker"] in para:
+                    errs.append(f"{peer}: {chk} is excluded as {r['draft']}, but the pin's text v{pin} has "
+                                f"{r['fold_marker']} folded — build it and delete the entry")
 
     # 3. reports
     want = pinned_executed(root)
-    for peer in sorted(m1):
+    for peer in sorted(m1) + others:
         rp = root / "protocol-generator" / peer / "status" / "CONFORMANCE-REPORT.json"
         if not rp.exists():
             errs.append(f"{peer}: no status/CONFORMANCE-REPORT.json")
             continue
         rep = json.loads(rp.read_text())
         if want and executed(rep) != want:
-            notes.append(f"{peer}: report not at the pinned executed set; not judged here (check-set-gate --tracked)")
+            if peer in m1:
+                notes.append(f"{peer}: report not at the pinned executed set; not judged here (check-set-gate --tracked)")
+            else:
+                errs.append(f"{peer}: named in tools/draft-rows.toml but its report is not at the pinned executed set "
+                            f"— a declaration for a peer not measured at the pin claims nothing")
             continue
         sev = {f'{c["category"]}.{c["name"]}': c.get("severity") for c in rep.get("checks", [])}
         fails = failing(rep)
@@ -198,7 +214,30 @@ def self_test():
         (t / "tools" / "oracle-pin.env").write_text("core_executed_check_set_digest = 00\n")
         e, n = check(t)
         assert e == [] and any("not at the pinned" in x for x in n), (e, n)
-    print("draft-rows-gate self-test: ok (7 cases)")
+        # 4. a peer outside M1, measured at the pin, declared: held like M1
+        (t / "tools" / "oracle-pin.env").write_text(f"core_executed_check_set_digest = {executed(rep)}\n")
+        sy = t / "protocol-generator" / "y" / "status"
+        sy.mkdir(parents=True)
+        (sy / "CONFORMANCE-REPORT.json").write_text(json.dumps(rep))
+        toml.write_text(good.replace('peers = ["x"]', 'peers = ["x", "y"]'))
+        e, _ = check(t)
+        assert e == [], e
+        # ... its undeclared FAIL is a real failure
+        (sy / "CONFORMANCE-REPORT.json").write_text(json.dumps(
+            {"checks": [{"category": "c", "name": "draft", "severity": "FAIL"},
+                        {"category": "c", "name": "ok", "severity": "FAIL"}]}))  # same names: at the pin
+        e, _ = check(t)
+        assert any(x.startswith("y: c.ok") and "real failure" in x for x in e), e
+        # ... and naming it while its report is off the pinned set is an error, not a note
+        (sy / "CONFORMANCE-REPORT.json").write_text(json.dumps({"checks": [{"category": "c", "name": "z", "severity": "PASS"}]}))
+        e, _ = check(t)
+        assert any("claims nothing" in x for x in e), e
+        # ... and its fold is judged against the M1 snapshot
+        (sy / "CONFORMANCE-REPORT.json").write_text(json.dumps(rep))
+        man.write_text("# m\n\n**Spec version:** 9.9: 9.8 with core `-Z` folded.\n\n")
+        e, _ = check(t)
+        assert any(x.startswith("y:") and "build it" in x for x in e), e
+    print("draft-rows-gate self-test: ok (11 cases)")
     return 0
 
 

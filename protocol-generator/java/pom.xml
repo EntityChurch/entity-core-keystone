@@ -65,14 +65,14 @@
       <scope>test</scope>
     </dependency>
 
-    <!-- BouncyCastle — OPT-IN agility cross-check ONLY. provided scope so it is
-         on the test classpath but never bundled; the core build is BC-free. -->
+    <!-- BouncyCastle — a RUNTIME dependency since the 0.8.4.15 catch-up, for ONE primitive:
+         ML-KEM-768 in the `ecs` channel binding's hybrid exchange (ENTITY-CHANNEL-ECS §2), which
+         JDK 21 does not ship. X25519, ChaCha20-Poly1305, SHA-2, HMAC and EdDSA stay on the JDK.
+         Recorded as A-JAVA-012. Still the Ed448 cross-check in the tests. -->
     <dependency>
       <groupId>org.bouncycastle</groupId>
       <artifactId>bcprov-jdk18on</artifactId>
       <version>${bouncycastle.version}</version>
-      <scope>provided</scope>
-      <optional>true</optional>
     </dependency>
   </dependencies>
 

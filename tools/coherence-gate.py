@@ -365,8 +365,22 @@ def pin_facts():
     # at a retired digest, and check-set-gate reports them as disclosed debt. Measured
     # 2026-10-01, the first re-pin since the policy turned on: 5 reports at 797, 41 at 778,
     # and this gate refused the tree for it.
+    #
+    # And only M1's. `summary.total` excludes not-applicable rows, and which rows are
+    # not-applicable depends on the peer: a conditional handler it does not register makes its
+    # rows n/a (core SUITE §2). Measured 2026-12-10: java, the first non-M1 peer at the current
+    # digest, executed the same 1084 names as M1 and reads 1065 (no `system/signature:keep`, 19
+    # n/a) where M1 reads 1083 (1 n/a). The pin's published number is M1's, the tier the pin is
+    # defined by, so the total is derived from M1's reports alone.
+    m1 = {
+        line.split("\t")[0]
+        for line in (REPO / "tools" / "peer-tiers.tsv").read_text(encoding="utf-8").splitlines()
+        if not line.startswith("#") and line.count("\t") >= 2 and line.split("\t")[1] == "M1"
+    }
     totals = set()
     for d in sorted((REPO / "protocol-generator").iterdir()):
+        if d.name not in m1:
+            continue
         f = d / "status" / "CONFORMANCE-REPORT.json"
         if f.is_file():
             try:

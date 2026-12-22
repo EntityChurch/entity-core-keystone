@@ -27,6 +27,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - TWO MEASUREMENTS AT ONCE IS ONE MEASUREMENT AND SOME WRECKAGE — AND ITS FAILURES LOOK LIKE PEER DEFECTS
 - A CANDIDATE `F` THAT IS IDENTICAL ON ALL FIVE M1 PEERS IS FIRST A QUESTION ABOUT THE ROW
 - `output/scratch/census/` is NOT scoped to the last run — stale per-peer JSONs from earlier censuses sit beside the fresh ones
+- A RED IS ATTRIBUTED BY ITS OWN `spec_ref` READ AGAINST THE PEER'S TEXT — NEVER BY THE BATCH OR ORACLE IT ARRIVED WITH
 
 ---
 
@@ -449,6 +450,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   fabricated one. **Rule: the concurrency default of a measurement runner is part of the
   measurement. Do not raise it to make a census fit an attention span** — and if you do, the run is
   not comparable until every peer that lost a write is re-measured serially.
+  **SUPERSEDED IN PART 2026-12-10 — THE GUARD OUTLIVED ITS PREMISE.** Once every harness mounted with
+  `--security-opt label=disable` (`zlabel-gate`, strict at 0), no container of ours could relabel the tree, and the guard only
+  blocked safe runs: an S3 sweep refused to start beside a lean S2 that held the repo with label=disable. The census and
+  sweep now share `tools/relabel-holders.sh`, which counts only containers WITHOUT label=disable (read from
+  `.HostConfig.SecurityOpt`, tested live against one of each). `pa-probe`'s guard is kept: its reason is ports and
+  `output/scratch`, not the relabel. *What follows is the history, kept because the race it describes still exists for a
+  container that relabels.*
   **RATIFIED 2026-09-15 — THE GUARD LANDED IN THE CENSUS AND NOWHERE ELSE, AND THE 41 HARNESSES IT
   WAS NOT PORTED TO ARE THE ONES THAT PRODUCED THE NEXT OUTAGE.** `b91046c4` added the
   refuse-to-start holder check to `run-cohort-census.sh` on 2026-09-15 at 10:06, for the `:Z`
@@ -668,3 +676,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `run-cohort-census.sh` to stamp each report with a run id and print it on the summary line, so a
   reader can match the two. **Unproven as a check until that lands.**
 
+- **A RED IS ATTRIBUTED BY ITS OWN `spec_ref` READ AGAINST THE PEER'S TEXT — NEVER BY THE BATCH OR ORACLE IT
+  ARRIVED WITH.** CANDIDATE, second shape of ORACLE-AND-PINS' ratified *"attribute new checks BY CATEGORY, never by
+  commit message"*. 2026-12-09: python, c and rust, measured `0F` at `227ca862` (`0.8.4.11`), showed 8/8/7 reds at the
+  `0.8.4.13` oracle `f2aa28ee`, and the pilot log called them "all `0.8.4.12`/`0.8.4.13` rows" three times, because
+  that oracle was the `0.8.4.13` one. Read row by row on 2026-12-10, **four (rust three) were rules in the `0.8.4.11`
+  text** that `227ca862` had no row for (§5.4 `NEVER_MATCH`, §3.3 caller acceptance, §4.11 bounded close, §5.2 an absent
+  required member), and the matrix had published those rows as caught up to `0.8.4.11`. **Mechanism:** a newer oracle
+  carries both new-fold rows and new rows for OLD text; the batch label fits the first and silently absorbs the second,
+  and the result reads in the flattering direction. **Do:** for each red, read its `spec_ref`; a row citing a fold
+  marker (`-J`, `-K`, `-L`, a `0.8.4.1x` stamp) newer than the peer's target is a later obligation, and EVERY OTHER RED
+  IS A DEFECT AT THE TARGET until the cited sentence is shown absent from the target text. **Enforcement point owed:** a
+  classifier over a census JSON (declared draft · cites a fold newer than the target · else defect-at-target), run
+  on every catch-up peer's report; `draft-rows-gate` is the first column of it, M1-only today.

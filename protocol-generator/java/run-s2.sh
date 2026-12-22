@@ -24,7 +24,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 IMAGE="entity-core-keystone/java-toolchain:latest"
 WORKDIR="/work/protocol-generator/java"
-FLOOR="${JAVA_TEST_FLOOR:-33}"
+FLOOR="${JAVA_TEST_FLOOR:-50}"
 
 run() {
   podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \

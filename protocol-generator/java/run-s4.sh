@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# S4 conformance harness — entity-core-protocol-java (peer #6 / 8th byte-compat impl).
+# S4 conformance harness — entity-core-protocol-java.
 #
 # Runs entirely inside the java-toolchain container (the Go validate-peer oracle is a
 # fedora:43 static ELF that runs there too, so oracle + peer share one loopback; stays
@@ -8,6 +8,7 @@
 # launches the standalone Host with --debug-open-grants (grant-gated categories need the
 # degenerate seed) + --validate (§7a system/validate/* conformance handlers live), waits
 # for its LISTENING readiness line, points validate-peer at it, tears the host down.
+# The host speaks only the `ecs` channel (core 0.8.4.15 §4.0a), so run with SESSION=1.
 #
 # Invoke from the repo root:
 #   ./protocol-generator/java/run-s4.sh [validate-peer-args...]
@@ -60,7 +61,12 @@ if [ "$#" -eq 0 ]; then
   set -- -profile core -json-out "$JSON_OUT"
 fi
 
-podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
+# SESSION / REFPEER cross into the container: the shared refpeer.sh reads SESSION to run the
+# reference peer and the validator in session mode, and REFPEER to pick a reference peer. Without
+# them a session-mode census would run both plaintext (the 0.8.4.15 catch-up found this unforwarded).
+podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none \
+  ${SESSION:+-e SESSION="$SESSION"} ${REFPEER:+-e REFPEER="$REFPEER"} ${HOST_CHANNEL:+-e HOST_CHANNEL="$HOST_CHANNEL"} \
+  -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \
   bash -c '
     set -eu
     PORT="'"$PORT"'"; ORACLE="'"$ORACLE"'"; VFLAG="'"$VALIDATE_FLAG"'"; NOBUILD="'"$NOBUILD"'"
@@ -68,7 +74,8 @@ podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v 
     if [ "$NOBUILD" != "1" ]; then
       mvn -o -B -q -DskipTests package >/tmp/build.out 2>&1 || { echo "build failed:"; cat /tmp/build.out; exit 1; }
     fi
-    CP="target/classes"
+    # BouncyCastle is on the runtime classpath for ML-KEM-768 (the ecs exchange, A-JAVA-012).
+    CP="target/classes:/root/.m2/repository/org/bouncycastle/bcprov-jdk18on/1.80/bcprov-jdk18on-1.80.jar"
     # 1b. Provision the peer'"'"'s persistent identity at the standard on-disk location so the
     # validator'"'"'s multisig accept-path probe (valid_2of3_peer_signed_accepted) can find the
     # peer'"'"'s keypair (crypto.LookupKeypairByPeerID) and co-sign AS the peer — exercising

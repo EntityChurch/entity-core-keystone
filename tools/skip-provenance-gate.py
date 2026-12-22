@@ -96,6 +96,31 @@ ALLOWLIST = {
     ("ocaml", "security", "renew_of_an_empty_assembly_is_an_empty_grant"),
     ("swift", "security", "renew_of_an_empty_assembly_is_an_empty_grant"),
     #
+    # ---- java, the 19 NOT-APPLICABLE rows of its first report at the 0.8.4.15 pin, added 2026-12-10 ----
+    # 18 are `system/signature:keep` rows: java does not host that handler, a conditional one, so the oracle establishes
+    # not-applicable by `404 handler_not_found` (core SUITE §2, -38-B Am. 1 B2). The 19th is RENEW-EMPTY-1, as at the
+    # M1 peers above. THE DISCLOSURE: java's row in CONFORMANCE-MATRIX.md (1065 = 1084 executed less these 19). REMOVE
+    # the keep lines if java registers `system/signature`, and the renew line with M1's when -M folds.
+    ("java", "security", "chain_signature_kept_at_responder_not_carried_403"),
+    ("java", "security", "multisig_signature_kept_at_responder_not_carried_403"),
+    ("java", "security", "renew_of_an_empty_assembly_is_an_empty_grant"),
+    ("java", "security", "signature_keep_core_retention_ends_at_removal_or_replacement"),
+    ("java", "security", "signature_keep_core_retention_ends_at_unregister_or_replacement"),
+    ("java", "security", "signature_keep_held_is_visible_retention"),
+    ("java", "security", "signature_keep_held_when_its_authority_is_rebound"),
+    ("java", "security", "signature_keep_is_authorized_by_the_operation"),
+    ("java", "security", "signature_keep_is_decided_by_the_request"),
+    ("java", "security", "signature_keep_refusals_are_ordered"),
+    ("java", "security", "signature_keep_released_at_its_end_event"),
+    ("java", "security", "signature_keep_released_when_its_authority_is_replaced"),
+    ("java", "security", "signature_keep_released_when_its_binding_is_removed"),
+    ("java", "security", "signature_keep_repairs_junk_and_leaves_a_genuine_signature"),
+    ("java", "security", "signature_keep_self_chained_refused_after_the_first"),
+    ("java", "security", "signature_keep_stores_what_verifies"),
+    ("java", "security", "signature_keep_strict_verification_exact_set"),
+    ("java", "security", "signature_keep_types_are_published"),
+    ("java", "security", "signature_keep_unverifiable_key_type"),
+    #
     # ---- connectivity/connect_ping_before_hello, ALL 46 PEERS, added 2026-09-08 (F59) ----
     # NOT A PEER GAP, AND THE REFERENCE PEER SKIPS IT TOO -- which is what locates it
     # upstream rather than in the cohort. §5.1 `ping` is a NETWORK-extension operation; a

@@ -300,8 +300,8 @@ RETAINED = {
              "references into this text; retargeting them is a C-ABI revision",
     "0.8.2.11": "tools/kind-c/connect-errors is derived from this text and names it as the "
                 "source its derivation is checked against",
-    "0.8.4.11": "catch-up batch 2 and the 41 rows outside M1 are swept 0.8.2.31 -> 0.8.4.11 first, "
-                "against go 227ca862 (operator, 2026-12-09); remove when the last of them moves on",
+    "0.8.4.11": "python, c and rust were caught up 0.8.2.31 -> 0.8.4.11 against go 227ca862 and stay "
+                "there; the other 38 go to 0.8.4.15 (operator, 2026-12-10). Remove when those three move on",
 }
 
 

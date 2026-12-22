@@ -142,3 +142,12 @@ done here), committing per stage. The stage sub-agents share this one tree — w
 is *required* for the per-stage model, since S2 builds on S1's committed profile,
 S3 on S2's codec, and so on. Commits stay **local; pushing is a deliberate
 operator step** (no force-push, no history rewrite — the golden rules hold).
+
+**When the lead also commits in the tree a builder is working in, the lead commits by pathspec:
+`git commit -s -- <paths>`, never a bare `git commit` after `git add`.** There is one index per tree. A builder's
+staged work (a `git rm`, a `git mv`) is in it, and a bare commit takes the whole index, whatever the lead added. It
+happened twice in different shapes: a builder's commit went out inside the lead's push (2026-12-08), and the lead's
+commit carried a builder's staged deletion of a peer's old sources (2026-12-10, java). Checking `git log
+origin/dev..HEAD` before a push catches the first shape and not the second. A commit by pathspec takes only the named
+paths, whatever is staged. Better still, when the lead expects to commit during a builder's run, start the builder in
+its own worktree.

@@ -1,6 +1,6 @@
-<!-- current-pin-banner:7aa6f3de0c67 -->
-> **CURRENT (2026-09-16) — spec snapshot `v0.8.2.11`, executed check set `7aa6f3de0c67…`.**
-> `validate-peer --profile core` → **PASS, 0 FAIL** · **778 total · 335 pass · 336 warn · 0 FAIL · 107 skip** (elapsed 7918 ms).
+<!-- current-pin-banner:b35e97eb27ed -->
+> **CURRENT (2026-12-10) — spec snapshot `v0.8.4.15`, executed check set `b35e97eb27ed…`.**
+> `validate-peer --profile core` → **0 FAIL outside the declared draft rows; 7 FAIL, all declared** · **1065 total · 600 pass · 328 warn · 7 FAIL · 130 skip** (elapsed 19829 ms).
 >
 > That digest is the pinned `core_executed_check_set_digest`, so this number is
 > comparable to every other row in `CONFORMANCE-MATRIX.md` §1 — and it is a CONTENT
@@ -8,6 +8,12 @@
 > The machine-readable `CONFORMANCE-REPORT.json` beside this file is the authoritative
 > artifact; `tools/check-set-gate.py --tracked` gates it, and this banner is generated
 > from it by `tools/status-banner.py` rather than typed.
+>
+> **The 7 FAILs are rows for DRAFT proposals the pinned spec text does not yet
+> contain.** The oracle carries them ahead of the fold; this peer is written against the
+> pinned text, so it does not implement them yet. Each is declared by name in
+> `tools/draft-rows.toml`, and `tools/draft-rows-gate.py` fails if any other row FAILs, if a
+> declared row stops failing, or once the draft is folded into the pinned text.
 >
 > **Everything below this line predates this measurement and is retained as build
 > history.** Where it disagrees with the figures above, the figures above win;

@@ -3827,8 +3827,8 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
             -- (`system/peer/transport/{h}/`), tried in §6.5.1a order, each dialed naming P —
             -- §4.7's initiator checks (the first frame a `hello`, its proof's `peer_id` P) end a
             -- session to anyone else with no frame sent. The one EXECUTE then goes exactly as
-            -- the reentry road sends it, and the dialed session is closed after the answer (not
-            -- pooled). No profile, and an establishment that fails for any reason, are both
+            -- the reentry road sends it, and the dialed session stays open after the answer (kept,
+            -- never pooled: `keepDialed` below). No profile, and an establishment that fails for any reason, are both
             -- `503 service_unavailable` (our choice: the text names no code), saying which.
             -- `target` naming the caller, or peer-relative, is the reentry road, unchanged.
             let caller ← conn.remotePeerId.get

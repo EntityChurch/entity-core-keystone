@@ -1,157 +1,154 @@
 package org.entitycore.protocol.peer;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.function.Consumer;
 
 /**
- * Storage (foundation, §1.7): the two layers.
+ * The two storage layers (§1.7): the content store (hash → entity, deduplicated) and the location
+ * index (absolute path → hash). Every method is synchronized on the store — §4.8's store-safety
+ * MUST under concurrent per-request dispatch, by the simplest of the listed mechanisms.
  *
- * <pre>
- *   Content Store: hash → entity   (immutable, content-addressed, dedup)
- *   Entity Tree:   path → hash     (mutable location index)
- * </pre>
- *
- * <p>In-memory minimal impl. Paths are the canonical absolute form
- * {@code /{peer_id}/rest} (§1.4); the peer canonicalizes before calling in. Path keys
- * are strings; the content store is keyed by the lowercase-hex content_hash (so a
- * byte[] works as a string map key).
- *
- * <p><b>EMIT PATHWAY (§6.10 / v7.74 §6.13(c)) — the Core Extensibility Boundary.</b>
- * Tree/content writes produce events delivered to registered consumers. The hook is
- * LIVE even with ZERO consumers (events are produced and discarded) so a future
- * extension can register a consumer WITHOUT rebuilding the peer — the §6.13(c) MUST. A
- * core-only peer registers zero consumers, but the seam is exercised on every bind.
- *
- * <p>Thread-safe (the transport dispatches concurrent inbound EXECUTEs that read/write
- * the store): the maps are {@link ConcurrentHashMap}, consumer lists are
- * copy-on-write. Bind reads-then-writes are not globally atomic, which is acceptable
- * for the §1.7 minimal impl + the loopback / --profile core surface (no concurrent
- * writer contention on the same path in the conformance flows).
+ * <p>The emit pathway (§6.10, §6.13(c)) is live: every {@code bind}/{@code unbind} that changes a
+ * binding produces a tree-change event with §6.10's inventory, and every first store of a hash a
+ * content-store event, delivered to the registered consumers (zero by default — produced and
+ * discarded). A consumer that answers {@code false} signals a halt, which the write reports
+ * ({@link #bind} returns {@link Write#HALTED}) so the caller can answer {@code 207}.
  */
 public final class Store {
 
-    /** A tree-change event (§6.10 Bind step). */
-    public record TreeEvent(String eventType, String path, String newHash, String previousHash) { }
+    /** A tree-change event (§6.10): {@code event_type} derived from the two hashes. */
+    public record TreeChange(String eventType, String path, byte[] newHash, byte[] previousHash, Object context) { }
 
-    /** A content-store event (§6.10 Store step). */
-    public record ContentEvent(byte[] hash, Entity entity) { }
+    /** A consumer of the emit pathway; answering false is a halt (§6.10). */
+    public interface Consumer {
+        boolean onTreeChange(TreeChange event);
 
-    private final Map<String, Entity> content = new ConcurrentHashMap<>();   // hash-hex → entity
-    private final Map<String, String> tree = new ConcurrentHashMap<>();      // path → hash-hex
-    private final List<Consumer<ContentEvent>> contentConsumers = new CopyOnWriteArrayList<>();
-    private final List<Consumer<TreeEvent>> treeConsumers = new CopyOnWriteArrayList<>();
-
-    // ── emit consumer registration (§6.10 consumer-registration primitive) ──────
-    // Reachable any time, including post-bootstrap. Delivery is sync-inline (§9.4).
-
-    public void registerContentConsumer(Consumer<ContentEvent> fn) {
-        contentConsumers.add(fn);
+        default void onContentStored(byte[] hash, Entity entity) { }
     }
 
-    public void registerTreeConsumer(Consumer<TreeEvent> fn) {
-        treeConsumers.add(fn);
+    public enum Write { OK, HALTED }
+
+    private final Map<Envelope.Key, Entity> content = new HashMap<>();
+    private final TreeMap<String, byte[]> index = new TreeMap<>();
+    private final List<Consumer> consumers = new CopyOnWriteArrayList<>();
+
+    /** The consumer-registration primitive (§6.13(c)). */
+    public void register(Consumer c) {
+        consumers.add(c);
     }
 
-    private static String deriveEventType(String previous, String next) {
-        if (previous == null) {
-            return "created";
-        }
-        if (next == null) {
-            return "deleted";
-        }
-        return "modified";
+    public synchronized Entity getByHash(byte[] h) {
+        return h == null ? null : content.get(new Envelope.Key(h));
     }
 
-    // ── content store ───────────────────────────────────────────────────────────
-    // §6.10 Store step: a content-store event fires only when the entity is new.
-
+    /** Store-step only (§6.10). */
     public void putEntity(Entity e) {
-        String k = Cbor.hex(e.rawHash());
-        if (content.putIfAbsent(k, e) == null) {
-            ContentEvent ev = new ContentEvent(e.hash(), e);
-            for (Consumer<ContentEvent> fn : contentConsumers) {
-                fn.accept(ev);
+        boolean isNew;
+        synchronized (this) {
+            isNew = content.putIfAbsent(new Envelope.Key(e.rawHash()), e) == null;
+        }
+        if (isNew) {
+            for (Consumer c : consumers) {
+                c.onContentStored(e.hash(), e);
             }
         }
     }
 
-    public Entity getByHash(byte[] h) {
-        return content.get(Cbor.hex(h));
+    /** The entity bound at an absolute path, or null. A path that is not valid is absent (§5.4). */
+    public synchronized Entity getAt(String path) {
+        byte[] h = index.get(path);
+        return h == null ? null : content.get(new Envelope.Key(h));
     }
 
-    // ── entity tree (location index) ────────────────────────────────────────────
-    // §6.10 Bind step: a tree-change event fires when the binding at the path changes.
+    public synchronized byte[] hashAt(String path) {
+        byte[] h = index.get(path);
+        return h == null ? null : h.clone();
+    }
 
-    public void bind(String path, Entity e) {
+    /** Store + Bind (§6.10). The caller has validated the path. */
+    public Write bind(String path, Entity e) {
+        return bind(path, e, null);
+    }
+
+    public Write bind(String path, Entity e, Object context) {
+        if (path == null || path.equals(Caps.NEVER_MATCH)) {
+            throw new IllegalArgumentException("not a storage path: " + path);
+        }
         putEntity(e);
-        String next = Cbor.hex(e.rawHash());
-        String prev = tree.put(path, next);
-        boolean changed = !next.equals(prev);
-        if (changed) {
-            TreeEvent ev = new TreeEvent(deriveEventType(prev, next), path, next, prev);
-            for (Consumer<TreeEvent> fn : treeConsumers) {
-                fn.accept(ev);
+        byte[] previous;
+        synchronized (this) {
+            previous = index.put(path, e.hash());
+        }
+        if (previous != null && java.util.Arrays.equals(previous, e.rawHash())) {
+            return Write.OK;                            // re-bind to the current hash: no event
+        }
+        return emit(new TreeChange(previous == null ? "created" : "modified", path, e.hash(), previous, context));
+    }
+
+    /** Unbind (§6.3 removal). Answers null when nothing was bound. */
+    public Write unbind(String path) {
+        return unbind(path, null);
+    }
+
+    public Write unbind(String path, Object context) {
+        byte[] previous;
+        synchronized (this) {
+            previous = index.remove(path);
+        }
+        if (previous == null) {
+            return null;
+        }
+        return emit(new TreeChange("deleted", path, null, previous, context));
+    }
+
+    private Write emit(TreeChange ev) {
+        boolean halted = false;
+        for (Consumer c : consumers) {
+            try {
+                if (!c.onTreeChange(ev)) {
+                    halted = true;
+                }
+            } catch (RuntimeException ex) {
+                halted = true;
             }
         }
+        return halted ? Write.HALTED : Write.OK;
     }
 
-    public void unbind(String path) {
-        String prev = tree.remove(path);
-        if (prev != null) {
-            TreeEvent ev = new TreeEvent("deleted", path, null, prev);
-            for (Consumer<TreeEvent> fn : treeConsumers) {
-                fn.accept(ev);
-            }
-        }
-    }
-
-    /** The hex content_hash bound at {@code path}, or null. */
-    public String hashAt(String path) {
-        return tree.get(path);
-    }
-
-    public Entity getAt(String path) {
-        String h = tree.get(path);
-        return (h != null) ? content.get(h) : null;
-    }
-
-    /** One-level listing entry: a segment, its bound hash (or null), and whether the
-     *  segment has deeper descendants. */
-    public record ListEntry(String segment, String hashHex, boolean hasChildren) { }
+    /** One listing row: a child name under a prefix, its binding (if any) and whether it has children. */
+    public record Row(String name, byte[] hash, boolean hasChildren) { }
 
     /**
-     * One-level listing under {@code prefix} (a path; a trailing slash is added if
-     * absent). Returns entries sorted by segment (§3.9).
+     * One level of entries under {@code prefix} (which ends in {@code /}), sorted by segment
+     * (§3.9 get-request: "Entries are ordered lexicographically by path segment").
      */
-    public List<ListEntry> listing(String prefix) {
-        String p = prefix.endsWith("/") ? prefix : prefix + "/";
-        int plen = p.length();
-        // segment → [hashOrNull, deeper]
-        Map<String, Object[]> acc = new TreeMap<>();
-        for (Map.Entry<String, String> e : tree.entrySet()) {
+    public synchronized List<Row> list(String prefix) {
+        TreeMap<String, Row> rows = new TreeMap<>();
+        for (Map.Entry<String, byte[]> e : index.tailMap(prefix, true).entrySet()) {
             String path = e.getKey();
-            if (path.length() > plen && path.startsWith(p)) {
-                String rest = path.substring(plen);
-                int slash = rest.indexOf('/');
-                if (slash >= 0) {
-                    String seg = rest.substring(0, slash);
-                    Object[] cell = acc.computeIfAbsent(seg, k -> new Object[] {null, Boolean.FALSE});
-                    cell[1] = Boolean.TRUE;
-                } else {
-                    Object[] cell = acc.computeIfAbsent(rest, k -> new Object[] {null, Boolean.FALSE});
-                    cell[0] = e.getValue();
-                }
+            if (!path.startsWith(prefix)) {
+                break;
             }
+            String rest = path.substring(prefix.length());
+            if (rest.isEmpty()) {
+                continue;
+            }
+            int slash = rest.indexOf('/');
+            String name = slash < 0 ? rest : rest.substring(0, slash);
+            Row old = rows.get(name);
+            byte[] h = old == null ? null : old.hash();
+            boolean children = old != null && old.hasChildren();
+            if (slash < 0) {
+                h = e.getValue().clone();
+            } else {
+                children = true;
+            }
+            rows.put(name, new Row(name, h, children));
         }
-        List<ListEntry> out = new ArrayList<>(acc.size());
-        for (Map.Entry<String, Object[]> e : acc.entrySet()) {
-            out.add(new ListEntry(e.getKey(), (String) e.getValue()[0], (Boolean) e.getValue()[1]));
-        }
-        return out;
+        return new ArrayList<>(rows.values());
     }
 }

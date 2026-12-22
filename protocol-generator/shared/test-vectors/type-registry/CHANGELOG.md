@@ -51,6 +51,10 @@ Re-rendered when the peers moved to the 0.8.4.15 text. `type-registry-core-vecto
 The only change is the `Source:` line of `type-registry-core-vectors.diag`, which now names `ENTITY-CORE-PROTOCOL.md`
 0.8.4.15 and its sha256. The harvest set is untouched.
 
+| Artifact | sha256 |
+|---|---|
+| `type-registry-core-vectors.diag` | `a23f19d39fa5a047f9639cce02c69e9e0d764d9d86786a6dbb317672ae3d4f09` |
+
 ---
 
 ## 2026-12-09 (later) — the core set re-rendered from `ENTITY-CORE-PROTOCOL` 0.8.4.13; one type moved

@@ -35,7 +35,7 @@ import java.util.Objects;
 public sealed interface EcfValue
         permits EcfValue.Int, EcfValue.Float64, EcfValue.FloatSpecial,
                 EcfValue.Bytes, EcfValue.Text, EcfValue.Array, EcfValue.Map,
-                EcfValue.Bool, EcfValue.Null {
+                EcfValue.Bool, EcfValue.Null, EcfValue.Foreign {
 
     /** CBOR major-type 0/1 integer, as a {@link java.math.BigInteger} (full range). */
     record Int(java.math.BigInteger value) implements EcfValue {
@@ -127,4 +127,13 @@ public sealed interface EcfValue
 
     /** CBOR null (major 7, value 22). A singleton — distinct from a Java null. */
     enum Null implements EcfValue { NULL }
+
+    /**
+     * A well-formed CBOR item that is NOT ECF — a tag, {@code undefined}, an unassigned simple
+     * value. Produced ONLY by the lenient reader ({@link CborScan}) so that a frame refused as
+     * {@code non_canonical_ecf} can still be read far enough to answer it (§4.2, §4.11: the
+     * {@code request_id} it read "if that is text"). It is never text, never a map, and the
+     * canonical encoder refuses it: nothing built from it can reach the wire.
+     */
+    record Foreign(String what, EcfValue content) implements EcfValue { }
 }

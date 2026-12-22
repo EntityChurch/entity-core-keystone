@@ -1,85 +1,90 @@
 package org.entitycore.protocol.peer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.fail;
 
-import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.HexFormat;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
+import org.entitycore.protocol.codec.CanonicalCbor;
+import org.entitycore.protocol.codec.EcfValue;
 import org.junit.jupiter.api.Test;
 
 /**
- * §9.5 type-registry byte-diff — the peer-side dual of the S2 codec corpus, and the
- * golden-file (S8) proof that render-from-model is byte-identical to the oracle's
- * {@code TypeDefinition} entities.
- *
- * <p>Renders all 53 core types (§9.5) from the in-code model ({@link CoreTypeDefs} via
- * {@link CoreTypes#entities()}) and diffs each {@code content_hash} against the canonical
- * cross-impl {@code type-registry-vectors.diag} (the Go-rendered registry). Our hash is
- * 33 bytes (format byte 0x00 ‖ 32-byte SHA-256 digest); the vectors carry
- * {@code ecf-sha256:<64hex>} — we compare the 32-byte digest hex. A green here is what the
- * live oracle's {@code type_system _match} checks confirm independently (53/53).
+ * §9.5 type floor: every type this peer publishes, rendered from its own model
+ * ({@link CoreTypeDefs}), diffed against {@code type-registry-core-vectors.cbor} — the core set
+ * rendered from the 0.8.4.15 text (A-JAVA-018) — both the {@code data} bytes and the
+ * {@code content_hash}. Re-expresses the old 53-type harvest diff against the new core render.
  */
 final class TypeRegistryTest {
 
-    /** name → 64-hex content_hash digest, parsed from the .diag vectors. */
-    private static Map<String, String> parseDiag() throws IOException {
-        Path diag = Path.of("../shared/test-vectors/type-registry/type-registry-vectors.diag");
-        List<String> lines = Files.readAllLines(diag);
-        Pattern nameP = Pattern.compile("\"name\":\\s*\"([^\"]*)\"");
-        Pattern hashP = Pattern.compile("\"content_hash\":\\s*\"ecf-sha256:([0-9a-fA-F]{64})\"");
-        java.util.HashMap<String, String> out = new java.util.HashMap<>();
-        for (String line : lines) {
-            Matcher nm = nameP.matcher(line);
-            Matcher hm = hashP.matcher(line);
-            if (nm.find() && hm.find()) {
-                out.put(nm.group(1), hm.group(1).toLowerCase());
-            }
+    private static Map<String, EcfValue.Map> vectors() throws Exception {
+        byte[] b = Files.readAllBytes(Path.of("../shared/test-vectors/type-registry/type-registry-core-vectors.cbor"));
+        Map<String, EcfValue.Map> out = new HashMap<>();
+        for (EcfValue v : ((EcfValue.Array) CanonicalCbor.decode(b)).items()) {
+            EcfValue.Map m = (EcfValue.Map) v;
+            out.put(V.text(m.get("name")), m);
         }
         return out;
     }
 
     @Test
-    void coreFloorRendersByteIdentical() throws IOException {
-        Map<String, String> expected = parseDiag();
-        int pass = 0;
-        StringBuilder fails = new StringBuilder();
-        Map<String, Entity> rendered = CoreTypes.entities();
-        for (Map.Entry<String, Entity> e : rendered.entrySet()) {
-            String name = e.getKey();
-            // our hash is 33 bytes: format byte 0x00 ‖ 32-byte digest — compare the digest.
-            byte[] full = e.getValue().hash();
-            String digestHex = HexFormat.of().formatHex(full, 1, full.length);
-            String exp = expected.get(name);
-            if (exp == null) {
-                fails.append("  ").append(name).append(" — not found in vectors\n");
-            } else if (exp.equals(digestHex)) {
-                pass++;
-            } else {
-                fails.append("  ").append(name).append("\n    expected ").append(exp)
-                        .append("\n    got      ").append(digestHex).append('\n');
+    void publishedFloorIsByteIdenticalToTheCoreRender() throws Exception {
+        Map<String, EcfValue.Map> vec = vectors();
+        assertEquals(59, vec.size(), "the core render: 54 + the two conditional classes");
+        StringBuilder bad = new StringBuilder();
+        for (Map.Entry<String, EcfValue> t : CoreTypeDefs.all().entrySet()) {
+            EcfValue.Map want = vec.get(t.getKey());
+            if (want == null) {
+                bad.append("  ").append(t.getKey()).append(" — not in the core render\n");
+                continue;
+            }
+            byte[] got = CanonicalCbor.encode(t.getValue());
+            if (!Arrays.equals(got, V.bytes(want.get("data")))) {
+                bad.append("  ").append(t.getKey()).append(" — data differs\n");
+            }
+            Entity e = Entity.make("system/type", t.getValue());
+            String wantHash = V.text(want.get("content_hash"));
+            if (wantHash != null && !wantHash.equals("ecf-sha256:" + e.hex().substring(2))) {
+                bad.append("  ").append(t.getKey()).append(" — content_hash differs\n");
             }
         }
-        if (fails.length() > 0) {
-            org.junit.jupiter.api.Assertions.fail("type-registry diff failures:\n" + fails);
+        if (bad.length() > 0) {
+            fail("type floor diff:\n" + bad);
         }
-        assertEquals(53, rendered.size(), "expected exactly the 53-type §9.5 core floor");
-        assertEquals(53, pass, "all 53 core types must be byte-identical to the canonical vectors");
+        assertEquals(57, CoreTypeDefs.all().size(), "54 unconditional + system/type's three");
     }
 
     @Test
-    void everyCoreTypePublishesScalarSafeEntity() {
-        // §1.1: a system/type entity's data is a map; sanity-check the render produces
-        // well-formed entities with non-empty content hashes.
-        for (Map.Entry<String, Entity> e : CoreTypes.entities().entrySet()) {
-            assertNotNull(e.getValue().hash());
-            assertEquals(33, e.getValue().hash().length, "ecfv1-sha256 hash is 33 bytes");
+    void theBootstrappedPeerPublishesExactlyTheFloor() throws Exception {
+        Peer p = Peer.create(new byte[32], Peer.Config.defaults());
+        List<Store.Row> rows = new java.util.ArrayList<>();
+        collect(p.store(), "/" + p.localPeer() + "/system/type/", "", rows);
+        assertEquals(57, rows.size(), "published types");
+        assertNull(p.store().getAt("/" + p.localPeer() + "/system/type/system/signature/keep-request"),
+                "system/signature is not registered, so its conditional types are not published");
+    }
+
+    /** ENTITY-NATIVE-TYPE-SYSTEM §4.9: the marker's hash MUST equal the stated canonical value. */
+    @Test
+    void canonicalDeletionMarkerHash() {
+        Entity marker = Entity.make("system/deletion-marker", V.emptyMap());
+        assertEquals("00689ae4679f69f006e4bf7cb7c7a9155d0de5fb9fe31e81692dca5769eda9e0a6", marker.hex());
+    }
+
+    private static void collect(Store s, String prefix, String rel, List<Store.Row> out) {
+        for (Store.Row r : s.list(prefix)) {
+            if (r.hash() != null) {
+                out.add(r);
+            }
+            if (r.hasChildren()) {
+                collect(s, prefix + r.name() + "/", rel + r.name() + "/", out);
+            }
         }
     }
 }

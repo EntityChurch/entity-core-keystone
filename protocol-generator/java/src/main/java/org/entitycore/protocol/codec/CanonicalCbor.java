@@ -77,6 +77,7 @@ public final class CanonicalCbor {
                 }
             }
             case EcfValue.Map m -> encMap(m, out);
+            case EcfValue.Foreign f -> throw new NonCanonicalEcfException("not ECF: " + f.what());
         }
     }
 

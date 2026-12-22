@@ -716,3 +716,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   report may FAIL are declared in `tools/draft-rows.toml` (operator's condition: deliberate, and self-retiring), and
   `tools/draft-rows-gate.py` errors on an undeclared FAIL, on a declared row that no longer FAILs, and on a declared
   draft the pinned snapshot has folded. The oracle's `-exclude` is NOT used: it deletes the row from the report.
+  **A draft row can also be NOT APPLICABLE, and the list does not see it** (2026-12-10, at the pin): RENEW-EMPTY-1
+  (`-M` DRAFT 1 M1) SKIPs at all five as n/a, because our seed floor gives a harness entries. `skip-provenance-gate`
+  caught it, and it is allowlisted there by name to retire at `-M`'s fold. So when pinning, classify every FAIL **and every
+  SKIP** by `spec_ref`.
