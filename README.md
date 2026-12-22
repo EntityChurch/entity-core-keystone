@@ -218,7 +218,7 @@ subdirectory, never an in-place edit.
 
 | Input | Path |
 |---|---|
-| **The spec** — 3 normative files, plus the channel bindings | `protocol-generator/shared/spec-data/v0.8.4/` (the one current text; `v0.8.0` is kept only because the codec C-ABI contract cites into it, and `v0.8.2.11` because one conformance tool is derived from it) |
+| **The spec** — 3 normative files, the conformance-suite document, plus the channel bindings | `protocol-generator/shared/spec-data/v0.8.4.11/` (the one current text; `v0.8.0` is kept only because the codec C-ABI contract cites into it, and `v0.8.2.11` because one conformance tool is derived from it) |
 | **Conformance / diagnostic vectors** — ECF codec, crypto-agility, type-registry corpora | `protocol-generator/shared/test-vectors/{ecf-conformance,crypto-agility,type-registry}/` |
 
 The spec snapshot is a verbatim, byte-for-byte, SHA-256-pinned copy with provenance in its own
@@ -234,8 +234,8 @@ target, not a normative pin, and says so in its own changelog.
 ## Conformance state, honestly
 
 The cohort is measured at **two** pins, by the tier policy: tier M1 (5 peers) at the current
-1042-check set `1e33e6ce…`, against the released spec snapshot `v0.8.4` plus the proposed amendments of it on what a withdrawal
-reaches, what a fresh token revokes, which peer a path grant is scoped to, and that every link of a capability chain is a capability token (measured 2026-12-07, with the session in the core profile; the
+1042-check set `1e33e6ce…`, against the spec snapshot `v0.8.4.10`, which folds into the `0.8.4` release the amendments on what a withdrawal
+reaches, what a fresh token revokes, which peer a path grant is scoped to, and that every link of a capability chain is a capability token (re-measured 2026-12-08 after two fixes, no check moving; first measured 2026-12-07, with the session in the core profile; the
 then-current 1040-check set `bfafe19e…` earlier that day, without the last; the then-current 1033-check set `65b94fde…` earlier that day, without the last; the then-current 1028-check set
 `920cb19d…`, against `v0.8.4` plus the final draft of one proposed amendment on what a peer answers before a connection is
 authenticated, held from 2026-12-02; that amendment's previous draft held at the then-current 1027-check set `55ee5835…` earlier that day; the then-current

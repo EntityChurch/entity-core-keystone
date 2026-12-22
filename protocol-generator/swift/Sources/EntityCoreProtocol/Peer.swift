@@ -1228,7 +1228,8 @@ public actor Peer {
     ///    one its path names;
     ///  * a stored entry whose bound entity this peer does not hold (F15, §14.2);
     ///  * a stored entry that does not decode at its home — a handler grant that is not exactly a
-    ///    `system/capability/token`, a policy entry `policyEntryDecodes` refuses (F12) — or whose
+    ///    `system/capability/token` or whose `data` is not a map (F-14 (d), 0.8.4.10), a policy
+    ///    entry `policyEntryDecodes` refuses (F12) — or whose
     ///    `minted_under` is present, not `null` and not bytes (A2; `null` is absent, K5);
     ///  * a persisted chain that does not resolve, or runs past the depth bound (a cycle does);
     ///  * a root, through a record or a chain, that names no grantee.
@@ -1282,7 +1283,21 @@ public actor Peer {
                     unjudged.append(UnjudgedEntry(path: at, reason: "the bound entity is not held"))
                     continue
                 }
-                let decodes = isPolicy ? Peer.policyEntryDecodes(e) : Capability.isCapabilityToken(e)
+                // F-14 (d) (core 0.8.4.10 §6.2: "one that does not decode (its `data` not a map
+                // included)"): a handler grant decodes iff it is a `system/capability/token` whose
+                // `data` is a map (`minted_under` is judged below, by `mintedUnder`). The policy home's
+                // decoder already requires `grants`, so a map.
+                // BEFORE (until 2026-12-08): the grants home read the TYPE only
+                // (`Capability.isCapabilityToken(e)`), so a token whose data is an integer, text or
+                // array was an own-act root — not listed, and the naming reported itself complete.
+                let decodes: Bool
+                if isPolicy {
+                    decodes = Peer.policyEntryDecodes(e)
+                } else if case .map = e.data {
+                    decodes = Capability.isCapabilityToken(e)
+                } else {
+                    decodes = false
+                }
                 let head: [UInt8]
                 switch Peer.mintedUnder(e) {
                 case .absent:

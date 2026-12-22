@@ -1134,7 +1134,13 @@ let () =
      [named] helper), m1_align5 A2 x4, m1_k07f F-11's helper, F-12 x3, K5 control. Re-pointed
      to the explicit own act [Peer.own_handler_act] (-F F17): selftest F1, m1_rules
      [register_demo]. Plants in m1_k07i's header. *)
-  let floor = 3270 in
+  (* 3279 = 3270 + 9 (2026-12-08, core 0.8.4.10 §6.2 Withdrawal, "its `data` not a map
+     included": test/m1_k07i.ml F-14 (d) -- antecedent 1, d1 3, d2 1, d3 3, control 1).
+     Red first: "selftest: 7 of 3279 FAILED". *)
+  (* 3285 = 3279 + 6 (2026-12-08, core 0.8.4 §5.5 Validity, E6 created_at first:
+     test/m1_rev11.ml B6 -- future + expired 1, future + empty 2, controls 3).
+     Red first: "selftest: 3 of 3285 FAILED". *)
+  let floor = 3285 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

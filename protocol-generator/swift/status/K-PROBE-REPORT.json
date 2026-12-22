@@ -151,7 +151,7 @@
       ],
       "controls_hold": true,
       "verdict": "HOLDS: 7 of 7 measured arms as -K DRAFT 2 requires",
-      "started_at": "2026-12-08T04:10:32Z"
+      "started_at": "2026-12-08T15:23:27Z"
     },
     "B": {
       "peer": "swift",
@@ -180,7 +180,7 @@
           "status": 403,
           "code": "capability_denied",
           "ok": true,
-          "note": " token 00da4d8afa1f0a93"
+          "note": " token 0090d6d0653f3555"
         },
         {
           "name": "K_restart_revoked_request_root_is_denied",
@@ -189,7 +189,7 @@
           "status": 403,
           "code": "capability_denied",
           "ok": true,
-          "note": " token 00b8fc1383293b88"
+          "note": " token 00974cceb2b60cd3"
         },
         {
           "name": "K_restart_old_handshake_token_is_denied",
@@ -198,12 +198,12 @@
           "status": 403,
           "code": "capability_denied",
           "ok": true,
-          "note": " token 00f8c41c316343e2"
+          "note": " token 00d0e6e355574047"
         }
       ],
       "controls_hold": true,
       "verdict": "HOLDS: 3 of 3 measured arms as -K DRAFT 2 requires",
-      "started_at": "2026-12-08T04:10:36Z"
+      "started_at": "2026-12-08T15:23:30Z"
     }
   }
 }

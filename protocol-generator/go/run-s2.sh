@@ -320,7 +320,11 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #  479 = K-07i-1 alignment, 2026-12-07: + formalization FM-07d-1 F-14 (c) (planted red) and a null
 #        minted_under root is a root (green from the start: go already read it so).
 #  480 = + AL-D (an undecodable entry is listed and its root named; green at go from the build).
-FLOOR="${GO_TEST_FLOOR:-480}"
+#  481 = 0.8.4.10 §6.2 *Withdrawal*, 2026-12-08: + F-14 (d) (k07i_test.go) — a token whose
+#        `data` is not a map, at the grants or policy home, is listed unjudged (red before).
+#  482 = 0.8.4 §5.5 *Validity*, 2026-12-08: + E6 created_at first (e6_created_at_first_test.go) —
+#        a future created_at is not_yet_valid before an expired or empty interval (red before).
+FLOOR="${GO_TEST_FLOOR:-482}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

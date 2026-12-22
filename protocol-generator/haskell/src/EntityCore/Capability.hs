@@ -1624,13 +1624,23 @@ verifyChain ctx rootPeer resolve included capability =
           -- F + S is the predicate's not-yet-valid arm applied to @created_at@ —
           -- 403 capability_not_yet_valid at the validity step, after scope. It was
           -- a chain-step Deny (capability_denied) here until this round.
+          -- E6 (core 0.8.4 §5.5 Validity, "this test is decided before the interval
+          -- test"): the created_at test is decided FIRST, so a future-dated link whose
+          -- interval is also expired or empty is not-yet-valid. Its verdict stays
+          -- deferred to the validity step below: a chain-step refusal on the same link
+          -- (it outlives its parent) still answers capability_denied first. CAP-6a's
+          -- unrepresentable field is still read before both.
+          -- BEFORE (until 2026-12-08): the created_at test ran only when the interval
+          -- predicate returned Valid, so created_at > F + S with an expired or empty
+          -- interval answered capability_expired.
           validity =
             [ case validityAt (vcNow ctx) l of
-                Valid
+                Unrepresentable -> Unrepresentable
+                v
                   | isJust (bytesField l "parent")
                   , not (notFutureDated (vcNow ctx) l) ->
                       NotYetValid
-                v -> v
+                  | otherwise -> v
             | l <- chain
             ]
           firstInvalid = case filter (/= Valid) validity of

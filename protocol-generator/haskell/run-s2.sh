@@ -389,7 +389,14 @@ run() {
 #         F9's fail-closed with an incomplete naming): FoldFSpec (F3b), FoldGSpec (F9 ->
 #         F14), AlignM1Spec (A2-naming), K07fSpec (K5-naming). Seven plants, each red on
 #         its named rows.
-FLOOR="${HS_TEST_FLOOR:-1270}"
+#   1273 = 2026-12-08, F-14 (d) (core 0.8.4.10 §6.2 Withdrawal, "its `data` not a map
+#         included"): + K07iSpec 3 (F-14 (d) grants, F-14 (d) policy, F-14 (d) control);
+#         the two non-map rows red before ('dataIsMap' at both authority homes).
+#   1277 = 2026-12-08, E6 created_at first (core 0.8.4 / 0.8.4.10 §5.5 Validity, "this
+#         test is decided before the interval test"): + Rev56Spec 4 (future created_at
+#         with an expired / an empty interval, two controls); the two future rows red
+#         before (capability_expired, the created_at test read only on a Valid interval).
+FLOOR="${HS_TEST_FLOOR:-1277}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

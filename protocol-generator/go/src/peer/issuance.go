@@ -148,7 +148,8 @@ func (p *Peer) SweepIssuanceRecords(now uint64) int {
 // binding another root than its path names; a stored entry bound but not held (F15,
 // §14.2: "whose bound entity this peer does not hold"); one that does not decode (at the
 // policy home policyEntryDecodes, at the grants home a token whose `minted_under` is
-// bytes, null or absent), its hop not a byte string included; a chain that does not
+// bytes, null or absent), its `data` not a map (0.8.4.10 §6.2; F-14 (d)) and its hop not
+// a byte string included; a chain that does not
 // resolve or cycles; a root (either branch) naming no grantee. An entry that does not
 // decode but whose chain walks still names that root (fail closed toward the revoke: the
 // root is one the withdrawal must end) and is still reported.
@@ -165,6 +166,9 @@ func (p *Peer) SweepIssuanceRecords(now uint64) int {
 // any entry it could not judge, naming NOTHING, so one undecodable entry at an authority
 // home left every root of the identity live; and an entry stored but not held was an
 // error rather than an unjudged path.
+// BEFORE (until 2026-12-08, F-14 (d)): a token whose `data` is not a map, at either home,
+// decoded (its `minted_under` read absent), was skipped as an own-act root, and the naming
+// read complete.
 func (p *Peer) IssuedRootsFor(identityHash []byte) RootsNaming {
 	var n RootsNaming
 	seen := map[string]bool{}

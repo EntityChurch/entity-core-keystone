@@ -78,7 +78,9 @@ LAYERS = (
         "L2",
         "check_path_permission",
         "§6.8 / §6.3",
-        ("handlers", "operations", "resources"),
+        # `peers` since 0.8.4.10 (core -G G1): matched against the LOCAL peer, in the same grant.
+        # BEFORE (until 2026-12-08): three dimensions, no `peers` -- the function read none.
+        ("handlers", "operations", "peers", "resources"),
         "value",
         "local",
         "path local; grant patterns in `frame_of(authority)` (a K-of-N root: local)",
@@ -321,6 +323,11 @@ VECTOR_MAP = {
     # arch's disclosure names) has no oracle vector; `tools/amend-probe/`'s narrowed child is
     # concrete and drives it (`s_narrow_resource_absent`, `d10_narrow_targets_root`).
     "L2-RES-IN-trailingS": ["session_amend_d10_absent_resource_checked_on_its_prefix"],
+    # core -G G1 (0.8.4.10): G-1 drives the literal include (B scoped to another peer omits the
+    # entry) and its `*` control drives the bare-`*` include. Arch's -G disclosure names these two
+    # as driven and L2-PEE-GX-literal / L2-PEE-GX-bareS as having no vector (arch -08-i §3).
+    "L2-PEE-IN-literal": ["path_check_peers_listing_omits_entry_scoped_away"],
+    "L2-PEE-IN-bareS": ["path_check_peers_listing_omits_entry_scoped_away"],
     "L4-RES-INC": ["authz_scope_exceeds_1", "request_rejects_scope_widening"],
     "L4-ANY": ["request_token_attenuated", "authz_delegate_grant_1"],
 }
@@ -388,7 +395,10 @@ def reduction() -> list[tuple[str, int, str]]:
     s1 = n_layers * n_dims * max_pol * max_op  # type fixed by dimension
     id_dims = [d for d in DIM_TYPE if DIM_TYPE[d] == "id"]
     s2 = s1 - n_layers * len(id_dims) * max_pol * (max_op - len(OPERANDS["id"]))
-    s3 = s2 - max_pol * len(OPERANDS["id"])  # L2 drops `peers`
+    # BEFORE (until 2026-12-08): `s3 = s2 - max_pol * len(OPERANDS["id"])`, "L2 drops `peers`".
+    # 0.8.4.10 (core -G G1) gave check_path_permission a `peers` dimension, so that reduction
+    # removes nothing and is gone; every layer consults all four.
+    s3 = s2
     s4 = len(build())  # polarity is per-pair, not max
     s5 = s4 - sum(1 for c in build() if c.collapsed)  # one readability outcome, not N arms
 
@@ -396,12 +406,11 @@ def reduction() -> list[tuple[str, int, str]]:
         ("naive product (scope type as a free axis)", s0, "—"),
         ("type is FIXED by the dimension (§3.6 grant-entry)", s1 - s0, "halves it"),
         ("id-scope has no /*/ and no NEVER_MATCH (§5.2)", s2 - s1, "never canonicalizes"),
-        ("L2 consults 3 dimensions, not 4", s3 - s2, "check_path_permission"),
         ("only (L1,resources) has 4 arms; the rest 2", s4 - s3, "set-shaped subject"),
         (
             "peers `trailing/*`/path-form select grant_readable=false (0.8.3.24)",
             s5 - s4,
-            "one outcome, L1/L3/L4",
+            "one outcome, L1-L4",
         ),
     ]
     for label, n, _ in rows[1:]:

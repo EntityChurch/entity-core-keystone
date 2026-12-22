@@ -1280,7 +1280,20 @@ public enum Capability {
             // checked on every link, including the presented one, which has no child.
             if !delegationCaveatsReadable(current) { return deny }
             // S-8: the one validity predicate, recorded (S-5 orders it after scope).
-            note(current)
+            // E6 (§5.5 *Validity*, 0.8.4): a delegated link's `created_at` test is decided BEFORE
+            // its interval test — a link whose `created_at` is later than `F + S` is 403
+            // `capability_not_yet_valid` whatever its `not_before`, and whatever its interval says
+            // (expired or empty). The verdict is still only RECORDED: a chain-step refusal on the
+            // same link below (§5.7 outlives its parent) answers `capability_denied` first, and
+            // scope answers before validity (§5.2's order governs the code emitted).
+            // BEFORE (until 2026-12-08): the interval was noted here and the `created_at` test
+            // applied after attenuation only when the interval verdict was `.valid`, so a
+            // future-dated link with an expired or empty interval answered `capability_expired`.
+            if i < chain.count - 1, futureDated(current, now: now) {
+                if validity == .valid { validity = .notYetValid }
+            } else {
+                note(current)
+            }
 
             // Delegation (not for root).
             if i < chain.count - 1 {
@@ -1305,7 +1318,7 @@ public enum Capability {
                 // the predicate's not-yet-valid arm applied to `created_at`: 403
                 // `capability_not_yet_valid`, answered at the validity step (after scope),
                 // never a structural `capability_denied`. BEFORE (2026-10-11): `return deny`.
-                if futureDated(current, now: now), validity == .valid { validity = .notYetValid }
+                // Decided above, before the link's interval test (E6, 2026-12-08).
                 if !checkDelegationCaveats(parent: parent, child: current, depth: i, now: now, asSender: asSender) { return deny }
             }
         }

@@ -1710,13 +1710,6 @@ func verifyCollectedChain(localPeer, rootPeer string, chain []Entity, resolve re
 		if !delegationCaveatsReadable(current) {
 			return VerdictAuthzDeny
 		}
-		// S-8's one predicate. Expiry is DEFERRED, not returned here: S-5 orders chain,
-		// scope and expiry, so a later structural failure on this chain still answers
-		// capability_denied. BEFORE (until rev 5): `now < not_before` and `expires_at <
-		// now` denied as capability_denied, with no skew and no created_at start.
-		if temporal == VerdictAllow {
-			temporal = validityVerdict(current, now)
-		}
 		// G-2 (S-8 rev 7, §5.7): a FUTURE-DATED link — created_at later than F + S — is
 		// 403 capability_not_yet_valid: the predicate's not-yet-valid arm applied to
 		// created_at, the link acceptable once F advances. Every link, deferred like the
@@ -1724,9 +1717,23 @@ func verifyCollectedChain(localPeer, rootPeer string, chain []Entity, resolve re
 		// created_at is NOT compared: it reads two issuers' clocks.
 		// BEFORE (until 2026-10-11): a non-root link only, refused 403 capability_denied
 		// at once, as a §5.7 delegation refusal.
+		//
+		// E6 (§5.5 *Validity*, 0.8.4): this test "is decided before the interval test",
+		// so a future-dated link whose interval is also expired or empty is
+		// capability_not_yet_valid, never capability_expired. Still deferred: a chain-step
+		// refusal below (it outlives its parent) answers capability_denied first.
+		// BEFORE (until 2026-12-08): validityVerdict ran first and this test only when it
+		// allowed, so such a link answered capability_expired.
+		//
+		// S-8's one predicate. Expiry is DEFERRED, not returned here: S-5 orders chain,
+		// scope and expiry, so a later structural failure on this chain still answers
+		// capability_denied. BEFORE (until rev 5): `now < not_before` and `expires_at <
+		// now` denied as capability_denied, with no skew and no created_at start.
 		if temporal == VerdictAllow {
 			if cr, ok := current.Uint("created_at"); ok && cr > now+VALIDITY_SKEW_MS {
 				temporal = VerdictNotYetValid
+			} else {
+				temporal = validityVerdict(current, now)
 			}
 		}
 		// delegation link to parent

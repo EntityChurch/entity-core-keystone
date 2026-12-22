@@ -14,6 +14,9 @@
 --      stores, in its own namespace only, and names every root it can judge while
 --      reporting the entries it cannot ('Naming', 'namingComplete').
 --                                                  → (F-14a) (F-14b) (F-14c)
+--      F-14 (d) (2026-12-08, core 0.8.4.10 §6.2): an entity whose @data@ is not a map
+--      does not decode at either home, so it is listed unjudged ('dataIsMap').
+--                                     → (F-14 (d) grants) (F-14 (d) policy) (control)
 --   C (-F F15, §14.2) a policy path bound to an entity this peer does not hold
 --      matches and is dead ('PolicyDead' 'Nothing'), at authenticate and at
 --      @capability:request@'s ceiling.                                     → (F-15)
@@ -328,6 +331,40 @@ spec = describe "pass 3 K-07i: -F Amendment 5 (F14-F17) and Amendment 4, -H Amen
       bindAt h "system/capability/grants/app/nr" g
       n <- namesFor h (hClient h)
       (map entHash (namedRoots n), namingComplete n) `shouldBe` ([entHash t1], True)
+
+    -- F-14 (d) (core 0.8.4.10 §6.2 Withdrawal: "one that does not decode (its `data` not a
+    -- map included) ... does not stop it"): a @system/capability/token@ whose @data@ is a
+    -- CBOR integer, text string or array, at either authority home, is LISTED unjudged and
+    -- the naming reports itself incomplete; T1, recorded, is still named.
+    -- RED BEFORE (2026-12-08): 'field' reads @minted_under@ of a non-map as absent, so the
+    -- entity was judged an own-act root (nothing to name through it) and the naming read
+    -- complete.
+    let nonMaps = [VUInt 7, VText "not-a-map", VArray [VUInt 1]]
+        nonMapAt home = do
+          rows <- mapM
+            ( \d -> do
+                h <- newH False
+                t1 <- recordRoot h "f14d"
+                let path = home <> "f14d"
+                bindAt h path (makeEntity "system/capability/token" d)
+                n <- namesFor h (hClient h)
+                pure (entHash t1 `elem` map entHash (namedRoots n), namingComplete n, unjudgedPaths n == [relPath h path])
+            )
+            nonMaps
+          rows `shouldBe` replicate (length nonMaps) (True, False, True)
+    it "(F-14 (d) grants) a system/capability/token whose data is not a map (integer, text, array) at the grants home -> listed unjudged, the naming incomplete, T1 still named" $
+      nonMapAt "system/capability/grants/app/"
+
+    it "(F-14 (d) policy) the same non-map tokens at the policy home -> listed unjudged, the naming incomplete, T1 still named" $
+      nonMapAt "system/capability/policy/"
+
+    it "(F-14 (d) control) a well-formed own-act token (map data, no minted_under) at the grants home -> not unjudged, the naming complete, T1 named" $ do
+      h <- newH False
+      t1 <- recordRoot h "f14d-ok"
+      bindAt h "system/capability/grants/app/f14d" (tok (hOwner h) (hOwner h) Nothing [treeGetGrant] [])
+      n <- namesFor h (hClient h)
+      (entHash t1 `elem` map entHash (namedRoots n), namingComplete n, unjudgedPaths n)
+        `shouldBe` (True, True, [])
 
   -- ── C ─────────────────────────────────────────────────────────────────────
   describe "C (-F F15): a policy entry bound and not held is dead" $

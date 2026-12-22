@@ -330,6 +330,63 @@ final class Rev56Tests: XCTestCase {
         XCTAssertNotEqual(r.status, 403, "within S it is accepted (got \(r.code ?? ""))")
     }
 
+    // MARK: - E6 created_at first (§5.5 Validity, core 0.8.4 / 0.8.4.10)
+    //
+    // "A link whose `created_at` is later than `now + S` is 403 `capability_not_yet_valid`,
+    // whatever its `not_before` [MUST] …, and this test is decided before the interval test."
+    // The chain step still answers first: "a link that fails this test and a chain-step test (it
+    // also outlives its parent, §5.7) answers the chain step's 403 capability_denied".
+    // RED before 2026-12-08: the expired and empty rows answered capability_expired (the
+    // created_at test ran only when the interval verdict was `.valid`).
+
+    /// E6 created_at first (§5.5): future `created_at` + an EXPIRED interval → not yet valid.
+    func testE6CreatedAtFirstBeatsAnExpiredInterval() async throws {
+        let peer = try await Peer(seed: localSeed)
+        let parent = try token(local, y, parent: nil)
+        let child = try token(y, z, parent: parent.hash, createdAt: now + 120_000,
+                              expiresAt: now - 3_600_000, notBefore: now - 7_200_000)
+        let r = try await get2(peer, parent, child, rid: "e6-cf1")
+        XCTAssertEqual(r.status, 403)
+        XCTAssertEqual(r.code, "capability_not_yet_valid", "§5.5: the created_at test is decided before the interval test")
+    }
+
+    /// E6 created_at first (§5.5): future `created_at` + an EMPTY interval (`not_before ==
+    /// expires_at`, start within S) → not yet valid, not the empty interval's expired.
+    func testE6CreatedAtFirstBeatsAnEmptyInterval() async throws {
+        let peer = try await Peer(seed: localSeed)
+        let parent = try token(local, y, parent: nil)
+        let t = now
+        let child = try token(y, z, parent: parent.hash, createdAt: t + 120_000,
+                              expiresAt: t + 30_000, notBefore: t + 30_000)
+        let r = try await get2(peer, parent, child, rid: "e6-cf2")
+        XCTAssertEqual(r.status, 403)
+        XCTAssertEqual(r.code, "capability_not_yet_valid", "§5.5: the created_at test is decided before the interval test")
+    }
+
+    /// E6 created_at first (§5.5), control: an ordinary `created_at` + an expired interval is
+    /// still capability_expired.
+    func testE6CreatedAtFirstControlExpiredStaysExpired() async throws {
+        let peer = try await Peer(seed: localSeed)
+        let parent = try token(local, y, parent: nil)
+        let child = try token(y, z, parent: parent.hash, createdAt: now - 7_200_000,
+                              expiresAt: now - 3_600_000, notBefore: now - 7_200_000)
+        let r = try await get2(peer, parent, child, rid: "e6-cf3")
+        XCTAssertEqual(r.status, 403)
+        XCTAssertEqual(r.code, "capability_expired", "control: no future created_at, the interval decides")
+    }
+
+    /// E6 created_at first (§5.5), control: future `created_at` on a link that also outlives its
+    /// parent (§5.7) answers the chain step's capability_denied — §5.2's order governs the code.
+    func testE6CreatedAtFirstControlOutlivesParentIsDenied() async throws {
+        let peer = try await Peer(seed: localSeed)
+        let t = now
+        let parent = try token(local, y, parent: nil, expiresAt: t + 600_000)
+        let child = try token(y, z, parent: parent.hash, createdAt: t + 120_000, expiresAt: t + 900_000)
+        let r = try await get2(peer, parent, child, rid: "e6-cf4")
+        XCTAssertEqual(r.status, 403)
+        XCTAssertEqual(r.code, "capability_denied", "§5.2: the chain step's refusal is emitted first")
+    }
+
     // (testS8NilChildExpiryUnderFiniteParentIsAccepted: DELETED in the rev-14 M1 round with the
     // acceptance arm it tested — landed 5.6's nil-vs-finite rule stands, revision 14 S-8.
     // Rev14Tests.testX2NoExpiryUnderAFiniteParentIsRefused asserts the refusal.)

@@ -1,6 +1,6 @@
 # Entity Channel Binding — `ecs`
 
-**Version**: 1.2
+**Version**: 1.3
 **Status**: Active
 **Kind**: normative-spec
 **Authority**: binding
@@ -91,3 +91,5 @@ A sender SHOULD put each flight element and each transport message in one WebSoc
 ## 7. Conformance
 
 A peer conforms to this binding when it emits and accepts exactly the bytes of §2 and §3, closes with no byte where they say so, and computes `h` as §2 defines it. Peer authentication, the session and everything above them are checked over this binding exactly as over every other (`ENTITY-CORE-PROTOCOL.md` §4.0a, §9).
+
+A known-answer set for §2 and §3 is `test-vectors/channel-bindings/`'s `ecs` set (`ecs-session-vectors.json`): an implementation replays it from both ends and compares every value. It is a known-answer vector, satisfied by replay; it carries no refusal behaviour, which §2 and §3 state.

@@ -456,6 +456,32 @@ spec = describe "post-0.8.3.25 revisions 5 + 6, as revision 12 leaves them: vali
           link = tok (cl h) w (Just root) [echoGrant] [(VText "created_at", VUInt (now + 3600000)), (VText "not_before", VUInt 1)]
       sc <$> callBy h w link [root, signEntity (hOwner h) root, link, signEntity (cl h) link, idPeerEntity (cl h), idPeerEntity w] "system/tree" "get" (makeEntity "primitive/any" (VMap []))
         `shouldReturn` (403, Just "capability_denied")
+    -- E6 (core 0.8.4 / 0.8.4.10 §5.5 Validity): "this test is decided before the
+    -- interval test" — a future-dated link whose interval is also expired or empty
+    -- answers capability_not_yet_valid, never capability_expired.
+    it "[RED E6] E6 created_at first (§5.5): created_at later than F + S and an EXPIRED interval is 403 capability_not_yet_valid" $ do
+      h <- newH True
+      now <- nowMsIO
+      let root = rootAt h 1 []
+          link = tok (cl h) w (Just root) [echoGrant] [(VText "created_at", VUInt (now + 3600000)), (VText "not_before", VUInt 1), (VText "expires_at", VUInt 1000)]
+      run h root link `shouldReturn` (403, Just "capability_not_yet_valid")
+    it "[RED E6] E6 created_at first (§5.5): created_at later than F + S and an EMPTY interval is 403 capability_not_yet_valid" $ do
+      h <- newH True
+      now <- nowMsIO
+      let root = rootAt h 1 []
+          link = tok (cl h) w (Just root) [echoGrant] [(VText "created_at", VUInt (now + 3600000)), (VText "expires_at", VUInt (now + 3600000))]
+      run h root link `shouldReturn` (403, Just "capability_not_yet_valid")
+    it "E6 created_at first (§5.5), control: a present created_at and an expired interval is 403 capability_expired" $ do
+      h <- newH True
+      let root = rootAt h 1 []
+          link = tok (cl h) w (Just root) [echoGrant] [(VText "created_at", VUInt 1), (VText "not_before", VUInt 1), (VText "expires_at", VUInt 1000)]
+      run h root link `shouldReturn` (403, Just "capability_expired")
+    it "E6 created_at first (§5.5), control: created_at later than F + S on a link that outlives its parent is the chain step's 403 capability_denied" $ do
+      h <- newH True
+      now <- nowMsIO
+      let root = rootAt h 1 [(VText "expires_at", VUInt (now + 3600000))]
+          link = tok (cl h) w (Just root) [echoGrant] [(VText "created_at", VUInt (now + 7200000)), (VText "expires_at", VUInt (now + 7200001))]
+      run h root link `shouldReturn` (403, Just "capability_denied")
     it "a link created_at within S ahead (10 s) is admitted" $ do
       h <- newH True
       now <- nowMsIO

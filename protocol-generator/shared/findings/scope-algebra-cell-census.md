@@ -12,6 +12,13 @@
 > arm. They share one outcome: *covers nothing, covered by nothing.* The instrument now reports them as a reduction
 > row, which leaves **134 live cells, 37 with a named vector**. The claim this document makes about the 2026-09
 > arc is unchanged.
+>
+> **Later count (2026-12-08, spec `0.8.4.10`).** `check_path_permission` (L2) now matches `peers` against the local
+> peer, in the same grant, so L2 consults four dimensions and the reduction row *"L2 consults 3 dimensions, not 4"* is
+> gone. That adds eight `peers` cells at L2: four live (`L2-PEE-IN-literal` and `L2-PEE-IN-bareS`, driven by one check;
+> `L2-PEE-GX-literal` and `L2-PEE-GX-bareS`, with no vector) and four that share the readability outcome above. The
+> instrument reports **138 live cells, 40 with a named vector**. The prediction in §2b, that the next finding would land
+> in L2 or the `peers` dimension, was met by this change: it is a `peers` rule at L2.
 
 ---
 

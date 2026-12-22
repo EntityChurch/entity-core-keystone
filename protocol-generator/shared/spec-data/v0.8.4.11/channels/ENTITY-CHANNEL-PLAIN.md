@@ -1,6 +1,6 @@
 # Entity Channel Binding — `plain`
 
-**Version**: 1.5
+**Version**: 1.7
 **Status**: Active
 **Kind**: normative-spec
 **Authority**: binding
@@ -68,7 +68,7 @@ Each peer's session proof signs this value as its `binding`, names this binding 
 | replay | **bounded** | every authored request carries `expires_at` and can be presented again only at its audience until then (`ENTITY-CORE-PROTOCOL.md` §4.2a) |
 | `CLOSE` | proves only the end of the direction | requests outstanding at it are outcome-unknown (`ENTITY-CORE-PROTOCOL.md` §4.0 *Close*) |
 | availability | as on any binding | a party on the path can always drop, delay or cut a connection; a secure channel does not prevent that either |
-| injected `connect` operations | **availability only** | they carry no authority, and an injected `renew`'s grant names its grantee and is usable only with that grantee's key. **At a granter that mints fresh, an injected `renew` revokes the victim's current token** (`ENTITY-CORE-PROTOCOL.md` §4.2), and the victim renews; a granter that reuses an unexpired token is not affected |
+| injected `connect` operations | **availability only** | they carry no authority: an injected `renew`'s grant names its grantee and is usable only with that grantee's key, and a mint revokes nothing (`ENTITY-CORE-PROTOCOL.md` §4.2). Each costs the granter one mint and one record, which `ENTITY-CORE-PROTOCOL.md` §4.10(h) bounds |
 
 ## 6. `plain` inside an outer TLS
 

@@ -15,6 +15,10 @@
 //              also under another namespace's authority home
 //              (b) the same at a policy path → T1 named, INCOMPLETE
 //              (c) a policy path bound to a hash not held → T1 named, INCOMPLETE
+//              (d) a system/capability/token whose data is not a map    testF14dNonMapTokenAtAnAuthorityHomeIsUnjudged
+//                  (uint, text, array) at the grants home and at the
+//                  policy home → T1 named, INCOMPLETE, the path listed;
+//                  control: a map-data own-act token → complete (2026-12-08)
 //   C     F-15 a policy entry bound and not held → the floor only (authenticate);  testF15BoundNotHeldEntryIsDead
 //           the ceiling of nothing (request); control: the binding removed →
 //           default's grants
@@ -369,6 +373,45 @@ final class K07iTests: XCTestCase {
         XCTAssertTrue(names(n.roots).contains(Hex.encode(t1.hash)), "AL-D: T1 named")
         XCTAssertFalse(n.complete, "AL-D: incomplete")
         XCTAssertEqual(n.unjudged.map(\.path), [pp], "AL-D: the path is listed")
+    }
+
+    /// F-14 (d) (2026-12-08, core 0.8.4.10 §6.2 *Withdrawal*: an entry the naming cannot judge is one
+    /// "that does not decode (its `data` not a map included)"): a `system/capability/token` whose
+    /// `data` is not a map — an integer, a text string, an array — bound at the GRANTS home → T1
+    /// still named, the naming INCOMPLETE, that path listed. The same at the POLICY home → listed.
+    /// CONTROL: a well-formed own-act token (map data, no `minted_under`) at the grants home is a
+    /// root of nothing remote → not listed, the naming complete.
+    /// RED BEFORE (2026-12-08): the grants home's decode test read the entity TYPE only, so a
+    /// non-map token was an own-act root, not listed, and the naming reported itself complete.
+    func testF14dNonMapTokenAtAnAuthorityHomeIsUnjudged() async throws {
+        let peer = try await Peer(seed: localSeed)
+        let t1 = try link(from: local, to: r, grants: [tget])
+        await peer.recordOffProtocolRoots([t1])
+        func naming() async -> Peer.IssuedRoots { await peer.issuedRootsFor(r.identityHash, now: now) }
+        var n = await naming()
+        XCTAssertTrue(n.complete && names(n.roots) == [Hex.encode(t1.hash)], "antecedent: T1, complete")
+        // Control: a well-formed own-act token at the grants home.
+        let gp = lp + "system/capability/grants/app/f14d"
+        let own = try link(from: local, to: local, grants: [tget])
+        await peer.store.bind(path: gp, own.entity)
+        n = await naming()
+        XCTAssertTrue(n.complete && names(n.roots) == [Hex.encode(t1.hash)],
+                      "F-14 (d) control: a map-data own-act token is judged, complete (unjudged: \(n.unjudged))")
+        await peer.store.unbind(path: gp)
+        let pp = lp + "system/capability/policy/f14d"
+        for data: CBORValue in [.uint(7), .text("not-a-map"), .array([.uint(1)])] {
+            let x = try Model.make(type: "system/capability/token", data: data)
+            for at in [gp, pp] {
+                await peer.store.bind(path: at, x.entity)
+                n = await naming()
+                XCTAssertTrue(names(n.roots).contains(Hex.encode(t1.hash)), "F-14 (d) \(at) \(data): T1 named")
+                XCTAssertFalse(n.complete, "F-14 (d) \(at) \(data): incomplete")
+                XCTAssertEqual(n.unjudged.map(\.path), [at], "F-14 (d) \(at) \(data): the path is listed")
+                await peer.store.unbind(path: at)
+            }
+        }
+        n = await naming()
+        XCTAssertTrue(n.complete && names(n.roots) == [Hex.encode(t1.hash)], "F-14 (d): unbound again → T1, complete")
     }
 
     // MARK: - C: F15, a policy entry bound and not held is dead

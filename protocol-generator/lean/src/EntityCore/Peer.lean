@@ -971,8 +971,9 @@ data no reader honors, and the naming neither reads it nor fails on it.
 -F Amendment 5 F14, WHAT IT CANNOT JUDGE: an entry of that authority whose root cannot be known —
 a record or stored entry that cannot be read (the read fails, or its path is bound to an entity
 this peer does not hold, F15 §14.2), a record that binds another root or names no grantee, a
-stored entry that does not decode as the authority stored at its home (a policy entry failing
-F12's `policyEntryDecodes`; at a grant path, anything but a `system/capability/token`) or whose
+stored entry that does not decode as the authority stored at its home (its `data` not a map,
+at either home — 0.8.4.10 §6.2; a policy entry failing F12's `policyEntryDecodes`; at a grant
+path, anything but a `system/capability/token`) or whose
 `minted_under` is present and not a byte string, whose
 `minted_under` link or chain does not resolve (a cycle or an over-deep chain included), whose root
 names no grantee, or a marker read that fails — does NOT stop the naming: it names every root it
@@ -1034,9 +1035,18 @@ def issuedRootsFor (peer : Peer) (identityHash : ByteArray) (_now : UInt64) : IO
         -- Fail-closed reading (the text does not say whether an entry whose `minted_under`
         -- reads but whose other members do not is judged): it is not, so the withdrawal is
         -- not reported complete while it is stored.
+        -- 0.8.4.10 §6.2 *Withdrawal* (*"one that does not decode (its `data` not a map
+        -- included)"*): an entry whose `data` is not a map does not decode, at either home.
+        -- BEFORE (until 2026-12-08): only the TYPE was tested at a grant path, and a token at a
+        -- policy path only its `minted_under` (`policyEntryDecodes`' token arm); a
+        -- `system/capability/token` whose `data` was a CBOR integer, text or array read as an
+        -- own-act root (no `minted_under`), was not listed, and the naming reported COMPLETE.
+        -- The test is here, not in `policyEntryDecodes`, whose other reader (`policyEntryLive`)
+        -- is unchanged.
         if e.typ != "system/deletion-marker" then
-          let decodes := if path.startsWith policyPfx then policyEntryDecodes e
-                         else e.typ == "system/capability/token"
+          let isMap := match e.data with | .map _ => true | _ => false
+          let decodes := isMap && (if path.startsWith policyPfx then policyEntryDecodes e
+                                   else e.typ == "system/capability/token")
           if !decodes then unjudged := unjudged ++ [(path, "does not decode as the authority stored there")]
         -- The hop the readers follow, and only it: `validateOwnGrantAt` and `policyEntryLive`
         -- read `minted_under` alone, so a root reached through a legacy `parent` is one a

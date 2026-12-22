@@ -1,6 +1,6 @@
 # Entity-Native Type System Specification
 
-**Version**: 4.14
+**Version**: 4.15
 
 **Status**: Active
 **Depends:** ENTITY-CORE-PROTOCOL.md
@@ -329,7 +329,8 @@ Defines the shape of a single field.
       "type_args":  {"map_of": {"type_ref": "system/type/name"}, "optional": true},
       "default":    {"type_ref": "primitive/any", "optional": true},
       "key_type":   {"type_ref": "system/type/name", "optional": true},
-      "byte_size":  {"type_ref": "primitive/uint", "optional": true}
+      "byte_size":  {"type_ref": "primitive/uint", "optional": true},
+      "constraints": {"array_of": {"type_ref": "core/entity"}, "optional": true}
     }
   }
 }
@@ -348,6 +349,7 @@ Defines the shape of a single field.
 | `type_args` | map of `system/type/name` | No | Concrete type bindings for a generic `type_ref`. Keys are parameter names; values are concrete type names. |
 | `default` | `primitive/any` | No | Default value for the field when absent. When a field has a `default`, the field is valid when absent regardless of `optional` — the default implies the field has a meaningful absent state. Does NOT affect instance hashing — absent fields remain absent in hash computation. Applied at the processing layer. |
 | `key_type` | `system/type/name` | No | Type for map keys. Default: `"primitive/string"`. Only valid when `map_of` is present. `key_type` MUST reference a concrete primitive type or a type that extends a concrete primitive. `key_type` MUST NOT be `primitive/any`. Heterogeneous map keys create ambiguous sort ordering in any deterministic encoding. `primitive/string` is RECOMMENDED as the default key type. |
+| `constraints` | array of `core/entity` | No | Constraint entities, evaluated conjunctively. Its meaning is `EXTENSION-TYPE`'s (§3.3 there); a peer without that extension preserves the member (§2.4) and does not evaluate it |
 | `byte_size` | `primitive/uint` | No | Fixed byte width of a field within a structured primitive's layout. Only meaningful when the field belongs to a type with a `layout`. The last field in the layout MAY omit `byte_size`, in which case it consumes the remaining bytes. Multi-byte integer fields use big-endian (network byte order). |
 
 **Exactly-one-of invariant:** A field-spec MUST contain exactly one of `type_ref`, `array_of`, `map_of`, `union_of`, or `type_param`. `key_type`, `optional`, `default`, `type_args`, and `byte_size` are modifiers, not alternatives. Implementations MUST reject field-specs that contain zero or more than one of the five primary fields.
@@ -416,7 +418,7 @@ The complete set of 14 bootstrap types:
 | 14 | `system/peer-id` | Peer identity (Base58-encoded) |
 | — | `entity` | Structural root type (`{type, data}`); content_hash derived per ECF. **Primordial — not one of the 14 numbered bootstrap types:** bare `entity` precedes the namespacing entirely and co-arises with the type system (§2.7.1, §3.1.1), so it is bootstrapped *with* the type machinery rather than counted among the namespaced bootstrap types. |
 
-Implementations MUST treat these 14 types as built-in. They MUST be recognized without tree lookup and MUST be populated in the entity tree at startup. Bare `entity` (the un-numbered primordial row above) is likewise recognized without tree lookup, but as the co-arising structural root (§3.1.1), not as one of the 14 namespaced bootstrap types — which is why the count is 14, not 15. Every `peer_id`-typed field in this document resolves to the canonical core type **`system/peer-id`**, which is a **core protocol primitive** — it is used in the connect handshake before any extension loads and is **not** an identity-extension type, so it does not live under the `system/identity/` namespace (0.8.1). *(0.8.2.29 — this sentence named `system/peer.peer_id` at §10.1 / Appendix B as its examples. That field does not exist and MUST NOT: see §10.1. The type is unaffected and is still carried by the connect `authenticate` entity, `system/connection` and the `system/peer/status` family, which are its live holders.)*
+Implementations MUST treat these 14 types as built-in. They MUST be recognized without tree lookup and MUST be populated in the entity tree at startup. Bare `entity` (the un-numbered primordial row above) is likewise recognized without tree lookup, but as the co-arising structural root (§3.1.1), not as one of the 14 namespaced bootstrap types — which is why the count is 14, not 15. Every `peer_id`-typed field in this document resolves to the canonical core type **`system/peer-id`**, which is a **core protocol primitive** — it is used in the connect handshake before any extension loads and is **not** an identity-extension type, so it does not live under the `system/identity/` namespace.
 
 ### 4.5 system/hash
 
@@ -452,7 +454,7 @@ Encoded (33 bytes for SHA-256):  [0x00] [32 bytes SHA-256 digest]
 | 0x01 | ECFv1-SHA-384 | 49 bytes |
 | 0x02 | ECFv1-SHA-512 | 65 bytes |
 
-This table gives sizes for the `system/hash` layout only. **Which codes a peer may emit or must refuse is `ENTITY-CORE-PROTOCOL.md` §1.2's `Status` column, which is the authority (v4.5)** — `0x02` is Reserved there and MUST NOT be emitted.
+This table gives sizes for the `system/hash` layout only. **Which codes a peer may emit or must refuse is `ENTITY-CORE-PROTOCOL.md` §1.2's `Status` column, which is the authority** — `0x02` is Reserved there and MUST NOT be emitted.
 
 Encoding is unchanged — `system/hash` extends `primitive/bytes`, so it encodes as a CBOR byte string (bstr). The `fields` and `layout` describe the byte structure for entity-native code; they do not affect encoding. All hash values — `content_hash` fields, `included` map keys, and entity references in data — use the same flat byte representation. See ENTITY-CORE-PROTOCOL.md §1.2, §2.5.
 
@@ -558,7 +560,7 @@ CANONICAL_DELETION_MARKER_HASH = ecf-sha256:689ae4679f69f006e4bf7cb7c7a9155d0de5
 
 This hash is mechanically derivable from ECF rules; any implementation that ships standard ECF will produce this value. Implementations MUST verify their local computation matches the value above as part of conformance testing — any deviation signals an ECF-encoding bug that MUST be fixed before the implementation can claim conformance.
 
-**Format-relative (v7.70).** The deletion marker is a **content entity** — it lives in the content address space, not in an identifier namespace. Its `content_hash` is therefore **format-relative**: `content_hash(deletion_marker_entity)` computed under the operative `content_hash_format` (the trie's / peer's home format, ENTITY-CORE-PROTOCOL.md §1.2). The value above is the marker's instance in the **SHA-256 address space** (`content_hash_format = 0x00`) and the conformance test vector — it is **not** a universal constant recognized across all formats. A SHA-384-home trie's deletion marker is the SHA-384 hash of the same zero-field entity. Within a single-format network (the recommended deployment) every peer's marker hash matches, so the O(1) hash-equality recognition and the merge-classification "deletion markers are canonical / same hash on every peer" hold exactly as before. Across home formats (the experimental two-address-space case, ENTITY-CORE-PROTOCOL.md §1.2a / §1.5) the markers differ like all content; recognition against a foreign-format trie MUST fall back to entity-layer recognition (load the entity, check `type == "system/deletion-marker"`). Implementations MUST compute the marker hash under the trie's format rather than assuming the SHA-256 value, and MUST NOT treat the SHA-256 value as recognized across all formats. (Contrast: a referential *identifier* such as COMPUTE's `subgraph_id` stays SHA-256-pinned — it is a name, not content. The principle: names are pinned, content is format-relative.)
+**Format-relative.** The deletion marker is a **content entity** — it lives in the content address space, not in an identifier namespace. Its `content_hash` is therefore **format-relative**: `content_hash(deletion_marker_entity)` computed under the operative `content_hash_format` (the trie's / peer's home format, ENTITY-CORE-PROTOCOL.md §1.2). The value above is the marker's instance in the **SHA-256 address space** (`content_hash_format = 0x00`) and the conformance test vector — it is **not** a universal constant recognized across all formats. A SHA-384-home trie's deletion marker is the SHA-384 hash of the same zero-field entity. Within a single-format network (the recommended deployment) every peer's marker hash matches, so the O(1) hash-equality recognition and the merge-classification "deletion markers are canonical / same hash on every peer" hold exactly as before. Across home formats (the experimental two-address-space case, ENTITY-CORE-PROTOCOL.md §1.2a / §1.5) the markers differ like all content; recognition against a foreign-format trie MUST fall back to entity-layer recognition (load the entity, check `type == "system/deletion-marker"`). Implementations MUST compute the marker hash under the trie's format rather than assuming the SHA-256 value, and MUST NOT treat the SHA-256 value as recognized across all formats. (Contrast: a referential *identifier* such as COMPUTE's `subgraph_id` stays SHA-256-pinned — it is a name, not content. The principle: names are pinned, content is format-relative.)
 
 **Semantics.** A deletion marker bound at a path in a version's trie records that the path was *intentionally deleted* between the version's parent and the version itself. It is distinguished from path absence, which means *no opinion* (per EXTENSION-REVISION.md §4.4.4 — three-way merge classifies absence as preserved-from-the-other-side, not deletion).
 
@@ -1042,18 +1044,7 @@ Referenced entities are looked up in the envelope's `included` map by their cont
 
 An envelope bundles a root entity with related entities for transmission.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "core/envelope",
-    "fields": {
-      "root":     {"type_ref": "primitive/any"},
-      "included": {"map_of": {"type_ref": "primitive/any"}, "key_type": "system/hash", "optional": true}
-    }
-  }
-}
-```
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.1, which is its home; its published entity follows that document's §9.5 rule.
 
 The `root` field contains the primary entity. The `included` map contains supporting entities keyed by content hash. See ENTITY-CORE-PROTOCOL.md §3.1 for envelope semantics.
 
@@ -1069,76 +1060,19 @@ These types define the contents of the `data` field for each protocol message ty
 
 The protocol envelope extends `core/envelope` for protocol messages. The type extension MAY add constraints narrowing the root to protocol message types (e.g., `type_pattern: "system/*"`).
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/protocol/envelope",
-    "extends": "core/envelope"
-  }
-}
-```
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.1, which is its home; its published entity follows that document's §9.5 rule.
 
 ### 9.2 system/protocol/connect/hello
 
 The responder's declaration, the root of its first frame on a session (ENTITY-CORE-PROTOCOL.md §4.1, §4.4).
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/protocol/connect/hello",
-    "fields": {
-      "peer_id":      {"type_ref": "system/peer-id"},
-      "protocols":    {"array_of": {"type_ref": "primitive/string"}},
-      "timestamp":    {"type_ref": "primitive/uint"},
-      "hash_formats": {"array_of": {"type_ref": "primitive/string"}, "optional": true},
-      "key_types":    {"array_of": {"type_ref": "primitive/string"}, "optional": true},
-      "skew_ms":      {"type_ref": "primitive/uint", "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `peer_id` | Sender's peer ID (base58-encoded) |
-| `protocols` | Supported protocol versions (e.g., `["entity-core/1.0"]`) |
-| `timestamp` | Milliseconds since Unix epoch |
-| `hash_formats` | Supported hash formats; defaults to `["ecfv1-sha256"]` if absent |
-| `key_types` | Supported signature key types; defaults to `["ed25519"]` if absent |
-| `skew_ms` | The responder's declared clock skew `S` (ENTITY-CORE-PROTOCOL.md §5.5) |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.8, which is its home; its published entity follows that document's §9.5 rule.
 
 ### 9.3 system/protocol/connect/authenticate
 
 The initiator's identity and declarations. Its `session-proof` and the signature over it are carried in `included` (ENTITY-CORE-PROTOCOL.md §4.6).
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/protocol/connect/authenticate",
-    "fields": {
-      "peer_id":      {"type_ref": "system/peer-id"},
-      "public_key":   {"type_ref": "primitive/bytes"},
-      "key_type":     {"type_ref": "primitive/string"},
-      "protocols":    {"array_of": {"type_ref": "primitive/string"}},
-      "timestamp":    {"type_ref": "primitive/uint"},
-      "hash_formats": {"array_of": {"type_ref": "primitive/string"}, "optional": true},
-      "key_types":    {"array_of": {"type_ref": "primitive/string"}, "optional": true},
-      "grant":        {"type_ref": "system/capability/grant", "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `peer_id` | Sender's peer ID |
-| `public_key` | Raw Ed25519 public key (32 bytes) |
-| `key_type` | Key algorithm (ENTITY-CORE-PROTOCOL.md §1.5) |
-| `protocols`, `timestamp`, `hash_formats`, `key_types` | The initiator's declarations, as in `hello` |
-| `grant` | The initiator's capability for the responder (ENTITY-CORE-PROTOCOL.md §4.4) |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.8, which is its home; its published entity follows that document's §9.5 rule.
 
 **`system/protocol/connect/session-proof`** — `role` (`primitive/string`, `"initiator"` or `"responder"`), `peer_id` (`system/peer-id`, the signer's own), `binding` (`primitive/bytes`, the channel's binding value), `channel` (`primitive/string`, the registered name of the channel binding the session runs on) and `declarations` (`system/hash`, the content hash of the declaration the proof is sent with). Each peer signs its own proof; the signature is found by scanning `included` for a `system/signature` whose `data.target` is the proof's content hash. See ENTITY-CORE-PROTOCOL.md §4.0, §4.0a and §4.6 for the full connection sequence.
 
@@ -1146,41 +1080,7 @@ The initiator's identity and declarations. Its `session-proof` and the signature
 
 Universal operation request. Dispatched to handlers by path.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/protocol/execute",
-    "fields": {
-      "request_id": {"type_ref": "primitive/string"},
-      "uri":        {"type_ref": "system/tree/path"},
-      "operation":  {"type_ref": "primitive/string"},
-      "resource":   {"type_ref": "system/protocol/resource-target", "optional": true},
-      "params":     {"type_ref": "core/entity"},
-      "bounds":     {"type_ref": "system/bounds", "optional": true},
-      "deliver_to": {"type_ref": "system/delivery-spec", "optional": true},
-      "author":     {"type_ref": "system/hash", "optional": true},
-      "capability": {"type_ref": "system/hash", "optional": true},
-      "audience":   {"type_ref": "system/peer-id", "optional": true},
-      "expires_at": {"type_ref": "primitive/uint", "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `request_id` | Chosen by the author; routes a response on a session (ENTITY-CORE-PROTOCOL.md §3.2) |
-| `uri` | Target entity URI — handler routing address |
-| `operation` | Operation to perform (e.g., `"get"`, `"put"`, `"validate"`) |
-| `resource` | Resource target scope — `{targets, exclude}` checked against grant `resources` at dispatch (optional) |
-| `params` | Operation-specific parameters: an entity whose type is the operation's `input_type` (ENTITY-CORE-PROTOCOL.md §3.2) |
-| `bounds` | Resource bounds for the request (optional) |
-| `deliver_to` | Delivery spec for async result delivery (optional) |
-| `author` | Hash of requester's identity entity |
-| `capability` | Hash of capability token authorizing the operation |
-| `audience` | The peer the request is for; required on every EXECUTE that carries `author` (ENTITY-CORE-PROTOCOL.md §3.2) |
-| `expires_at` | The author's deadline, ms since the epoch; required on an unprotected request (ENTITY-CORE-PROTOCOL.md §3.2, §4.2a) |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.2, which is its home; its published entity follows that document's §9.5 rule.
 
 When `resource` is present, the dispatcher performs full scope checking against `grant.resources` before handler dispatch — the effective target scope (targets minus caller excludes) must fit within the effective grant scope (includes minus grant excludes). All four grant dimensions (handler, operation, peer, resource) are verified at dispatch. When absent, resource authorization is deferred to the handler. See `system/protocol/resource-target` (§9.4a) for the type definition.
 
@@ -1190,23 +1090,7 @@ All referenced entities MUST be in the envelope's `included` map. The signature 
 
 Resource target scope for EXECUTE requests. Identifies the data paths being accessed.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/protocol/resource-target",
-    "fields": {
-      "targets": {"array_of": {"type_ref": "system/tree/path"}},
-      "exclude": {"array_of": {"type_ref": "system/tree/path"}, "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `targets` | Array of paths or patterns this operation accesses. MUST contain at least one entry. Patterns (trailing `*`) permitted for bulk operations. Peer-namespaced, canonicalized by dispatcher. |
-| `exclude` | Paths or patterns to skip within the target scope (optional). For pattern targets, caller excludes are part of the dispatch authorization check — if the grant excludes paths overlapping a target pattern, the caller MUST exclude them for the request to pass. |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.2, which is its home; its published entity follows that document's §9.5 rule.
 
 Different from `system/capability/path-scope` (`{include, exclude}`) by design: grant scope expresses authorization ("what you may access"), resource target expresses execution intent ("what you're accessing"). Same shape, different semantics. `targets` (not `include`) emphasizes this distinction.
 
@@ -1214,67 +1098,19 @@ Different from `system/capability/path-scope` (`{include, exclude}`) by design: 
 
 Result of an EXECUTE request.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/protocol/execute/response",
-    "fields": {
-      "request_id": {"type_ref": "primitive/string"},
-      "status":     {"type_ref": "primitive/uint"},
-      "result":     {"type_ref": "core/entity"},
-      "budget_consumed": {"type_ref": "primitive/uint", "optional": true},
-      "request":    {"type_ref": "system/hash", "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `request_id` | Correlates to the originating EXECUTE |
-| `status` | HTTP-style status code (200, 400, 403, 404, 500) |
-| `result` | Operation result or error details, as an entity (ENTITY-CORE-PROTOCOL.md §3.3) |
-| `budget_consumed` | Operations consumed during this EXECUTE's processing; optional metadata for cross-peer budget accounting, absent meaning each peer enforces its budget independently (ENTITY-CORE-PROTOCOL.md §3.3) |
-| `request` | The name of the request envelope answered; absent when the responder cannot establish one. Every response is signed by its responder (ENTITY-CORE-PROTOCOL.md §3.3) |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.3, which is its home; its published entity follows that document's §9.5 rule.
 
 ### 9.6 system/protocol/error
 
 Error entity used as the `result` in EXECUTE_RESPONSE for error status codes. Error codes are scoped per handler — connection errors, tree errors, and domain handler errors each define their own `code` values. The `status` field on EXECUTE_RESPONSE provides the numeric category; `result.data.code` provides the specific error.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/protocol/error",
-    "fields": {
-      "code":    {"type_ref": "primitive/string"},
-      "message": {"type_ref": "primitive/string", "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `code` | Programmatic error identifier (e.g., `"capability_denied"`, `"parse_error"`) |
-| `message` | Human-readable detail (optional) |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.3, which is its home; its published entity follows that document's §9.5 rule.
 
 ### 9.7 system/capability/grant
 
 Used as result type when delivering capabilities.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/capability/grant",
-    "fields": {
-      "token": {"type_ref": "system/hash"}
-    }
-  }
-}
-```
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.6, which is its home; its published entity follows that document's §9.5 rule.
 
 The `token` field is a `system/hash` referencing the capability token entity, which MUST be included in the envelope's `included` map.
 
@@ -1282,40 +1118,13 @@ The `token` field is a `system/hash` referencing the capability token entity, wh
 
 Scope for path-valued grant dimensions (handlers, resources). Values are tree paths, prefixes, or patterns.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/capability/path-scope",
-    "fields": {
-      "include": {"array_of": {"type_ref": "system/tree/path"}},
-      "exclude": {"array_of": {"type_ref": "system/tree/path"}, "optional": true}
-    }
-  }
-}
-```
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.6, which is its home; its published entity follows that document's §9.5 rule.
 
 ### 9.8a system/capability/id-scope
 
 Scope for identifier-valued grant dimensions (operations, peers). Values are operation names or peer identifiers.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/capability/id-scope",
-    "fields": {
-      "include": {"array_of": {"type_ref": "primitive/string"}},
-      "exclude": {"array_of": {"type_ref": "primitive/string"}, "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `include` | Patterns that authorize access. Uses `matches_pattern` (ENTITY-CORE-PROTOCOL.md §5.4). |
-| `exclude` | Patterns that carve out exceptions from `include` (optional). Uses `matches_pattern`. |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.6, which is its home; its published entity follows that document's §9.5 rule.
 
 Both scope types share the same `{include, exclude}` structure. The `matches_scope` algorithm (ENTITY-CORE-PROTOCOL.md §5.2) accesses these fields structurally and works uniformly across both types.
 
@@ -1323,53 +1132,13 @@ Both scope types share the same `{include, exclude}` structure. The `matches_sco
 
 Defines a single grant rule within a capability token. Each grant specifies which handlers can be called, which data paths can be accessed, which operations are authorized, and an optional peer scope.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/capability/grant-entry",
-    "fields": {
-      "handlers":    {"type_ref": "system/capability/path-scope"},
-      "resources":   {"type_ref": "system/capability/path-scope"},
-      "operations":  {"type_ref": "system/capability/id-scope"},
-      "peers":       {"type_ref": "system/capability/id-scope", "optional": true},
-      "constraints": {"type_ref": "primitive/any", "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `handlers` | Handler scope — which handlers can be called (e.g., `{include: ["system/tree"]}`). Uses `matches_scope` (ENTITY-CORE-PROTOCOL.md §5.2). |
-| `resources` | Data path scope — which paths can be accessed. `exclude` within this scope carves out paths. Applied during path-level checks. Per-grant — excludes on one grant do not affect other grants. |
-| `operations` | Operation scope — which operations are authorized (e.g., `{include: ["get"]}`). `{include: ["*"]}` matches any operation. |
-| `peers` | Peer scope — which peers the grant applies to (optional). When absent, defaults to local peer only (`{include: [local_peer_id]}` constructed at evaluation time). Peer IDs are explicit — no aliases. |
-| `constraints` | Domain-specific constraints interpreted by the handler (optional). No fixed schema — handlers define what keys they understand. The core algorithms do not inspect this field; it is preserved through delegation and available to handlers during authorization. |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.6, which is its home; its published entity follows that document's §9.5 rule.
 
 ### 9.10 system/capability/delegation-caveats
 
 Restrictions on further delegation of a capability.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/capability/delegation-caveats",
-    "fields": {
-      "no_delegation":        {"type_ref": "primitive/bool", "optional": true},
-      "max_delegation_depth": {"type_ref": "primitive/uint", "optional": true},
-      "max_delegation_ttl":   {"type_ref": "primitive/uint", "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `no_delegation` | If `true`, the capability cannot be delegated further |
-| `max_delegation_depth` | Maximum chain depth from this capability |
-| `max_delegation_ttl` | Maximum lifetime (ms) for delegated capabilities |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.6, which is its home; its published entity follows that document's §9.5 rule.
 
 `delegation_caveats` is restriction-bearing (ENTITY-CORE-PROTOCOL.md §2.10, §5.7): an unknown field in it denies the link.
 
@@ -1377,39 +1146,7 @@ Restrictions on further delegation of a capability.
 
 Defines the permissions granted to a peer. All references use `system/hash` fields. The signature is found via target-matching in the envelope.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/capability/token",
-    "fields": {
-      "grants":             {"array_of": {"type_ref": "system/capability/grant-entry"}},
-      "granter":            {"type_ref": "system/hash"},
-      "grantee":            {"type_ref": "system/hash"},
-      "parent":             {"type_ref": "system/hash", "optional": true},
-      "minted_under":       {"type_ref": "system/hash", "optional": true},
-      "created_at":         {"type_ref": "primitive/uint"},
-      "expires_at":         {"type_ref": "primitive/uint", "optional": true},
-      "not_before":         {"type_ref": "primitive/uint", "optional": true},
-      "delegation_caveats": {"type_ref": "system/capability/delegation-caveats", "optional": true},
-      "resource_limits":    {"type_ref": "system/resource-limits", "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `grants` | Array of `system/capability/grant-entry` (each with `handlers`, `resources`, `operations` scopes, optional `peers` scope and `constraints`) |
-| `granter` | Hash of granter's identity entity |
-| `grantee` | Hash of grantee's identity entity |
-| `parent` | Hash of parent capability for delegation chains (absent for root capabilities) |
-| `minted_under` | Hash of the presented capability a grant was minted under at a caller's request (ENTITY-CORE-PROTOCOL.md §6.2 *Mints at a caller's request*, rule 3). Not a chain link; a presented capability any link of whose chain carries it is refused (ENTITY-CORE-PROTOCOL.md §5.2) |
-| `created_at` | Creation timestamp (ms since epoch) |
-| `expires_at` | Expiration timestamp (ms); absent = no expiry |
-| `not_before` | Valid-from timestamp (ms); absent = immediate |
-| `delegation_caveats` | Delegation restrictions (see `system/capability/delegation-caveats`) |
-| `resource_limits` | Operation constraints (optional) |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.6, which is its home; its published entity follows that document's §9.5 rule.
 
 The capability signature is found via target-matching — scan `included` for `system/signature` where `data.target` equals the capability's content hash and `data.signer` equals `granter`. See ENTITY-CORE-PROTOCOL.md §3.6.
 
@@ -1417,45 +1154,13 @@ The capability signature is found via target-matching — scan `included` for `s
 
 Params type for the capability handler `request` operation.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/capability/request",
-    "fields": {
-      "grants":  {"array_of": {"type_ref": "system/capability/grant-entry"}},
-      "ttl_ms":  {"type_ref": "primitive/uint", "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `grants` | Requested scope — the peer asks for this; the handler decides what to actually grant |
-| `ttl_ms` | Requested lifetime in milliseconds (optional) |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.6, which is its home; its published entity follows that document's §9.5 rule.
 
 ### 9.13 system/capability/revocation
 
 Params type for the capability handler `revoke` operation.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/capability/revocation",
-    "fields": {
-      "token":  {"type_ref": "system/hash"},
-      "reason": {"type_ref": "primitive/string", "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `token` | Content hash of the capability token to revoke |
-| `reason` | Human-readable reason for revocation (optional) |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.6, which is its home; its published entity follows that document's §9.5 rule.
 
 ---
 
@@ -1463,129 +1168,39 @@ Params type for the capability handler `revoke` operation.
 
 ### 10.1 system/peer
 
-Represents a peer's cryptographic identity. (Renamed from `system/identity` in v7.40; the entity type is `system/peer`. The `system/identity/...` namespace is owned by EXTENSION-IDENTITY, a separate handler extension.)
+Represents a peer's cryptographic identity. (The `system/identity/...` namespace is owned by EXTENSION-IDENTITY, a separate handler extension.)
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/peer",
-    "fields": {
-      "public_key": {"type_ref": "primitive/bytes"},
-      "key_type":   {"type_ref": "primitive/string"}
-    }
-  }
-}
-```
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.5, which is its home; its published entity follows that document's §9.5 rule.
 
-| Field | Description |
-|-------|-------------|
-| `public_key` | Raw public key bytes (32 bytes for Ed25519) |
-| `key_type` | Key algorithm (e.g., `"ed25519"`). See ENTITY-CORE-PROTOCOL.md §1.5 for identity model. |
-
-**`peer_id` is NOT a field on this type `[MUST]` (0.8.2.29).** `ENTITY-CORE-PROTOCOL.md` §3.5 is the normative home and forbids `peer_id` in this entity's hashable basis. A content hash is taken over the whole canonical encoding of `{type, data}`, so a field in `data` **is** in the hashable basis: *not hashable* and *not a field* are one statement here, and there is no shape in which the entity carries the value without hashing it. The peer-id is recovered from `(public_key, key_type)` by the §1.5 / §7.4 construction, so carrying it would be redundant as well as non-conformant. A peer authoring the three-field shape computes a different `content_hash` for one identity, which breaks the `ENTITY-CORE-PROTOCOL.md` §5.2 `signer == author` / `grantee == author` byte equalities at connect; a receiver *validating* against the three-field shape rejects every conformant identity entity. *(0.8.2.29 — this declaration carried the pre-v7.65 shape. `0.8.2.15` corrected the same rule at `ENTITY-CORE-PROTOCOL.md` §4.5a item 1a and §4.6's `peer_entity` pseudocode and swept no further, so this declaration, its Appendix B twin and three prose sites in the core document kept the retired shape — and a type declaration is precisely the home a type-validating implementation reads.)*
+**`peer_id` is NOT a field on this type `[MUST]`.** `ENTITY-CORE-PROTOCOL.md` §3.5 is the normative home and forbids `peer_id` in this entity's hashable basis. A content hash is taken over the whole canonical encoding of `{type, data}`, so a field in `data` **is** in the hashable basis: *not hashable* and *not a field* are one statement here, and there is no shape in which the entity carries the value without hashing it. The peer-id is recovered from `(public_key, key_type)` by the §1.5 / §7.4 construction, so carrying it would be redundant as well as non-conformant. A peer authoring the three-field shape computes a different `content_hash` for one identity, which breaks the `ENTITY-CORE-PROTOCOL.md` §5.2 `signer == author` / `grantee == author` byte equalities at connect; a receiver *validating* against the three-field shape rejects every conformant identity entity.
 
 ### 10.2 system/signature
 
 Proves authorship or approval of an entity. Signatures point TO the content they sign (target-matching model).
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/signature",
-    "fields": {
-      "target":    {"type_ref": "system/hash"},
-      "signer":    {"type_ref": "system/hash"},
-      "signature": {"type_ref": "primitive/bytes"}
-    }
-  }
-}
-```
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.5, which is its home; its published entity follows that document's §9.5 rule.
 
-| Field | Description |
-|-------|-------------|
-| `target` | Content hash of the signed entity — the full `system/hash` value, format code ‖ digest. **These are the signed bytes** (ENTITY-CORE-PROTOCOL.md §7.3). |
-| `signer` | Hash of signer's identity entity |
-| `signature` | Raw signature bytes |
+**There is no `algorithm` field.** The verifier is the signer's `key_type`, which the signer's identity binds; a received `system/signature` that still carries the member is decoded under MUST-ignore and nothing reads it. **ENTITY-CORE-PROTOCOL.md §3.5 is the normative home and this sentence is a restatement.**
 
-**There is no `algorithm` field (0.8.3.31).** The verifier is the signer's `key_type`, which the signer's identity binds; a received `system/signature` that still carries the member is decoded under MUST-ignore and nothing reads it. **ENTITY-CORE-PROTOCOL.md §3.5 is the normative home and this sentence is a restatement.**
-
-The signature is computed over the target entity's **full `content_hash`** — format code ‖ digest, the same bytes the `target` field carries. **ENTITY-CORE-PROTOCOL.md §7.3 is the normative home and this sentence is a pointer, not a second statement of the rule**; where they differ, §7.3 governs. *(0.8.2.26 — this read "the target entity's content hash **digest** bytes", which is the hash without its format code, while citing §7.3, which specifies the hash with it. An unmarked restatement drifted by one field from the authority named in its own sentence, and because the divergence was a prefix rather than a different value it read as agreement to every reviewer who did not count bytes.)*
+The signature is computed over the target entity's **full `content_hash`** — format code ‖ digest, the same bytes the `target` field carries. **ENTITY-CORE-PROTOCOL.md §7.3 is the normative home and this sentence is a pointer, not a second statement of the rule**; where they differ, §7.3 governs.
 
 ### 10.3 system/handler
 
 Describes a registered handler's capabilities. Handlers are dispatched by longest-prefix matching on the URI path (see ENTITY-CORE-PROTOCOL.md §6.6).
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/handler",
-    "fields": {
-      "pattern":    {"type_ref": "system/tree/path"},
-      "name":       {"type_ref": "primitive/string"},
-      "operations": {"map_of": {"type_ref": "system/handler/operation-spec"}},
-      "max_scope":  {"array_of": {"type_ref": "system/capability/grant-entry"}, "optional": true},
-      "internal_scope": {"array_of": {"type_ref": "system/capability/grant-entry"}, "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `pattern` | Path pattern this handler matches (e.g., `"system/*"`, `"*"`) |
-| `name` | Human-readable handler name |
-| `operations` | Map of operation name → `system/handler/operation-spec` (e.g., `{"get": {...}, "put": {...}}`) |
-| `max_scope` | The serve bound — how far a caller may direct this handler, regardless of request capability; the ceiling of `ENTITY-CORE-PROTOCOL.md` §6.8 row 1, intersected with the principal's capability. A bound, never an authority. **Absent = the handler's own grant is the bound.** A handler whose caller-serving reach exceeds its own grant MUST declare it (`ENTITY-CORE-PROTOCOL.md` §3.7). |
-| `internal_scope` | Declares the handler's internal needs (e.g., tree paths for reading type definitions, handler configuration). Used by the handlers handler (ENTITY-CORE-PROTOCOL.md §6.2) to construct the handler's grant during registration. Informational and transparent to the operator — it tells the operator what the handler needs, not what it gets. |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.7, which is its home; its published entity follows that document's §9.5 rule.
 
 ### 10.4 system/handler/operation-spec
 
 Describes the input and output types for a handler operation.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/handler/operation-spec",
-    "fields": {
-      "input_type":  {"type_ref": "system/type/name", "optional": true},
-      "output_type": {"type_ref": "system/type/name", "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `input_type` | Expected type name for params entity (optional) |
-| `output_type` | Expected type name for result entity (optional) |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.7, which is its home; its published entity follows that document's §9.5 rule.
 
 ### 10.5 system/handler/interface
 
 External-facing handler description for peer discovery. Contains the handler's pattern, name, and operations — the information a connecting peer needs to construct capability requests. Does not include `max_scope` or `internal_scope`, which are operator-facing security configuration that MUST NOT be exposed to connecting peers.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/handler/interface",
-    "fields": {
-      "pattern":    {"type_ref": "system/tree/path"},
-      "name":       {"type_ref": "primitive/string"},
-      "operations": {"map_of": {"type_ref": "system/handler/operation-spec"}}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `pattern` | Handler pattern path (matches the handler's canonical location) |
-| `name` | Human-readable handler name |
-| `operations` | Map of operation name → `system/handler/operation-spec` |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.7, which is its home; its published entity follows that document's §9.5 rule.
 
 The `pattern` field identifies which handler this describes. By convention, it matches the handler's canonical location in the tree. Connecting peers use it to construct capability requests. The handlers handler derives interface entities from full manifests during registration and stores them at `system/handler/{pattern}` (§6.2 of the core protocol).
 
@@ -1593,79 +1208,19 @@ The `pattern` field identifies which handler this describes. By convention, it m
 
 Resource bounds for request processing. Controls traversal depth and resource consumption.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/bounds",
-    "fields": {
-      "ttl":      {"type_ref": "primitive/uint", "optional": true},
-      "budget":   {"type_ref": "primitive/uint", "optional": true},
-      "chain_id": {"type_ref": "primitive/string", "optional": true},
-      "parent_chain_id": {"type_ref": "primitive/string", "optional": true},
-      "cascade_depth":   {"type_ref": "primitive/uint", "optional": true},
-      "chain_depth":     {"type_ref": "primitive/uint", "optional": true},
-      "visited":  {"array_of": {"type_ref": "system/tree/path"}, "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `ttl` | Hops remaining (decremented at each forwarding peer) |
-| `budget` | Work units remaining (decremented by handler processing) |
-| `chain_id` | Correlation identifier for distributed request tracing |
-| `parent_chain_id` | The parent chain's `chain_id`, set when a continuation dispatches a new sub-chain; absent for a root chain |
-| `cascade_depth` | Current cascade depth in the emit pathway; inherited across peer boundaries, not reset to 0 |
-| `chain_depth` | Causal continuation-advancement depth; inherited across peer boundaries and incremented per causal advancement |
-| `visited` | URIs visited during request processing (cycle detection) |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.11, which is its home; its published entity follows that document's §9.5 rule.
 
 ### 10.7 system/delivery-spec
 
 Specifies a delivery target for asynchronous result delivery.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/delivery-spec",
-    "fields": {
-      "uri":       {"type_ref": "system/tree/path"},
-      "operation": {"type_ref": "primitive/string", "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `uri` | Target URI for delivery |
-| `operation` | Operation to invoke on the delivery target (optional, defaults to `"receive"`) |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.11, which is its home; its published entity follows that document's §9.5 rule.
 
 ### 10.8 system/resource-limits
 
 Constraints on resource consumption for capability tokens.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/resource-limits",
-    "fields": {
-      "max_budget":         {"type_ref": "primitive/uint", "optional": true},
-      "max_ttl":            {"type_ref": "primitive/uint", "optional": true},
-      "max_visited_length": {"type_ref": "primitive/uint", "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `max_budget` | Maximum budget value allowed in requests |
-| `max_ttl` | Maximum TTL value allowed in requests |
-| `max_visited_length` | Maximum length of the visited list |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.11, which is its home; its published entity follows that document's §9.5 rule.
 
 ### 10.9 Tree Types
 
@@ -1675,103 +1230,29 @@ These types define the request and response structures for tree operations.
 
 Describes a single entry in a tree listing response.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/tree/listing-entry",
-    "fields": {
-      "hash":         {"type_ref": "system/hash", "optional": true},
-      "has_children": {"type_ref": "primitive/bool"}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `hash` | Content hash of the entity at this path. Absent if no entity is bound (path is a prefix only). |
-| `has_children` | Whether sub-paths exist under this entry |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.9, which is its home; its published entity follows that document's §9.5 rule.
 
 #### 10.9.2 system/tree/listing
 
 Response type for tree listing requests. Over EXECUTE, a listing is requested by a trailing-slash path; over static HTTP (EXTENSION-NETWORK.md §6.5.3.1) it is the named `{path}{tree_listing_suffix}` object.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/tree/listing",
-    "fields": {
-      "path":      {"type_ref": "system/tree/path"},
-      "entries":   {"map_of": {"type_ref": "system/tree/listing-entry"}},
-      "count":     {"type_ref": "primitive/uint"},
-      "offset":    {"type_ref": "primitive/uint"},
-      "next_page": {"type_ref": "system/hash", "optional": true}
-    }
-  }
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `path` | The prefix path that was listed |
-| `entries` | Map of entry name → `system/tree/listing-entry` |
-| `count` | Total entries under prefix, in-scope filtered (may exceed returned entries if paginated) |
-| `offset` | Offset of first returned entry |
-| `next_page` | Optional. Content hash of the next listing page (`system/tree/listing`); absent on the last/only page. Static-HTTP pagination, EXTENSION-NETWORK.md §6.5.3.1. |
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.9, which is its home; its published entity follows that document's §9.5 rule.
 
 #### 10.9.3 system/tree/get-request
 
 Request params for tree get operations.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/tree/get-request",
-    "fields": {
-      "tree_id": {"type_ref": "primitive/string", "optional": true},
-      "mode":    {"type_ref": "primitive/string", "optional": true},
-      "limit":   {"type_ref": "primitive/uint", "optional": true},
-      "offset":  {"type_ref": "primitive/uint", "optional": true}
-    }
-  }
-}
-```
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.9, which is its home; its published entity follows that document's §9.5 rule.
 
 The target path is carried by `execute.resource`, not params. Trailing `/` or empty string on `resource` returns listing; otherwise returns entity at path.
-
-| Field | Description |
-|-------|-------------|
-| `tree_id` | Target tree identifier (optional; default tree if absent) |
-| `mode` | `"entity"` (default) or `"hash"` — whether to return full entity or just hash. Ignored for listings. |
-| `limit` | Maximum entries to return for listings. `0` returns no entries. Default: implementation-defined. |
-| `offset` | Skip this many entries for listings. Default: 0. Entries ordered lexicographically by path segment. |
 
 #### 10.9.4 system/tree/put-request
 
 Request params for tree put operations.
 
-```cbor
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/tree/put-request",
-    "fields": {
-      "entity":  {"type_ref": "primitive/any", "optional": true},
-      "tree_id": {"type_ref": "primitive/string", "optional": true}
-    }
-  }
-}
-```
+Defined by `ENTITY-CORE-PROTOCOL.md` §3.9, which is its home; its published entity follows that document's §9.5 rule.
 
 The target path is carried by `execute.resource`, not params.
-
-| Field | Description |
-|-------|-------------|
-| `entity` | Entity to store and bind at path. Absent or null: remove binding at path. |
-| `tree_id` | Target tree identifier (optional; default tree if absent) |
 
 ---
 
@@ -2128,13 +1609,12 @@ Each primitive's data is `{"name": "<path>"}`. The ECF encoding is a single-entr
       "type_args":  {"map_of": {"type_ref": "system/type/name"}, "optional": true},
       "default":    {"type_ref": "primitive/any", "optional": true},
       "key_type":   {"type_ref": "system/type/name", "optional": true},
-      "byte_size":  {"type_ref": "primitive/uint", "optional": true}
+      "byte_size":  {"type_ref": "primitive/uint", "optional": true},
+      "constraints": {"array_of": {"type_ref": "core/entity"}, "optional": true}
     }
   },
   "content_hash": h'00...'
 }
-
-; system/type/constraint — moved to type extension (EXTENSION-TYPE.md), no longer a bootstrap type
 
 ; system/hash
 {
@@ -2220,414 +1700,73 @@ Complete protocol and supporting type definitions in CBOR diagnostic notation. T
 
 ; Entity references are system/hash values in data fields.
 
-; core/envelope
-{
-  "type": "system/type",
-  "data": {
-    "name": "core/envelope",
-    "fields": {
-      "root":     {"type_ref": "primitive/any"},
-      "included": {"map_of": {"type_ref": "primitive/any"}, "key_type": "system/hash", "optional": true}
-    }
-  }
-}
+; core/envelope: ENTITY-CORE-PROTOCOL.md §3.1
 
 ; --- Protocol Types ---
 
-; system/protocol/envelope
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/protocol/envelope",
-    "extends": "core/envelope"
-  }
-}
+; system/protocol/envelope: ENTITY-CORE-PROTOCOL.md §3.1
 
-; system/protocol/connect/hello
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/protocol/connect/hello",
-    "fields": {
-      "peer_id":      {"type_ref": "system/peer-id"},
-      "protocols":    {"array_of": {"type_ref": "primitive/string"}},
-      "timestamp":    {"type_ref": "primitive/uint"},
-      "hash_formats": {"array_of": {"type_ref": "primitive/string"}, "optional": true},
-      "key_types":    {"array_of": {"type_ref": "primitive/string"}, "optional": true},
-      "skew_ms":      {"type_ref": "primitive/uint", "optional": true}
-    }
-  }
-}
+; system/protocol/connect/hello: ENTITY-CORE-PROTOCOL.md §3.8
 
-; system/protocol/connect/session-proof (signature via target-matching in included)
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/protocol/connect/session-proof",
-    "fields": {
-      "role":         {"type_ref": "primitive/string"},
-      "peer_id":      {"type_ref": "system/peer-id"},
-      "binding":      {"type_ref": "primitive/bytes"},
-      "channel":      {"type_ref": "primitive/string"},
-      "declarations": {"type_ref": "system/hash"}
-    }
-  }
-}
+; system/protocol/connect/session-proof: ENTITY-CORE-PROTOCOL.md §3.8
 
-; system/protocol/connect/authenticate (its session-proof is carried in included)
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/protocol/connect/authenticate",
-    "fields": {
-      "peer_id":      {"type_ref": "system/peer-id"},
-      "public_key":   {"type_ref": "primitive/bytes"},
-      "key_type":     {"type_ref": "primitive/string"},
-      "protocols":    {"array_of": {"type_ref": "primitive/string"}},
-      "timestamp":    {"type_ref": "primitive/uint"},
-      "hash_formats": {"array_of": {"type_ref": "primitive/string"}, "optional": true},
-      "key_types":    {"array_of": {"type_ref": "primitive/string"}, "optional": true},
-      "grant":        {"type_ref": "system/capability/grant", "optional": true}
-    }
-  }
-}
+; system/protocol/connect/authenticate: ENTITY-CORE-PROTOCOL.md §3.8
 
-; system/protocol/resource-target (execution target scope for EXECUTE requests)
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/protocol/resource-target",
-    "fields": {
-      "targets": {"array_of": {"type_ref": "system/tree/path"}},
-      "exclude": {"array_of": {"type_ref": "system/tree/path"}, "optional": true}
-    }
-  }
-}
+; system/protocol/resource-target: ENTITY-CORE-PROTOCOL.md §3.2
 
-; system/protocol/execute (author and capability are system/hash in data)
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/protocol/execute",
-    "fields": {
-      "request_id": {"type_ref": "primitive/string"},
-      "uri":        {"type_ref": "system/tree/path"},
-      "operation":  {"type_ref": "primitive/string"},
-      "resource":   {"type_ref": "system/protocol/resource-target", "optional": true},
-      "params":     {"type_ref": "core/entity"},
-      "bounds":     {"type_ref": "system/bounds", "optional": true},
-      "deliver_to": {"type_ref": "system/delivery-spec", "optional": true},
-      "author":     {"type_ref": "system/hash", "optional": true},
-      "capability": {"type_ref": "system/hash", "optional": true},
-      "audience":   {"type_ref": "system/peer-id", "optional": true},
-      "expires_at": {"type_ref": "primitive/uint", "optional": true}
-    }
-  }
-}
+; system/protocol/execute: ENTITY-CORE-PROTOCOL.md §3.2
 
-; system/protocol/execute/response
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/protocol/execute/response",
-    "fields": {
-      "request_id": {"type_ref": "primitive/string"},
-      "status":     {"type_ref": "primitive/uint"},
-      "result":     {"type_ref": "core/entity"},
-      "budget_consumed": {"type_ref": "primitive/uint", "optional": true},
-      "request":    {"type_ref": "system/hash", "optional": true}
-    }
-  }
-}
+; system/protocol/execute/response: ENTITY-CORE-PROTOCOL.md §3.3
 
-; system/protocol/error
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/protocol/error",
-    "fields": {
-      "code":    {"type_ref": "primitive/string"},
-      "message": {"type_ref": "primitive/string", "optional": true}
-    }
-  }
-}
+; system/protocol/error: ENTITY-CORE-PROTOCOL.md §3.3
 
 ; --- Capability Types ---
 
-; system/capability/grant
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/capability/grant",
-    "fields": {
-      "token": {"type_ref": "system/hash"}
-    }
-  }
-}
+; system/capability/grant: ENTITY-CORE-PROTOCOL.md §3.6
 
-; system/capability/path-scope
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/capability/path-scope",
-    "fields": {
-      "include": {"array_of": {"type_ref": "system/tree/path"}},
-      "exclude": {"array_of": {"type_ref": "system/tree/path"}, "optional": true}
-    }
-  }
-}
+; system/capability/path-scope: ENTITY-CORE-PROTOCOL.md §3.6
 
-; system/capability/id-scope
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/capability/id-scope",
-    "fields": {
-      "include": {"array_of": {"type_ref": "primitive/string"}},
-      "exclude": {"array_of": {"type_ref": "primitive/string"}, "optional": true}
-    }
-  }
-}
+; system/capability/id-scope: ENTITY-CORE-PROTOCOL.md §3.6
 
-; system/capability/grant-entry
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/capability/grant-entry",
-    "fields": {
-      "handlers":    {"type_ref": "system/capability/path-scope"},
-      "resources":   {"type_ref": "system/capability/path-scope"},
-      "operations":  {"type_ref": "system/capability/id-scope"},
-      "peers":       {"type_ref": "system/capability/id-scope", "optional": true},
-      "constraints": {"type_ref": "primitive/any", "optional": true}
-    }
-  }
-}
+; system/capability/grant-entry: ENTITY-CORE-PROTOCOL.md §3.6
 
-; system/capability/delegation-caveats
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/capability/delegation-caveats",
-    "fields": {
-      "no_delegation":        {"type_ref": "primitive/bool", "optional": true},
-      "max_delegation_depth": {"type_ref": "primitive/uint", "optional": true},
-      "max_delegation_ttl":   {"type_ref": "primitive/uint", "optional": true}
-    }
-  }
-}
+; system/capability/delegation-caveats: ENTITY-CORE-PROTOCOL.md §3.6
 
-; system/capability/token
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/capability/token",
-    "fields": {
-      "grants":             {"array_of": {"type_ref": "system/capability/grant-entry"}},
-      "granter":            {"type_ref": "system/hash"},
-      "grantee":            {"type_ref": "system/hash"},
-      "parent":             {"type_ref": "system/hash", "optional": true},
-      "minted_under":       {"type_ref": "system/hash", "optional": true},
-      "created_at":         {"type_ref": "primitive/uint"},
-      "expires_at":         {"type_ref": "primitive/uint", "optional": true},
-      "not_before":         {"type_ref": "primitive/uint", "optional": true},
-      "delegation_caveats": {"type_ref": "system/capability/delegation-caveats", "optional": true},
-      "resource_limits":    {"type_ref": "system/resource-limits", "optional": true}
-    }
-  }
-}
+; system/capability/token: ENTITY-CORE-PROTOCOL.md §3.6
 
 ; --- Supporting Types ---
 
-; system/peer
-; peer_id is NOT a field here (§10.1, ENTITY-CORE-PROTOCOL.md §3.5): data is the
-; hashable basis, and peer_id is derived from (public_key, key_type) via §1.5/§7.4.
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/peer",
-    "fields": {
-      "public_key": {"type_ref": "primitive/bytes"},
-      "key_type":   {"type_ref": "primitive/string"}
-    }
-  }
-}
+; system/peer: ENTITY-CORE-PROTOCOL.md §3.5
 
-; system/signature (target-matching model)
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/signature",
-    "fields": {
-      "target":    {"type_ref": "system/hash"},
-      "signer":    {"type_ref": "system/hash"},
-      "signature": {"type_ref": "primitive/bytes"}
-    }
-  }
-}
+; system/signature: ENTITY-CORE-PROTOCOL.md §3.5
 
-; system/handler
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/handler",
-    "fields": {
-      "pattern":        {"type_ref": "system/tree/path"},
-      "name":           {"type_ref": "primitive/string"},
-      "operations":     {"map_of": {"type_ref": "system/handler/operation-spec"}},
-      "max_scope":      {"array_of": {"type_ref": "system/capability/grant-entry"}, "optional": true},
-      "internal_scope": {"array_of": {"type_ref": "system/capability/grant-entry"}, "optional": true}
-    }
-  }
-}
+; system/handler: ENTITY-CORE-PROTOCOL.md §3.7
 
-; system/handler/operation-spec
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/handler/operation-spec",
-    "fields": {
-      "input_type":  {"type_ref": "system/type/name", "optional": true},
-      "output_type": {"type_ref": "system/type/name", "optional": true}
-    }
-  }
-}
+; system/handler/operation-spec: ENTITY-CORE-PROTOCOL.md §3.7
 
-; system/handler/interface
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/handler/interface",
-    "fields": {
-      "pattern":    {"type_ref": "system/tree/path"},
-      "name":       {"type_ref": "primitive/string"},
-      "operations": {"map_of": {"type_ref": "system/handler/operation-spec"}}
-    }
-  }
-}
+; system/handler/interface: ENTITY-CORE-PROTOCOL.md §3.7
 
-; system/bounds
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/bounds",
-    "fields": {
-      "ttl":      {"type_ref": "primitive/uint", "optional": true},
-      "budget":   {"type_ref": "primitive/uint", "optional": true},
-      "chain_id": {"type_ref": "primitive/string", "optional": true},
-      "parent_chain_id": {"type_ref": "primitive/string", "optional": true},
-      "cascade_depth":   {"type_ref": "primitive/uint", "optional": true},
-      "chain_depth":     {"type_ref": "primitive/uint", "optional": true},
-      "visited":  {"array_of": {"type_ref": "system/tree/path"}, "optional": true}
-    }
-  }
-}
+; system/bounds: ENTITY-CORE-PROTOCOL.md §3.11
 
-; system/delivery-spec
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/delivery-spec",
-    "fields": {
-      "uri":       {"type_ref": "system/tree/path"},
-      "operation": {"type_ref": "primitive/string", "optional": true}
-    }
-  }
-}
+; system/delivery-spec: ENTITY-CORE-PROTOCOL.md §3.11
 
-; system/resource-limits
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/resource-limits",
-    "fields": {
-      "max_budget":         {"type_ref": "primitive/uint", "optional": true},
-      "max_ttl":            {"type_ref": "primitive/uint", "optional": true},
-      "max_visited_length": {"type_ref": "primitive/uint", "optional": true}
-    }
-  }
-}
+; system/resource-limits: ENTITY-CORE-PROTOCOL.md §3.11
 
 ; --- Tree Types ---
 
-; system/tree/listing-entry
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/tree/listing-entry",
-    "fields": {
-      "hash":         {"type_ref": "system/hash", "optional": true},
-      "has_children": {"type_ref": "primitive/bool"}
-    }
-  }
-}
+; system/tree/listing-entry: ENTITY-CORE-PROTOCOL.md §3.9
 
-; system/tree/listing
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/tree/listing",
-    "fields": {
-      "path":      {"type_ref": "system/tree/path"},
-      "entries":   {"map_of": {"type_ref": "system/tree/listing-entry"}},
-      "count":     {"type_ref": "primitive/uint"},
-      "offset":    {"type_ref": "primitive/uint"},
-      "next_page": {"type_ref": "system/hash", "optional": true}
-    }
-  }
-}
+; system/tree/listing: ENTITY-CORE-PROTOCOL.md §3.9
 
-; system/tree/get-request (target path carried by execute.resource, not params)
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/tree/get-request",
-    "fields": {
-      "tree_id": {"type_ref": "primitive/string", "optional": true},
-      "mode":    {"type_ref": "primitive/string", "optional": true},
-      "limit":   {"type_ref": "primitive/uint", "optional": true},
-      "offset":  {"type_ref": "primitive/uint", "optional": true}
-    }
-  }
-}
+; system/tree/get-request: ENTITY-CORE-PROTOCOL.md §3.9
 
-; system/tree/put-request (target path carried by execute.resource, not params)
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/tree/put-request",
-    "fields": {
-      "entity":  {"type_ref": "primitive/any", "optional": true},
-      "tree_id": {"type_ref": "primitive/string", "optional": true}
-    }
-  }
-}
+; system/tree/put-request: ENTITY-CORE-PROTOCOL.md §3.9
 
 ; --- Types Handler Types ---
 
-; system/type/validate-request
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/type/validate-request",
-    "fields": {
-      "entity":    {"type_ref": "core/entity"},
-      "type_name": {"type_ref": "system/type/name"}
-    }
-  }
-}
+; system/type/validate-request: ENTITY-CORE-PROTOCOL.md §3.10
 
-; system/type/validate-result
-{
-  "type": "system/type",
-  "data": {
-    "name": "system/type/validate-result",
-    "fields": {
-      "valid":  {"type_ref": "primitive/bool"},
-      "errors": {"array_of": {"type_ref": "primitive/string"}, "optional": true}
-    }
-  }
-}
+; system/type/validate-result: ENTITY-CORE-PROTOCOL.md §3.10
 ```
 
 ---

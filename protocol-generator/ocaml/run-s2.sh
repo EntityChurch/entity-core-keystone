@@ -380,7 +380,15 @@ kat() {
 #  3213 = 3211 + 2 (K-07f-1 alignment AL4: a non-token link answers 403 before the unrun-format 400).
 #  3259 = 3213 + 46 (2026-12-07, K-07g-1 / -F Amendments 4-5: test/m1_k07i.ml -- F-17 16, F-14 10,
 #         F-15 6, F-16 4, H-4 3, F-13 7; plants in its header).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3270}"
+#  3279 = 3270 + 9 (2026-12-08, core 0.8.4.10 §6.2 Withdrawal, "its `data` not a map included":
+#         test/m1_k07i.ml F-14 (d) -- an entity at the grants home or a policy path that does
+#         not decode is listed unjudged; antecedent 1, d1 3, d2 1, d3 3, control 1).
+#         Red first: "selftest: 7 of 3279 FAILED".
+#  3285 = 3279 + 6 (2026-12-08, core 0.8.4 §5.5 Validity, E6 created_at first: test/m1_rev11.ml
+#         B6 -- a link created after F + S is not_yet_valid before its own expired or empty
+#         interval is asked; future + expired 1, future + empty 2, controls 3).
+#         Red first: "selftest: 3 of 3285 FAILED".
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3285}"
 
 core() {
   local out

@@ -155,9 +155,9 @@ Major type 7 encodes special values:
 | `F4` | false |
 | `F5` | true |
 | `F6` | null |
-| `F7` | undefined — **not an ECF value** (1.11): encoders MUST NOT emit it; decoders refuse it (§9.2) |
+| `F7` | undefined — **not an ECF value**: encoders MUST NOT emit it; decoders refuse it (§9.2) |
 
-No ECF type maps to `undefined` (§7.6.1 has `primitive/null` and `primitive/bool`), and whether a decoder admits it depends on its in-memory representation, which differs between implementations. Every simple value other than `false`, `true` and `null` is likewise not ECF. Which refusal it takes is §9.2's well-formedness line: an unassigned simple value (`f8 20`–`f8 ff`, and `e0`–`f3`) is well-formed and `non_canonical_ecf`; a two-byte simple value below 32 (`f8 00`–`f8 1f`) is not well-formed and `invalid_request`. (1.12)
+No ECF type maps to `undefined` (§7.6.1 has `primitive/null` and `primitive/bool`), and whether a decoder admits it depends on its in-memory representation, which differs between implementations. Every simple value other than `false`, `true` and `null` is likewise not ECF. Which refusal it takes is §9.2's well-formedness line: an unassigned simple value (`f8 20`–`f8 ff`, and `e0`–`f3`) is well-formed and `non_canonical_ecf`; a two-byte simple value below 32 (`f8 00`–`f8 1f`) is not well-formed and `invalid_request`.
 
 ### 3.6 Floating Point
 
@@ -189,7 +189,7 @@ WRONG: 18 01     # Value 1 with unnecessary length byte
 
 **Rule 2: Map keys sorted by encoded length, then lexicographically**
 
-> **This is RFC 8949 §4.2.3 (*Length-First Map Key Ordering*), not RFC 8949 §4.2.1.** RFC 8949 §4.2.1's core deterministic requirement sorts keys in the *bytewise* lexicographic order of their encodings, with no length precedence, and **this corpus does not use it.** `ENTITY-CORE-PROTOCOL.md` §1.3 is the normative home of the ordering; this rule is its encoding-side restatement. The two orderings coincide for pure text keys and diverge for keys of different CBOR major types. ⚠ **Check which ordering your CBOR library's "canonical" mode implements — they differ, and the difference is invisible until a mixed-type key appears.** A library implementing RFC 7049 canonical form sorts length-first and agrees with this rule; one implementing RFC 8949 §4.2.1's core deterministic requirement sorts bytewise and does not. *(v1.8 — this section's header and Appendix E's `map_keys` cell both cited RFC 8949 §4.2.1 while every normative home in the corpus states length-first.)*
+> **This is RFC 8949 §4.2.3 (*Length-First Map Key Ordering*), not RFC 8949 §4.2.1.** RFC 8949 §4.2.1's core deterministic requirement sorts keys in the *bytewise* lexicographic order of their encodings, with no length precedence, and **this corpus does not use it.** `ENTITY-CORE-PROTOCOL.md` §1.3 is the normative home of the ordering; this rule is its encoding-side restatement. The two orderings coincide for pure text keys and diverge for keys of different CBOR major types. ⚠ **Check which ordering your CBOR library's "canonical" mode implements — they differ, and the difference is invisible until a mixed-type key appears.** A library implementing RFC 7049 canonical form sorts length-first and agrees with this rule; one implementing RFC 8949 §4.2.1's core deterministic requirement sorts bytewise and does not.
 
 ```
 Input:  {"bb": 1, "a": 2, "ccc": 3}
@@ -319,8 +319,6 @@ Content hashes encode BOTH the encoding format and hash algorithm. This enables 
 - **Code 0xFF is never allocatable on this axis.** A `0xFF` byte has its LEB128 continuation bit set, so it can never be a complete single-byte varint. `ENTITY-CORE-PROTOCOL.md` §1.2 states this reservation on the `content_hash_format` axis and §1.5 on the `key_type` axis.
 - There is **no escape-hatch code and none is needed**: the varint encoding extends past 0x7F without a wire-format break, so the allocation space is not bounded at 254.
 
-*(v1.8 — this table transposed `0x03` and `0x04` against `ENTITY-CORE-PROTOCOL.md` §1.2, marked `0x01` Reserved after it had been cross-impl validated, omitted `0x05`–`0x09` and the experimental range, and reserved `0xFF` "for an extension mechanism if >254 formats needed". That escape hatch is only coherent for a fixed one-byte field, which is the tell: this table and §4.5's `OCTET` grammar were one artifact of the design that preceded the varint reframing, and the transposition rode along with it. The consequence: a peer advertising `"ecfv1-blake3"` hashes under a different code depending on which document it read. Latent rather than live: `0x00` is the only production code and both transposed codes are pre-production.)*
-
 ### 4.4 Hash String Representation
 
 **Canonical form (explicit):**
@@ -342,7 +340,7 @@ format-name = "ecfv1-sha256"      ; code 0x00 (production)
 hex-digest  = 1*HEXDIG          ; length must match format
 ```
 
-> **The name-to-code mapping is `ENTITY-CORE-PROTOCOL.md` §1.2's**, restated here and in §8.2 of that document. *(v1.8 — this grammar carried §4.3's `0x03`/`0x04` transposition, so the corpus bound `"ecfv1-blake3"` to two different codes in two documents. It is the string surface, which is where the divergence becomes observable between peers.)*
+> **The name-to-code mapping is `ENTITY-CORE-PROTOCOL.md` §1.2's**, restated here and in §8.2 of that document.
 
 The `ecfv1-sha256:` prefix explicitly encodes both the canonical encoding format (ECF) and the hash algorithm (SHA-256), enabling future protocol evolution.
 
@@ -357,8 +355,6 @@ digest = *OCTET                  ; length determined by format
 ```
 
 **The format code is a multicodec-style LEB128 varint, never a fixed octet (normative).** Codes 0–127 encode as a single byte with no continuation bit set; codes ≥ 128 extend to two or more bytes, the continuation bit set on each non-final byte. Every currently allocated code is below 0x80, so its on-wire encoding is byte-for-byte identical to a one-byte fixed-width field — but a decoder MUST read the leading bytes as a varint, because a code beyond 0x7F is a normal multi-byte sequence and not an error. The encoding is minimal: an encoder emits the minimal varint and a decoder refuses any other — a varint of more than one byte whose final byte is `0x00`, or of more than nine bytes, is malformed. `ENTITY-CORE-PROTOCOL.md` §7.3 is the normative home of the varint encoding and §1.2 of the registry it indexes.
-
-*(v1.8 — this grammar read `format-code = OCTET`, the fixed-width form that preceded the varint reframing. Appendix E, which is this specification's own normative conformance contract, already required the varint reading and mandates a vector with `format_code ≥ 0x80` — a value an `OCTET` grammar cannot express — so the document contradicted itself and the half that is executable was the correct one.)*
 
 **Example (ecfv1-sha256):**
 ```cbor
@@ -395,7 +391,7 @@ The format registry enables protocol evolution:
 
 ### 4.7 Format Capability Advertisement
 
-Peers advertise supported hash formats in their connect declarations — the responder's `hello` and the initiator's `authenticate` (`ENTITY-CORE-PROTOCOL.md` §3.8, §4.5). The responder's (1.13):
+Peers advertise supported hash formats in their connect declarations — the responder's `hello` and the initiator's `authenticate` (`ENTITY-CORE-PROTOCOL.md` §3.8, §4.5). The responder's:
 
 ```cddl
 hello = {
@@ -430,7 +426,7 @@ hello = {
 - Peers MUST always be able to verify `ecfv1-sha256` hashes
 - Peers MUST always be able to verify `ed25519` signatures
 
-**Construction-vs-verification asymmetry (normative, v7.73).** The `content_hash` construction path (encoder) serialises whatever `format_code` the caller supplies — it does not gate on the registry. This preserves forward-compatibility: an impl that ships before a new format-code allocation can still serialise the new format if a higher layer (handler, application, future agility codec) supplies the code. **Serialising is not emitting (v1.9).** Whether a peer may mint or transmit content under a code is `ENTITY-CORE-PROTOCOL.md` §1.2's `Status` rule, which this paragraph does not relax: a **Reserved** code — every code in an unallocated range included — MUST NOT be emitted. The encode-side vector below exercises the codec's varint path with such a code; it is not a licence to put one on the wire. The `content_hash` verification path (decoder) MUST reject any unsupported or unallocated `format_code` with `unsupported_content_hash_format` (per this section's "MUST always be able to verify `ecfv1-sha256`" rule and §4.6 format-evolution semantics), since the verifier cannot recompute and check what it cannot interpret. Conformance vectors testing these surfaces — ECF `content_hash.4` (encode-side, exercises caller-supplied format code 128) for construction; agility `VARINT-MULTIBYTE-1` (decode-side, exercises a hash with format `0x80 01`) for verification — are not contradictory; they exercise the two halves of this asymmetry.
+**Construction-vs-verification asymmetry (normative).** The `content_hash` construction path (encoder) serialises whatever `format_code` the caller supplies — it does not gate on the registry. This preserves forward-compatibility: an impl that ships before a new format-code allocation can still serialise the new format if a higher layer (handler, application, future agility codec) supplies the code. **Serialising is not emitting.** Whether a peer may mint or transmit content under a code is `ENTITY-CORE-PROTOCOL.md` §1.2's `Status` rule, which this paragraph does not relax: a **Reserved** code — every code in an unallocated range included — MUST NOT be emitted. The encode-side vector below exercises the codec's varint path with such a code; it is not a licence to put one on the wire. The `content_hash` verification path (decoder) MUST reject any unsupported or unallocated `format_code` with `unsupported_content_hash_format` (per this section's "MUST always be able to verify `ecfv1-sha256`" rule and §4.6 format-evolution semantics), since the verifier cannot recompute and check what it cannot interpret. Conformance vectors testing these surfaces — ECF `content_hash.4` (encode-side, exercises caller-supplied format code 128) for construction; agility `VARINT-MULTIBYTE-1` (decode-side, exercises a hash with format `0x80 01`) for verification — are not contradictory; they exercise the two halves of this asymmetry.
 
 ---
 
@@ -462,7 +458,7 @@ envelope = {
   "root": entity,
   "included": { hash-bytes => entity, ... }  ; keyed by content hash; absent when it
                                               ;   would be null or have no entries,
-                                              ;   never written null or empty (1.18)
+                                              ;   never written null or empty
 }
 
 entity = {
@@ -498,9 +494,9 @@ An envelope with no `included` entries is named over the one-element array `[roo
 
 > **This section is the canonical home of the entity-fidelity contract**, and its conformance routes to Appendix E of this document. It is the receive/forward byte-preservation rule — one of the five load-bearing invariants — and an implementation or validator citing any older location should cite **`ENTITY-CBOR-ENCODING.md` §5.4**.
 
-> **Three acts, and this section binds two of them.** *Relaying* an entity (store the original, forward the original) and *re-encoding* one (lossless parse, canonical re-encode) are both claims that **this is still the sender's entity**, and both MUST preserve every byte of meaning — including content the implementation does not model. *Transforming* an entity — deliberately authoring a derived one — is neither: it produces a **new content hash**, the publisher **signs it as their own**, the original remains intact and independently addressable, and the only thing lost is deduplication against the original, which is a cost the transformer chose. **A transform is not a fidelity violation. Silently emitting a transform while claiming a relay is.** *(v1.6 — this frame is new, and item 5 below went SHOULD → MUST with it; §4.6 and §9.3's unknown-**format** preservation lines went SHOULD → MUST at the same time and now name this section as their authority. The rule had thirteen homes at two strengths, and the canonical home carried the weak one. The argument that settles the strength is `ENTITY-CORE-PROTOCOL.md` §2.10's own: content hashing covers the whole of `{type, data}`, so a peer that strips a field it did not model publishes a different hash for the same entity and breaks content addressing for every downstream peer — a correctness claim about the network does not belong under a SHOULD.)*
+> **Three acts, and this section binds two of them.** *Relaying* an entity (store the original, forward the original) and *re-encoding* one (lossless parse, canonical re-encode) are both claims that **this is still the sender's entity**, and both MUST preserve every byte of meaning — including content the implementation does not model. *Transforming* an entity — deliberately authoring a derived one — is neither: it produces a **new content hash**, the publisher **signs it as their own**, the original remains intact and independently addressable, and the only thing lost is deduplication against the original, which is a cost the transformer chose. **A transform is not a fidelity violation. Silently emitting a transform while claiming a relay is.**
 
-1. Validate hash on receipt (compute from {type, data}, compare) — **self-consistency, and only half of the obligation**: an entity that hashes to its own content is still wrong under an address that is not its hash. **Resolution integrity `[MUST]` (`ENTITY-CORE-PROTOCOL.md` §1.8, 0.8.2.23): never resolve an entity used for an authority decision through an address not verified against its content.** Satisfied by binding every `included` map key to the entity under it at the receive boundary, referenced or not, and refusing a mis-keyed entry `400 hash_mismatch` (`ENTITY-CORE-PROTOCOL.md` §1.8, 0.8.3.27). Discarding wire keys and addressing by a validated `content_hash` instead is not conformant: an envelope's name, defined above, identifies it only if every key binds.
+1. Validate hash on receipt (compute from {type, data}, compare) — **self-consistency, and only half of the obligation**: an entity that hashes to its own content is still wrong under an address that is not its hash. **Resolution integrity `[MUST]` (`ENTITY-CORE-PROTOCOL.md` §1.8): never resolve an entity used for an authority decision through an address not verified against its content.** Satisfied by binding every `included` map key to the entity under it at the receive boundary, referenced or not, and refusing a mis-keyed entry `400 hash_mismatch` (`ENTITY-CORE-PROTOCOL.md` §1.8). Discarding wire keys and addressing by a validated `content_hash` instead is not conformant: an envelope's name, defined above, identifies it only if every key binds.
 2. Trust validated hash thereafter — MUST NOT recompute
 3. Store original bytes
 4. Forward original — MUST NOT re-serialize
@@ -552,7 +548,7 @@ Entity Core protocol messages MUST NOT use CBOR tags on data fields, and conform
 
 **Encoding (normative).** Implementations MUST NOT emit CBOR tags on data fields in protocol messages.
 
-**Decoding (normative).** Implementations MUST reject any received protocol frame containing a CBOR tag on a data field. Rejection returns `400 non_canonical_ecf`. Detection is at decode time: any CBOR major-type-6 item encountered in a data-field position is a rejection condition. Detection covers any CBOR major-type-6 item appearing anywhere within an entity's `data` field at any nesting depth (top-level, inside nested arrays/maps, inside `included` entities' data fields, etc.). **A tag anywhere else in a protocol frame — in the envelope, in an entity wrapper, or wrapping the whole frame — is refused likewise, `400 non_canonical_ecf` (1.10).** Tags are not part of ECF at any position; the frame decodes as CBOR, so this is the non-canonical class and not a malformed frame (`ENTITY-CORE-PROTOCOL.md` §4.7), and the remedy is the same — re-encode without the tag. Implementations MUST NOT silently strip tags, MUST NOT preserve them through forwarding, and MUST NOT attempt to interpret them.
+**Decoding (normative).** Implementations MUST reject any received protocol frame containing a CBOR tag on a data field. Rejection returns `400 non_canonical_ecf`. Detection is at decode time: any CBOR major-type-6 item encountered in a data-field position is a rejection condition. Detection covers any CBOR major-type-6 item appearing anywhere within an entity's `data` field at any nesting depth (top-level, inside nested arrays/maps, inside `included` entities' data fields, etc.). **A tag anywhere else in a protocol frame — in the envelope, in an entity wrapper, or wrapping the whole frame — is refused likewise, `400 non_canonical_ecf`.** Tags are not part of ECF at any position; the frame decodes as CBOR, so this is the non-canonical class and not a malformed frame (`ENTITY-CORE-PROTOCOL.md` §4.7), and the remedy is the same — re-encode without the tag. Implementations MUST NOT silently strip tags, MUST NOT preserve them through forwarding, and MUST NOT attempt to interpret them.
 
 **Exception (file storage only).** Tag 55799 (self-describing CBOR) MAY be used as a file format marker per §6.4 but MUST NOT appear in wire protocol messages.
 
@@ -863,19 +859,17 @@ Decoders MUST:
 1. **Refuse, at the boundary, any frame that is not canonical ECF** — `400 non_canonical_ecf` (`ENTITY-CORE-PROTOCOL.md` §4.7)
 2. **Refuse any CBOR tag, at any position in the frame** — §6.3, one member of the class in item 1
 3. Preserve additional map properties (§5.4 item 5)
-4. Reject duplicate map keys — `400 non_canonical_ecf`, a member of item 1's class (1.11)
-5. Validate UTF-8 in text strings — invalid UTF-8 is `400 non_canonical_ecf`, a member of item 1's class (1.11)
-6. Bound the nesting depth of a received frame at or before every walk of it — `ENTITY-CORE-PROTOCOL.md` §4.10(d) (1.11)
+4. Reject duplicate map keys — `400 non_canonical_ecf`, a member of item 1's class
+5. Validate UTF-8 in text strings — invalid UTF-8 is `400 non_canonical_ecf`, a member of item 1's class
+6. Bound the nesting depth of a received frame at or before every walk of it — `ENTITY-CORE-PROTOCOL.md` §4.10(d)
 
-**Not well-formed versus not canonical `[MUST]` (1.11).** The line between `400 invalid_request` and `400 non_canonical_ecf` is RFC 8949 §3 **well-formedness**; `ENTITY-CORE-PROTOCOL.md` §4.7 is the codes' home. **Not well-formed** → `invalid_request`. RFC 8949 §3 is the definition and the list illustrates it: truncated (including after a tag head), a reserved additional-information value (28–30), additional-information 31 on major type 0, 1 or 6, a break (`0xff`) outside an indefinite-length item, a two-byte simple value below 32. **Well-formed but not ECF** → `non_canonical_ecf`: a tag (§6.3), an indefinite length, a non-minimal head, a non-shortest float, a non-canonical NaN, keys out of order, duplicate keys, invalid UTF-8 in a text string, `undefined`, and any unassigned simple value (§3.5). (1.12) A frame that is not well-formed anywhere is `invalid_request`, whatever non-canonical feature precedes the fault (1.13).
+**Not well-formed versus not canonical `[MUST]`.** The line between `400 invalid_request` and `400 non_canonical_ecf` is RFC 8949 §3 **well-formedness**; `ENTITY-CORE-PROTOCOL.md` §4.7 is the codes' home. **Not well-formed** → `invalid_request`. RFC 8949 §3 is the definition and the list illustrates it: truncated (including after a tag head), a reserved additional-information value (28–30), additional-information 31 on major type 0, 1 or 6, a break (`0xff`) outside an indefinite-length item, a two-byte simple value below 32. **Well-formed but not ECF** → `non_canonical_ecf`: a tag (§6.3), an indefinite length, a non-minimal head, a non-shortest float, a non-canonical NaN, keys out of order, duplicate keys, invalid UTF-8 in a text string, `undefined`, and any unassigned simple value (§3.5). A frame that is not well-formed anywhere is `invalid_request`, whatever non-canonical feature precedes the fault.
 
 **The boundary is where this binds `[MUST]`.** `ENTITY-CORE-PROTOCOL.md` §1.11 is the normative home: a conformant peer *"emits canonical conformant bytes at the boundary"* and *"accepts only canonical conformant bytes at the boundary"*, and MUST NOT *"accept any byte sequence at the boundary that is not canonical ECF."* Bytes that decode as valid CBOR but are not canonical — an indefinite length, a non-minimal integer, keys out of order, a tag on a data field — are refused; they are **not** accepted and re-encoded.
 
 **What a decoder MAY still do liberally is internal, and `ENTITY-CORE-PROTOCOL.md` §1.11 grants it directly.** An implementation may parse permissively, hold a non-CBOR representation, or use ECF features its own cluster understands, provided it owns the translation bridge and admits nothing non-canonical across the boundary. Liberality is an internal-architecture choice; admission is not.
 
 **Detection.** §10.3's rule is this refusal's mechanism, not an alternative to it: re-encode to ECF and **compare**, per §5.4's *(a)* precondition — *"receipt validation is a strict ECF re-encode-and-compare, so an accepted entity's canonical encoding provably equals its received bytes."* A difference is the non-canonical frame. Note that hash validation alone does **not** detect this: a sender that encodes non-canonically while computing its `content_hash` over the canonical form produces a hash that verifies.
-
-*(v1.8 — items 1 and 2 read "Accept any valid CBOR (not just deterministic)" and "Preserve unknown tags". Both are the pre-Option-B design: §6.3's own heading names the option that replaced tag preservation with rejection, and item 1 contradicted `ENTITY-CORE-PROTOCOL.md` §1.11(b) at `MUST` level in a section titled Decoder Requirements — the section an implementer reads when writing the decoder. §5.2 and §10.3 are not in conflict with it — §5.2 is about what to hash and §10.3 is this refusal's detection mechanism — so the fork was between this section and §1.11 alone.)*
 
 ### 9.3 Hash Requirements
 
@@ -905,7 +899,7 @@ Content-addressed storage implementations:
 
 ### 9.5 Interoperability Testing
 
-Implementations MUST pass the shared test vector suite before deployment. **The normative conformance contract is `Appendix E`**, whose fixture file this specification's header declares; Appendix A is an informative set of worked examples. *(v1.8 — this line pointed at Appendix A, which has not been the contract since Appendix E was written.)*
+Implementations MUST pass the shared test vector suite before deployment. **The normative conformance contract is `Appendix E`**, whose fixture file this specification's header declares; Appendix A is an informative set of worked examples.
 
 ---
 
@@ -921,7 +915,7 @@ SHA-256 provides collision resistance. The format registry (§4.3) provides a pa
 - Maximum nesting depth: 64 levels
 - Maximum map keys: 65536
 
-Implementations SHOULD enforce these limits. The message-size and nesting-depth bounds are MUSTs at the protocol boundary, where `ENTITY-CORE-PROTOCOL.md` §4.10(a) and §4.10(d) state them; the values here are their recommended defaults (1.11).
+Implementations SHOULD enforce these limits. The message-size and nesting-depth bounds are MUSTs at the protocol boundary, where `ENTITY-CORE-PROTOCOL.md` §4.10(a) and §4.10(d) state them; the values here are their recommended defaults.
 
 ### 10.3 Canonicalization Attacks
 
@@ -951,9 +945,7 @@ Wire hash: 00 5f3139e342f5ef35c1e0eb3140c4511c469d604979d20542bc2ab92fd0ca396b
 String hash: ecfv1-sha256:5f3139e342f5ef35c1e0eb3140c4511c469d604979d20542bc2ab92fd0ca396b
 Note: This is the v1 corpus's `content_hash.1` test — the full-entity content_hash construction
 over the minimal {type, data} shape. Differs from `empty_map` above which hashes the bare CBOR
-empty map (0xA0). Prior spec revisions (v5/v6/v7 ≤ 1.4) listed `empty_map` with hash
-44136fa3… — that value never matched sha256(0xA0); no implementation computed it; superseded
-by v1 corpus cross-bless (see Appendix E §E.4).
+empty map (0xA0).
 
 Test: single_uint
 Input: {"value": 42}
@@ -1347,14 +1339,14 @@ This appendix supersedes the illustrative test vectors in Appendix A as the conf
 
 The appendix covers two scopes:
 
-- **Class A — canonical encoding** (rows below the divider): pure ECF-encoding correctness over arbitrary canonical inputs. The original scope of v1.4.
-- **Class B — protocol-surface conformance** (added v1.5): the content-addressing, identity, and envelope-shape surfaces every peer shares. These compose canonical encoding with hash, signature, and envelope rules; they belong here because they are wire-level conformance gates (a divergence here is a peer-interop break, not an internal implementation choice).
+- **Class A — canonical encoding** (rows below the divider): pure ECF-encoding correctness over arbitrary canonical inputs.
+- **Class B — protocol-surface conformance**: the content-addressing, identity, and envelope-shape surfaces every peer shares. These compose canonical encoding with hash, signature, and envelope rules; they belong here because they are wire-level conformance gates (a divergence here is a peer-interop break, not an internal implementation choice).
 
 | Category | Coverage | Kind |
 |---|---|---|
 | **`float`** | Rule 4 minimization (f16/f32/f64 boundaries); Rule 4a special floats (NaN, ±Inf, ±0, subnormal min). Initial seed: 14 vectors — 4 large-magnitude parametrized + 7 small-magnitude specials + 3 non-f16-representable. The appendix may grow to add explicit subnormal vectors. | `encode_equal` |
 | **`int`** | Major-type-0/1 minimization at boundaries: 0, 23, 24, 255, 256, 65535, 65536, 2³¹, 2³²-1, 2³², 2⁶³-1, 2⁶³, and signed analogs (-1, -24, -25, -256, …). | `encode_equal` |
-| **`map_keys`** | **RFC 8949 §4.2.3 length-first** key ordering (§4.1 Rule 2) — **not** RFC 8949 §4.2.1's bytewise ordering, which this corpus does not use: pure text keys, pure byte keys, mixed (text + byte) keys, large keys near length-prefix boundaries, identical-prefix keys. **At least one vector MUST discriminate the two orderings** — its key set MUST sort differently under RFC 8949 §4.2.3 than under RFC 8949 §4.2.1, which requires two keys of different CBOR major types whose length order and head-byte order disagree (a short text key against a longer byte-string key is the minimal shape; `h'0000000000'` sorts *after* `"a"` under RFC 8949 §4.2.3 and *before* it under RFC 8949 §4.2.1). Pure-text vectors can never discriminate: a text head byte is monotonic in the string's length, so on that domain length-first is a refinement of bytewise rather than a different order. *(v1.8 — this cell cited RFC 8949 §4.2.1, which mandates the ordering the corpus does not use, in the one place a vector author reads. Library "canonical" modes split on exactly this axis — RFC 7049 canonical is length-first and conforms, RFC 8949 §4.2.1 core-deterministic is bytewise and does not — so an implementation that inherits the wrong one is silently non-conformant on mixed-type keys, and without a discriminating vector the corpus cannot fail it.)* | `encode_equal` |
+| **`map_keys`** | **RFC 8949 §4.2.3 length-first** key ordering (§4.1 Rule 2) — **not** RFC 8949 §4.2.1's bytewise ordering, which this corpus does not use: pure text keys, pure byte keys, mixed (text + byte) keys, large keys near length-prefix boundaries, identical-prefix keys. **At least one vector MUST discriminate the two orderings** — its key set MUST sort differently under RFC 8949 §4.2.3 than under RFC 8949 §4.2.1, which requires two keys of different CBOR major types whose length order and head-byte order disagree (a short text key against a longer byte-string key is the minimal shape; `h'0000000000'` sorts *after* `"a"` under RFC 8949 §4.2.3 and *before* it under RFC 8949 §4.2.1). Pure-text vectors can never discriminate: a text head byte is monotonic in the string's length, so on that domain length-first is a refinement of bytewise rather than a different order. | `encode_equal` |
 | **`length`** | Definite vs indefinite encoding: arrays/maps/strings/bytes at length boundaries (0, 23, 24, 255, 256, 65535, 65536). Canonical MUST be definite-length; this category confirms the *absence* of indefinite-length output for any canonical input. | `encode_equal` |
 | **`primitive`** | bool, null, primitive boundaries; empty containers; mixed-primitive maps. | `encode_equal` |
 | **`nested`** | Composite shapes exercising deep nesting + mixed types: entities with `included` maps, hash-keyed maps, the `system/envelope` carrier shape. | `encode_equal` |
@@ -1362,7 +1354,7 @@ The appendix covers two scopes:
 | — Class B — | — | — |
 | **`content_hash`** | Construction `varint(format_code) ‖ SHA256(ECF({type, data}))` over a small set of `{type, data}` entities. MUST include the empty-`data` boundary (`{type: "system/empty", data: {}}`) and a multi-field-`data` case spanning the map-key sort rules. The `format_code` varint is the multicodec-style LEB128 (per §1.5); include at least one synthetic `format_code ≥ 0x80` so multi-byte varint encoding is exercised (forward-compat). | `encode_equal` |
 | **`peer_id`** | Construction `Base58(varint(key_type) ‖ varint(hash_type) ‖ digest)` (§1.2 / §7.3). Round-trip vectors over the parse/format surface: parse a known peer-id string, re-format the parsed components, compare to original. MUST include at least one synthetic `key_type ≥ 0x80` value so multi-byte varint encoding in the peer-id prefix is exercised. | `encode_equal` |
-| **`signature`** | Deterministic Ed25519 sign/verify over an entity's **`content_hash`**, per `ENTITY-CORE-PROTOCOL.md` §7.3 — the signed message is `varint(format_code) ‖ SHA256(ECF({type, data}))` — **the same value the `content_hash` category above produces**, whose length follows its own leading format byte and is never a constant (§8.4.5) — and **not** the ECF bytes themselves. Vectors use fixed deterministic Ed25519 seeds (named in `.diag` as hex literals); Ed25519's RFC 8032 signing is deterministic by construction, so produced signatures are reproducible across impls. Each vector encodes the signed entity per Class A, derives its `content_hash` per §7.1, signs that value, and verifies; the `canonical` output bytes are the produced signature. **At least one vector MUST sign an entity that also appears in the `content_hash` category**, so the two categories cross-check by inspection: that vector's signed message *is* the other's `canonical` output. *(0.8.2.26 — this category read "signs the canonical bytes", which is a different message from the one `ENTITY-CORE-PROTOCOL.md` §7.3 specifies, and the fixture was generated to match it. Class B composes the rules stated elsewhere and does not define them — see the composition rule below — so this was a consumer of §7.3 implementing something else. The three `signature.*` vectors are corrected in place per the corpus changelog's standing rule; the cross-check vector is added because nothing related the two categories and the divergence sat inside one artifact, unreadable from either side.)* | `encode_equal` |
+| **`signature`** | Deterministic Ed25519 sign/verify over an entity's **`content_hash`**, per `ENTITY-CORE-PROTOCOL.md` §7.3 — the signed message is `varint(format_code) ‖ SHA256(ECF({type, data}))` — **the same value the `content_hash` category above produces**, whose length follows its own leading format byte and is never a constant (§8.4.5) — and **not** the ECF bytes themselves. Vectors use fixed deterministic Ed25519 seeds (named in `.diag` as hex literals); Ed25519's RFC 8032 signing is deterministic by construction, so produced signatures are reproducible across impls. Each vector encodes the signed entity per Class A, derives its `content_hash` per §7.1, signs that value, and verifies; the `canonical` output bytes are the produced signature. **At least one vector MUST sign an entity that also appears in the `content_hash` category**, so the two categories cross-check by inspection: that vector's signed message *is* the other's `canonical` output. | `encode_equal` |
 | **`envelope`** | `system/envelope/v1` carrier shape (root + included): vectors construct a small envelope with a signed root and a single included signature entity; `canonical` bytes are the full envelope encoding. Verifies (a) canonical envelope-map encoding under the same map-key rules, (b) by-content-hash lookup of the signature entity referenced from the root. | `encode_equal` |
 
 **Class B vectors compose Class A.** A Class B vector's `canonical` bytes are derived by (i) encoding subordinate values per Class A rules and then (ii) applying the Class B construction (hash / sign / wrap). If a Class A vector fails for an impl, the corresponding Class B vectors that exercise the same subordinate value SHOULD also fail; the categories localize the failure but are not independent of the underlying encoding correctness.
@@ -1392,7 +1384,7 @@ The `canonical` field carries dual semantics by `kind`:
 
 Human-editable source: `conformance-vectors.diag` (CBOR diagnostic notation, RFC 8949 §8). Non-normative; a build script generates the binary `.cbor` from the `.diag` source.
 
-**Canonical fixture location** (in-tree): `test-vectors/ecf-conformance/conformance-vectors.cbor` (+ `.diag`). The corpus is identified by its **directory name and the artifact's sha256**; it carries no version stamp, and its history lives in `CHANGELOG.md` beside it (0.8.2.1 — the artifacts previously carried a `-v1` stem that was never incremented across a 69 → 71 vector change).
+**Canonical fixture location** (in-tree): `test-vectors/ecf-conformance/conformance-vectors.cbor` (+ `.diag`). The corpus is identified by its **directory name and the artifact's sha256**; it carries no version stamp, and its history lives in `CHANGELOG.md` beside it.
 
 ### E.3 Conformance harness
 
@@ -1430,6 +1422,6 @@ The cross-impl conformance loop, including the validate-peer-driven harness and 
 
 Conformance reports MUST cite the **corpus name and the sha256 of the `conformance-vectors.cbor` artifact** the implementation passes — the citation form is `(spec-version, corpus-name, artifact sha256)`. A report means every vector in the artifact with that digest returns pass under §E.3 semantics.
 
-The sha256 is the exact identifier: it cannot be forgotten, it is what the corpus gates already check, and it is already how vendors pin. **A vendored copy is verified by digest, never by filename** — a filename match across trees is not evidence the bytes agree, and a filename *mismatch* makes an automated vendor check report *could-not-look* rather than a failure. (0.8.2.1 — this rule previously required citing a corpus *version*, a stamp that was never incremented across a 69 → 71 vector change and is now retired corpus-wide; corpus history lives in the `CHANGELOG.md` beside the artifact.)
+The sha256 is the exact identifier: it cannot be forgotten, it is what the corpus gates already check, and it is already how vendors pin. **A vendored copy is verified by digest, never by filename** — a filename match across trees is not evidence the bytes agree, and a filename *mismatch* makes an automated vendor check report *could-not-look* rather than a failure.
 
 Implementations choosing the §5.4 lossless-parse+canonical-re-encode mechanism MUST additionally verify that round-tripping each `encode_equal` vector's `canonical` bytes through their decoder and re-encoder produces byte-identical output (the §5.4 clause (a) precondition).

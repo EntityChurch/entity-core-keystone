@@ -8,7 +8,8 @@ package peer
 //       state, never a null → TestF17HandlerOwnBehalfRegisterIsBoundedByItsGrant (F-17),
 //       TestF17NullCapabilityNotOwnActIsCapabilityDenied
 //   F14 the naming reads stored authority only, names what it can, reports what it cannot
-//       → TestF14NamingReadsStoredAuthorityAndNamesWhatItCan (F-14 (a), (b), + (c))
+//       → TestF14NamingReadsStoredAuthorityAndNamesWhatItCan (F-14 (a), (b), + (c)),
+//         TestF14dNonMapDataAtAnAuthorityHomeIsUnjudged (F-14 (d), 0.8.4.10 §6.2, 2026-12-08)
 //   F15 a policy path bound to an entity this peer does not hold is dead at every reader
 //       → TestF15BoundUnheldPolicyEntryIsDead (F-15)
 //   F16 a dead entry's ttl_ms that does not decode is absent → TestF16UndecodableTTLIsAbsent (F-16)
@@ -549,5 +550,62 @@ func TestNamingUndecodableEntryIsListedAndItsRootNamed(t *testing.T) {
 		if !rootSet(nm.Roots)[hexOf(t1.Hash)] || nm.Complete() || !unjudgedHas(nm, path) {
 			t.Errorf("AL-D: named %v, complete %v, unjudged %v", rootSet(nm.Roots)[hexOf(t1.Hash)], nm.Complete(), nm.Unjudged)
 		}
+	})
+}
+
+// F-14 (d) (core 0.8.4.10 §6.2 *Withdrawal*: an entry "that does not decode (its `data` not a
+// map included) ... does not stop it: the naming names every root it can judge and reports that
+// it is incomplete"): R holds T1, recorded. A system/capability/token whose `data` is not a map
+// is bound at the grants home (a CBOR integer) and, separately, at the policy home (a text, an
+// array) → the naming includes T1, is INCOMPLETE, and lists that path. A policy-entry whose
+// `data` is not a map at the policy home is listed too (it already was). Control: a well-formed
+// own-act token (map data, no `minted_under`) at the grants home is a root by the peer's own act
+// — not listed, the naming complete.
+// RED BEFORE (2026-12-08): the token rows read complete — policyEntryDecodes tested a token's
+// `minted_under` only, which a non-map `data` reads as absent, so the entry was taken for an
+// own-act root and skipped.
+func TestF14dNonMapDataAtAnAuthorityHomeIsUnjudged(t *testing.T) {
+	withoutFixtureRecords(func() {
+		f := newRG(t)
+		p := f.p
+		t1 := recordedRoot(t, p, f.y.IdentityHash(), nil)
+		grants := "/" + p.localPeer + "/system/capability/grants/app/f14d"
+		policy := "/" + p.localPeer + "/system/capability/policy/f14d"
+		check := func(why string, complete bool, path string) {
+			t.Helper()
+			nm := p.IssuedRootsFor(f.y.IdentityHash())
+			if !rootSet(nm.Roots)[hexOf(t1.Hash)] {
+				t.Errorf("F-14 (d) %s: the naming does not include T1", why)
+			}
+			if nm.Complete() != complete {
+				t.Errorf("F-14 (d) %s: complete = %v, want %v (unjudged %v)", why, nm.Complete(), complete, nm.Unjudged)
+			}
+			if path != "" && !unjudgedHas(nm, path) {
+				t.Errorf("F-14 (d) %s: %s is not listed unjudged (%v)", why, path, nm.Unjudged)
+			}
+		}
+		check("control: nothing unjudged", true, "")
+
+		own := mustEntity("system/capability/token", cbor.NewMap(
+			cbor.Entry("granter", cbor.Bytes(p.identity.IdentityHash())), cbor.Entry("grantee", cbor.Bytes(p.identity.IdentityHash())),
+			cbor.Entry("grants", valList()), cbor.Entry("created_at", cbor.Uint(nowMillis()))))
+		p.store.Bind(grants, own)
+		check("control: an own-act token at the grants home", true, "")
+		p.store.Unbind(grants)
+
+		for _, c := range []struct {
+			why, path, typ string
+			data           cbor.Value
+		}{
+			{"a token, data an integer, at the grants home", grants, "system/capability/token", cbor.Uint(7)},
+			{"a token, data a text, at the policy home", policy, "system/capability/token", cbor.Text("not-a-map")},
+			{"a token, data an array, at the policy home", policy, "system/capability/token", valList()},
+			{"a policy-entry, data a text, at the policy home", policy, "system/capability/policy-entry", cbor.Text("not-a-map")},
+		} {
+			p.store.Bind(c.path, mustEntity(c.typ, c.data))
+			check(c.why, false, c.path)
+			p.store.Unbind(c.path)
+		}
+		check("control: the bindings removed", true, "")
 	})
 }

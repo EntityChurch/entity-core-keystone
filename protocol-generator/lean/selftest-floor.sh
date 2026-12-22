@@ -616,7 +616,19 @@
 #         minted_under still walked: + F14 (d) x2; F12's "the naming fails on none of them"
 #         re-derived to "incomplete on each". PLANT (B-decode) the entry not listed -> those 2 red.
 #   2806 = K-07i-1 alignment: formalization FM-07d-1 F-14 (c) x4 and a null minted_under root is a root.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2806}"
+#   2814 = 2026-12-08, 0.8.4.10 §6.2 *Withdrawal* ("its `data` not a map included"): F-14 (d)
+#         non-map token x6 (a system/capability/token whose data is an integer, text or array,
+#         at the grants and the policy home: listed unjudged, the naming INCOMPLETE, T1 still
+#         named) + 2 controls (a well-formed own-act token at each home is judged, COMPLETE).
+#         Red first: 2808 · 6 fail of 2814. PROOF_FLOOR unchanged (no proof names the naming).
+#   2821 = 2026-12-08, E6 created_at first (core §5.5 *Validity*, 0.8.4 / 0.8.4.10: the
+#         future-dating test "is decided before the interval test"): V x5 (created_at an hour
+#         ahead with an expired interval / a ttl-0 interval / not_before == expires_at -> 403
+#         capability_not_yet_valid; controls: created_at now + the expired interval -> expired,
+#         future + expired + out of scope -> scope's capability_denied) + B x2 (a delegated link
+#         future + expired -> not_yet_valid; control: future + outlives its parent -> the chain
+#         step's capability_denied). Red first: 2817 · 4 fail of 2821. PROOF_FLOOR unchanged.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2821}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

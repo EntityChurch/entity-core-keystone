@@ -413,7 +413,32 @@ let b6 ~check =
   row ~check "B6 future-dated AND out of scope -> 403 capability_denied (scope before validity)"
     (chain ~cgrants:[ grant ~handlers:[ "system/tree" ] ~operations:[ "get" ] ~resources:[ "*" ] ] [ u64 "created_at" (Int64.add n 120_000L) ]) denied;
   row ~check "B6 future-dated AND a structural failure (unreadable delegation_caveats) -> 403 capability_denied (chain before validity)"
-    (chain [ u64 "created_at" (Int64.add n 120_000L); (Cbor.Text "delegation_caveats", Cbor.Uint 7L) ]) denied
+    (chain [ u64 "created_at" (Int64.add n 120_000L); (Cbor.Text "delegation_caveats", Cbor.Uint 7L) ]) denied;
+  (* E6 created_at first (§5.5, core 0.8.4 / 0.8.4.10 Validity: "A link whose `created_at`
+     is later than `now + S` is 403 `capability_not_yet_valid`, whatever its `not_before`
+     [MUST] ... and this test is decided before the interval test"). Per LINK: the future
+     created_at answers before that link's own expiry and before its own empty interval.
+     The controls hold the interval test where created_at is not future, so emptiness and
+     expiry still answer capability_expired (the empty-interval vs start - S order is open
+     upstream and is not touched here). Red first, see run-s2.sh's floor note. *)
+  row ~check "E6 created_at first (§5.5): a delegated link created 120 s ahead AND expired (expires_at 120 s ago) -> 403 capability_not_yet_valid"
+    (chain [ u64 "created_at" (Int64.add n 120_000L); u64 "not_before" (Int64.sub n 3_600_000L); u64 "expires_at" (Int64.sub n 120_000L) ])
+    (403, "capability_not_yet_valid");
+  row ~check "E6 created_at first (§5.5): a delegated link created 120 s ahead AND an empty interval (not_before 600 s ahead > expires_at 300 s ahead) -> 403 capability_not_yet_valid"
+    (chain [ u64 "created_at" (Int64.add n 120_000L); u64 "not_before" (Int64.add n 600_000L); u64 "expires_at" (Int64.add n 300_000L) ])
+    (403, "capability_not_yet_valid");
+  row ~check "E6 created_at first (§5.5): a delegated link created 120 s ahead AND an empty interval (not_before = expires_at, 300 s ahead) -> 403 capability_not_yet_valid"
+    (chain [ u64 "created_at" (Int64.add n 120_000L); u64 "not_before" (Int64.add n 300_000L); u64 "expires_at" (Int64.add n 300_000L) ])
+    (403, "capability_not_yet_valid");
+  row ~check "E6 created_at first (§5.5) CONTROL: a delegated link created now AND expired (expires_at 120 s ago) -> 403 capability_expired"
+    (chain [ u64 "created_at" n; u64 "not_before" (Int64.sub n 3_600_000L); u64 "expires_at" (Int64.sub n 120_000L) ])
+    (403, "capability_expired");
+  row ~check "E6 created_at first (§5.5) CONTROL: a delegated link created now AND an empty interval (not_before 600 s ahead > expires_at 300 s ahead) -> 403 capability_expired"
+    (chain [ u64 "created_at" n; u64 "not_before" (Int64.add n 600_000L); u64 "expires_at" (Int64.add n 300_000L) ])
+    (403, "capability_expired");
+  row ~check "E6 created_at first (§5.5) CONTROL: a delegated link created 120 s ahead, interval valid -> 403 capability_not_yet_valid"
+    (chain [ u64 "created_at" (Int64.add n 120_000L); u64 "not_before" (Int64.sub n 3_600_000L); u64 "expires_at" (Int64.add n 3_600_000L) ])
+    (403, "capability_not_yet_valid")
 
 (* A section that raises (a handshake that does not establish, say) is ONE named
    failure, never a run that stops counting. *)

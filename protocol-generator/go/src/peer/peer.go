@@ -492,7 +492,17 @@ func (p *Peer) policyEntryLive(e Entity) bool {
 // token-shaped entry is decoded as that shape and only its minted_under is tested. Any other
 // type is dead. Grant members are not judged here (§3.6: an unreadable grant grants nothing
 // where it is read).
+// Either shape decodes only if its `data` is a map (core 0.8.4.10 §6.2 *Withdrawal*: "one
+// that does not decode (its `data` not a map included)").
+// BEFORE (until 2026-12-08): a token was tested on its `minted_under` alone, which a non-map
+// `data` reads as absent, so it decoded — the withdrawal naming took it for an own-act root
+// and reported itself complete. At policy resolution the change is not observable: such a
+// token was live and its grants unreadable (seedEntryGrants → not ok → the floor, an empty
+// request ceiling), and is now dead (an empty list → the same floor, the same ceiling).
 func policyEntryDecodes(e Entity) bool {
+	if e.Data.Kind != cbor.KindMap {
+		return false
+	}
 	optKind := func(name string, k cbor.Kind) bool {
 		v, ok := e.Field(name)
 		return !ok || v.Kind == cbor.KindNull || v.Kind == k

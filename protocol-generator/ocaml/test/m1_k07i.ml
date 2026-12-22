@@ -291,6 +291,53 @@ let f14_al_d ~check =
   rowb ~check "K07I-AL-D ... and the naming is INCOMPLETE, that path listed"
     ((not (Peer.naming_complete n)) && n.Peer.unjudged = [ path ])
 
+(* F-14 (d) (2026-12-08, core 0.8.4.10 §6.2 *Withdrawal*: "one that does not decode (its `data`
+   not a map included)"): an entity at an authority home that does not decode as what that home
+   holds is LISTED unjudged, and the roots judged elsewhere are still named. R holds T1,
+   recorded. (d1) a system/capability/token whose `data` is a uint / text / array at the grants
+   home; (d2) an entity of another type at the grants home; (d3) a system/capability/token whose
+   `data` is a uint / text / array at a policy path. Each -> T1 named, INCOMPLETE, that path
+   listed. Control (d4): a well-formed own-act token (a map, no `minted_under`) at the grants
+   home -> T1 named, COMPLETE, nothing listed.
+   RED BEFORE: the grants home had no decode test at all (d1, d2 read complete), and the
+   policy-path decoder admitted any system/capability/token (d3 read complete). *)
+let f14d ~check =
+  let p = fresh '\xc0' in
+  let r = id '\xc1' in
+  let t1 = M1_roundf.recorded_root p r () in
+  let naming () = Peer.issued_roots_for p ~identity:(h r) () in
+  let includes n = List.exists (fun (e : Model.entity) -> String.equal e.Model.hash t1.Model.hash) n.Peer.roots in
+  let n0 = naming () in
+  rowb ~check "F-14 (d) ANTECEDENT: the naming for R includes T1 and is complete" (includes n0 && Peer.naming_complete n0);
+  let listed_alone name path e =
+    Store.bind p.Peer.store ~path e;
+    let n = naming () in
+    rowb ~check ("F-14 (d) " ^ name ^ ": T1 named, INCOMPLETE, that path listed")
+      (includes n && (not (Peer.naming_complete n)) && n.Peer.unjudged = [ path ]);
+    Store.unbind p.Peer.store ~path
+  in
+  let shapes = [ ("uint", Cbor.Uint 7L); ("text", Cbor.Text "not-a-map"); ("array", Cbor.Array [ Cbor.Uint 1L ]) ] in
+  let gpath pat = Capability.grant_path_for ~local_peer:p.Peer.local_peer pat in
+  List.iter
+    (fun (what, data) ->
+      listed_alone ("(d1) a system/capability/token with " ^ what ^ " data at the grants home")
+        (gpath ("app/k07i/d1-" ^ what)) (Model.make ~typ:"system/capability/token" data))
+    shapes;
+  listed_alone "(d2) a non-token entity at the grants home" (gpath "app/k07i/d2")
+    (Model.make ~typ:"primitive/any" (m [ ("granter", Cbor.Bytes (h p.Peer.identity)); ("grants", Cbor.Array []) ]));
+  List.iter
+    (fun (what, data) ->
+      listed_alone ("(d3) a system/capability/token with " ^ what ^ " data at a policy path")
+        (abs p ("system/capability/policy/k07i-d3-" ^ what)) (Model.make ~typ:"system/capability/token" data))
+    shapes;
+  let own = Model.make ~typ:"system/capability/token"
+      (m [ ("granter", Cbor.Bytes (h p.Peer.identity)); ("grantee", Cbor.Bytes (h p.Peer.identity)); ("grants", Cbor.Array []);
+           ("created_at", Cbor.Uint (Peer.now_ms ())) ]) in
+  Store.bind p.Peer.store ~path:(gpath "app/k07i/d4") own;
+  let n = naming () in
+  rowb ~check "F-14 (d) (d4) control: a well-formed own-act token at the grants home is NOT unjudged; T1 named, COMPLETE"
+    (includes n && Peer.naming_complete n)
+
 (* ── F-15 / F-16 ─────────────────────────────────────────────────────────────── *)
 
 let token_grants (tok : Model.entity) = match Model.field tok "grants" with Some (Cbor.Array l) -> l | _ -> []
@@ -404,6 +451,7 @@ let k07i ~check =
   f14c ~check;
   f14_null_root ~check;
   f14_al_d ~check;
+  f14d ~check;
   f15 ~check;
   f16 ~check;
   h4 ~check;

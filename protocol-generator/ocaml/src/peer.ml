@@ -443,12 +443,23 @@ let minted_under_live ?(legacy_parent = false) (t : t) (e : Model.entity) : bool
    One that does not decode is DEAD at every reader: it MATCHES ([matched_policy_entry]
    finds it by its path), GRANTS NOTHING, and so SUPPRESSES `default` -- never read as
    absent, never as live. *)
+(* core 0.8.4.10 §6.2 *Withdrawal* ("one that does not decode (its `data` not a map
+   included)"): a system/capability/token decodes only when its `data` is a map. The test the
+   grants home is read with ([issued_roots_for]: a handler grant there is a token, nothing else)
+   and the token arm of [policy_entry_decodes]. *)
+let token_decodes (e : Model.entity) : bool =
+  String.equal e.Model.typ "system/capability/token" && (match e.Model.data with Cbor.Map _ -> true | _ -> false)
+
 let policy_entry_decodes (e : Model.entity) : bool =
   let opt ok k = match Model.field e k with None | Some Cbor.Null -> true | Some v -> ok v in
   let uint = function Cbor.Uint _ -> true | _ -> false in
   let text = function Cbor.Text _ -> true | _ -> false in
   match e.Model.typ with
-  | "system/capability/token" -> true
+  (* BEFORE (until 2026-12-08): `-> true` -- any system/capability/token decoded, its `data` a
+     uint, text or array included, so the naming read such an entry as judged (complete). At
+     [entry_usable]'s readers nothing moves: such a token's [seed_entry_grants] is [] and it
+     carries no `ttl_ms` / `expires_at` to read, live or dead. *)
+  | "system/capability/token" -> token_decodes e
   | "system/capability/policy-entry" ->
       (match Model.field e "grants" with Some (Cbor.Array _) -> true | _ -> false)
       && (match Model.field e "peer_pattern" with Some (Cbor.Text _) -> true | _ -> false)
@@ -651,7 +662,8 @@ let maybe_sweep_issued (t : t) : unit =
    ([naming_complete]). Unjudged: a listing that cannot be read (the prefix); a path that is
    listed and whose entity cannot be read or is NOT HELD (-F F15); an issuance record that
    binds another root or names no grantee; a stored entry that does not decode (at a policy
-   path: [policy_entry_decodes], whether or not it carries a link -- see below), whose link
+   path: [policy_entry_decodes], whether or not it carries a link -- see below; at the grants
+   home: [token_decodes], 2026-12-08), whose link
    is not bytes, whose link or chain does not resolve (or cycles: [Capability.collect_chain]
    errs), whose chain ends at a link carrying `minted_under`, or whose root names no grantee.
    Each is skipped as ONE entry and the walk goes on; the roots judged elsewhere are named.
@@ -759,7 +771,11 @@ let issued_roots_for ?now (t : t) ~(identity : string) () : naming =
             if undecodable then raise Unjudged))
       (walk prefix [])
   in
-  stored ~legacy_parent:true ("/" ^ t.local_peer ^ "/system/capability/grants/");
+  (* core 0.8.4.10 §6.2: an entity at the grants home that does not decode as a handler grant
+     -- not a system/capability/token, or one whose `data` is not a map -- is unjudged
+     ([token_decodes]). BEFORE (until 2026-12-08): no decode test here; such an entity was read
+     as judged and the naming reported itself complete (F-14 (d) in m1_k07i). *)
+  stored ~decodes:token_decodes ~legacy_parent:true ("/" ^ t.local_peer ^ "/system/capability/grants/");
   stored ~decodes:policy_entry_decodes ~legacy_parent:false ("/" ^ t.local_peer ^ "/system/capability/policy/");
   { roots = List.rev !out; unjudged = List.rev !unjudged }
 

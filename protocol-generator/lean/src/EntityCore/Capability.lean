@@ -787,16 +787,25 @@ later than `F + S`" — whatever its `not_before`. With no `not_before` that is 
 interval's own not-yet-valid test; with an earlier `not_before` it is not, and before
 2026-10-08 such a link (created an hour ahead, `not_before` in the past) was admitted. It
 answers NOT YET VALID (our reading: the link becomes acceptable once `F + S` reaches its
-`created_at`, which is exactly what that code means). -/
+`created_at`, which is exactly what that code means).
+
+E6, created_at FIRST (core §5.5 *Validity*, 0.8.4 / 0.8.4.10): the future-dating test "is
+decided before the interval test", so a link created later than `F + S` is NOT YET VALID
+whatever its interval says — expired or empty included. Only the verdict's order moves: it is
+still a per-link verdict that `classifyChain` reads after the untimed chain walk, so a link that
+also fails the chain step (it outlives its parent, §5.7) or scope still answers that step's
+code. Applied to every link, as before (this peer does not carve out §1.4's target-minted
+credential here). BEFORE (until 2026-12-08): the `created_at` test ran only when the interval
+verdict was `.valid`, so such a link with an expired or empty interval answered EXPIRED. -/
 def linkValidity (e : Entity) (now : UInt64) : Validity :=
   let startU : Option UInt64 := match uintField e "not_before" with
     | some nb => some nb
     | none => uintField e "created_at"
   let iv := intervalValidity (startU.map UInt64.toNat) ((uintField e "expires_at").map UInt64.toNat)
     now.toNat DISCARD_RECORD_R_MS SKEW_S_MS
-  match iv, uintField e "created_at" with
-  | .valid, some c => if now.toNat + SKEW_S_MS < c.toNat then .notYetValid else .valid
-  | v, _ => v
+  match uintField e "created_at" with
+  | some c => if now.toNat + SKEW_S_MS < c.toNat then .notYetValid else iv
+  | none => iv
 
 /-- Per-link temporal validity (§5.5) against the single explicit `now`.
 

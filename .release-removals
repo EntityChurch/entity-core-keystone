@@ -174,3 +174,25 @@ protocol-generator/shared/spec-data/v0.8.2.3/
 protocol-generator/shared/spec-data/v0.8.2.25/
 protocol-generator/shared/spec-data/v0.8.2.28/
 protocol-generator/shared/spec-data/v0.8.2.31/
+
+# ── 2026-12-08 — the vendored specification text moves to `v0.8.4.10` ───────────
+#
+# `protocol-generator/shared/spec-data/` keeps one specification text, pinned by digest, and
+# removes the previous copy whenever it moves. The `0.8.4` text is replaced by `0.8.4.10`:
+# the same release with its history removed and three post-`0.8.4` amendments folded.
+#
+# WHERE TO LOOK INSTEAD: `protocol-generator/shared/spec-data/v0.8.4.10/`. The `0.8.4` text
+# remains in the specification's own repository; the removed manifest named its source
+# revision, and its core file's SHA-256 was 79f84bb1b76d3e05dfbba9690b745bda845f9965eab1fa6cb2d9e35157548668.
+protocol-generator/shared/spec-data/v0.8.4/
+
+# ── 2026-12-08 — the vendored specification text moves to `v0.8.4.11` ───────────
+#
+# `protocol-generator/shared/spec-data/` keeps one specification text, pinned by digest, and
+# removes the previous copy whenever it moves. The `0.8.4.10` text is replaced by `0.8.4.11`:
+# the same release with three more post-`0.8.4` amendments folded.
+#
+# WHERE TO LOOK INSTEAD: `protocol-generator/shared/spec-data/v0.8.4.11/`. The `0.8.4.10` text
+# remains in the specification's own repository; the removed manifest named its source
+# revision, and its core file's SHA-256 was b88ecf05fe5832e9534b34b7218a692bb5ac945147430317fd1b5e9d03a61fe4.
+protocol-generator/shared/spec-data/v0.8.4.10/

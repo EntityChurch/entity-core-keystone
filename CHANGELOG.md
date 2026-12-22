@@ -7,6 +7,27 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Changed in ways that can break an existing caller
+
+- **The vendored specification text moves from `protocol-generator/shared/spec-data/v0.8.4/` to
+  `protocol-generator/shared/spec-data/v0.8.4.11/`, and `v0.8.4/` is removed.** `0.8.4.11` is the `0.8.4` text with its
+  history removed and six amendments folded: a fresh token revokes nothing, a withdrawal can name every root of an
+  identity, a path grant is checked against the peer it is scoped to, the order of a request's authorization tests
+  decides its answer, each type has one definition, and `validate` has one request and one result type. Anything
+  that pinned a file under `v0.8.4/` must read `v0.8.4.11/` instead, or take the `0.8.4` text from the
+  specification's own repository. The new snapshot also carries `ENTITY-CORE-CONFORMANCE-SUITE.md`, where the core's
+  §9 oracle mechanics now live. Each file's digest is in the snapshot's `MANIFEST.md`. (An intermediate
+  `v0.8.4.10/` existed on the development branch only, and is removed with it.)
+
+### Fixed
+
+- **Tier M1's five peers report an incomplete withdrawal when a stored grant cannot be read.** A capability token at
+  the grants or policy home whose `data` is not a map was taken as a root the peer minted itself, so a withdrawal
+  reported itself complete. It is now listed as an entry the withdrawal could not judge, as §6.2 requires.
+- **Tier M1's five peers decide a delegation link's `created_at` before its validity interval.** A link created
+  later than the verifier's clock plus its skew is `403 capability_not_yet_valid` whatever its interval, as §5.5
+  requires; one whose interval was also expired or empty was answered `403 capability_expired`.
+
 ## [0.8.4] — 2026-12-03
 
 This repository's release number follows the core protocol version its conformance oracle measures against, so

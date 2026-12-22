@@ -104,6 +104,17 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   only arrive as a major-type-6 tag, rejected at decode. `forth` needs the opposite move instead:
   its `ent-uint` applies the TV's SIGN byte and hands back a negative cell, so the guard reads the
   tagged value directly because **the sign byte is exactly the bit the accessor discards**.
+  **A FOURTH SHAPE (2026-12-08, all five M1 peers): the CONTAINER, not the field.** A stored
+  `system/capability/token` whose `data` is not a map reads every field absent in all five accessors, so
+  `minted_under` read *absent* and the withdrawal naming took the entry as a root of the peer's own act
+  and reported itself **complete** — core `0.8.4.10` §6.2 wants it unjudged, the naming incomplete. Arch
+  wrote *"keystone's AL-D conforms"* from our own report; a source read the next day found the grants
+  home of every peer open (the policy home was closed, because its decoder needs `grants`). **The rule,
+  one level up: a read that fails answers UNKNOWN, never "empty" or "none", and it matters exactly where
+  an answer claims completeness** (a withdrawal is complete, an identity holds no grants). **Enforcement:**
+  the per-peer F-14 (d) rows (go `TestF14dNonMapDataAtAnAuthorityHomeIsUnjudged`, swift
+  `testF14dNonMapTokenAtAnAuthorityHomeIsUnjudged`, ocaml `K07I F-14 (d) …`, haskell `(F-14 (d) …)`, lean
+  `F-14 (d) non-map token`), each red before its fix. Residual: no oracle row drives a non-map entry.
 
 - **§5.5a's per-link granter frames scope the RESOURCE dimension ONLY — applying them to
   handlers/operations/peers is invisible until a DELEGATED cap arrives.** Found on swift 2026-08-21

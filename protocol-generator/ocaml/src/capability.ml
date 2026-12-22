@@ -1627,7 +1627,8 @@ let chain_verdict ?root_peer ?(carried = false) ~local_peer ~store (capability :
       else begin
         let n = List.length chain in
         let ok = ref true in
-        let future = ref false in
+        (* Per LINK, not per chain: [future.(i)] is link i's created_at test (B6). *)
+        let future = Array.make n false in
         List.iteri
           (fun i current ->
             if !ok then begin
@@ -1671,7 +1672,7 @@ let chain_verdict ?root_peer ?(carried = false) ~local_peer ~store (capability :
                     if not link_ok then ok := false;
                     (* B6 (rev 7 G-2): a FUTURE-DATED link is the predicate's not-yet-valid
                        arm, answered at the validity step -- not a chain failure. *)
-                    if not (created_at_not_future ~f current) then future := true
+                    if not (created_at_not_future ~f current) then future.(i) <- true
                 | _ -> ok := false
               end
              end
@@ -1679,10 +1680,20 @@ let chain_verdict ?root_peer ?(carried = false) ~local_peer ~store (capability :
           chain;
         if not !ok then Chain_denied
         else
-          (* S-8 on every link, the root included. *)
-          let ts = List.map temporal_now chain in
+          (* S-8 on every link, the root included. E6 created_at first (core 0.8.4 §5.5
+             Validity, "this test is decided before the interval test" [MUST]): a link whose
+             created_at is later than F + S is NOT YET VALID whatever its interval, so its
+             own expiry or empty interval is never asked; every other link takes the interval
+             test ([temporal_at], unchanged). Across links the combination is unchanged: any
+             link's verdict EXPIRED answers capability_expired, then any NOT YET VALID.
+             BEFORE (until 2026-12-08): the created_at test was one chain-wide flag read
+             AFTER the interval verdicts, so a link created after F + S whose interval had
+             expired, or was empty, answered 403 capability_expired.
+             RED FIRST (measured 2026-12-08, the BEFORE tree with the new rows): 3 red
+             (m1_rev11 "E6 created_at first (§5.5)" future + expired / future + empty x2). *)
+          let ts = List.mapi (fun i l -> if future.(i) then `Not_yet_valid else temporal_now l) chain in
           if List.mem `Expired ts then Chain_expired
-          else if !future || List.mem `Not_yet_valid ts then Chain_not_yet_valid
+          else if List.mem `Not_yet_valid ts then Chain_not_yet_valid
           else Chain_ok
       end
 

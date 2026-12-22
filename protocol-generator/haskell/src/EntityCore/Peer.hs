@@ -558,13 +558,22 @@ matchPolicyEntry p now identityHash mPeerId = do
 --     its @minted_under@ is absent, null or bytes; its signature is judged by
 --     'seedEntryGrants'.
 --
--- Any other type stored at a policy path does not decode.
+-- Any other type stored at a policy path does not decode, and neither does an entity of
+-- either type whose @data@ is not a map ('dataIsMap'; core 0.8.4.10 §6.2 Withdrawal: "one
+-- that does not decode (its @data@ not a map included)").
+-- BEFORE (until 2026-12-08): a token-shaped entry whose @data@ was a CBOR integer, text
+-- string or array decoded ('field' reads every key of a non-map as absent, so its
+-- @minted_under@ read as absent): matched LIVE at the readers (granting nothing — it has
+-- no @grants@ — and suppressing @default@, the same verdict as dead) and judged an own-act
+-- root by the withdrawal naming, which read complete. A policy-entry-typed non-map
+-- already failed on its @grants@.
 -- BEFORE (until 2026-12-07): an entry of another type, or a policy entry whose
 -- @ttl_ms@ was not an integer, read as LIVE (its grants applied — none for another
 -- type — and an ill-typed @ttl_ms@ as no lifetime at all); a token-shaped entry's
 -- @minted_under@ was not read.
 policyEntryDecodes :: Entity -> Bool
 policyEntryDecodes e
+  | not (dataIsMap e) = False
   | entType e == "system/capability/policy-entry" =
       muOk
         && isArray (field e "grants")
@@ -586,6 +595,15 @@ policyEntryDecodes e
       Nothing -> True
       Just VNull -> True
       Just v -> good v
+
+-- | Is the entity's @data@ a map? An entity whose @data@ is not a map does not decode as
+-- stored authority at either home (core 0.8.4.10 §6.2 Withdrawal: "its @data@ not a map
+-- included"); 'field' reads every key of a non-map as absent, so without this test such
+-- an entity reads as a token carrying no @minted_under@ — an own-act root.
+dataIsMap :: Entity -> Bool
+dataIsMap e = case entData e of
+  VMap _ -> True
+  _ -> False
 
 -- | Is a policy entry live at @now@ (§6.2 Mints at a caller's request, rule 3)? The
 -- ONE stored-authority predicate ('storedAuthorityLive'), against DURABLE state (the
@@ -894,10 +912,14 @@ issuedRootsFor p identityHash _now = do
       -- @minted_under@ it carries and names that root ("names every root it can judge"), as
       -- go, swift and lean read it. At the grants home "decodes" is a token whose
       -- @minted_under@ is absent, null or bytes; at the policy home, 'policyEntryDecodes'.
+      -- At both, the entity's @data@ is a map ('dataIsMap', F-14 (d)).
       -- BEFORE (K-07i-1 build): an undecodable entry whose @minted_under@ walked was judged,
       -- and the naming read complete.
+      -- BEFORE (until 2026-12-08): neither home asked for a map, so a token whose @data@
+      -- was an integer, text string or array read @minted_under@ as absent, was judged an
+      -- own-act root ('fromStored': nothing to name through it), and the naming read complete.
       undecodable decodesAt = either (const []) (\es -> [Left pth | (pth, _, Just ent) <- es, not (decodesAt ent)])
-      grantDecodes ent = entType ent == "system/capability/token" && either (const False) (const True) (mintedUnderLink ent)
+      grantDecodes ent = dataIsMap ent && entType ent == "system/capability/token" && either (const False) (const True) (mintedUnderLink ent)
       results =
         perEntry fromRecord recsR ++ perEntry fromStored grantsR ++ perEntry fromStored policyR
           ++ undecodable grantDecodes grantsR ++ undecodable policyEntryDecodes policyR

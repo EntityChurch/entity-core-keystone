@@ -4888,6 +4888,27 @@ def r56V : IO (List (String × Bool × Bool)) := do
       r4Is v7 403 "capability_not_yet_valid", true),
     (s!"V expired AND out of scope: chain, scope and expiry -> 403 capability_denied (got {v8})",
       r4Is v8 403 "capability_denied", true) ]
+  -- E6 created_at first (§5.5 *Validity*, 0.8.4 / 0.8.4.10): "A link whose `created_at` is later
+  -- than `now + S` is 403 `capability_not_yet_valid`, whatever its `not_before` ... and this test
+  -- is decided before the interval test." Added 2026-12-08; red before the fix (both answered
+  -- capability_expired: the created_at test ran only on a `.valid` interval).
+  let e6a ← vUse (vTok [("created_at", u (now + 3600000)), ("not_before", u 1), ("expires_at", u (now - 60000))])
+  let e6b ← vUse (vTok [("created_at", u (now + 3600000)), ("expires_at", u (now + 3600000))])
+  let e6c ← vUse (vTok [("created_at", u (now + 3600000)), ("not_before", u now), ("expires_at", u now)])
+  let e6k ← vUse (vTok [("created_at", u now), ("not_before", u 1), ("expires_at", u (now - 60000))])
+  let e6s ← vUse (vTok [("created_at", u (now + 3600000)), ("not_before", u 1), ("expires_at", u (now - 60000))]
+    [gV ["system/tree"] ["*"] ["get"]])
+  rows := rows ++ [
+    (s!"V E6 created_at first (§5.5): created_at an hour ahead AND an expired interval (not_before 1, expired 60 s ago) -> 403 capability_not_yet_valid (got {e6a})",
+      r4Is e6a 403 "capability_not_yet_valid", true),
+    (s!"V E6 created_at first (§5.5): created_at an hour ahead AND an empty interval (ttl 0, created_at == expires_at) -> 403 capability_not_yet_valid (got {e6b})",
+      r4Is e6b 403 "capability_not_yet_valid", true),
+    (s!"V E6 created_at first (§5.5): created_at an hour ahead AND an empty interval (not_before == expires_at == now) -> 403 capability_not_yet_valid (got {e6c})",
+      r4Is e6c 403 "capability_not_yet_valid", true),
+    (s!"V E6 created_at first (§5.5) control: created_at now, the same expired interval -> 403 capability_expired (got {e6k})",
+      r4Is e6k 403 "capability_expired", true),
+    (s!"V E6 created_at first (§5.5) control: created_at an hour ahead, expired AND out of scope -> scope's 403 capability_denied (got {e6s})",
+      r4Is e6s 403 "capability_denied", true) ]
   -- an expired DELEGATED link under a valid root
   let rootX := r56Tok me.identityHash xSelf.identityHash [r56AbsG pv "*" "*"] [("created_at", u now)]
   let lx := r56Tok xSelf.identityHash clientSelf.identityHash [r56AbsG pv "system/validate/echo" "echo"] [("created_at", u 1), ("expires_at", u 1000)] (some rootX.hash)
@@ -5036,6 +5057,11 @@ def r56B : IO (List (String × Bool × Bool)) := do
   let r5 := root [("created_at", u now), ("expires_at", u (now + hr))]
   let b5 ← useB r5 (link r5 [("created_at", u now), ("expires_at", u (now + hr + 1))])
   let b5e ← useB r5 (link r5 [("created_at", u now), ("expires_at", u (now + hr))])
+  -- E6 created_at first (§5.5), on a DELEGATED link (2026-12-08): the test is per link, decided
+  -- before that link's interval test; its code is emitted at validity's step, so a chain-step
+  -- refusal on the same link (it outlives its parent, §5.7) answers capability_denied.
+  let e6d ← useB r3 (link r3 [("created_at", u (now + hr)), ("not_before", u 1), ("expires_at", u (now - 60000))])
+  let e6o ← useB r5 (link r5 [("created_at", u (now + 2 * hr)), ("not_before", u (now - 60000)), ("expires_at", u (now + hr + 1))])
   -- B C-10 (ruled): a presented capability carrying `minted_under` on any link -> 403
   -- capability_denied (§5.2 step 3); the same chain without it is the positive control.
   let r10 := root [("created_at", u now)]
@@ -5060,6 +5086,10 @@ def r56B : IO (List (String × Bool × Bool)) := do
     (s!"B a link whose expires_at is later than its parent's (by 1 ms) -> 403 capability_denied (got {b5})",
       r4Is b5 403 "capability_denied", true),
     (s!"B ... equal to its parent's -> 200 (got {b5e})", b5e.1 == 200, true),
+    (s!"B E6 created_at first (§5.5): a delegated link created an hour ahead AND expired (not_before 1) -> 403 capability_not_yet_valid (got {e6d})",
+      r4Is e6d 403 "capability_not_yet_valid", true),
+    (s!"B E6 created_at first (§5.5) control: a link created 2 h ahead AND outliving its parent (by 1 ms) -> the chain step's 403 capability_denied (got {e6o})",
+      r4Is e6o 403 "capability_denied", true),
     (s!"C-10 control: the chain without minted_under -> 200 (got {c10ok})", c10ok.1 == 200, true),
     (s!"C-10 the leaf carries minted_under -> 403 capability_denied (got {c10leaf})",
       c10leaf == (403, "capability_denied"), true),
@@ -14133,6 +14163,45 @@ def kF14Arm (place : EntityCore.Peer.Peer → String) (unheld : Bool := false) :
   let n ← EntityCore.Peer.issuedRootsFor p clientSelf.identityHash now
   pure (fNames n t1.hash, n, path)
 
+/-- F-14 (d) non-map token (2026-12-08; §6.2 *Withdrawal*, folded core 0.8.4.10: *"one that does
+not decode (its `data` not a map included)"*): R = clientSelf holds T1, recorded; `mk p` is bound
+at `place p`. Answers (T1 named, the naming, the path). -/
+def kF14NonMapArm (place : EntityCore.Peer.Peer → String) (mk : EntityCore.Peer.Peer → UInt64 → Entity) :
+    IO (Bool × EntityCore.Peer.IssuedRoots × String) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let now ← EntityCore.Net.nowMs ()
+  let (t1, _) := EntityCore.Peer.mintTokenAt p now clientSelf.identityHash none none [kEchoG]
+    (nonce := some (ByteArray.mk (List.replicate 16 (0x34 : UInt8)).toArray))
+  let _ ← EntityCore.Peer.recordIssuance p t1
+  let path := place p
+  EntityCore.Store.bind p.store path (mk p now)
+  let n ← EntityCore.Peer.issuedRootsFor p clientSelf.identityHash now
+  pure (fNames n t1.hash, n, path)
+
+def kF14NonMapCases : IO (List (String × Bool × Bool)) := do
+  let lists (n : EntityCore.Peer.IssuedRoots) (path : String) : Bool := n.unjudged.any (·.1 == path)
+  let grantsAt := fun (p : EntityCore.Peer.Peer) => grantPathFor p.localPeer "app/f14nm"
+  let policyAt := fun (p : EntityCore.Peer.Peer) => localAbs p ("system/capability/policy/" ++ zSelf.peerId)
+  let tok (d : Value) := fun (_ : EntityCore.Peer.Peer) (_ : UInt64) => make "system/capability/token" d
+  let shapes : List (String × Value) :=
+    [("a CBOR integer", .uint 7), ("a text string", .text "token"), ("an array", .array [.uint 1, .text "x"])]
+  let mut rows : List (String × Bool × Bool) := []
+  for (home, place) in [("grants", grantsAt), ("policy", policyAt)] do
+    for (what, d) in shapes do
+      let (nT1, n, path) ← kF14NonMapArm place (tok d)
+      rows := rows ++ [(s!"F-14 (d) non-map token at the {home} home, data {what}: T1 still named, the naming INCOMPLETE, that path listed",
+        nT1 && !n.complete && lists n path, true)]
+  -- controls: a well-formed own-act token (map data, no minted_under) is judged at either home
+  let ownAct := fun (p : EntityCore.Peer.Peer) (now : UInt64) =>
+    (EntityCore.Peer.mintTokenAt p now p.identity.identityHash none none [kEchoG]).1
+  let (gT1, gN, gP) ← kF14NonMapArm grantsAt ownAct
+  let (pT1, pN, pP) ← kF14NonMapArm policyAt ownAct
+  pure (rows ++ [
+    ("F-14 (d) non-map token control: a well-formed own-act token at the grants home is NOT unjudged (T1 named, COMPLETE)",
+      gT1 && gN.complete && !lists gN gP, true),
+    ("F-14 (d) non-map token control: the same token at the policy home is NOT unjudged (T1 named, COMPLETE)",
+      pT1 && pN.complete && !lists pN pP, true) ])
+
 def kF14Cases : IO (List (String × Bool × Bool)) := do
   let lists (n : EntityCore.Peer.IssuedRoots) (path : String) : Bool := n.unjudged.any (·.1 == path)
   let (aN, aR, _) ← kF14Arm (fun p => localAbs p "app/f14")
@@ -14149,7 +14218,8 @@ def kF14Cases : IO (List (String × Bool × Bool)) := do
   let dP := localAbs pd ("system/capability/policy/" ++ zSelf.peerId)
   EntityCore.Store.bind pd.store dP (kEntryWith [(.text "ttl_ms", .text "long"), (.text "minted_under", .bytes t2.hash)])
   let dR ← EntityCore.Peer.issuedRootsFor pd clientSelf.identityHash nowD
-  pure [
+  let nonMap ← kF14NonMapCases
+  pure ([
     ("F-14 (a) a text minted_under at an app/ path: the naming for R includes T1", aN, true),
     ("F-14 (a) ... and is COMPLETE (the app/ entity is not stored authority, not read)", aR.complete, true),
     ("F-14 (a') the same entity under another peer's namespace: T1 named, complete", oN && oR.complete, true),
@@ -14159,7 +14229,7 @@ def kF14Cases : IO (List (String × Bool × Bool)) := do
     ("F-14 (c) ... and INCOMPLETE, listing that path", !cR.complete && lists cR cP, true),
     ("F14 a handler-grant path bound to a hash not held: T1 named, INCOMPLETE, listed", gN && !gR.complete && lists gR gP, true),
     ("F14 (d) a policy entry that does not decode, minted_under T2: T2 STILL named (its root is known)", fNames dR t2.hash, true),
-    ("F14 (d) ... and INCOMPLETE, listing that path once", !dR.complete && (dR.unjudged.filter (·.1 == dP)).length == 1, true) ]
+    ("F14 (d) ... and INCOMPLETE, listing that path once", !dR.complete && (dR.unjudged.filter (·.1 == dP)).length == 1, true) ] ++ nonMap)
 
 /-- F-15 / F-16 (-F §14.5), through the real connect handler: `default` grants above the floor
 (open); R = zSelf; `prep` sets R's policy path; R authenticates, then renews. Answers (the
