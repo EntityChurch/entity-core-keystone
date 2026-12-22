@@ -120,6 +120,11 @@ const EXECUTE_MEMBER_TYPES: &[(&str, Check)] = &[
     ("capability", hash_decodes),      // system/hash
     ("audience", is_text),             // system/peer-id
     ("expires_at", is_uint),           // primitive/uint
+    // core 0.8.4.11 §3.2 declares `deliver_token: system/hash` (EXTENSION-INBOX's meaning); a
+    // §3.2 member, so member types judges it ahead of the signature (-C Am. 9 row 66, oracle
+    // `session_amend_d9_extension_member_not_core_typed`). BEFORE (until 2026-12-21): absent
+    // from this table, so `deliver_token: 5` under a forged signature answered 401.
+    ("deliver_token", hash_decodes),   // system/hash
 ];
 
 pub fn execute_fields_typed(exec: &Entity) -> bool {

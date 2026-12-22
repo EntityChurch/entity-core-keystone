@@ -987,6 +987,71 @@ static bool check_delegation_caveats(const ec_entity *parent, const ec_entity *c
     return true;
 }
 
+/* §5.7 mint_caveats(chain, created_at) (core 0.8.4.18, -N), read from the text: `links` is
+ * leaf..root (the presented capability's chain, or for stored authority the chain §6.2 rule 4
+ * reads). The minted authority stands as a child of the leaf; each link is its parent at depth
+ * j. A caveat not understood denies (ec_cap_delegation_caveats_readable). On a denial the
+ * carried depth is 0 ("nothing more than 0") and the ttl is kept.
+ * OURS, F372 (2026-12-21): where created_at + ttl is not representable the synthetic child's
+ * expires_at saturates, so the ttl test passes ("The ttl test passes by construction"); the
+ * minted token's own expires_at drops the term (rule 4). As every M1 peer and entity-core-go. */
+static bool caveat_uint(const ec_entity *link, const char *k, uint64_t *out)
+{
+    const ec_value *c = ec_ent_field(link, "delegation_caveats");
+    if (!c || c->kind != EC_MAP) { return false; }
+    const ec_value *v = ec_map_get(c, k);
+    if (!is_uint(v)) { return false; }
+    *out = v->as.i.u;
+    return true;
+}
+
+ec_status ec_cap_mint_caveats(ec_entity *const *links, size_t n, uint64_t created_at, ec_mint_carry *out)
+{
+    out->denied = false;
+    out->has_ttl = false;
+    out->has_depth = false;
+    out->ttl = out->depth = 0;
+    for (size_t j = 0; j < n; j++) {
+        uint64_t t = 0;
+        if (caveat_uint(links[j], "max_delegation_ttl", &t) && (!out->has_ttl || t < out->ttl)) {
+            out->ttl = t;
+            out->has_ttl = true;
+        }
+    }
+    ec_value *m = ec_map();
+    if (!m) { return EC_ERR_OOM; }
+    ec_value *k1 = ec_text("created_at"), *v1 = ec_int_u(created_at);
+    if (!k1 || !v1 || ec_map_put(m, k1, v1) != EC_OK) { ec_value_free(m); return EC_ERR_OOM; }
+    if (out->has_ttl) {
+        uint64_t e = out->ttl > UINT64_MAX - created_at ? UINT64_MAX : created_at + out->ttl;
+        ec_value *k2 = ec_text("expires_at"), *v2 = ec_int_u(e);
+        if (!k2 || !v2 || ec_map_put(m, k2, v2) != EC_OK) { ec_value_free(m); return EC_ERR_OOM; }
+    }
+    ec_entity *child = NULL;
+    ec_status st = ec_entity_make_owning("system/capability/token", m, &child);
+    if (st != EC_OK) { return st; }
+    for (size_t j = 0; j < n; j++) {
+        if (!ec_cap_delegation_caveats_readable(links[j]) ||
+            !check_delegation_caveats(links[j], child, j, created_at, false)) {
+            out->denied = true;
+            out->has_depth = true;
+            out->depth = 0;
+            ec_entity_unref(child);
+            return EC_OK;
+        }
+    }
+    ec_entity_unref(child);
+    /* Admitted: j + 1 <= max_delegation_depth wherever present, so no term is negative. */
+    for (size_t j = 0; j < n; j++) {
+        uint64_t d = 0;
+        if (caveat_uint(links[j], "max_delegation_depth", &d)) {
+            uint64_t left = d - (uint64_t)(j + 1);
+            if (!out->has_depth || left < out->depth) { out->depth = left; out->has_depth = true; }
+        }
+    }
+    return EC_OK;
+}
+
 /* ── §5.5 validity: one predicate, on the verifier's clock ─────────────────── */
 
 ec_req_verdict ec_cap_validity_verdict(const ec_entity *e, uint64_t f)

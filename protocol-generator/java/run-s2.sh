@@ -24,7 +24,9 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 IMAGE="entity-core-keystone/java-toolchain:latest"
 WORKDIR="/work/protocol-generator/java"
-FLOOR="${JAVA_TEST_FLOOR:-50}"
+# 50 -> 58 (2026-12-21): + NMintCaveatsTest (core 0.8.4.18 -N: U, R, G, H; six plants each red), and the
+# superseded deliver_token test rewritten to row 66 (no count change).
+FLOOR="${JAVA_TEST_FLOOR:-58}"
 
 run() {
   podman run --security-opt label=disable $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work -w "$WORKDIR" "$IMAGE" \

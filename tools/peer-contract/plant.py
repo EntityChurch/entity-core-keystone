@@ -72,7 +72,14 @@ def main():
     # symlinks=True: copy a link as a link. Followed, node_modules/.bin/tsc became a file whose
     # relative require no longer resolved (a red baseline for a reason unrelated to the peer), and
     # a link to an ancestor directory would recurse without end.
-    shutil.copytree(src, tree, symlinks=True, ignore=shutil.ignore_patterns("target", "output"))
+    # copy_function=shutil.copy, never copy2, here and at every restore below: copy2 keeps the
+    # source's OLD mtime, and an incremental build (cargo, setuptools, tsc) trusts mtimes, so a
+    # restored file older than the planted artifact was never rebuilt. The persistent target/
+    # carried the previous run's last plant into this run's baseline (2026-12-21: rust's baseline
+    # red with exactly data-unbind-drops-context's output), and within a run a plant in one crate
+    # stayed compiled in while the next plant ran in another.
+    shutil.copytree(src, tree, symlinks=True, ignore=shutil.ignore_patterns("target", "output"),
+                    copy_function=shutil.copy)
     # Peer tests and build steps reach `../shared/` from the peer directory (seed-policy examples,
     # test vectors). The copy must see the same sibling, or the baseline is red for a reason that
     # has nothing to do with the peer.
@@ -96,7 +103,7 @@ def main():
     for p in plants:
         edits = p.get("edits") or [{"file": p["file"], "anchor": p["anchor"], "replacement": p["replacement"]}]
         for e in edits:
-            shutil.copy2(src / e["file"], tree / e["file"])
+            shutil.copy(src / e["file"], tree / e["file"])
         missing = []
         for e in edits:
             f = tree / e["file"]
@@ -122,9 +129,9 @@ def main():
                         "red_cases": red, "red_local_tests": sorted(lred), "run_exit": rc})
         print(f"  {'CAUGHT' if caught else 'MISSED'} {p['name']}: expected {sorted(want | want_local)} red={red} local_red={sorted(lred)}"
               + ("" if cases or not want else f" (no cases — build failed? {err[-300:]})"))
-        shutil.copy2(src / edits[0]["file"], tree / edits[0]["file"])
+        shutil.copy(src / edits[0]["file"], tree / edits[0]["file"])
         for e in edits:
-            shutil.copy2(src / e["file"], tree / e["file"])
+            shutil.copy(src / e["file"], tree / e["file"])
 
     doc = {"generated_by": "tools/peer-contract/plant.py", "peer": peer, "baseline_green": True,
            "plants": results, "caught": sum(r["caught"] for r in results), "total": len(results)}

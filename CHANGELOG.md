@@ -20,8 +20,14 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
   carries `ENTITY-CORE-CONFORMANCE-SUITE.md`, where the core's §9 oracle mechanics now live. Each file's digest is in
   the snapshot's `MANIFEST.md`. (Intermediate snapshots between `0.8.4` and `0.8.4.15` existed on the development
   branch only, and are removed with it.)
-- **Nine peers are built to `0.8.4.15`: tier M1's five (`go`, `haskell`, `lean`, `ocaml`, `swift`) and `python`, `c`,
-  `rust` and `java`.** The other 37 remain at `0.8.2.31`, and `CONFORMANCE-MATRIX.md` says so for each.
+- **`protocol-generator/shared/spec-data/v0.8.4.15/` is removed; the vendored text is `v0.8.4.18/`.** Anything that
+  pinned a file under `v0.8.4.15/` must read `v0.8.4.18/` instead (only `ENTITY-CORE-PROTOCOL.md` differs), or take the
+  `0.8.4.15` text from the specification's own repository. `.release-removals` records its digest.
+- **Nine peers are built to `0.8.4.18`: tier M1's five (`go`, `haskell`, `lean`, `ocaml`, `swift`) and `python`, `c`,
+  `rust` and `java`.** Each refuses a mint its caller's capability forbids, and the tokens it mints carry the delegation
+  depth that remains. The other 37 remain at `0.8.2.31`, and `CONFORMANCE-MATRIX.md` says so for each.
+- **`python`, `c`, `rust` and `java` refuse a malformed `deliver_token` `400 invalid_request` before the signature is
+  read**, as tier M1 already did; before, `java` ignored it and the other three answered `401`.
 - **The generated Java peer's API changed when it was rebuilt from the `0.8.4.15` text.** Its codec and crypto
   packages are unchanged. Fifteen classes of its peer package are gone, among them `Cbor`, `Transport`, `Wire`, `Conn`,
   `Capability`, `Handler` and the peer's exception classes. Encode with `codec.CanonicalCbor`, listen with
@@ -66,6 +72,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- **`python` answers `503 connection_broken` when the transport breaks under an outbound request it is waiting on.**
+  Before, the request waited forever.
 - **Revoking a caller's token now ends every handler grant built under it at the `ocaml`, `lean` and `swift` peers.**
   When a handler registered another handler on its own behalf, the new grant names the first handler's grant as what it
   was minted under. These three peers checked only that one link. After the caller's token was revoked, a handler two

@@ -16,28 +16,28 @@
 # `fold_marker` is how the draft is named in a snapshot MANIFEST's **Spec version:** paragraph when it folds
 # (e.g. "core `-N`"). The gate looks for it there, in the snapshot every M1 peer's spec_pin names.
 
-decided = "operator, 2026-12-10 (four -N rows added at the go 97833e33 re-pin, 2026-12-21, where java, python, c and rust leave every `peers` list until they are measured at that pin; core 0.8.4.18 folds -N, which M1 builds once 0.8.4.18 is vendored and each pin moves; -N built at all five M1 peers 2026-12-21 and its ten rows deleted, since each passes at every peer that carried it): pin go e76822a4 for 0.8.4.15; its -N/-M DRAFT 1 rows are not M1's to build until they fold. The catch-up peers measured at it carry the same rule (operator, 2026-12-10: the 38 go to 0.8.4.15); java added 2026-12-10, the first"
+decided = "operator, 2026-12-10 (four -N rows added at the go 97833e33 re-pin, 2026-12-21, where java, python, c and rust leave every `peers` list until they are measured at that pin; core 0.8.4.18 folds -N, which M1 builds once 0.8.4.18 is vendored and each pin moves; -N built at all five M1 peers 2026-12-21 and its ten rows deleted, since each passes at every peer that carried it; java, python, c and rust built to 0.8.4.18 and measured at 97833e33 the same day, and rejoin the -M rows each fails: python, c, rust all four, java PUT-RESULT-2 alone): pin go e76822a4 for 0.8.4.15; its -N/-M DRAFT 1 rows are not M1's to build until they fold. The catch-up peers measured at it carry the same rule (operator, 2026-12-10: the 38 go to 0.8.4.15); java added 2026-12-10, the first"
 
 [[row]]
 check = "security.response_to_another_author_carries_the_responders_identity"
 draft = "core PROPOSAL-POST-0.8.4-M DRAFT 1 M2, row RESP-IDENT-1"
 fold_marker = "core `-M`"
-peers = ["go", "haskell", "lean", "ocaml", "swift"]
+peers = ["go", "haskell", "lean", "ocaml", "swift", "python", "c", "rust"]
 
 [[row]]
 check = "security.refusal_to_another_author_carries_the_responders_identity"
 draft = "core PROPOSAL-POST-0.8.4-M DRAFT 1 M2, row RESP-IDENT-2"
 fold_marker = "core `-M`"
-peers = ["go", "haskell", "lean", "ocaml", "swift"]
+peers = ["go", "haskell", "lean", "ocaml", "swift", "python", "c", "rust"]
 
 [[row]]
 check = "tree_operations.put_removal_answers_zero_hash"
 draft = "core PROPOSAL-POST-0.8.4-M DRAFT 1 M4, row PUT-RESULT-2"
 fold_marker = "core `-M`"
-peers = ["go", "haskell", "lean", "ocaml", "swift"]
+peers = ["go", "haskell", "lean", "ocaml", "swift", "python", "c", "rust", "java"]
 
 [[row]]
 check = "tree_operations.put_answers_the_bound_hash_as_a_system_hash"
 draft = "core PROPOSAL-POST-0.8.4-M DRAFT 1 M4, row PUT-RESULT-1"
 fold_marker = "core `-M`"
-peers = ["go"]
+peers = ["go", "python", "c", "rust"]

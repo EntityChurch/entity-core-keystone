@@ -226,6 +226,7 @@ fn mint_token_at(
     grants: Vec<Value>,
     created_at: u64,
     expires_at: Option<u64>,
+    carried_depth: Option<u64>,
 ) -> Minted {
     let mut pairs = vec![
         (Key::Text("granter".into()), model::bytes(&id.identity_hash)),
@@ -239,6 +240,14 @@ fn mint_token_at(
     }
     if let Some((k, h)) = link {
         pairs.push((Key::Text(k.into()), model::bytes(h)));
+    }
+    // core 0.8.4.18 §6.2 rule 4: a token minted at a caller's request carries the delegation
+    // restrictions that remain, `max_delegation_depth` alone (§5.7 `mint_caveats`).
+    if let Some(d) = carried_depth {
+        pairs.push((
+            Key::Text("delegation_caveats".into()),
+            model::map(vec![("max_delegation_depth", Value::UInt(d))]),
+        ));
     }
     let token = Entity::make("system/capability/token", Value::Map(pairs));
     let signature = id.sign_entity(&token);
@@ -695,7 +704,23 @@ impl Peer {
         expires_at: Option<u64>,
         record: bool,
     ) -> Minted {
-        let minted = mint_token_at(&self.identity, grantee, link, grants, created_at, expires_at);
+        self.mint_carrying(grantee, grants, link, created_at, expires_at, record, None)
+    }
+
+    /// [`Self::mint`], the token carrying `max_delegation_depth: carried_depth` where given
+    /// (core 0.8.4.18 §6.2 rule 4, `-N`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mint_carrying(
+        &self,
+        grantee: &[u8],
+        grants: Vec<Value>,
+        link: Option<(&str, &[u8])>,
+        created_at: u64,
+        expires_at: Option<u64>,
+        record: bool,
+        carried_depth: Option<u64>,
+    ) -> Minted {
+        let minted = mint_token_at(&self.identity, grantee, link, grants, created_at, expires_at, carried_depth);
         if record {
             self.record_issued(&minted.token);
         }
@@ -962,7 +987,7 @@ impl Peer {
     /// §6.8: the handler's grant exists at its path, is a token this peer granted, is
     /// signed at its §3.5 pointer, and its stored authority holds — else
     /// `403 permission_denied`. A built-in declaring no scope runs with none.
-    fn validate_own_grant(&self, pattern: &str) -> Result<Option<Entity>, &'static str> {
+    pub(crate) fn validate_own_grant(&self, pattern: &str) -> Result<Option<Entity>, &'static str> {
         let rel = self.strip_local(pattern);
         let Some(g) = self.store.get_at(&cap::grant_path_for(&self.local_peer, &rel)) else {
             return if self.absent_grant_admitted(&rel) { Ok(None) } else { Err("permission_denied") };
@@ -1395,14 +1420,53 @@ impl Peer {
         let grants = self.derive_seed_grants(&remote_peer.hash, remote_peer_id);
         let created_at = now_ms();
         let mut expires_at = None;
+        let mut carried_depth = None;
         if let Some(e) = entry.as_ref().filter(|e| matched && e.typ == "system/capability/policy-entry") {
             let mut terms = vec![duration_term(created_at, e.uint_field("ttl_ms"))];
             if self.policy_entry_live(Some(e)) {
                 terms.push(e.uint_field("expires_at"));
+                // core 0.8.4.18 §4.4 (-N): a handshake mint under a live entry is bounded by
+                // the caveats of the chain the entry was minted under, `renew` included: the
+                // depth §5.7 gives it with the token in the child's place, the lifetime within
+                // the chain's least max_delegation_ttl. Where the chain denies (an entry with
+                // empty grants, which configure does not refuse) the handshake does not
+                // refuse: depth 0. An entry with no `minted_under` imposes none; a dead entry
+                // bounds nothing it no longer grants.
+                if let Some(chain) = self.stored_mint_chain_of(e) {
+                    let carry = cap::mint_caveats(&chain, created_at, created_at);
+                    terms.push(carry.ttl.and_then(|t| duration_term(created_at, Some(t))));
+                    carried_depth = carry.depth;
+                }
             }
             expires_at = terms.into_iter().flatten().min();
         }
-        self.mint(&remote_peer.hash, grants, None, created_at, expires_at, true)
+        self.mint_carrying(&remote_peer.hash, grants, None, created_at, expires_at, true, carried_depth)
+    }
+
+    /// The chain §6.2 rule 4 reads for a STORED entry (core 0.8.4.18, "a hop is a holder"):
+    /// the token the entry's `minted_under` names, then each hop -- `minted_under` where a
+    /// link carries it, else §5.5's `parent` ([`Self::stored_hop`]) -- resolved from durable
+    /// state (rule 3 persisted it). `None` for an entry with no `minted_under`, or where a
+    /// hop does not decode or resolve. Every hop, not the named token's §5.5 chain alone
+    /// (F370, confirmed by arch 2026-12-21).
+    pub(crate) fn stored_mint_chain_of(&self, entry: &Entity) -> Option<Vec<Entity>> {
+        let empty = cap::Included::new();
+        let resolve = cap::resolver(&empty, &self.store);
+        let head = match entry.field("minted_under") {
+            Some(Value::Bytes(h)) => resolve(h)?,
+            _ => return None,
+        };
+        let mut chain = vec![head];
+        loop {
+            if chain.len() > cap::MAX_CHAIN_DEPTH + 1 {
+                return None;
+            }
+            match Self::stored_hop(chain.last().unwrap()) {
+                Ok(None) => return Some(chain),
+                Ok(Some(h)) => chain.push(resolve(&h)?),
+                Err(()) => return None,
+            }
+        }
     }
 
     // ── §6.2 *Withdrawal*: naming every root granted to an identity ─────────────

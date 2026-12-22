@@ -1082,6 +1082,57 @@ public final class Caps {
         return true;
     }
 
+    /**
+     * What §5.7 {@code mint_caveats} returns (core 0.8.4.18, -N): whether the chain denies a mint in
+     * the presented leaf's child's place, the least {@code max_delegation_ttl} in force (clamps the
+     * minted lifetime; never carried), and the {@code max_delegation_depth} a token minted under it
+     * carries (0 on a denial). Null = absent.
+     */
+    public record MintCarry(boolean denied, BigInteger ttl, BigInteger depth) { }
+
+    private static BigInteger caveatUint(Entity link, String k) {
+        EcfValue.Map c = V.map(link.present("delegation_caveats"));
+        return c == null ? null : V.uint(V.present(c, k));
+    }
+
+    /**
+     * §5.7 {@code mint_caveats(chain, created_at)}, read from the 0.8.4.18 text: {@code chain} is
+     * leaf first (the presented capability's, or for stored authority the chain §6.2 rule 4 reads).
+     * Each link is the minted authority's parent at depth j; a caveat not understood denies
+     * ({@link #checkDelegationCaveats} reads that first).
+     * OURS, F372 (2026-12-21): where created_at + ttl is not representable the synthetic child's
+     * expires_at saturates, so the ttl test passes ("The ttl test passes by construction"); the
+     * minted token's own expires_at drops the term (rule 4). As every M1 peer and entity-core-go.
+     */
+    public static MintCarry mintCaveats(List<Entity> chain, long createdAt, long skew) {
+        BigInteger ttl = null;
+        for (Entity l : chain) {
+            BigInteger t = caveatUint(l, "max_delegation_ttl");
+            if (t != null && (ttl == null || t.compareTo(ttl) < 0)) {
+                ttl = t;
+            }
+        }
+        BigInteger exp = ttl == null ? null : BigInteger.valueOf(createdAt).add(ttl).min(V.UINT64_MAX);
+        Entity child = Entity.make("system/capability/token", V.obj("created_at", createdAt, "expires_at", exp));
+        for (int j = 0; j < chain.size(); j++) {
+            if (!checkDelegationCaveats(chain.get(j), child, j, createdAt, skew, false)) {
+                return new MintCarry(true, ttl, BigInteger.ZERO);
+            }
+        }
+        // Admitted: j + 1 <= max_delegation_depth wherever present, so no term is negative.
+        BigInteger depth = null;
+        for (int j = 0; j < chain.size(); j++) {
+            BigInteger d = caveatUint(chain.get(j), "max_delegation_depth");
+            if (d != null) {
+                BigInteger left = d.subtract(BigInteger.valueOf(j + 1L));
+                if (depth == null || left.compareTo(depth) < 0) {
+                    depth = left;
+                }
+            }
+        }
+        return new MintCarry(false, ttl, depth);
+    }
+
     // ═════════════════════════════════════════════════════════════════════════════════
     // §5.1 revocation and issuance records
     // ═════════════════════════════════════════════════════════════════════════════════

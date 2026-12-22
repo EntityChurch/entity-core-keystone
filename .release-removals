@@ -240,3 +240,15 @@ protocol-generator/java/src/main/java/org/entitycore/protocol/peer/HashMismatchE
 protocol-generator/java/src/main/java/org/entitycore/protocol/peer/Transport.java
 protocol-generator/java/src/main/java/org/entitycore/protocol/peer/TruncatedFrameException.java
 protocol-generator/java/src/main/java/org/entitycore/protocol/peer/Wire.java
+
+# ── 2026-12-21 — the vendored specification text moves to `v0.8.4.18` ───────────
+#
+# `protocol-generator/shared/spec-data/` keeps one specification text, pinned by digest, and
+# removes the previous copy whenever it moves. `0.8.4.15` is replaced by `0.8.4.18`: the same
+# release with three more core amendments folded (only `ENTITY-CORE-PROTOCOL.md` differs). The
+# blocks above that say "look in `v0.8.4.15/`" are superseded by this one.
+#
+# WHERE TO LOOK INSTEAD: `protocol-generator/shared/spec-data/v0.8.4.18/`. The `0.8.4.15` text
+# remains in the specification's own repository; the removed manifest named its source revision,
+# and its core file's SHA-256 was 9f2e95fda52c98cf315721bcb34cd38d7870f2c359e18f3dd203e6fe09b55fac.
+protocol-generator/shared/spec-data/v0.8.4.15/

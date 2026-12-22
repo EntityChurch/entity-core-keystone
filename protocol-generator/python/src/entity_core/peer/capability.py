@@ -23,6 +23,8 @@ The verdict is one of the constants below (§5.10). The dispatcher maps:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import time
 from typing import Any, Callable
 
@@ -769,6 +771,48 @@ def _check_delegation_caveats(parent: Entity, child: Entity, depth: int, f: int 
         if ex > frm and ex - frm > mt:
             return False
     return True
+
+
+@dataclass(frozen=True)
+class MintCarry:
+    """§5.7 ``mint_caveats`` (core 0.8.4.18, -N): whether the chain denies a mint in the
+    presented leaf's child's place, the least ``max_delegation_ttl`` in force (clamps the
+    minted lifetime; never carried), and the ``max_delegation_depth`` a token minted under it
+    carries (0 on a denial: "nothing more than 0")."""
+    denied: bool
+    ttl: int | None
+    depth: int | None
+
+
+def _caveat_uint(link: Entity, k: str) -> int | None:
+    c = link.field("delegation_caveats")
+    v = c.get(k) if isinstance(c, dict) else None
+    return v if _is_uint(v) else None
+
+
+def mint_caveats(chain: list[Entity], created_at: int, f: int | None = None) -> MintCarry:
+    """§5.7 ``mint_caveats(chain, created_at)``: ``chain`` is ``[leaf, ..., root]`` (the
+    presented capability's, or for stored authority the chain §6.2 rule 4 reads). Each link is
+    the minted authority's parent at depth ``j``; a caveat not understood denies.
+
+    OURS, F372 (2026-12-21): where ``created_at + ttl`` is not representable the synthetic
+    child's ``expires_at`` saturates, so the ttl test passes ("The ttl test passes by
+    construction"). The minted token's own ``expires_at`` drops the term (rule 4). As every M1
+    peer, rust and entity-core-go."""
+    f = created_at if f is None else f
+    ttls = [t for t in (_caveat_uint(l, "max_delegation_ttl") for l in chain) if t is not None]
+    ttl = min(ttls) if ttls else None
+    data: dict[str, Any] = {"created_at": created_at}
+    if ttl is not None:
+        data["expires_at"] = min(created_at + ttl, UINT64_MAX)
+    child = Entity.make("system/capability/token", data)
+    if not all(delegation_caveats_readable(l) and _check_delegation_caveats(l, child, j, f)
+               for j, l in enumerate(chain)):
+        return MintCarry(True, ttl, 0)
+    # Admitted: j + 1 <= max_delegation_depth wherever present, so no term is negative.
+    depths = [d - (j + 1) for j, d in enumerate(_caveat_uint(l, "max_delegation_depth") for l in chain)
+              if d is not None]
+    return MintCarry(False, ttl, min(depths) if depths else None)
 
 
 # ── §5.5 chain collection ─────────────────────────────────────────────────────

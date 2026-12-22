@@ -4,18 +4,20 @@
   "contract_digest": "b5162f20d1e378381006ceefccb037d7b3548acbb6928021a7efdb2c35fe5306",
   "peer": "python",
   "generated_by": "tools/peer-contract/report.py",
-  "measured_at": "2026-12-09T12:04:24Z",
+  "measured_at": "2026-12-21T22:46:58Z",
   "verdict": "certified",
   "core_conformance": {
     "report": "protocol-generator/python/status/CONFORMANCE-REPORT.json",
-    "report_sha256": "a9714fe8b163541c5aacb2c979de6bc509107a4698d10f50a212fb6928d71f6c",
-    "executed_check_set_digest": "d69f55d06882ca82452c1d12307fe39e234d023042ea1c732fb180abf6efa4b9",
-    "pinned_check_set_digest": "d69f55d06882ca82452c1d12307fe39e234d023042ea1c732fb180abf6efa4b9",
-    "total": 1044,
-    "passed": 582,
-    "warned": 336,
-    "failed": 0,
-    "skipped": 126,
+    "report_sha256": "23e6c0ebbb9ef5def65f064682010afb49d572a182c02414890e29960ddbdafd",
+    "executed_check_set_digest": "80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
+    "pinned_check_set_digest": "80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
+    "total": 1077,
+    "passed": 605,
+    "warned": 335,
+    "failed": 4,
+    "skipped": 133,
+    "failed_declared_draft": 4,
+    "failed_undeclared": 0,
     "skips_note": "core-profile carve-out skips; every one is explained by tools/skip-provenance-gate.py",
     "starved_categories": [],
     "ok": true
@@ -97,7 +99,7 @@
           "id": "run.serve/bind-flag-honored",
           "pass": true,
           "control": true,
-          "observed": "addr=0.0.0.0:36303"
+          "observed": "addr=0.0.0.0:36191"
         }
       ],
       "verdict": "pass",
@@ -159,7 +161,7 @@
           "id": "run.limits/over-budget-refused",
           "pass": true,
           "control": true,
-          "observed": "0 error: write: write tcp 127.0.0.1:56590->127.0.0.1:36303: write: connection reset by peer"
+          "observed": "413 payload_too_large"
         }
       ],
       "verdict": "pass",
@@ -245,13 +247,13 @@
           "id": "embed.data/put-hash-is-content-hash",
           "pass": true,
           "control": false,
-          "observed": "200  hash=00835502b40b72400c719a955cce0a011484777b784432f49b1fa686fa53028203 accepted=true"
+          "observed": "200  hash=00ebb7c040f6ae5c7120359b6af4a3e7ea7aac1b6b6087573b2171d330e522b297 accepted=true"
         },
         {
           "id": "embed.data/get-by-hash",
           "pass": true,
           "control": false,
-          "observed": "200  found=true type=contract/data-item marker=put-n496f6c8905ce"
+          "observed": "200  found=true type=contract/data-item marker=put-n13d7183f5f6e"
         },
         {
           "id": "embed.data/get-absent-not-found",
@@ -263,13 +265,13 @@
           "id": "embed.data/bind-visible-on-wire",
           "pass": true,
           "control": false,
-          "observed": "bind 200  accepted=true; wire get 200  type=contract/data-item marker=bind-n496f6c8905ce"
+          "observed": "bind 200  accepted=true; wire get 200  type=contract/data-item marker=bind-n13d7183f5f6e"
         },
         {
           "id": "embed.data/wire-write-visible-in-process",
           "pass": true,
           "control": false,
-          "observed": "put err=<nil>; get_at 200  found=true hash=0050d07ea6eed75a8ce6279573645b7c7e1e9d378741bde3119bc90ad012c2d2fb marker=wire-n496f6c8905ce"
+          "observed": "put err=<nil>; get_at 200  found=true hash=00fec9938e9244baed487b54c703d3af0af2f13a5e4f6d629d71a876c2b3eaa722 marker=wire-n13d7183f5f6e"
         },
         {
           "id": "embed.data/bind-carries-context",
@@ -312,7 +314,7 @@
           "id": "install.handler/witness",
           "pass": true,
           "control": false,
-          "observed": "200  witness=n496f6c8905ce:app/contract/witness:e-n496f6c8905ce"
+          "observed": "200  witness=n13d7183f5f6e:app/contract/witness:e-n13d7183f5f6e"
         },
         {
           "id": "install.handler/uninstalled-404",
@@ -468,7 +470,7 @@
           "id": "install.evaluator/fallback-answers",
           "pass": true,
           "control": false,
-          "observed": "200  evaluated_by=\"contract-evaluator\" value=\"v-n496f6c8905ce\""
+          "observed": "200  evaluated_by=\"contract-evaluator\" value=\"v-n13d7183f5f6e\""
         },
         {
           "id": "install.evaluator/literal-floor-first",
@@ -640,11 +642,11 @@
     "wire": {
       "mode": "session-0.8.4.11",
       "channel": "ecs",
-      "channel_impl": "entity-core-go/core/session@227ca862a37a865df1c3bf910a2a4a0d6e01522f"
+      "channel_impl": "entity-core-go/core/session@97833e33746c99320ecc70fa96667b4ff09697d4"
     },
     "setup_error": null,
     "ready_record": {
-      "addr": "0.0.0.0:36303",
+      "addr": "0.0.0.0:36191",
       "contract_host": {
         "depends_on": "entity-core-protocol-python",
         "package": "entity-core-protocol-python-contract-host"
@@ -662,12 +664,12 @@
     }
   },
   "delivery": {
-    "commit": "937087cfa2ba262e8113ba822bc9f47298b43ca9",
-    "tree_dirty": false,
+    "commit": "6fdd65f7689785dfe68d6511a8c114d41e8601fb",
+    "tree_dirty": true,
     "artifacts": {
       "peer_wheel": {
         "path": "protocol-generator/python/output/contract/entity_core_protocol_python-0.1.0-py3-none-any.whl",
-        "sha256": "50f09d65173d159b4683b61d96b48b195209428d7b2cc742505b6f8469d19043"
+        "sha256": "6eb87db01059253cccebc22389cc6c7661d76f0a9d4560a869c8d5c7ec2bb80f"
       },
       "contract_host_wheel": {
         "path": "protocol-generator/python/output/contract/entity_core_protocol_python_contract_host-0.1.0-py3-none-any.whl",
@@ -678,7 +680,7 @@
       "name": "entity-core-keystone/python-toolchain:latest",
       "id": "7f863b4a5b62b56e34e616b9de74d381f062569040f83ef68e24411755e1b958"
     },
-    "oracle_provenance_sha256": "bc713991aa0eb7ad444e830438814250c4fc552d2fa9a52009e2c2a990cca430"
+    "oracle_provenance_sha256": "ea3b1683d203514a2ae0656e5abcaa03c4434e32eb0a78a1e02cd9ef4ecdb72b"
   },
   "plants": {
     "generated_by": "tools/peer-contract/plant.py",

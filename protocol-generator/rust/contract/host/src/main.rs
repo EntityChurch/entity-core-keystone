@@ -313,6 +313,7 @@ fn install_fixtures(peer: &Arc<Peer>) -> Result<(), String> {
                     token,
                     &param_text(ctx, "handler_pattern"),
                     ctx.local_peer(),
+                    None,
                 ),
                 None => false,
             };

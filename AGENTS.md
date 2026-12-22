@@ -205,8 +205,8 @@ Two conformance **oracles** are ground truth (built from `entity-core-go`, see B
   cannot see; `report.py` computes `certified | not-certified` from `requirements.toml`, and
   `report.py --check` recomputes every committed `status/KEYSTONE-PEER-REPORT.json` in `make lint`.
   **`plant.py <peer>` is part of bringing a peer up, not an extra**: named defects in a scratch copy must
-  turn named cases red after an unplanted copy runs green. Three peers are certified, every plant
-  caught: `rust` 19/19, `python` 35/35, `typescript` 27/27 (`status/KEYSTONE-PEER-PLANTS.json`). None of the 5 M1 peers is. python's is on the session wire. `docs/spec/SPEC-KEYSTONE-PEER.md` v1.0 stays pinned until v2 is ratified.
+  turn named cases red after an unplanted copy runs green. Certified at the current pin, every plant
+  caught: `rust` 19/19, `python` 35/35, both on the session wire. `typescript` (0.8.2.31) and the 5 M1 peers are not. `docs/spec/SPEC-KEYSTONE-PEER.md` v1.0 stays pinned until v2 is ratified.
 - **Peer startup convention: `--name NAME`** loads the peer's Ed25519 identity from
   `~/.entity/peers/NAME/keypair` (entity-core PEM = base64 of a 32-byte seed) — persistent identity
   + peer-manager interop. `--validate` enables the `system/validate/*` conformance
@@ -229,8 +229,8 @@ Per-language layout under `protocol-generator/<lang>/`: `src/` (generated source
 `run-s4.sh`.
 
 Shared, language-agnostic — `protocol-generator/shared/`: `spec-data/<version>/` (pinned
-spec snapshot — **`v0.8.4.18` is the newest vendored** (`0.8.4.15` + core `-P`, `-R`, `-N`; `dev`, untagged). Each snapshot's `MANIFEST.md` says what it folds and what it obliges. M1 is built to `0.8.4.18`, pinned at go `97833e33`; its 4 DRAFT rows (3 `-M` at all five, PUT-RESULT-1 at go) are declared in `tools/draft-rows.toml`. **One spec text is vendored, pinned by digest; moving the pin deletes the old copy in the same commit** (2026-12-03: 22 superseded snapshots removed). The only others are `v0.8.0` (the codec C-ABI contract cites into it), `v0.8.2.11` (`kind-c/connect-errors` derives from it) and `v0.8.4.15` (four peers, until they move) — `spec-pin-gate` check 4c refuses any directory not named with its reader. What the cohort IMPLEMENTS is
-**`0.8.4.18` on 5 (M1), `0.8.4.15` on 4 (python, java, c, rust) and `0.8.2.31` on 37** (`spec_pin` per peer, counts
+spec snapshot — **`v0.8.4.18` is the newest vendored** (`0.8.4.15` + core `-P`, `-R`, `-N`; `dev`, untagged). Each snapshot's `MANIFEST.md` says what it folds and what it obliges. M1 and python, java, c, rust are built to `0.8.4.18`, pinned at go `97833e33`; their `-M` DRAFT rows are declared in `tools/draft-rows.toml`. **One spec text is vendored, pinned by digest; moving the pin deletes the old copy in the same commit** (2026-12-03: 22 superseded snapshots removed). The only others are `v0.8.0` (the codec C-ABI contract cites into it), `v0.8.2.11` (`kind-c/connect-errors` derives from it) — `spec-pin-gate` check 4c refuses any directory not named with its reader. What the cohort IMPLEMENTS is
+**`0.8.4.18` on 9 (M1, python, java, c, rust) and `0.8.2.31` on 37** (`spec_pin` per peer, counts
 gated by `tools/spec-pin-gate.py`, which reports those behind with a count rather than failing); `0.8.2.32` is the released `0.8.3` (the component is stripped at a cut) and `.31 → 0.8.3` adds no obligation. ⚠ **A
 `.31` pin means SWEPT to `.31`, NOT that every `.31` rule is implemented — six behaviour items are
 outstanding on every `.31` row and NONE is gated by the retired 778-check set

@@ -170,6 +170,16 @@ bool ec_cap_chain_structurally_valid(const char *local_peer, ec_entity *const *l
 ec_req_verdict ec_cap_verify_collected_chain(const char *local_peer, const char *root_peer,
                                              ec_entity *const *links, size_t n,
                                              const ec_envelope *env, ec_store *store);
+/* §5.7 mint_caveats (core 0.8.4.18, -N): what a mint in the leaf's child's place is denied and
+ * carries. `links` leaf..root. */
+typedef struct ec_mint_carry {
+    bool denied;
+    bool has_ttl;   /* the least max_delegation_ttl in force: clamps the lifetime, never carried */
+    uint64_t ttl;
+    bool has_depth; /* the max_delegation_depth a token minted under the chain carries */
+    uint64_t depth;
+} ec_mint_carry;
+ec_status ec_cap_mint_caveats(ec_entity *const *links, size_t n, uint64_t created_at, ec_mint_carry *out);
 /* Walk cap to its root via parent hashes (included-first, then store). +1 refs in a
  * malloc'd array; EC_ERR_BAD_INPUT on over-depth or an unreachable parent. */
 ec_status ec_cap_collect_chain(const ec_entity *cap, const ec_envelope *env, ec_store *store,

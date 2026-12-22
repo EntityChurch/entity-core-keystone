@@ -425,6 +425,21 @@ impl Peer {
         {
             return bad;
         }
+        // core 0.8.4.18 `request` step 2a (§6.2 *Mints at a caller's request* rule 4): the
+        // mint is judged as a delegation from the presented capability, before step 3. A
+        // denying chain refuses 403 capability_denied, unless the ask's grants are empty,
+        // which mint and carry depth 0. `delegate` (parent = Some) is bounded by its parent
+        // link and needs no further rule.
+        let created_at = now_ms();
+        let carry = match (parent, ctx.caller_cap) {
+            (None, Some(c)) => Some(self.presented_carry(ctx, c, created_at)),
+            _ => None,
+        };
+        if let Some(c) = &carry {
+            if c.denied && matches!(grants, Value::Array(g) if !g.is_empty()) {
+                return err_out(403, "capability_denied", Some("request: the presented chain forbids the mint (rule 4)"));
+            }
+        }
         if ctx.caller_cap.is_none() || !within(grants) {
             return err_out(403, "scope_exceeds_authority", None);
         }
@@ -433,9 +448,10 @@ impl Peer {
                 return err_out(403, "scope_exceeds_authority", None);
             }
         }
-        let created_at = now_ms();
         let params = ctx.params();
         let mut terms = vec![parent_term, ctx.caller_cap.and_then(|c| c.uint_field("expires_at"))];
+        // step 4's fourth term: created_at + ttl_in_force (rule 4), dropped where not representable.
+        terms.push(carry.as_ref().and_then(|c| super::core::duration_term(created_at, c.ttl)));
         if let Some((_, Some(entry))) = &ceiling {
             if entry.typ == "system/capability/policy-entry" && self.policy_entry_live(Some(entry)) {
                 terms.push(super::core::duration_term(created_at, entry.uint_field("ttl_ms")));
@@ -451,8 +467,25 @@ impl Peer {
             return err_out(403, "capability_expired", Some("request: the minted interval is empty"));
         }
         let Value::Array(g) = grants else { unreachable!() };
-        let minted = self.mint(grantee, g.clone(), parent.map(|p| ("parent", p)), created_at, expires_at, parent.is_none());
+        let minted = self.mint_carrying(
+            grantee,
+            g.clone(),
+            parent.map(|p| ("parent", p)),
+            created_at,
+            expires_at,
+            parent.is_none(),
+            carry.and_then(|c| c.depth),
+        );
         self.grant_outcome(minted)
+    }
+
+    /// §5.7 `mint_caveats` over the PRESENTED capability's chain (§5.5), resolved through the
+    /// request's view. A chain that does not resolve was already refused at verify; read as
+    /// the leaf alone here, which can only under-count a caveat, never invent one.
+    fn presented_carry(&self, ctx: &Ctx<'_>, presented: &Entity, created_at: u64) -> cap::MintCarry {
+        let resolve = cap::resolver(&ctx.env.included, &self.store);
+        let chain = cap::collect_chain(presented, &resolve).unwrap_or_else(|| vec![presented.clone()]);
+        cap::mint_caveats(&chain, created_at, created_at)
     }
 
     pub(crate) fn grant_outcome(&self, minted: Minted) -> Outcome {
@@ -584,6 +617,16 @@ impl Peer {
         if let Some(bad) = mint_readability_refusal(&grants).or_else(|| mint_peers_refusal(&grants)) {
             return bad;
         }
+        // core 0.8.4.18 configure's Order: classification, this path's 403, then rule 4
+        // (403 capability_denied, an empty entry excepted), then scope_exceeds_authority. The
+        // entry carries no caveats of its own: a token minted under it reads them through its
+        // `minted_under` (§4.4).
+        if let Some(c) = ctx.caller_cap {
+            let carry = self.presented_carry(ctx, c, now_ms());
+            if carry.denied && matches!(&grants, Value::Array(g) if !g.is_empty()) {
+                return err_out(403, "capability_denied", Some("configure: the presented chain forbids the mint (rule 4)"));
+            }
+        }
         if ctx.caller_cap.is_some() && !grants_within_capability(&self.local_peer, &grants, ctx.caller_cap, &resolve) {
             return err_out(403, "scope_exceeds_authority", Some("configure: the entry grants more than the caller's capability covers"));
         }
@@ -667,11 +710,23 @@ impl Peer {
             return err_out(403, "capability_denied", Some("register: a mint at no authority"));
         };
         let resolve = cap::resolver(&ctx.env.included, &self.store);
+        // core 0.8.4.18 register's pseudocode (rule 4, §5.7): judged as a delegation from the
+        // authority this access runs under, before scope; an empty grant scope passes nothing
+        // on and is never refused for a caveat. The grant carries no delegation_caveats: a
+        // later mint by the handler reads them through its `minted_under`.
+        let created_at = now_ms();
+        let carry = self.presented_carry(ctx, authority, created_at);
+        if carry.denied && !grant_scope.is_empty() {
+            return err_out(403, "capability_denied", Some("register: the presented chain forbids the mint (rule 4)"));
+        }
         if !grants_within_capability(local, &Value::Array(grant_scope.clone()), Some(authority), &resolve) {
             return err_out(403, "scope_exceeds_authority", Some("register: the handler's grant exceeds the authority of this access"));
         }
-        let created_at = now_ms();
-        let expiry = authority.uint_field("expires_at");
+        // rules 2 and 4: MIN_DEFINED(presented.expires_at, now + ttl in force), overflow dropped.
+        let expiry = [authority.uint_field("expires_at"), super::core::duration_term(created_at, carry.ttl)]
+            .into_iter()
+            .flatten()
+            .min();
         if expiry.is_some_and(|e| e <= created_at) {
             return err_out(403, "capability_expired", Some("register: the presented capability's expires_at is not later than the mint"));
         }
@@ -1101,4 +1156,209 @@ mod tests {
             assert_eq!((out.status, code(&out)), (400, Some("invalid_path")), "{dim}.{side}");
         }
     }
+
+    // ── core 0.8.4.18 -N, read from the text (catch-up 2026-12-21) ─────────────────────
+    //
+    //   U  cap::mint_caveats itself (§5.7): the least D_j - (j + 1); the least ttl; a denial
+    //      (no_delegation, a depth exhausted at any link, a caveat not understood) carries 0
+    //      and keeps the ttl; F372's overflow row (ours: admitted).
+    //   R  `request` step 2a: a denying chain is 403 capability_denied before step 3, unless the
+    //      ask is empty (minted, depth 0); an admitted chain's token carries what remains, and
+    //      its lifetime is within the ttl.
+    //   G  `register` and `configure` under a denying chain: 403 capability_denied; an empty
+    //      grant passes nothing on; the grant carries no caveats and is clamped by the ttl.
+    //   H  the handshake under an entry configured under a depth-2 chain carries depth 1.
+    // PLANTS (src/ edit, this module run, src/ restored): P-N-OFF0 (D_j - j), P-N-DEN0 (a denial
+    // carries no depth), P-N-REQ (request's refusal dropped), P-N-EMPTY (empty ask refused too),
+    // P-N-REGD (register's refusal dropped), P-N-HS (the handshake carries nothing).
+
+    fn caveated(p: &Peer, caveats: Vec<(&str, Value)>, grants: Vec<Value>) -> Entity {
+        let mut f = vec![
+            ("granter", model::bytes(&p.identity.identity_hash)),
+            ("grantee", model::bytes(&p.identity.identity_hash)),
+            ("grants", Value::Array(grants)),
+            ("created_at", Value::UInt(now_ms() - 1000)),
+        ];
+        if !caveats.is_empty() {
+            f.push(("delegation_caveats", model::map(caveats)));
+        }
+        Entity::make("system/capability/token", model::map(f))
+    }
+
+    fn everything() -> Value {
+        model::map(vec![("handlers", scope("*")), ("resources", scope("*")), ("operations", scope("*"))])
+    }
+
+    fn run_op(p: &Peer, caller: &Entity, uri: &str, op: &str, params: Entity, resource: Option<Value>) -> Outcome {
+        let exec = wire::make_execute(wire::ExecuteFields {
+            request_id: "n",
+            uri,
+            operation: op,
+            params,
+            resource,
+            author: Some(&p.identity.identity_hash),
+            capability: Some(&caller.hash),
+            audience: None,
+            expires_at: None,
+        });
+        let env = Envelope::new(exec.clone());
+        let conn = Conn::new();
+        let pattern = if uri == "system/handler" { "system/handler" } else { "system/capability" };
+        let handler_grant = p.validate_own_grant(pattern).ok().flatten();
+        let ctx = Ctx { exec: &exec, env: &env, conn: &conn, caller_cap: Some(caller), pattern: pattern.into(), handler_grant };
+        p.builtin(&ctx).unwrap()
+    }
+
+    fn ask(p: &Peer, caller: &Entity, grants: Vec<Value>) -> Outcome {
+        let params = Entity::make("system/capability/request", model::map(vec![("grants", Value::Array(grants))]));
+        run_op(p, caller, "system/capability", "request", params, None)
+    }
+
+    fn minted(o: &Outcome) -> Option<Entity> {
+        let th = o.result.bytes_field("token")?;
+        o.included.iter().find(|e| e.hash == th).cloned()
+    }
+
+    fn carried_depth(t: &Entity) -> Option<u64> {
+        match t.field("delegation_caveats") {
+            Some(c @ Value::Map(_)) => match model::map_get(c, "max_delegation_depth") {
+                Some(Value::UInt(d)) => Some(*d),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn link(caveats: Vec<(&str, Value)>) -> Entity {
+        let mut f = vec![("created_at", Value::UInt(1))];
+        if !caveats.is_empty() {
+            f.push(("delegation_caveats", model::map(caveats)));
+        }
+        Entity::make("system/capability/token", model::map(f))
+    }
+
+    fn d(n: u64) -> (&'static str, Value) {
+        ("max_delegation_depth", Value::UInt(n))
+    }
+    fn t(n: u64) -> (&'static str, Value) {
+        ("max_delegation_ttl", Value::UInt(n))
+    }
+    fn nd() -> (&'static str, Value) {
+        ("no_delegation", Value::Bool(true))
+    }
+
+    #[test]
+    fn n_u_mint_caveats() {
+        let now = now_ms();
+        let carry = |chain: Vec<Entity>| {
+            let c = cap::mint_caveats(&chain, now, now);
+            (c.denied, c.ttl, c.depth)
+        };
+        assert_eq!(carry(vec![link(vec![]), link(vec![])]), (false, None, None), "no caveats");
+        assert_eq!(carry(vec![link(vec![d(2)]), link(vec![])]), (false, None, Some(1)), "leaf depth 2 -> 1");
+        assert_eq!(carry(vec![link(vec![d(1)]), link(vec![])]), (false, None, Some(0)), "leaf depth 1 -> 0");
+        assert_eq!(carry(vec![link(vec![d(0)])]), (true, None, Some(0)), "leaf depth 0 -> denied");
+        assert_eq!(carry(vec![link(vec![]), link(vec![d(2)]), link(vec![])]), (false, None, Some(0)), "one hop above at 2 -> 0");
+        assert_eq!(carry(vec![link(vec![]), link(vec![d(3)]), link(vec![])]), (false, None, Some(1)), "one hop above at 3 -> 1");
+        assert_eq!(carry(vec![link(vec![]), link(vec![d(1)]), link(vec![])]), (true, None, Some(0)), "one hop above at 1 -> denied");
+        assert_eq!(carry(vec![link(vec![d(5)]), link(vec![d(2)])]), (false, None, Some(0)), "least term");
+        assert_eq!(carry(vec![link(vec![nd()])]), (true, None, Some(0)), "no_delegation");
+        assert_eq!(carry(vec![link(vec![t(60000)]), link(vec![t(30000)])]), (false, Some(30000), None), "least ttl");
+        assert_eq!(carry(vec![link(vec![nd(), t(5000)])]), (true, Some(5000), Some(0)), "a denial keeps the ttl");
+        assert_eq!(carry(vec![link(vec![("x_unknown", Value::Bool(true))])]), (true, None, Some(0)), "unknown caveat");
+        // F372 (ours): created_at + ttl not representable -> the ttl test passes; admitted.
+        assert_eq!(carry(vec![link(vec![t(u64::MAX)])]), (false, Some(u64::MAX), None), "F372 overflow admitted");
+    }
+
+    #[test]
+    fn n_r_request() {
+        let p = Peer::create(CreateOptions { seed: [0x52; 32], ..Default::default() });
+        let narrow = grant(scope("app/*"), scope("app/*"));
+        // ORDER: 2a before step 3 -- an ask outside the presented root under no_delegation.
+        let outside = grant(scope("other/*"), scope("other/*"));
+        let held = vec![grant(scope("app/*"), scope("app/*"))];
+        let o = ask(&p, &caveated(&p, vec![nd()], held.clone()), vec![outside]);
+        assert_eq!((o.status, code(&o)), (403, Some("capability_denied")), "ORDER: 2a precedes step 3");
+        let o = ask(&p, &caveated(&p, vec![nd()], held.clone()), vec![narrow.clone()]);
+        assert_eq!((o.status, code(&o)), (403, Some("capability_denied")), "no_delegation, non-empty ask");
+        assert!(minted(&o).is_none(), "no token on a refusal");
+        let o = ask(&p, &caveated(&p, vec![nd()], held.clone()), vec![]);
+        assert_eq!(o.status, 200, "an empty ask is minted: {:?}", o.result);
+        assert_eq!(minted(&o).and_then(|t| carried_depth(&t)), Some(0), "and carries depth 0");
+        let o = ask(&p, &caveated(&p, vec![d(2)], held.clone()), vec![narrow.clone()]);
+        assert_eq!(o.status, 200);
+        assert_eq!(minted(&o).and_then(|t| carried_depth(&t)), Some(1), "depth 2 -> the token carries 1");
+        let o = ask(&p, &caveated(&p, vec![t(60_000)], held.clone()), vec![narrow.clone()]);
+        let tok = minted(&o).expect("minted under a ttl");
+        let (cr, ex) = (tok.uint_field("created_at").unwrap(), tok.uint_field("expires_at").expect("clamped"));
+        assert!(ex <= cr + 60_000, "lifetime within the ttl");
+        let o = ask(&p, &caveated(&p, vec![t(0)], held.clone()), vec![narrow.clone()]);
+        assert_eq!((o.status, code(&o)), (403, Some("capability_expired")), "a ttl of 0 leaves no lifetime");
+        let o = ask(&p, &caveated(&p, vec![], held), vec![narrow]);
+        assert_eq!(o.status, 200, "CONTROL: no caveats");
+        assert_eq!(minted(&o).and_then(|t| carried_depth(&t)), None, "CONTROL: carries none");
+    }
+
+    fn register_req(pattern: &str, scope_: Vec<Value>) -> (Entity, Value) {
+        let req = Entity::make(
+            "system/handler/register-request",
+            model::map(vec![
+                ("manifest", model::map(vec![("name", model::text(pattern)), ("operations", model::map(vec![("run", model::map(vec![]))]))])),
+                ("requested_scope", Value::Array(scope_)),
+            ]),
+        );
+        let res = model::map(vec![("targets", model::text_array(&[&format!("system/handler/{pattern}")]))]);
+        (req, res)
+    }
+
+    #[test]
+    fn n_g_register_and_configure() {
+        let p = Peer::create(CreateOptions { seed: [0x53; 32], ..Default::default() });
+        let tget = grant(scope("system/tree"), scope("app/*"));
+        let reg = |caller: &Entity, pat: &str, sc: Vec<Value>| {
+            let (req, res) = register_req(pat, sc);
+            run_op(&p, caller, "system/handler", "register", req, Some(res))
+        };
+        let denying = caveated(&p, vec![d(0)], vec![everything()]);
+        let o = reg(&denying, "app/n/g1", vec![tget.clone()]);
+        assert_eq!((o.status, code(&o)), (403, Some("capability_denied")), "register under a denying chain");
+        assert!(p.store.get_at(&format!("/{}/system/handler/app/n/g1", p.local_peer)).is_none(), "nothing installed");
+        let o = reg(&denying, "app/n/g2", vec![]);
+        assert_eq!(o.status, 200, "an empty grant scope passes nothing on: {:?}", o.result);
+        let ttl = caveated(&p, vec![t(60_000)], vec![everything()]);
+        let o = reg(&ttl, "app/n/g3", vec![tget.clone()]);
+        assert_eq!(o.status, 200, "CONTROL: {:?}", o.result);
+        let g = p.store.get_at(&format!("/{}/system/capability/grants/app/n/g3", p.local_peer)).expect("granted");
+        assert!(g.field("delegation_caveats").is_none(), "the grant carries no caveats of its own");
+        assert!(g.uint_field("expires_at").is_some_and(|e| e <= g.uint_field("created_at").unwrap() + 60_000), "clamped by the ttl");
+        // configure under a denying chain
+        let conf = |caller: &Entity, grants: Vec<Value>| {
+            let params = Entity::make(
+                "system/capability/policy-entry",
+                model::map(vec![("peer_pattern", model::text("default")), ("grants", Value::Array(grants))]),
+            );
+            run_op(&p, caller, "system/capability", "configure", params, None)
+        };
+        let o = conf(&denying, vec![tget]);
+        assert_eq!((o.status, code(&o)), (403, Some("capability_denied")), "configure under a denying chain");
+        let o = conf(&denying, vec![]);
+        assert_eq!(o.status, 200, "configure: an empty entry passes nothing on: {:?}", o.result);
+    }
+
+    #[test]
+    fn n_h_handshake_carries_the_configured_chain() {
+        let p = Peer::create(CreateOptions { seed: [0x54; 32], ..Default::default() });
+        let y = crate::peer::identity::Identity::of_seed([0x55; 32]);
+        let caller = caveated(&p, vec![d(2)], vec![everything()]);
+        p.store.put_entity(&caller);
+        let params = Entity::make(
+            "system/capability/policy-entry",
+            model::map(vec![("peer_pattern", model::text(&y.peer_id)), ("grants", Value::Array(vec![grant(scope("system/tree"), scope("app/*"))]))]),
+        );
+        let o = run_op(&p, &caller, "system/capability", "configure", params, None);
+        assert_eq!(o.status, 200, "configured: {:?}", o.result);
+        let tok = p.mint_handshake_token(&y.peer_entity, &y.peer_id).token;
+        assert_eq!(carried_depth(&tok), Some(1), "the handshake token carries depth 1 (2 - 1)");
+    }
 }
+

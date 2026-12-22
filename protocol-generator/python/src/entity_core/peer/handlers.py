@@ -41,6 +41,7 @@ from .capability import (
     peer_relative_of,
 )
 from .capability import effective_targets as _cap_effective_targets
+from .capability import MintCarry, collect_chain, mint_caveats
 from .._varint import decode_varint
 from ..content_hash import content_hash
 from .identity import verify_signature
@@ -778,6 +779,14 @@ def _retain_chain(p, ctx: DispatchCtx) -> bool:
     return True
 
 
+def _presented_carry(p, ctx: DispatchCtx, presented: Entity, created_at: int) -> MintCarry:
+    """§5.7 ``mint_caveats`` over the PRESENTED capability's chain (§5.5), resolved through the
+    request's view (a chain that does not resolve was refused at verify; read as the leaf alone
+    here, which can only under-count a caveat). Shared by request, configure and register."""
+    chain = collect_chain(presented, cap_resolve(ctx.included, p.store)) or [presented]
+    return mint_caveats(chain, created_at)
+
+
 class CapabilityHandler:
     def __init__(self, p) -> None:
         self.p = p
@@ -808,13 +817,22 @@ class CapabilityHandler:
                or _mint_never_match_refusal(p.local_peer, req_grants))
         if bad is not None:
             return bad
+        # core 0.8.4.18 `request` step 2a (§6.2 rule 4): judged as a delegation from the presented
+        # capability, before step 3; a denying chain is 403 capability_denied unless the ask is
+        # empty (minted, depth 0). `delegate` (a parent) is bounded by its parent link.
+        created_at = p.now_millis()
+        carry = (_presented_carry(self.p, ctx, ctx.caller_cap, created_at)
+                 if parent is None and ctx.has_cap and ctx.caller_cap is not None else None)
+        if carry is not None and carry.denied and isinstance(req_grants, list) and req_grants:
+            return Outcome.err(403, "capability_denied", "request: the presented chain forbids the mint (rule 4)")
         if not ctx.has_cap or not within(req_grants):
             return Outcome.err(403, "scope_exceeds_authority")
         if ceiling is not None and not _grants_within_framed(p.local_peer, p.local_peer, req_grants, ceiling[0]):
             return Outcome.err(403, "scope_exceeds_authority")
-        created_at = p.now_millis()
         params = _params_entity(ctx.exec)
         terms = [parent_term, ctx.caller_cap.uint("expires_at") if ctx.caller_cap is not None else None]
+        # step 4's fourth term: created_at + ttl_in_force (rule 4), dropped where not representable.
+        terms.append(_duration_term(created_at, carry.ttl) if carry is not None else None)
         entry = ceiling[1] if ceiling is not None else None
         if entry is not None and entry.type == "system/capability/policy-entry" and p.policy_entry_live(entry):
             terms.append(_duration_term(created_at, entry.uint("ttl_ms")))
@@ -825,7 +843,8 @@ class CapabilityHandler:
         if parent is None and expires_at is not None and expires_at <= created_at:
             return Outcome.err(403, "capability_expired", "request: the minted interval is empty")
         token, sig = p.mint_token(grantee_hash, req_grants, parent, created_at, expires_at,
-                                  record=parent is None)
+                                  record=parent is None,
+                                  carried_depth=carry.depth if carry is not None else None)
         return Outcome.ok(
             Entity.make("system/capability/grant", {"token": bytes(token.hash)}),
             token,
@@ -938,6 +957,13 @@ class CapabilityHandler:
         bad = _mint_readability_refusal(g) or _mint_peers_refusal(g)
         if bad is not None:
             return bad
+        # core 0.8.4.18 configure's Order: classification, this path's 403, then rule 4 (403
+        # capability_denied, an empty entry excepted), then scope_exceeds_authority. The entry
+        # carries no caveats: a token minted under it reads them through `minted_under` (§4.4).
+        if ctx.has_cap and ctx.caller_cap is not None:
+            carry = _presented_carry(self.p, ctx, ctx.caller_cap, p.now_millis())
+            if carry.denied and isinstance(g, list) and g:
+                return Outcome.err(403, "capability_denied", "configure: the presented chain forbids the mint (rule 4)")
         if ctx.has_cap and not _grants_within_capability(p.local_peer, g, ctx.caller_cap, resolve):
             return Outcome.err(403, "scope_exceeds_authority",
                                "configure: the entry grants more than the caller's capability covers")
@@ -1033,11 +1059,19 @@ class HandlersHandler:
         authority = ctx.caller_cap if ctx.has_cap else None
         if authority is None:
             return Outcome.err(403, "capability_denied", "register: a mint at no authority")
+        # core 0.8.4.18 register's pseudocode (rule 4, §5.7): judged as a delegation from the
+        # authority this access runs under, before scope; an empty grant scope is never refused
+        # for a caveat. The grant carries no delegation_caveats of its own.
+        created_at = p.now_millis()
+        carry = _presented_carry(self.p, ctx, authority, created_at)
+        if carry.denied and grant_scope:
+            return Outcome.err(403, "capability_denied", "register: the presented chain forbids the mint (rule 4)")
         if not _grants_within_capability(p.local_peer, grant_scope, authority, cap_resolve(ctx.included, p.store)):
             return Outcome.err(403, "scope_exceeds_authority",
                                "register: the handler's grant exceeds the authority of this access")
-        created_at = p.now_millis()
-        expiry = authority.uint("expires_at")
+        # rules 2 and 4: MIN_DEFINED(presented.expires_at, now + ttl in force), overflow dropped.
+        expiry_terms = [t for t in (authority.uint("expires_at"), _duration_term(created_at, carry.ttl)) if t is not None]
+        expiry = min(expiry_terms) if expiry_terms else None
         if expiry is not None and expiry <= created_at:
             return Outcome.err(403, "capability_expired",
                                "register: the presented capability's expires_at is not later than the mint")

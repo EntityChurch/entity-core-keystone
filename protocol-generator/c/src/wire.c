@@ -268,6 +268,10 @@ bool ec_execute_fields_typed(const ec_entity *exec)
         { "deliver_to", mt_delivery },         /* system/delivery-spec */
         { "author", mt_hash },                 /* system/hash */
         { "capability", mt_hash },             /* system/hash */
+        /* core 0.8.4.11 §3.2 declares deliver_token: system/hash -- a §3.2 member, judged ahead
+         * of the signature (-C Am. 9 row 66). BEFORE (until 2026-12-21): absent here, so
+         * deliver_token: 5 under a forged signature answered 401. */
+        { "deliver_token", mt_hash },          /* system/hash */
         { "audience", mt_text },               /* system/peer-id */
         { "expires_at", mt_uint },             /* primitive/uint */
     };

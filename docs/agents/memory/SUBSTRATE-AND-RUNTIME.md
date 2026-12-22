@@ -708,3 +708,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   (elaborate 73, c.o 19, run 59; 2972/2972). **Not done:** splitting the module. What is left is elaboration, about 50 s
   for a 15k-line move. **Transfers:** any peer whose test suite is one huge generated-C or LLVM unit compiled at the
   release level pays this on every edit. Check a slow S2 for the one compile step before suspecting the tests.
+- **THE READER'S END IS AN EVENT EVERY WAITER MUST HEAR — a waiter woken only by `close()` hangs when the transport
+  breaks on its own.** python, 2026-12-21: `TransportIO.outbound` waited on a condition that only `close()` and a routed
+  response signalled. A dialed session's reader thread returned on EOF with nothing after it, so when harness peer B
+  broke the transport under a second echo, the outbound request waited forever and the oracle's
+  `origination.a_send_the_transport_breaks_under_answers_503_and_is_not_resent` read no answer in 20 s (3 of 3 runs; the
+  row is new at the 97833e33 oracle, so the committed report never carried it). Fix: `read_loop` wraps the loop and, in
+  `finally`, sets `_read_ended` and notifies; `outbound` returns None on it and the caller answers `503
+  connection_broken`. **Enforcement:** the oracle row, and `tests/peer/test_transport_break_ends_the_wait.py` (red before
+  the fix). **Check at a new peer:** wherever a request waits on a connection, find what ends that wait when the read
+  side stops, not only when someone closes.

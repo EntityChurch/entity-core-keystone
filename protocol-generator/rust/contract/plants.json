@@ -1,11 +1,11 @@
 {
- "_comment": "Defects planted in a SCRATCH COPY of this peer by tools/peer-contract/plant.py. Each must turn every case in expect_fail red; an unplanted run of the same copy must be all green first. This is what shows the suite can fail on this peer \u2014 a suite that has never gone red has measured nothing. Anchors are exact source text and the plant tool refuses to run a plant whose anchor is absent.",
+ "_comment": "Defects planted in a SCRATCH COPY of this peer by tools/peer-contract/plant.py. Each must turn every case in expect_fail red; an unplanted run of the same copy must be all green first. This is what shows the suite can fail on this peer — a suite that has never gone red has measured nothing. Anchors are exact source text and the plant tool refuses to run a plant whose anchor is absent.",
  "plants": [
   {
    "name": "read-site-dead",
    "file": "src/peer/core.rs",
-   "anchor": ".get(&stripped)\n                    .map(|(_, h)| h.clone());",
-   "replacement": ".get(&stripped)\n                    .map(|(_, h)| h.clone())\n                    .filter(|_| false);",
+   "anchor": ".get(&stripped)\n            .map(|(_, h)| h.clone());",
+   "replacement": ".get(&stripped)\n            .map(|(_, h)| h.clone())\n            .filter(|_| false);",
    "expect_fail": [
     "install.handler/witness",
     "embed.host_main/composed-host-serves-fixtures"
@@ -80,8 +80,8 @@
   {
    "name": "path-permission-ignores-operation",
    "file": "src/peer/capability.rs",
-   "anchor": "&& matches_scope(local_peer, operation, &g.operations, ScopeKind::Id)",
-   "replacement": "&& true",
+   "anchor": "            && matches_scope(local_peer, operation, &g.operations, Kind::Id)\n            && peers_match(local_peer, local_peer, &default_peers(local_peer, g))\n            && matches_scope(frame, &cp, &g.resources, Kind::Path)",
+   "replacement": "            && true\n            && peers_match(local_peer, local_peer, &default_peers(local_peer, g))\n            && matches_scope(frame, &cp, &g.resources, Kind::Path)",
    "expect_fail": [
     "authority.path_permission/deny-operation"
    ]
@@ -89,8 +89,8 @@
   {
    "name": "evaluator-before-literal-floor",
    "file": "src/peer/core.rs",
-   "anchor": "        if expr.typ == \"compute/literal\" {\n            let value = expr.field(\"value\")",
-   "replacement": "        if let Some(ev) = self.expression_evaluator() {\n            let request = ExpressionRequest { expression_path: &expr_path, expression: &expr, handler_entity };\n            if let Some(r) = ev.evaluate(&request, ctx) { return r; }\n        }\n        if expr.typ == \"compute/literal\" {\n            let value = expr.field(\"value\")",
+   "anchor": "        if expr.typ == \"compute/literal\" {\n            let Some(value) = expr.field(\"value\").cloned() else {",
+   "replacement": "        if let Some(ev) = self.expression_evaluator() {\n            let request = ExpressionRequest { expression_path: &expr_path, expression: &expr, handler_entity: &he };\n            if let Some(r) = ev.evaluate(&request, ctx) { return r; }\n        }\n        if expr.typ == \"compute/literal\" {\n            let Some(value) = expr.field(\"value\").cloned() else {",
    "expect_fail": [
     "install.evaluator/literal-floor-first"
    ]

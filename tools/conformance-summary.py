@@ -11,7 +11,7 @@ from the same committed inputs every gate reads, and `make lint` (`--check`) rec
 and fails if the committed copy differs. A reader of the file therefore reads the tree.
 
 Inputs, each with one canonical home:
-    tools/peer-tiers.tsv                                   tier + spec_pin (the text a peer is built to)
+    tools/peer-tiers.tsv                                   tier + spec_pin (the text a peer is built to; not last_measured_pin)
     tools/oracle-pin.env                                   the current text and the current check set
     tools/draft-rows.toml                                  FAILs that are declared draft rows
     protocol-generator/<peer>/status/CONFORMANCE-REPORT.json   the measurement
@@ -78,11 +78,16 @@ def build():
     pin = pin_values()
     current_text = pin["spec_snapshot"].split()[0].lstrip("v")
     current_set = pin["core_executed_check_set_digest"].split()[0]
+    # The digest covers what the file is BUILT FROM, field by field, never a whole input file: the
+    # roster also carries `last_measured_pin`, which a scratch census rewrites and nothing here
+    # reads, so hashing its bytes failed `--check` after every scratch census (2026-12-21).
+    rows = roster()
     src = hashlib.sha256()
-    for p in (ROSTER, PIN, DRAFTS):
-        src.update(p.read_bytes())
+    src.update(json.dumps([[r["peer"], r["tier"], r["spec_pin"]] for r in rows]).encode())
+    src.update(json.dumps([current_text, current_set, pin["core_gate_fingerprint"], pin["check_set_digest"]]).encode())
+    src.update(DRAFTS.read_bytes())
     peers, as_of = [], ""
-    for r in roster():
+    for r in rows:
         rp = REPO / "protocol-generator" / r["peer"] / "status" / "CONFORMANCE-REPORT.json"
         raw = rp.read_bytes()
         src.update(raw)

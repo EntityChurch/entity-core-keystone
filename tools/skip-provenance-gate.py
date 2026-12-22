@@ -96,12 +96,13 @@ ALLOWLIST = {
     ("ocaml", "security", "renew_of_an_empty_assembly_is_an_empty_grant"),
     ("swift", "security", "renew_of_an_empty_assembly_is_an_empty_grant"),
     #
-    # ---- capability/{caveat_mint_role_define_…, role_chain_deny_1_…}, THE 5 M1 PEERS, added 2026-12-21 ----
+    # ---- capability/{caveat_mint_role_define_…, role_chain_deny_1_…}, THE 5 M1 PEERS, added 2026-12-21; java, python,
+    # c and rust added the same day, at their first report at the 97833e33 pin ----
     # Two capability-category rows the oracle marks NOT-APPLICABLE because the peer serves no `system/role`
     # (CAVEAT-MINT-9, core -N Am. 2's role `define` arm, and ROLE-CHAIN-DENY-1, EXTENSION-ROLE's draft). ROLE is an
     # extension no generated peer hosts, so neither row can reach a verdict here; the rest of -N's rows are reached
     # through core handlers. THE DISCLOSURE: CONFORMANCE-MATRIX.md footnote 15 (2026-12-21) and its 2026-12-21 note.
-    # REMOVE these ten lines if a generated peer ever serves system/role.
+    # REMOVE these eighteen lines if a generated peer ever serves system/role.
     ("go", "capability", "caveat_mint_role_define_under_a_denying_chain_refuses_before_its_first_write"),
     ("go", "capability", "role_chain_deny_1_re_derive_under_a_denying_chain_is_refused_whole"),
     ("haskell", "capability", "caveat_mint_role_define_under_a_denying_chain_refuses_before_its_first_write"),
@@ -112,6 +113,14 @@ ALLOWLIST = {
     ("ocaml", "capability", "role_chain_deny_1_re_derive_under_a_denying_chain_is_refused_whole"),
     ("swift", "capability", "caveat_mint_role_define_under_a_denying_chain_refuses_before_its_first_write"),
     ("swift", "capability", "role_chain_deny_1_re_derive_under_a_denying_chain_is_refused_whole"),
+    ("java", "capability", "caveat_mint_role_define_under_a_denying_chain_refuses_before_its_first_write"),
+    ("java", "capability", "role_chain_deny_1_re_derive_under_a_denying_chain_is_refused_whole"),
+    ("python", "capability", "caveat_mint_role_define_under_a_denying_chain_refuses_before_its_first_write"),
+    ("python", "capability", "role_chain_deny_1_re_derive_under_a_denying_chain_is_refused_whole"),
+    ("c", "capability", "caveat_mint_role_define_under_a_denying_chain_refuses_before_its_first_write"),
+    ("c", "capability", "role_chain_deny_1_re_derive_under_a_denying_chain_is_refused_whole"),
+    ("rust", "capability", "caveat_mint_role_define_under_a_denying_chain_refuses_before_its_first_write"),
+    ("rust", "capability", "role_chain_deny_1_re_derive_under_a_denying_chain_is_refused_whole"),
     #
     # ---- python, the 19 NOT-APPLICABLE rows of its report at the 0.8.4.15 pin, added 2026-12-10 ----
     # As java's below: no `system/signature:keep` handler (conditional, SUITE §2) and RENEW-EMPTY-1. THE DISCLOSURE:

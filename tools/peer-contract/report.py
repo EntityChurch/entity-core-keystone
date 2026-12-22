@@ -19,9 +19,14 @@ VERDICT RULES — the same function `--check` recomputes, so a report cannot say
                        None ran → `unknown`.
   MODULE               `pass`, or `declined` when the peer's contract/declined.toml says so with a
                        reason. Anything else → the verdict it measured (never silently declined).
-  core conformance     the peer's COMMITTED status/CONFORMANCE-REPORT.json: 0 failed, executed
-                       check set equal to tools/oracle-pin.env's core_executed_check_set_digest,
-                       no budget_exhausted category.
+  core conformance     the peer's COMMITTED status/CONFORMANCE-REPORT.json: 0 UNDECLARED failed,
+                       executed check set equal to tools/oracle-pin.env's
+                       core_executed_check_set_digest, no budget_exhausted category. A FAIL
+                       declared for the peer in tools/draft-rows.toml tests a draft, not the
+                       pinned text (operator, 2026-12-10), and is counted in
+                       failed_declared_draft, never dropped. --check RECOMPUTES this from the
+                       committed conformance report and the current pin; it never trusts the
+                       core block a report carries.
   certified            core ok, every REQUIRED `pass`, every MODULE `pass` or `declined`.
 
 Usage:
@@ -40,6 +45,11 @@ import sys
 import tomllib
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
+
+import importlib.util  # noqa: E402
+_spec = importlib.util.spec_from_file_location("draft_rows_gate", REPO / "tools" / "draft-rows-gate.py")
+DR = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(DR)
 CONTRACT_DIR = REPO / "protocol-generator" / "shared" / "peer-contract"
 CONTRACT_FILES = ["requirements.toml", "CONTRACT-DRAFT.md", "FIXTURE-HOST.md"]
 PIN = REPO / "tools" / "oracle-pin.env"
@@ -100,7 +110,12 @@ def core_summary(peer, root=REPO):
                       if "budget_exhausted" in (c.get("message") or "")})
     s = doc.get("summary", {})
     pinned = pinned_core_digest()
-    ok = s.get("failed", 1) == 0 and executed == pinned and not starved
+    fails = DR.failing(doc)
+    # draft-rows.toml declares rows at the CURRENT check set only (as tools/conformance-summary.py).
+    declared = fails & DR.declared_for(root, peer) if executed == pinned else set()
+    undeclared = fails - declared
+    ok = (s.get("failed", 1) == len(fails) and not undeclared
+          and executed == pinned and not starved)
     return {
         "report": str(path.relative_to(root)),
         "report_sha256": hashlib.sha256(raw).hexdigest(),
@@ -108,6 +123,7 @@ def core_summary(peer, root=REPO):
         "pinned_check_set_digest": pinned,
         "total": s.get("total"), "passed": s.get("passed"), "warned": s.get("warned"),
         "failed": s.get("failed"), "skipped": s.get("skipped"),
+        "failed_declared_draft": len(declared), "failed_undeclared": len(undeclared),
         "skips_note": "core-profile carve-out skips; every one is explained by tools/skip-provenance-gate.py",
         "starved_categories": starved,
         "ok": ok,
@@ -298,6 +314,27 @@ def check_report(peer, doc, registry, current):
     return errors
 
 
+def wire_consistency(peer):
+    """run.sh's refusal, made a lint error: a peer pinned at 0.8.4+ cannot declare the legacy wire.
+    Until 2026-12-21 this was checked only when someone ran the contract, so rust's certification
+    sat unrunnable from its catch-up until then."""
+    env = REPO / "protocol-generator" / peer / "contract" / "artifacts.env"
+    if not env.is_file():
+        return []
+    m = re.search(r'^KPC_WIRE="([^"]*)"', env.read_text(), re.M)
+    wire = m.group(1) if m else ""
+    if wire not in ("legacy-0.8.2.31", "session-0.8.4.11"):
+        return [f"{peer}: contract/artifacts.env declares KPC_WIRE={wire!r}"]
+    pin = ""
+    for line in (REPO / "tools" / "peer-tiers.tsv").read_text().splitlines():
+        f = line.split("\t")
+        if f and f[0] == peer and len(f) > 3:
+            pin = f[3]
+    if wire == "legacy-0.8.2.31" and pin and not pin.startswith("0.8.2."):
+        return [f"{peer}: pinned at {pin} but declares {wire} (tools/peer-contract/run.sh refuses it)"]
+    return []
+
+
 def check(quiet=False):
     """Recompute every committed report's verdict from its own rows, and say which are stale."""
     reports = sorted(REPO.glob("protocol-generator/*/status/KEYSTONE-PEER-REPORT.json"))
@@ -309,6 +346,15 @@ def check(quiet=False):
         peer = p.parent.parent.name
         doc = json.loads(p.read_text())
         errors += check_report(peer, doc, registry, current)
+        if doc.get("verdict") == "certified":
+            # The committed core block is evidence of the day it was written; the pin moves after it.
+            core = core_summary(peer)
+            if not core["ok"]:
+                errors.append(f"{peer}: certified, but its committed CONFORMANCE-REPORT.json does not compute "
+                              f"core ok at the current pin (executed {str(core.get('executed_check_set_digest'))[:12]}, "
+                              f"pinned {str(core.get('pinned_check_set_digest'))[:12]}, "
+                              f"undeclared FAILs {core.get('failed_undeclared')}): re-run it")
+        errors += wire_consistency(peer)
         if doc.get("contract_digest") != current:
             stale.append(peer)
     if errors:

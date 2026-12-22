@@ -374,11 +374,20 @@ final class Handlers {
             }
             // Mints at a caller's request: scope, time, revocation (§6.2 rules 1–3)
             Entity presented = ctx.callerCap();
+            // core 0.8.4.18 register's pseudocode (rule 4, §5.7): judged as a delegation from the
+            // authority this access runs under, before scope; an empty grant scope is never refused
+            // for a caveat. The grant carries no delegation_caveats of its own.
+            long now = peer.now();
+            Caps.MintCarry carry = Mint.carry(presented, ctx, now, peer.skew());
+            if (carry.denied() && !grantScope.isEmpty()) {
+                return Outcome.err(403, "capability_denied", "the presented chain forbids the mint (rule 4)");
+            }
             if (!Mint.covered(grantScope, presented, ctx)) {
                 return Outcome.err(403, "scope_exceeds_authority");
             }
-            long now = peer.now();
-            BigInteger presentedExp = V.uint(presented.present("expires_at"));
+            // rules 2 and 4: MIN_DEFINED(presented.expires_at, now + ttl in force), overflow dropped.
+            BigInteger presentedExp = Peer.minDefined(V.uint(presented.present("expires_at")),
+                    Peer.durationTerm(now, carry.ttl()));
             if (presentedExp != null && presentedExp.compareTo(BigInteger.valueOf(now)) <= 0) {
                 return Outcome.err(403, "capability_expired");
             }
@@ -439,6 +448,15 @@ final class Handlers {
          * §6.2 rule 1 / §5.5a surface 4: every grant minted (read in this peer's frame) is covered
          * by some grant of the presented capability (read in its granter's frame).
          */
+        /**
+         * §5.7 {@code mint_caveats} over the PRESENTED capability's chain (§5.5), from the request's
+         * view (a chain that does not resolve was refused at verify; read as collected here, which
+         * can only under-count a caveat).
+         */
+        static Caps.MintCarry carry(Entity presented, Ctx ctx, long createdAt, long skew) {
+            return Caps.mintCaveats(Caps.collect(presented, ctx.view()).links(), createdAt, skew);
+        }
+
         static boolean covered(List<EcfValue> minted, Entity presented, Ctx ctx) {
             String local = ctx.local();
             String frame = Caps.frameOf(presented, local, ctx.view());
@@ -547,22 +565,30 @@ final class Handlers {
             List<EcfValue> grants = V.array(p.get("grants"));
             Entity authorId = ctx.view().get(ctx.author());
             Peer.Policy policy = peer.policyFor(ctx.author(), PeerIds.peerIdOf(authorId));
+            // core 0.8.4.18 request step 2a (§6.2 rule 4): judged as a delegation from the presented
+            // capability, before step 3; a denying chain is 403 capability_denied unless the ask is
+            // empty (minted, depth 0).
+            long created = peer.now();
+            Caps.MintCarry carry = Mint.carry(ctx.callerCap(), ctx, created, peer.skew());
+            if (carry.denied() && !grants.isEmpty()) {
+                return Outcome.err(403, "capability_denied", "the presented chain forbids the mint (rule 4)");
+            }
             if (!Mint.covered(grants, ctx.callerCap(), ctx)) {
                 return Outcome.err(403, "scope_exceeds_authority");
             }
             if (policy != null && !(policy.live() ? Mint.coveredLocal(grants, policy.grants(), ctx.local()) : grants.isEmpty())) {
                 return Outcome.err(403, "scope_exceeds_authority");
             }
-            long created = peer.now();
             BigInteger exp = Peer.minDefined(
                     V.uint(ctx.callerCap().present("expires_at")),
                     policy == null ? null : Peer.durationTerm(created, policy.ttlMs()),
                     Peer.durationTerm(created, V.uint(ttlV)),
-                    policy != null && policy.live() ? policy.expiresAt() : null);
+                    policy != null && policy.live() ? policy.expiresAt() : null,
+                    Peer.durationTerm(created, carry.ttl()));   // step 4's fourth term (rule 4)
             if (exp != null && exp.compareTo(BigInteger.valueOf(created)) <= 0) {
                 return Outcome.err(403, "capability_expired");
             }
-            Peer.Minted m = peer.mint(ctx.author(), grants, null, created, exp, null, true);
+            Peer.Minted m = peer.mint(ctx.author(), grants, null, created, exp, null, true, carry.depth());
             peer.recordIssuance(m.token());
             return grantOut(m, List.of());
         }
@@ -686,6 +712,12 @@ final class Handlers {
             }
             List<EcfValue> grants = V.array(p.get("grants"));
             Entity presented = ctx.callerCap();
+            // core 0.8.4.18 configure's Order: classification, this path's 403, then rule 4 (403
+            // capability_denied, an empty entry excepted), then scope_exceeds_authority. The entry
+            // carries no caveats: a token minted under it reads them through minted_under (§4.4).
+            if (Mint.carry(presented, ctx, peer.now(), peer.skew()).denied() && !grants.isEmpty()) {
+                return Outcome.err(403, "capability_denied", "the presented chain forbids the mint (rule 4)");
+            }
             if (!Mint.covered(grants, presented, ctx)) {
                 return Outcome.err(403, "scope_exceeds_authority");
             }

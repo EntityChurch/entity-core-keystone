@@ -1,6 +1,6 @@
 /
   Type-registry core vectors (DERIVED from the specification's type blocks)
-  Source:  ENTITY-CORE-PROTOCOL.md 0.8.4.15 (sha256 9f2e95fda52c98cf315721bcb34cd38d7870f2c359e18f3dd203e6fe09b55fac)
+  Source:  ENTITY-CORE-PROTOCOL.md 0.8.4.18 (sha256 968d25c567ac1678facc657031c5e717407d0a5534a27803a2c4d727b3c96cb2)
            ENTITY-NATIVE-TYPE-SYSTEM.md 4.15 (sha256 e91e96a0cc8f3f0355f935c86b7ab7424c158abb053f21308e4da8467a476acc)
   Rule:    ENTITY-CORE-PROTOCOL.md §9.5, "A core block determines its published
            entity": each type is its home block, rendered as the rule states.

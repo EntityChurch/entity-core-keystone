@@ -72,6 +72,13 @@ class TransportIO:
         #: caller test verifies the response's signature under its identity key.
         self._remote_peer_of = remote_peer_of
         self._closed = False
+        #: The reader has stopped: the transport ended (or the session failed), so no response
+        #: can arrive. Every waiter in :meth:`outbound` returns None (§6.11(c), §6.12: the caller
+        #: answers 503 connection_broken). BEFORE (until 2026-12-21): only :meth:`close` woke a
+        #: waiter, and a dialed session's reader returned without one, so a request whose
+        #: transport broke waited forever (origination row
+        #: a_send_the_transport_breaks_under_answers_503_and_is_not_resent, 3 of 3 runs).
+        self._read_ended = False
         #: Admitted EXECUTEs not yet answered (§4.0 *Close*: answer what was admitted).
         self.inflight = 0
         #: The session ended on a rule that sends no byte (§4.0).
@@ -126,7 +133,7 @@ class TransportIO:
         (§6.11 demux).  Returns None if the connection closes first."""
         request_id = req.root.text("request_id") or ""
         with self._cond:
-            if self._closed:
+            if self._closed or self._read_ended:
                 return None
             self._waiting[request_id] = req.name()
         try:
@@ -136,7 +143,7 @@ class TransportIO:
                 self._waiting.pop(request_id, None)
             return None
         with self._cond:
-            while request_id not in self._pending and not self._closed:
+            while request_id not in self._pending and not self._closed and not self._read_ended:
                 self._cond.wait()
             self._waiting.pop(request_id, None)
             return self._pending.pop(request_id, None)
@@ -183,7 +190,16 @@ class TransportIO:
 
     def read_loop(self, on_execute: Callable[[Envelope], None]) -> None:
         """§6.11 demux: EXECUTE_RESPONSE -> route; EXECUTE -> member types, then
-        dispatch on its own thread (§4.8); anything else -> 400 invalid_request."""
+        dispatch on its own thread (§4.8); anything else -> 400 invalid_request.
+        When it returns, every outstanding :meth:`outbound` wait ends (``_read_ended``)."""
+        try:
+            self._read_loop(on_execute)
+        finally:
+            with self._cond:
+                self._read_ended = True
+                self._cond.notify_all()
+
+    def _read_loop(self, on_execute: Callable[[Envelope], None]) -> None:
         from .member_types import member_types_refusal
         from .wire import FrameTooLargeError, discard_exact, envelope_of_frame, framing_refusal, pre_admission_refusal
 

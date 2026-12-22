@@ -12,12 +12,7 @@
     {
       "text": "0.8.4.18",
       "current": true,
-      "peers": 5
-    },
-    {
-      "text": "0.8.4.15",
-      "current": false,
-      "peers": 4
+      "peers": 9
     },
     {
       "text": "0.8.2.31",
@@ -26,7 +21,7 @@
     }
   ],
   "as_of": "2026-12-21",
-  "source_digest": "sha256:6fa2c65aea3e7ac5277dc50d66894c744fb401af7f9a196bf0664478702261d0",
+  "source_digest": "sha256:c7a92056b581ed8d3bc307f8a8ac104d56467d775902f6ab7041443b07d42c21",
   "peers": [
     {
       "peer": "go",
@@ -200,21 +195,21 @@
       "peer": "java",
       "tier": "M2",
       "deployable": true,
-      "built_to_text": "0.8.4.15",
-      "at_current_text": false,
+      "built_to_text": "0.8.4.18",
+      "at_current_text": true,
       "measured": {
-        "date": "2026-12-10",
+        "date": "2026-12-21",
         "profile": "core",
-        "executed_check_set_digest": "sha256:b35e97eb27edb5fa477c3613da4abd36fa6d136399de579a873fbf570298cbfa",
-        "at_current_check_set": false,
+        "executed_check_set_digest": "sha256:80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
+        "at_current_check_set": true,
         "budget_exhausted": false,
-        "total": 1065,
-        "passed": 600,
+        "total": 1077,
+        "passed": 615,
         "warned": 328,
-        "failed": 7,
-        "skipped": 130,
-        "failed_declared_draft": null,
-        "failed_undeclared": null
+        "failed": 1,
+        "skipped": 133,
+        "failed_declared_draft": 1,
+        "failed_undeclared": 0
       }
     },
     {
@@ -242,42 +237,42 @@
       "peer": "python",
       "tier": "M2",
       "deployable": true,
-      "built_to_text": "0.8.4.15",
-      "at_current_text": false,
+      "built_to_text": "0.8.4.18",
+      "at_current_text": true,
       "measured": {
-        "date": "2026-12-10",
+        "date": "2026-12-21",
         "profile": "core",
-        "executed_check_set_digest": "sha256:b35e97eb27edb5fa477c3613da4abd36fa6d136399de579a873fbf570298cbfa",
-        "at_current_check_set": false,
+        "executed_check_set_digest": "sha256:80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
+        "at_current_check_set": true,
         "budget_exhausted": false,
-        "total": 1065,
-        "passed": 590,
+        "total": 1077,
+        "passed": 605,
         "warned": 335,
-        "failed": 10,
-        "skipped": 130,
-        "failed_declared_draft": null,
-        "failed_undeclared": null
+        "failed": 4,
+        "skipped": 133,
+        "failed_declared_draft": 4,
+        "failed_undeclared": 0
       }
     },
     {
       "peer": "rust",
       "tier": "M2",
       "deployable": true,
-      "built_to_text": "0.8.4.15",
-      "at_current_text": false,
+      "built_to_text": "0.8.4.18",
+      "at_current_text": true,
       "measured": {
-        "date": "2026-12-10",
+        "date": "2026-12-21",
         "profile": "core",
-        "executed_check_set_digest": "sha256:b35e97eb27edb5fa477c3613da4abd36fa6d136399de579a873fbf570298cbfa",
-        "at_current_check_set": false,
+        "executed_check_set_digest": "sha256:80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
+        "at_current_check_set": true,
         "budget_exhausted": false,
-        "total": 1065,
-        "passed": 590,
+        "total": 1077,
+        "passed": 605,
         "warned": 335,
-        "failed": 10,
-        "skipped": 130,
-        "failed_declared_draft": null,
-        "failed_undeclared": null
+        "failed": 4,
+        "skipped": 133,
+        "failed_declared_draft": 4,
+        "failed_undeclared": 0
       }
     },
     {
@@ -326,21 +321,21 @@
       "peer": "c",
       "tier": "M3",
       "deployable": true,
-      "built_to_text": "0.8.4.15",
-      "at_current_text": false,
+      "built_to_text": "0.8.4.18",
+      "at_current_text": true,
       "measured": {
-        "date": "2026-12-10",
+        "date": "2026-12-21",
         "profile": "core",
-        "executed_check_set_digest": "sha256:b35e97eb27edb5fa477c3613da4abd36fa6d136399de579a873fbf570298cbfa",
-        "at_current_check_set": false,
+        "executed_check_set_digest": "sha256:80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
+        "at_current_check_set": true,
         "budget_exhausted": false,
-        "total": 1065,
-        "passed": 596,
+        "total": 1077,
+        "passed": 611,
         "warned": 329,
-        "failed": 10,
-        "skipped": 130,
-        "failed_declared_draft": null,
-        "failed_undeclared": null
+        "failed": 4,
+        "skipped": 133,
+        "failed_declared_draft": 4,
+        "failed_undeclared": 0
       }
     },
     {

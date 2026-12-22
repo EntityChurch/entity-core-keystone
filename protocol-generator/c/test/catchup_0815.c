@@ -1033,6 +1033,267 @@ static void t_withdrawal_unjudged(void)
     ec_peer_free(p);
 }
 
+/* ── core 0.8.4.18 -N (catch-up 2026-12-21), the rows rust and python carry ─────────
+ *   U  ec_cap_mint_caveats itself (§5.7), F372's overflow row included (ours: admitted).
+ *   R  request step 2a, through ec_peer_dispatch: 403 capability_denied before step 3 unless
+ *      the ask is empty (minted, depth 0); what remains is carried; the lifetime within the ttl.
+ *   G  register and configure under a denying chain; the grant carries no caveats, ttl-clamped.
+ *   H  the handshake under an entry configured under a depth-2 chain carries depth 1.
+ * PLANTS (src/ edit, this gate run, src/ restored by copy): P-N-OFF0, P-N-DEN0, P-N-REQ,
+ * P-N-EMPTY, P-N-REGD, P-N-HS. */
+static ec_value *n_cav(int64_t depth, int64_t ttl, bool nodeleg, bool unknown)
+{
+    ec_value *c = ec_map();
+    if (depth >= 0) { put(c, "max_delegation_depth", ec_int_u((uint64_t)depth)); }
+    if (ttl == -2) { put(c, "max_delegation_ttl", ec_int_u(UINT64_MAX)); }
+    else if (ttl >= 0) { put(c, "max_delegation_ttl", ec_int_u((uint64_t)ttl)); }
+    if (nodeleg) { put(c, "no_delegation", ec_bool(true)); }
+    if (unknown) { put(c, "x_unknown", ec_bool(true)); }
+    return c;
+}
+
+static ec_entity *n_link(ec_value *cav)   /* cav consumed, NULL = none */
+{
+    ec_value *m = ec_map();
+    put(m, "created_at", ec_int_u(1));
+    if (cav) { put(m, "delegation_caveats", cav); }
+    return token(m);
+}
+
+static bool n_carry(ec_entity **chain, size_t n, bool denied, bool has_ttl, uint64_t ttl, bool has_depth, uint64_t depth)
+{
+    ec_mint_carry c;
+    bool ok = ec_cap_mint_caveats(chain, n, 1000000000000ULL, &c) == EC_OK && c.denied == denied &&
+              c.has_ttl == has_ttl && (!has_ttl || c.ttl == ttl) && c.has_depth == has_depth &&
+              (!has_depth || c.depth == depth);
+    for (size_t i = 0; i < n; i++) { ec_entity_unref(chain[i]); }
+    return ok;
+}
+
+static void t_n_u(void)
+{
+    printf("N U: §5.7 mint_caveats:\n");
+    { ec_entity *c[] = { n_link(NULL), n_link(NULL) }; check("N U no caveats", n_carry(c, 2, false, false, 0, false, 0)); }
+    { ec_entity *c[] = { n_link(n_cav(2, -1, 0, 0)), n_link(NULL) }; check("N U leaf depth 2 -> 1", n_carry(c, 2, false, false, 0, true, 1)); }
+    { ec_entity *c[] = { n_link(n_cav(1, -1, 0, 0)), n_link(NULL) }; check("N U leaf depth 1 -> 0", n_carry(c, 2, false, false, 0, true, 0)); }
+    { ec_entity *c[] = { n_link(n_cav(0, -1, 0, 0)) }; check("N U leaf depth 0 -> denied, 0", n_carry(c, 1, true, false, 0, true, 0)); }
+    { ec_entity *c[] = { n_link(NULL), n_link(n_cav(2, -1, 0, 0)), n_link(NULL) }; check("N U one hop above at 2 -> 0", n_carry(c, 3, false, false, 0, true, 0)); }
+    { ec_entity *c[] = { n_link(NULL), n_link(n_cav(3, -1, 0, 0)), n_link(NULL) }; check("N U one hop above at 3 -> 1", n_carry(c, 3, false, false, 0, true, 1)); }
+    { ec_entity *c[] = { n_link(NULL), n_link(n_cav(1, -1, 0, 0)), n_link(NULL) }; check("N U one hop above at 1 -> denied", n_carry(c, 3, true, false, 0, true, 0)); }
+    { ec_entity *c[] = { n_link(n_cav(5, -1, 0, 0)), n_link(n_cav(2, -1, 0, 0)) }; check("N U the least term", n_carry(c, 2, false, false, 0, true, 0)); }
+    { ec_entity *c[] = { n_link(n_cav(-1, -1, 1, 0)) }; check("N U no_delegation -> denied", n_carry(c, 1, true, false, 0, true, 0)); }
+    { ec_entity *c[] = { n_link(n_cav(-1, 60000, 0, 0)), n_link(n_cav(-1, 30000, 0, 0)) }; check("N U the least ttl", n_carry(c, 2, false, true, 30000, false, 0)); }
+    { ec_entity *c[] = { n_link(n_cav(-1, 5000, 1, 0)) }; check("N U a denial keeps the ttl", n_carry(c, 1, true, true, 5000, true, 0)); }
+    { ec_entity *c[] = { n_link(n_cav(-1, -1, 0, 1)) }; check("N U an unknown caveat -> denied", n_carry(c, 1, true, false, 0, true, 0)); }
+    { ec_entity *c[] = { n_link(n_cav(-1, -2, 0, 0)) }; check("N U F372: created_at + ttl overflows -> admitted", n_carry(c, 1, false, true, UINT64_MAX, false, 0)); }
+}
+
+typedef struct n_resp { uint64_t status; char code[64]; ec_entity *token; } n_resp;
+
+/* A request by the peer itself under a token it granted itself carrying `cav` (consumed, NULL =
+ * none) and `held` (consumed), driven through ec_peer_dispatch on an established connection. */
+static void n_send(ec_peer *p, ec_value *cav, ec_value *held, const char *rel, const char *op,
+                   ec_entity *params, ec_value *resource, n_resp *out)
+{
+    const ec_identity *me = ec_peer_identity(p);
+    uint64_t now = ec_now_ms(), dl = now + 60000;
+    ec_value *m = ec_map();
+    put(m, "granter", ec_bytes(me->identity_hash, 33));
+    put(m, "grantee", ec_bytes(me->identity_hash, 33));
+    put(m, "grants", held);
+    put(m, "created_at", ec_int_u(now - 1000));
+    if (cav) { put(m, "delegation_caveats", cav); }
+    ec_entity *cap = token(m), *capsig = sign_by(me, cap), *exec = NULL;
+    /* §5.2 step 4b: a root this peer signed is presented only while its issuance record is
+     * held. Without it every row here is 403 capability_denied before -N runs -- which the
+     * refusal rows would read as a pass; the controls are what showed it (2026-12-21). */
+    char *ip = ec_cap_issued_path(ec_peer_local(p), cap->hash);
+    if (ip) { ec_store_bind(ec_peer_store(p), ip, cap); free(ip); }
+    char uri[160];
+    snprintf(uri, sizeof uri, "/%s/%s", ec_peer_local(p), rel);
+    ec_make_execute_ex("n", uri, op, params, me->identity_hash, cap->hash, resource, ec_peer_local(p), &dl, &exec);
+    ec_entity *esig = sign_by(me, exec);
+    ec_entity *inc[] = { me->peer_entity, cap, capsig, esig, NULL };
+    ec_envelope *env = env_of(exec, inc), *r = NULL;
+    ec_conn c;
+    ec_conn_init(&c);
+    c.established = true;
+    c.remote_peer_id = strdup(ec_peer_local(p));
+    c.remote_peer = ec_entity_ref(me->peer_entity);
+    ec_peer_dispatch(p, &c, env, &r);
+    out->status = r ? ec_response_status(r) : 0;
+    out->code[0] = 0;
+    out->token = NULL;
+    ec_entity *res = r ? ec_response_result(r) : NULL;
+    const char *code = res ? ec_ent_text(res, "code") : NULL;
+    if (code) { snprintf(out->code, sizeof out->code, "%s", code); }
+    size_t tn = 0;
+    const uint8_t *th = res ? ec_ent_bytes(res, "token", &tn) : NULL;
+    if (th && tn == 33) { ec_entity *b = ec_env_get(r, th); out->token = b ? ec_entity_ref(b) : NULL; }  /* borrowed: keep a ref */
+    ec_entity_unref(res);
+    ec_env_free(r);
+    ec_env_free(env);
+    ec_conn_destroy(&c);
+    ec_entity_unref(cap);
+    ec_entity_unref(capsig);
+    ec_entity_unref(exec);
+    ec_entity_unref(esig);
+}
+
+static bool n_depth(const ec_entity *t, uint64_t *d)
+{
+    const ec_value *c = t ? ec_ent_field(t, "delegation_caveats") : NULL;
+    const ec_value *v = (c && c->kind == EC_MAP) ? ec_map_get(c, "max_delegation_depth") : NULL;
+    if (!v || v->kind != EC_INT) { return false; }
+    *d = v->as.i.u;
+    return true;
+}
+
+static ec_value *n_everything(void) { return grants1("*", "*"); }
+
+static void n_ask(ec_peer *p, ec_value *cav, ec_value *ask, n_resp *out)
+{
+    ec_value *pm = ec_map();
+    put(pm, "grants", ask);
+    ec_entity *params = NULL;
+    ec_entity_make_owning("system/capability/request", pm, &params);
+    /* held: the app tree (what an ask may take) and system/capability itself (what dispatch's
+     * own check needs to reach the handler); an ask outside the app tree exceeds the root. */
+    ec_value *held = grants1("app/*", "app/*");
+    ec_value *capg = grants1("system/capability", "*");
+    ec_array_push(held, ec_value_clone(capg->as.arr.items[0]));
+    ec_value_free(capg);
+    n_send(p, cav, held, "system/capability", "request", params, NULL, out);
+    ec_entity_unref(params);
+}
+
+static void t_n_r(void)
+{
+    printf("N R: request step 2a:\n");
+    uint8_t sd[32];
+    seed_fill(sd, 0x52);
+    ec_peer *p = NULL;
+    if (ec_peer_create(sd, false, false, &p) != EC_OK) { check("N R peer", false); return; }
+    n_resp r;
+    uint64_t d = 0;
+    n_ask(p, n_cav(-1, -1, 1, 0), grants1("other/*", "other/*"), &r);
+    check("N R ORDER: 2a precedes step 3 -> 403 capability_denied", r.status == 403 && strcmp(r.code, "capability_denied") == 0);
+    ec_entity_unref(r.token);
+    n_ask(p, n_cav(-1, -1, 1, 0), grants1("app/*", "app/*"), &r);
+    check("N R no_delegation, non-empty ask -> 403 capability_denied, no token",
+          r.status == 403 && strcmp(r.code, "capability_denied") == 0 && !r.token);
+    ec_entity_unref(r.token);
+    n_ask(p, n_cav(-1, -1, 1, 0), ec_array(), &r);
+    check("N R an empty ask -> 200, depth 0", r.status == 200 && n_depth(r.token, &d) && d == 0);
+    ec_entity_unref(r.token);
+    n_ask(p, n_cav(2, -1, 0, 0), grants1("app/*", "app/*"), &r);
+    check("N R depth 2 -> the token carries 1", r.status == 200 && n_depth(r.token, &d) && d == 1);
+    ec_entity_unref(r.token);
+    n_ask(p, n_cav(-1, 60000, 0, 0), grants1("app/*", "app/*"), &r);
+    uint64_t cr = 0, ex = 0;
+    check("N R ttl 60000 -> the lifetime within it",
+          r.status == 200 && r.token && ec_ent_uint(r.token, "created_at", &cr) &&
+          ec_ent_uint(r.token, "expires_at", &ex) && ex <= cr + 60000);
+    ec_entity_unref(r.token);
+    n_ask(p, n_cav(-1, 0, 0, 0), grants1("app/*", "app/*"), &r);
+    check("N R ttl 0 -> 403 capability_expired", r.status == 403 && strcmp(r.code, "capability_expired") == 0);
+    ec_entity_unref(r.token);
+    n_ask(p, NULL, grants1("app/*", "app/*"), &r);
+    check("N R CONTROL: no caveats -> 200, carries none", r.status == 200 && r.token && !n_depth(r.token, &d));
+    ec_entity_unref(r.token);
+    ec_peer_free(p);
+}
+
+static void n_reg(ec_peer *p, ec_value *cav, const char *pat, ec_value *scope, n_resp *out)
+{
+    ec_value *manifest = ec_map();
+    put(manifest, "name", ec_text(pat));
+    ec_value *ops = ec_map();
+    put(ops, "run", ec_map());
+    put(manifest, "operations", ops);
+    ec_value *pm = ec_map();
+    put(pm, "manifest", manifest);
+    put(pm, "requested_scope", scope);
+    ec_entity *req = NULL;
+    ec_entity_make_owning("system/handler/register-request", pm, &req);
+    char tgt[96];
+    snprintf(tgt, sizeof tgt, "system/handler/%s", pat);
+    ec_value *res = NULL;
+    ec_resource_target(tgt, &res);
+    n_send(p, cav, n_everything(), "system/handler", "register", req, res, out);
+    ec_entity_unref(req);
+}
+
+static void n_conf(ec_peer *p, ec_value *cav, const char *pattern, ec_value *grants, n_resp *out)
+{
+    ec_value *pm = ec_map();
+    put(pm, "peer_pattern", ec_text(pattern));
+    put(pm, "grants", grants);
+    ec_entity *params = NULL;
+    ec_entity_make_owning("system/capability/policy-entry", pm, &params);
+    n_send(p, cav, n_everything(), "system/capability", "configure", params, NULL, out);
+    ec_entity_unref(params);
+}
+
+static void t_n_g(void)
+{
+    printf("N G: register and configure under a denying chain:\n");
+    uint8_t sd[32];
+    seed_fill(sd, 0x53);
+    ec_peer *p = NULL;
+    if (ec_peer_create(sd, false, false, &p) != EC_OK) { check("N G peer", false); return; }
+    n_resp r;
+    char hp[160];
+    n_reg(p, n_cav(0, -1, 0, 0), "app/n/g1", grants1("system/tree", "app/*"), &r);
+    snprintf(hp, sizeof hp, "/%s/system/handler/app/n/g1", ec_peer_local(p));
+    ec_entity *h = ec_store_get_at(ec_peer_store(p), hp);
+    check("N G register under a denying chain -> 403 capability_denied, nothing installed",
+          r.status == 403 && strcmp(r.code, "capability_denied") == 0 && !h);
+    ec_entity_unref(h);
+    ec_entity_unref(r.token);
+    n_reg(p, n_cav(0, -1, 0, 0), "app/n/g2", ec_array(), &r);
+    check("N G ... an empty grant scope -> 200", r.status == 200);
+    ec_entity_unref(r.token);
+    n_reg(p, n_cav(-1, 60000, 0, 0), "app/n/g3", grants1("system/tree", "app/*"), &r);
+    snprintf(hp, sizeof hp, "/%s/system/capability/grants/app/n/g3", ec_peer_local(p));
+    ec_entity *g = ec_store_get_at(ec_peer_store(p), hp);
+    uint64_t cr = 0, ex = 0;
+    check("N G CONTROL: register under a ttl -> 200, the grant carries no caveats and is clamped",
+          r.status == 200 && g && !ec_ent_field(g, "delegation_caveats") && ec_ent_uint(g, "created_at", &cr) &&
+          ec_ent_uint(g, "expires_at", &ex) && ex <= cr + 60000);
+    ec_entity_unref(g);
+    ec_entity_unref(r.token);
+    n_conf(p, n_cav(0, -1, 0, 0), "default", grants1("system/tree", "app/*"), &r);
+    check("N G configure under a denying chain -> 403 capability_denied", r.status == 403 && strcmp(r.code, "capability_denied") == 0);
+    ec_entity_unref(r.token);
+    n_conf(p, n_cav(0, -1, 0, 0), "default", ec_array(), &r);
+    check("N G configure: an empty entry -> 200", r.status == 200);
+    ec_entity_unref(r.token);
+    ec_peer_free(p);
+}
+
+static void t_n_h(void)
+{
+    printf("N H: the handshake carries the configured chain:\n");
+    uint8_t sd[32];
+    seed_fill(sd, 0x54);
+    ec_peer *p = NULL;
+    ec_identity *y = ident(0x55);
+    if (!y || ec_peer_create(sd, false, false, &p) != EC_OK) { check("N H peer", false); ec_identity_free(y); return; }
+    n_resp r;
+    n_conf(p, n_cav(2, -1, 0, 0), y->peer_id, grants1("system/tree", "app/*"), &r);
+    check("N H configure under depth 2 -> 200", r.status == 200);
+    ec_entity_unref(r.token);
+    ec_entity *tok = NULL, *sig = NULL;
+    uint64_t d = 0;
+    bool ok = ec_peer_mint_handshake_probe(p, y->peer_entity, y->peer_id, &tok, &sig) == EC_OK;
+    check("N H the handshake token carries depth 1 (2 - 1)", ok && n_depth(tok, &d) && d == 1);
+    ec_entity_unref(tok);
+    ec_entity_unref(sig);
+    ec_identity_free(y);
+    ec_peer_free(p);
+}
+
 int main(void)
 {
     if (ec_crypto_init() != EC_OK) {
@@ -1056,11 +1317,16 @@ int main(void)
     t_withdrawal_names();
     t_withdrawal_chain();
     t_withdrawal_unjudged();
+    t_n_u();
+    t_n_r();
+    t_n_g();
+    t_n_h();
     printf("\nTOTAL: %d pass, %d fail\n", g_pass, g_fail);
     /* The COUNT is asserted, not just the failure list: a gate that examined zero things
      * prints the same word as one that examined sixty-six. */
-    if (g_pass + g_fail < 66) {
-        printf("CATCHUP-0815: FAIL (only %d cases ran, floor is 66)\n", g_pass + g_fail);
+    /* 66 -> 93 (2026-12-21): + core 0.8.4.18 -N (U 13, R 7, G 5, H 2). */
+    if (g_pass + g_fail < 93) {
+        printf("CATCHUP-0815: FAIL (only %d cases ran, floor is 93)\n", g_pass + g_fail);
         return 1;
     }
     printf("CATCHUP-0815: %s (%d/%d)\n", g_fail == 0 ? "PASS" : "FAIL", g_pass, g_pass + g_fail);

@@ -206,6 +206,7 @@ class Peer:
         *,
         link_key: str = "parent",
         record: bool = False,
+        carried_depth: int | None = None,
     ) -> tuple[Entity, Entity]:
         """Mint + sign a capability token. Every token carries a fresh ``nonce``
         (0.8.3.34). ``link_key`` is ``"parent"`` (a delegation) or ``"minted_under"``
@@ -223,6 +224,10 @@ class Peer:
             data["expires_at"] = expires_at
         if parent is not None:
             data[link_key] = bytes(parent)
+        # core 0.8.4.18 §6.2 rule 4: a token minted at a caller's request carries the delegation
+        # restrictions that remain, ``max_delegation_depth`` alone (§5.7 ``mint_caveats``).
+        if carried_depth is not None:
+            data["delegation_caveats"] = {"max_delegation_depth": carried_depth}
         token = Entity.make("system/capability/token", data)
         sig = self.identity.sign_entity(token)
         if record:
@@ -380,16 +385,54 @@ class Peer:
         grants = self.derive_seed_grants(remote_peer, remote_peer_id)
         created_at = self.now_millis()
         expires_at = None
+        carried_depth = None
         if matched and entry is not None and entry.type == "system/capability/policy-entry":
             terms = []
             ttl = entry.uint("ttl_ms")
             if ttl is not None and created_at + ttl <= capmod.UINT64_MAX:
                 terms.append(created_at + ttl)
-            if self.policy_entry_live(entry) and entry.uint("expires_at") is not None:
-                terms.append(entry.uint("expires_at"))
+            if self.policy_entry_live(entry):
+                if entry.uint("expires_at") is not None:
+                    terms.append(entry.uint("expires_at"))
+                # core 0.8.4.18 §4.4 (-N): bounded by the caveats of the chain the live entry
+                # was minted under, renew included: the depth §5.7 gives with the token in the
+                # child's place, the lifetime within the least max_delegation_ttl. A denial does
+                # not refuse: depth 0. No `minted_under`: none. A dead entry bounds nothing.
+                chain = self.stored_mint_chain_of(entry)
+                if chain is not None:
+                    carry = capmod.mint_caveats(chain, created_at)
+                    if carry.ttl is not None and created_at + carry.ttl <= capmod.UINT64_MAX:
+                        terms.append(created_at + carry.ttl)
+                    carried_depth = carry.depth
             if terms:
                 expires_at = min(terms)
-        return self.mint_token(remote_peer.hash, grants, None, created_at, expires_at, record=True)
+        return self.mint_token(remote_peer.hash, grants, None, created_at, expires_at, record=True,
+                               carried_depth=carried_depth)
+
+    def stored_mint_chain_of(self, entry: Entity) -> list[Entity] | None:
+        """The chain §6.2 rule 4 reads for a STORED entry (core 0.8.4.18, "a hop is a holder"):
+        the token its ``minted_under`` names, then each hop -- ``minted_under`` where a link
+        carries it, else §5.5's ``parent`` -- resolved from durable state. ``None`` with no
+        ``minted_under``, or where a hop does not decode or resolve. Every hop (F370)."""
+        resolve = cap_resolve({}, self.store)
+        mu = entry.data.get("minted_under") if isinstance(entry.data, dict) else None
+        if not isinstance(mu, (bytes, bytearray)):
+            return None
+        head = resolve(bytes(mu))
+        if head is None:
+            return None
+        chain = [head]
+        while len(chain) <= capmod.MAX_CHAIN_DEPTH + 1:
+            hop, bad = self._stored_hop(chain[-1])
+            if bad:
+                return None
+            if hop is None:
+                return chain
+            nxt = resolve(hop)
+            if nxt is None:
+                return None
+            chain.append(nxt)
+        return None
 
     # ── §6.11 handler-facing outbound dispatch ───────────────────────────────
     def outbound_dispatch(

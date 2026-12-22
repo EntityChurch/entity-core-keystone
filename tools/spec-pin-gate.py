@@ -300,9 +300,6 @@ RETAINED = {
              "references into this text; retargeting them is a C-ABI revision",
     "0.8.2.11": "tools/kind-c/connect-errors is derived from this text and names it as the "
                 "source its derivation is checked against",
-    "0.8.4.15": "the five M1 peers, python, java, c and rust are built to it (spec_pin) and "
-                "tools/draft-rows-gate.py reads its MANIFEST for their folds; deleted when the "
-                "last of them moves to 0.8.4.18 (vendored 2026-12-21, ahead of implementation)",
 }
 
 

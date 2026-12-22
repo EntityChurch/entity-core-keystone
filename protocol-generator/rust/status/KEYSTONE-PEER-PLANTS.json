@@ -61,11 +61,27 @@
       ],
       "expect_local_fail": [],
       "red_cases": [
+        "context.dispatch/caller-authority-allowed",
+        "embed.data/bind-visible-on-wire",
+        "embed.data/forged-hash-not-filed",
+        "embed.data/unbind-removes",
+        "embed.data/wire-write-visible-in-process",
         "embed.host_main/composed-host-serves-fixtures",
+        "event.context/author-is-remote-caller",
+        "event.context/sub-dispatch-write-attributed-to-caller",
+        "install.consumer/content-before-tree",
+        "install.consumer/registration-order",
+        "install.consumer/unregister-stops-delivery",
+        "install.evaluator/fallback-answers",
+        "install.evaluator/literal-floor-first",
+        "install.grant/inside-scope-allowed",
         "install.handler/builtin-collision-409",
         "install.handler/collision-409",
         "install.handler/interface-bound",
-        "install.handler/witness"
+        "install.handler/witness",
+        "install.remove/artifacts-gone",
+        "install.types/bound",
+        "run.limits/under-budget-accepted"
       ],
       "red_local_tests": [],
       "run_exit": 0

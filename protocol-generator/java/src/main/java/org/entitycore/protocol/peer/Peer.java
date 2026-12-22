@@ -170,7 +170,17 @@ public final class Peer {
      */
     Minted mint(byte[] grantee, List<EcfValue> grants, byte[] parent, long createdAt, BigInteger expiresAt,
                 byte[] mintedUnder, boolean nonce) {
+        return mint(grantee, grants, parent, createdAt, expiresAt, mintedUnder, nonce, null);
+    }
+
+    /**
+     * {@link #mint}, the token carrying {@code max_delegation_depth: carriedDepth} where given (core
+     * 0.8.4.18 §6.2 rule 4: the delegation restrictions that remain, §5.7 {@code mint_caveats}).
+     */
+    Minted mint(byte[] grantee, List<EcfValue> grants, byte[] parent, long createdAt, BigInteger expiresAt,
+                byte[] mintedUnder, boolean nonce, BigInteger carriedDepth) {
         EcfValue.Map data = V.obj(
+                "delegation_caveats", carriedDepth == null ? null : V.obj("max_delegation_depth", carriedDepth),
                 "grants", V.arr(grants),
                 "granter", identity.rawIdentityHash(),
                 "grantee", grantee,
@@ -277,7 +287,18 @@ public final class Peer {
      * peer persisted when it minted (content store).
      */
     boolean mintedUnderHolds(byte[] h) {
-        if (h == null) {
+        return mintedUnderHolds(h, 0);
+    }
+
+    /*
+     * OURS, decided 2026-12-21 (F370's reading at rule 3, F371): the read follows minted_under at
+     * EVERY hop -- a link of the kept chain that carries its own minted_under (a handler's grant,
+     * when its handler minted on its own behalf) is read the same way, so revoking the caller's
+     * token ends every grant built under it. This peer has no own-behalf road today; the reader
+     * holds the reading so one added later cannot reopen the parent-only gap.
+     */
+    private boolean mintedUnderHolds(byte[] h, int hops) {
+        if (h == null || hops > Caps.MAX_CHAIN_DEPTH) {
             return false;
         }
         Entity cap = store.getByHash(h);
@@ -292,8 +313,45 @@ public final class Peer {
             if (!Caps.validity(link, now(), skew()).allowed()) {
                 return false;
             }
+            EcfValue mu = link.present("minted_under");
+            if (mu != null && !mintedUnderHolds(V.bytes(mu), hops + 1)) {
+                return false;
+            }
         }
         return !Caps.isRevoked(chain.links(), store::getAt, local);
+    }
+
+    /**
+     * The chain §6.2 rule 4 reads for a STORED entry (core 0.8.4.18, "a hop is a holder"): the token
+     * its minted_under names, then each hop -- minted_under where a link carries it, else §5.5's
+     * parent -- from the content store. Null with no minted_under, or where a hop does not decode or
+     * resolve. Every hop (F370).
+     */
+    List<Entity> storedMintChain(Entity entry) {
+        byte[] h = V.bytes(entry.present("minted_under"));
+        if (h == null) {
+            return null;
+        }
+        List<Entity> chain = new ArrayList<>();
+        while (chain.size() <= Caps.MAX_CHAIN_DEPTH + 1) {
+            Entity cur = store.getByHash(h);
+            if (cur == null) {
+                return null;
+            }
+            chain.add(cur);
+            EcfValue hop = cur.present("minted_under");
+            if (hop == null) {
+                hop = cur.present("parent");
+            }
+            if (hop == null) {
+                return chain;
+            }
+            h = V.bytes(hop);
+            if (h == null) {
+                return null;
+            }
+        }
+        return null;
     }
 
     /** Persist what verifying a stored authority later needs (§6.5): links, signatures, identities. */
@@ -331,13 +389,26 @@ public final class Peer {
         List<EcfValue> grants = new ArrayList<>(floor());
         long created = now();
         BigInteger exp = null;
+        BigInteger depth = null;
         if (p != null) {
+            BigInteger caveatTerm = null;
             if (p.live()) {
                 grants.addAll(p.grants());
+                // core 0.8.4.18 §4.4 (-N): bounded by the caveats of the chain the live entry was
+                // minted under, renew included: the depth §5.7 gives with the token in the child's
+                // place, the lifetime within the least max_delegation_ttl. A denial does not
+                // refuse: depth 0. No minted_under: none. A dead entry bounds nothing.
+                List<Entity> chain = "system/capability/policy-entry".equals(p.entry().type())
+                        ? storedMintChain(p.entry()) : null;
+                if (chain != null) {
+                    Caps.MintCarry c = Caps.mintCaveats(chain, created, skew());
+                    caveatTerm = durationTerm(created, c.ttl());
+                    depth = c.depth();
+                }
             }
-            exp = minDefined(durationTerm(created, p.ttlMs()), p.live() ? p.expiresAt() : null);
+            exp = minDefined(durationTerm(created, p.ttlMs()), p.live() ? p.expiresAt() : null, caveatTerm);
         }
-        Minted m = mint(remoteIdentity.rawHash(), grants, null, created, exp, null, true);
+        Minted m = mint(remoteIdentity.rawHash(), grants, null, created, exp, null, true, depth);
         recordIssuance(m.token());
         return m;
     }

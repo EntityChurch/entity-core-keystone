@@ -60,8 +60,11 @@ tools/peer-contract/run.sh <peer> --to-status     # publish the report (it embed
 
 ## What `certified` means, exactly
 
-- the peer's **committed** core conformance report: 0 failed at the pinned executed check set, no
-  starved category;
+- the peer's **committed** core conformance report: no failure at the pinned executed check set
+  other than a check that tests a proposal not yet in the pinned spec text, declared for that peer
+  in `tools/draft-rows.toml` (counted in the report as `failed_declared_draft`, never dropped);
+  no starved category. This is recomputed from the committed conformance report on every check, so
+  a certification made before the oracle pin moved stops verifying when it does;
 - every **REQUIRED** row `pass` — for a driver row, every listed case passed **and** a listed control
   held in the same run; for a local row, at least `min_tests` prefixed tests ran and none failed;
 - every **MODULE** row `pass`, or `declined` with a reason in `contract/declined.toml`.

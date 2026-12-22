@@ -98,6 +98,10 @@ EXECUTE_MEMBER_TYPES: dict[str, Callable[[Any], bool]] = {
     "deliver_to": _delivery_spec_typed,    # system/delivery-spec
     "author": _hash_decodes,               # system/hash
     "capability": _hash_decodes,           # system/hash
+    # core 0.8.4.11 §3.2 declares `deliver_token: system/hash`: a §3.2 member, judged ahead of
+    # the signature (-C Am. 9 row 66). BEFORE (until 2026-12-21): absent here, so
+    # `deliver_token: 5` under a forged signature answered 401.
+    "deliver_token": _hash_decodes,        # system/hash
     "audience": _is_text,                  # system/peer-id
     "expires_at": _is_uint,                # primitive/uint
 }

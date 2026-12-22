@@ -275,10 +275,10 @@ static const ec_value *present(const ec_value *v) { return (v && v->kind != EC_N
  * request, §6.2 rule 3). `record` writes the root's issuance record at
  * system/capability/issued/{hex(h)} (§5.2 step 4b) before the token is returned.
  * `grants` is CONSUMED. On EC_OK *token and *sig are +1 refs. */
-static ec_status mint_token_ex(ec_peer *p, const uint8_t grantee[33], ec_value *grants,
-                               const uint8_t *parent, const char *link_key,
-                               uint64_t created_at, const uint64_t *expires_at, bool record,
-                               ec_entity **token, ec_entity **sig)
+static ec_status mint_token_cav(ec_peer *p, const uint8_t grantee[33], ec_value *grants,
+                                const uint8_t *parent, const char *link_key,
+                                uint64_t created_at, const uint64_t *expires_at, bool record,
+                                const uint64_t *carried_depth, ec_entity **token, ec_entity **sig)
 {
     uint8_t nonce[16];
     if (ec_random_bytes(nonce, sizeof nonce) != EC_OK) { ec_value_free(grants); return EC_ERR_CRYPTO; }
@@ -289,6 +289,12 @@ static ec_status mint_token_ex(ec_peer *p, const uint8_t grantee[33], ec_value *
     ok = ok && kv(m, "created_at", ec_int_u(created_at)) && kv(m, "nonce", ec_bytes(nonce, 16)) &&
          (!expires_at || kv(m, "expires_at", ec_int_u(*expires_at))) &&
          (!parent || kv(m, link_key ? link_key : "parent", ec_bytes(parent, 33)));
+    /* core 0.8.4.18 §6.2 rule 4: a token minted at a caller's request carries the delegation
+     * restrictions that remain, max_delegation_depth alone (§5.7 mint_caveats). */
+    if (ok && carried_depth) {
+        ec_value *cav = ec_map();
+        ok = cav && kv(cav, "max_delegation_depth", ec_int_u(*carried_depth)) && kv(m, "delegation_caveats", cav);
+    }
     if (!ok) { ec_value_free(m); return EC_ERR_OOM; }
     ec_entity *tok = NULL;
     ec_status st = ec_entity_make_owning("system/capability/token", m, &tok);
@@ -303,6 +309,14 @@ static ec_status mint_token_ex(ec_peer *p, const uint8_t grantee[33], ec_value *
     *token = tok;
     *sig = s;
     return EC_OK;
+}
+
+static ec_status mint_token_ex(ec_peer *p, const uint8_t grantee[33], ec_value *grants,
+                               const uint8_t *parent, const char *link_key,
+                               uint64_t created_at, const uint64_t *expires_at, bool record,
+                               ec_entity **token, ec_entity **sig)
+{
+    return mint_token_cav(p, grantee, grants, parent, link_key, created_at, expires_at, record, NULL, token, sig);
 }
 
 static ec_status mint_token(ec_peer *p, const uint8_t grantee[33], ec_value *grants,
@@ -503,6 +517,35 @@ static ec_value *derive_seed_grants(ec_peer *p, const uint8_t peer_hash[33], con
     return floor;
 }
 
+/* The chain §6.2 rule 4 reads for a STORED entry (core 0.8.4.18, "a hop is a holder"): the
+ * token its minted_under names, then each hop -- minted_under where a link carries it, else
+ * §5.5's parent (stored_hop) -- resolved from the store. False with no minted_under, or where a
+ * hop does not decode or resolve. Every hop (F370). +1 refs in a malloc'd array. */
+static bool stored_mint_chain_of(ec_peer *p, const ec_entity *entry, ec_entity ***links_out, size_t *n_out)
+{
+    *links_out = NULL;
+    *n_out = 0;
+    const ec_value *mu = present(ec_ent_field(entry, "minted_under"));
+    if (!mu || mu->kind != EC_BYTES) { return false; }
+    ec_entity *cur = ec_cap_resolve(NULL, p->store, mu->as.bytes.p, mu->as.bytes.len);
+    ec_entity **links = NULL;
+    size_t n = 0;
+    while (cur) {
+        ec_entity **g = realloc(links, (n + 1) * sizeof(*g));
+        if (!g || n > EC_MAX_CHAIN_DEPTH) { ec_entity_unref(cur); break; }
+        links = g;
+        links[n++] = cur;
+        bool bad = false;
+        const ec_value *hop = stored_hop(cur, &bad);
+        if (bad) { break; }
+        if (!hop) { *links_out = links; *n_out = n; return true; }
+        cur = ec_cap_resolve(NULL, p->store, hop->as.bytes.p, hop->as.bytes.len);
+    }
+    for (size_t i = 0; i < n; i++) { ec_entity_unref(links[i]); }
+    free(links);
+    return false;
+}
+
 /* authenticate's / renew's capability (§4.4 / §6.9a): the floor UNION the matched
  * entry's grants, carrying the matched entry's lifetime (MIN_DEFINED(created_at +
  * ttl_ms, live entry's expires_at)), recorded before it is returned. A mint revokes
@@ -516,20 +559,42 @@ static ec_status mint_handshake_token(ec_peer *p, const ec_entity *remote_peer,
     if (!grants) { ec_entity_unref(entry); return EC_ERR_OOM; }
     uint64_t created_at = ec_now_ms(), exp = 0;
     bool have = false;
+    uint64_t depth = 0;
+    bool carries = false;
     if (matched && entry && strcmp(entry->type, "system/capability/policy-entry") == 0) {
         uint64_t ttl = 0, ex = 0;
         if (ec_ent_uint(entry, "ttl_ms", &ttl) && ttl <= UINT64_MAX - created_at) {
             exp = created_at + ttl;
             have = true;
         }
-        if (policy_entry_live(p, entry) && ec_ent_uint(entry, "expires_at", &ex)) {
-            if (!have || ex < exp) { exp = ex; }
-            have = true;
+        if (policy_entry_live(p, entry)) {
+            if (ec_ent_uint(entry, "expires_at", &ex)) {
+                if (!have || ex < exp) { exp = ex; }
+                have = true;
+            }
+            /* core 0.8.4.18 §4.4 (-N): bounded by the caveats of the chain the live entry was
+             * minted under, renew included: the depth §5.7 gives with the token in the child's
+             * place, the lifetime within the least max_delegation_ttl. A denial does not
+             * refuse: depth 0. No minted_under: none. A dead entry bounds nothing. */
+            ec_entity **links = NULL;
+            size_t n = 0;
+            if (stored_mint_chain_of(p, entry, &links, &n)) {
+                ec_mint_carry c;
+                if (ec_cap_mint_caveats(links, n, created_at, &c) == EC_OK) {
+                    if (c.has_ttl && c.ttl <= UINT64_MAX - created_at) {
+                        if (!have || created_at + c.ttl < exp) { exp = created_at + c.ttl; }
+                        have = true;
+                    }
+                    if (c.has_depth) { depth = c.depth; carries = true; }
+                }
+                for (size_t i = 0; i < n; i++) { ec_entity_unref(links[i]); }
+                free(links);
+            }
         }
     }
     ec_entity_unref(entry);
-    return mint_token_ex(p, remote_peer->hash, grants, NULL, NULL, created_at, have ? &exp : NULL,
-                         true, token, sig);
+    return mint_token_cav(p, remote_peer->hash, grants, NULL, NULL, created_at, have ? &exp : NULL,
+                          true, carries ? &depth : NULL, token, sig);
 }
 
 /* Unit-gate seam (test/catchup_0815.c): authenticate's mint, recorded like any other. */
@@ -1608,6 +1673,24 @@ static bool retain_chain(ec_peer *p, const ec_dctx *ctx)
     return true;
 }
 
+/* §5.7 mint_caveats over the PRESENTED capability's chain (§5.5), resolved through the
+ * request's view (a chain that does not resolve was refused at verify; read as the leaf alone
+ * here, which can only under-count a caveat). Shared by request, configure and register. */
+static void presented_carry(ec_peer *p, const ec_dctx *ctx, const ec_entity *presented,
+                            uint64_t created_at, ec_mint_carry *out)
+{
+    ec_entity **links = NULL;
+    size_t n = 0;
+    if (ec_cap_collect_chain(presented, ctx->env, p->store, &links, &n) == EC_OK) {
+        if (ec_cap_mint_caveats(links, n, created_at, out) != EC_OK) { out->denied = true; out->has_depth = true; out->depth = 0; }
+        for (size_t i = 0; i < n; i++) { ec_entity_unref(links[i]); }
+        free(links);
+    } else {
+        ec_entity *one = (ec_entity *)presented;
+        if (ec_cap_mint_caveats(&one, 1, created_at, out) != EC_OK) { out->denied = true; out->has_depth = true; out->depth = 0; }
+    }
+}
+
 typedef bool (*within_fn)(ec_peer *p, const ec_dctx *ctx, const ec_value *grants, const void *arg);
 
 /* §6.2 rule 2/3, §5.6 MIN_DEFINED: refuse an unreadable grant (400), a grant beyond the
@@ -1626,6 +1709,19 @@ static void mint_bounded(ec_peer *p, const ec_dctx *ctx, const ec_value *req_gra
      * the scope test ran first and answered 403 scope_exceeds_authority. */
     const char *never = ec_cap_grants_never_match(p->local, req_grants);
     if (never) { outcome_err(out, 400, "invalid_path", "a grant pattern canonicalizes to NEVER_MATCH"); return; }
+    /* core 0.8.4.18 request step 2a (§6.2 rule 4): judged as a delegation from the presented
+     * capability, before step 3; a denying chain is 403 capability_denied unless the ask is
+     * empty (minted, depth 0). delegate (a parent) is bounded by its parent link. */
+    uint64_t created_at = ec_now_ms(), exp = 0, t = 0;
+    ec_mint_carry carry = { 0 };
+    bool has_carry = !parent && ctx->has_cap && ctx->caller_cap;
+    if (has_carry) {
+        presented_carry(p, ctx, ctx->caller_cap, created_at, &carry);
+        if (carry.denied && req_grants && req_grants->kind == EC_ARRAY && req_grants->as.arr.len > 0) {
+            outcome_err(out, 403, "capability_denied", "request: the presented chain forbids the mint (rule 4)");
+            return;
+        }
+    }
     if (!ctx->has_cap || !within(p, ctx, req_grants, within_arg)) {
         outcome_err(out, 403, "scope_exceeds_authority", NULL);
         return;
@@ -1634,10 +1730,11 @@ static void mint_bounded(ec_peer *p, const ec_dctx *ctx, const ec_value *req_gra
         outcome_err(out, 403, "scope_exceeds_authority", NULL);
         return;
     }
-    uint64_t created_at = ec_now_ms(), exp = 0, t = 0;
     bool have = false;
 #define TERM(v) do { uint64_t v_ = (v); if (!have || v_ < exp) { exp = v_; } have = true; } while (0)
     if (parent_term) { TERM(*parent_term); }
+    /* step 4's fourth term: created_at + ttl_in_force (rule 4), dropped where not representable. */
+    if (has_carry && carry.has_ttl && carry.ttl <= UINT64_MAX - created_at) { TERM(created_at + carry.ttl); }
     if (ctx->caller_cap && ec_ent_uint(ctx->caller_cap, "expires_at", &t)) { TERM(t); }
     if (entry && strcmp(entry->type, "system/capability/policy-entry") == 0 && policy_entry_live(p, entry)) {
         if (ec_ent_uint(entry, "ttl_ms", &t) && t <= UINT64_MAX - created_at) { TERM(created_at + t); }
@@ -1653,8 +1750,9 @@ static void mint_bounded(ec_peer *p, const ec_dctx *ctx, const ec_value *req_gra
     }
     ec_value *g = ec_value_clone(req_grants);
     ec_entity *token = NULL, *sig = NULL;
-    if (!g || mint_token_ex(p, grantee, g, parent, "parent", created_at, have ? &exp : NULL,
-                            parent == NULL, &token, &sig) != EC_OK) {
+    if (!g || mint_token_cav(p, grantee, g, parent, "parent", created_at, have ? &exp : NULL,
+                             parent == NULL, (has_carry && carry.has_depth) ? &carry.depth : NULL,
+                             &token, &sig) != EC_OK) {
         outcome_err(out, 500, "internal_error", NULL);
         return;
     }
@@ -1833,6 +1931,17 @@ static void cap_configure(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
     }
     const ec_value *g = ec_ent_field(params, "grants");
     if (mint_readability_refusal(g, out) || mint_peers_refusal(g, out)) { goto done; }
+    /* core 0.8.4.18 configure's Order: classification, this path's 403, then rule 4 (403
+     * capability_denied, an empty entry excepted), then scope_exceeds_authority. The entry
+     * carries no caveats: a token minted under it reads them through minted_under (§4.4). */
+    if (ctx->has_cap && ctx->caller_cap) {
+        ec_mint_carry cc = { 0 };
+        presented_carry(p, ctx, ctx->caller_cap, ec_now_ms(), &cc);
+        if (cc.denied && g && g->kind == EC_ARRAY && g->as.arr.len > 0) {
+            outcome_err(out, 403, "capability_denied", "configure: the presented chain forbids the mint (rule 4)");
+            goto done;
+        }
+    }
     if (ctx->has_cap && !grants_within_capability(p, g, ctx->caller_cap, ctx->env)) {
         outcome_err(out, 403, "scope_exceeds_authority", "configure: the entry grants more than the caller's capability covers");
         goto done;
@@ -2002,13 +2111,28 @@ static void handlers_register(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
         outcome_err(out, 403, "capability_denied", "register: a mint at no authority");
         goto done;
     }
+    /* core 0.8.4.18 register's pseudocode (rule 4, §5.7): judged as a delegation from the
+     * authority this access runs under, before scope; an empty grant scope is never refused
+     * for a caveat. The grant carries no delegation_caveats of its own. */
+    uint64_t created_at = ec_now_ms(), expiry = 0;
+    ec_mint_carry rc = { 0 };
+    presented_carry(p, ctx, authority, created_at, &rc);
+    if (rc.denied && grant_scope->kind == EC_ARRAY && grant_scope->as.arr.len > 0) {
+        ec_value_free(empty_scope);
+        outcome_err(out, 403, "capability_denied", "register: the presented chain forbids the mint (rule 4)");
+        goto done;
+    }
     if (!grants_within_capability(p, grant_scope, authority, ctx->env)) {
         ec_value_free(empty_scope);
         outcome_err(out, 403, "scope_exceeds_authority", "register: the handler's grant exceeds the authority of this access");
         goto done;
     }
-    uint64_t created_at = ec_now_ms(), expiry = 0;
     bool hexp = ec_ent_uint(authority, "expires_at", &expiry);
+    /* rules 2 and 4: MIN_DEFINED(presented.expires_at, now + ttl in force), overflow dropped. */
+    if (rc.has_ttl && rc.ttl <= UINT64_MAX - created_at && (!hexp || created_at + rc.ttl < expiry)) {
+        expiry = created_at + rc.ttl;
+        hexp = true;
+    }
     if (hexp && expiry <= created_at) {
         ec_value_free(empty_scope);
         outcome_err(out, 403, "capability_expired", "register: the presented capability's expires_at is not later than the mint");

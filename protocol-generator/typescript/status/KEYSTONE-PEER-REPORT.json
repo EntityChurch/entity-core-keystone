@@ -4,21 +4,23 @@
   "contract_digest": "b5162f20d1e378381006ceefccb037d7b3548acbb6928021a7efdb2c35fe5306",
   "peer": "typescript",
   "generated_by": "tools/peer-contract/report.py",
-  "measured_at": "2026-09-13T22:03:38Z",
-  "verdict": "certified",
+  "measured_at": "2026-12-21T22:47:09Z",
+  "verdict": "not-certified",
   "core_conformance": {
     "report": "protocol-generator/typescript/status/CONFORMANCE-REPORT.json",
-    "report_sha256": "9d13b539337cfda82a52dc5fd893265dbd94d49da88f554c2ffdac7f34c8ecd1",
+    "report_sha256": "aeeca284b5f089093c1f4e98fc1698530d3fd80189f1ae4a2777ad2187170379",
     "executed_check_set_digest": "7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
-    "pinned_check_set_digest": "7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+    "pinned_check_set_digest": "80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
     "total": 778,
-    "passed": 336,
-    "warned": 335,
+    "passed": 335,
+    "warned": 336,
     "failed": 0,
     "skipped": 107,
+    "failed_declared_draft": 0,
+    "failed_undeclared": 0,
     "skips_note": "core-profile carve-out skips; every one is explained by tools/skip-provenance-gate.py",
     "starved_categories": [],
-    "ok": true
+    "ok": false
   },
   "requirements": [
     {
@@ -97,7 +99,7 @@
           "id": "run.serve/bind-flag-honored",
           "pass": true,
           "control": true,
-          "observed": "addr=0.0.0.0:33785"
+          "observed": "addr=0.0.0.0:37119"
         }
       ],
       "verdict": "pass",
@@ -159,7 +161,7 @@
           "id": "run.limits/over-budget-refused",
           "pass": true,
           "control": true,
-          "observed": "0 error: no response header: read tcp 127.0.0.1:49740->127.0.0.1:33785: read: connection reset by peer"
+          "observed": "413 payload_too_large"
         }
       ],
       "verdict": "pass",
@@ -244,13 +246,13 @@
           "id": "embed.data/put-hash-is-content-hash",
           "pass": true,
           "control": false,
-          "observed": "200  hash=00ff7a876931d2e07d2d599a7fce4a18bffd05b0c029773175a42a23e8e2ead3b3 accepted=true"
+          "observed": "200  hash=00d8a7e5aee38c87ee1b8d96a19f85a1e2ff01e29ef419d49461ff4ce9f6f3d60a accepted=true"
         },
         {
           "id": "embed.data/get-by-hash",
           "pass": true,
           "control": false,
-          "observed": "200  found=true type=contract/data-item marker=put-n4e319fbd1511"
+          "observed": "200  found=true type=contract/data-item marker=put-n3bb85d3fd207"
         },
         {
           "id": "embed.data/get-absent-not-found",
@@ -262,19 +264,19 @@
           "id": "embed.data/bind-visible-on-wire",
           "pass": true,
           "control": false,
-          "observed": "bind 200  accepted=true; wire get 200  type=contract/data-item marker=bind-n4e319fbd1511"
+          "observed": "bind 200  accepted=true; wire get 200  type=contract/data-item marker=bind-n3bb85d3fd207"
         },
         {
           "id": "embed.data/wire-write-visible-in-process",
           "pass": true,
           "control": false,
-          "observed": "put err=<nil>; get_at 200  found=true hash=002533045ffb71235a23f990eeb3b607fbb9289a5025e183a001aaac0490d80424 marker=wire-n4e319fbd1511"
+          "observed": "put err=<nil>; get_at 200  found=true hash=00548b441db9a93c1c502f2eb9e3192b89d1938243815e2448be248c365d261b4c marker=wire-n3bb85d3fd207"
         },
         {
           "id": "embed.data/bind-carries-context",
-          "pass": true,
+          "pass": false,
           "control": false,
-          "observed": "entries=1 last=\"A|tree|/2KJZJp4wsMbzG7gY1awx936n4er96oRnNfo7gByACopWAg/app/contract/events/data|0051597e219d45e342a998a89b241f34e0b06e2f16e089989dc9ee15ef74185a97\""
+          "observed": "entries=0 last=\"\""
         },
         {
           "id": "embed.data/unbind-removes",
@@ -284,9 +286,9 @@
         },
         {
           "id": "embed.data/unbind-carries-context",
-          "pass": true,
+          "pass": false,
           "control": false,
-          "observed": "entries=2 last=\"A|tree|/2KJZJp4wsMbzG7gY1awx936n4er96oRnNfo7gByACopWAg/app/contract/events/data|0051597e219d45e342a998a89b241f34e0b06e2f16e089989dc9ee15ef74185a97\""
+          "observed": "entries=0 last=\"\""
         },
         {
           "id": "embed.data/forged-hash-not-filed",
@@ -295,7 +297,8 @@
           "observed": "forge 200  constructible=true put_accepted=false bind_accepted=false; get(victim) 200  found=false; wire get 404 not_found"
         }
       ],
-      "verdict": "pass",
+      "verdict": "fail",
+      "reason": "failed: ['embed.data/bind-carries-context', 'embed.data/unbind-carries-context']",
       "binding": "Peer.contentStore: ContentStore::{put(entity) -> boolean, get(hash)}; Peer.tree: EntityTree::{put(path, entity, context?) -> boolean, get(path), remove(path, context?) -> boolean}; paths absolute /{peer}/...; a write whose Entity.contentHashHolds() is false returns false and stores nothing; DispatchContext.emitContext() is the context to pass"
     },
     {
@@ -311,7 +314,7 @@
           "id": "install.handler/witness",
           "pass": true,
           "control": false,
-          "observed": "200  witness=n4e319fbd1511:app/contract/witness:e-n4e319fbd1511"
+          "observed": "200  witness=n3bb85d3fd207:app/contract/witness:e-n3bb85d3fd207"
         },
         {
           "id": "install.handler/uninstalled-404",
@@ -435,24 +438,25 @@
       "cases": [
         {
           "id": "install.consumer/registration-order",
-          "pass": true,
+          "pass": false,
           "control": false,
-          "observed": "put=200  A@1 B@2 log=[C|content|000adee826f258e228d3f06c02d21cef201355da8cef9535024e4c92569ab71ea4| A|tree|/2KJZJp4wsMbzG7gY1awx936n4er96oRnNfo7gByACopWAg/app/contract/events/1|0051597e219d45e342a998a89b241f34e0b06e2f16e089989dc9ee15ef74185a97 B|tree|/2KJZJp4wsMbzG7gY1awx936n4er96oRnNfo7gByACopWAg/app/contract/events/1|0051597e219d45e342a998a89b241f34e0b06e2f16e089989dc9ee15ef74185a97]"
+          "observed": "put=200  A@-1 B@-1 log=[]"
         },
         {
           "id": "install.consumer/content-before-tree",
-          "pass": true,
+          "pass": false,
           "control": false,
-          "observed": "C@0 A@1"
+          "observed": "C@-1 A@-1"
         },
         {
           "id": "install.consumer/unregister-stops-delivery",
-          "pass": true,
+          "pass": false,
           "control": true,
-          "observed": "removed=true A@4 B@-1"
+          "observed": "removed=false A@-1 B@-1"
         }
       ],
-      "verdict": "pass",
+      "verdict": "fail",
+      "reason": "failed: ['install.consumer/registration-order', 'install.consumer/content-before-tree', 'install.consumer/unregister-stops-delivery']",
       "binding": "Peer.emit: EmitBus::{registerTreeConsumer, registerContentConsumer, registerConsumer} -> ConsumerId; EmitBus.unregisterConsumer(ConsumerId) -> boolean"
     },
     {
@@ -467,7 +471,7 @@
           "id": "install.evaluator/fallback-answers",
           "pass": true,
           "control": false,
-          "observed": "200  evaluated_by=\"contract-evaluator\" value=\"v-n4e319fbd1511\""
+          "observed": "200  evaluated_by=\"contract-evaluator\" value=\"v-n3bb85d3fd207\""
         },
         {
           "id": "install.evaluator/literal-floor-first",
@@ -572,18 +576,19 @@
       "cases": [
         {
           "id": "event.context/author-is-remote-caller",
-          "pass": true,
+          "pass": false,
           "control": true,
-          "observed": "A entry=\"A|tree|/2KJZJp4wsMbzG7gY1awx936n4er96oRnNfo7gByACopWAg/app/contract/events/1|0051597e219d45e342a998a89b241f34e0b06e2f16e089989dc9ee15ef74185a97\""
+          "observed": "A entry=\"\""
         },
         {
           "id": "event.context/sub-dispatch-write-attributed-to-caller",
-          "pass": true,
+          "pass": false,
           "control": false,
-          "observed": "entry=\"A|tree|/2KJZJp4wsMbzG7gY1awx936n4er96oRnNfo7gByACopWAg/app/contract/events/sub|0051597e219d45e342a998a89b241f34e0b06e2f16e089989dc9ee15ef74185a97\""
+          "observed": "entry=\"\""
         }
       ],
-      "verdict": "pass",
+      "verdict": "fail",
+      "reason": "failed: ['event.context/author-is-remote-caller', 'event.context/sub-dispatch-write-attributed-to-caller']",
       "binding": "TreeChangeEvent.context: EmitContext | null (author, callerCapability, handlerGrant, requestId, ...); carried through dispatchExecute sub-dispatches"
     },
     {
@@ -625,18 +630,21 @@
   ],
   "summary": {
     "required": 23,
-    "required_pass": 23,
+    "required_pass": 20,
     "modules": {
       "install.evaluator": "pass"
     },
     "driver_cases": 56,
-    "driver_cases_pass": 56
+    "driver_cases_pass": 49
   },
   "driver": {
-    "version": "kpc-driver/1",
+    "version": "kpc-driver/2",
+    "wire": {
+      "mode": "legacy-0.8.2.31"
+    },
     "setup_error": null,
     "ready_record": {
-      "addr": "0.0.0.0:33785",
+      "addr": "0.0.0.0:37119",
       "contract_host": {
         "depends_on": "entity-core-protocol-typescript",
         "package": "entity-core-protocol-typescript-contract-host"
@@ -654,8 +662,8 @@
     }
   },
   "delivery": {
-    "commit": "fd31d9cacc90ce66f52edee21fe19a453df075a7",
-    "tree_dirty": false,
+    "commit": "6fdd65f7689785dfe68d6511a8c114d41e8601fb",
+    "tree_dirty": true,
     "artifacts": {
       "bare_host": {
         "path": "protocol-generator/typescript/dist/test/host.js",
@@ -672,9 +680,9 @@
     },
     "toolchain_image": {
       "name": "entity-core-keystone/node24:latest",
-      "id": "a1d6939807934b21ce9f52cd21ddc3206cfa2fa833dff230e1c471c562f142c3"
+      "id": "b5dfc06a43e8b0ac46aaf871ca0ec39225848a168b3a24e33474ab12326e9f94"
     },
-    "oracle_provenance_sha256": "6a80bbf58dafe0990227dfa879af76a1b93be4e536e886724f5bcb57b33e2ba3"
+    "oracle_provenance_sha256": "ea3b1683d203514a2ae0656e5abcaa03c4434e32eb0a78a1e02cd9ef4ecdb72b"
   },
   "plants": {
     "generated_by": "tools/peer-contract/plant.py",

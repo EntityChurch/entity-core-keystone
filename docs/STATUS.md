@@ -1,14 +1,30 @@
 # entity-core-keystone — status
 
-_Updated: 2026-12-21 · oracle pin: the 1095-check set `80f570c5…` (tier M1; `java`, `python`, `rust`, `c` at the retired 1083-check set `b35e97eb…`) · spec snapshot vendored: **`v0.8.4.18`** (`v0.8.4.15` retained while four peers are built to it) · spec snapshot implemented: **`0.8.4.18`** on the 5 M1 peers, **`0.8.4.15`** on 4 (`python`, `c`, `rust`, `java`), **`0.8.2.31`** on the other 37. Entries below this line are dated and record the state on their own date; `CONFORMANCE-MATRIX.md` is the current per-peer state._
+_Updated: 2026-12-21 · oracle pin: the 1095-check set `80f570c5…` (the 9 peers at `0.8.4.18`) · spec snapshot vendored: **`v0.8.4.18`** · spec snapshot implemented: **`0.8.4.18`** on 9 (the 5 M1 peers, `python`, `c`, `rust`, `java`), **`0.8.2.31`** on the other 37. Entries below this line are dated and record the state on their own date; `CONFORMANCE-MATRIX.md` is the current per-peer state._
 
 > **Two spec facts, deliberately apart.** The vendored snapshot is what peers are WRITTEN against; the ORACLE pin is what turns a row red, and it moves on its own schedule. One released text is vendored, pinned by digest, and moving the pin deletes the old copy (2026-12-03). `spec_pin` is gated per peer (`tools/spec-pin-gate.py`).
 >
 > ⚠ **A `0.8.2.31` pin means SWEPT to `.31`, not that every `.31` rule is implemented.** Six behaviour items are outstanding cohort-wide and **none of them is gated by the pinned 778-check set**, so a `0F` row is silent about all six: `resolve_peer_scope` (0 of 46 name it; not driven), §7a.1b's per-call `deadline_ms` `[MUST]` (**0 of 46** — a wire field, so the name IS the property), §4.6 step 3's binding-not-form test, §4.11's bounded close, tag policy at any nesting depth (`pa-probe` `D5`), and `501`-only-after-`check_permission` (a confidentiality property; the `go` vanguard passes the candidate oracle's check for it, cohort unknown until driven). Enumerated per item in `CONFORMANCE-MATRIX.md` footnote ¹⁴.
 
+## 2026-12-21 (night): the peer contract re-measured — `rust` and `python` certified, `typescript` not
+
+**Where things stand.** The keystone peer contract was re-run on today's code. `rust` and `python` are certified at the
+current oracle pin: 23/23 required, 56/56 driver cases, and every named defect planted in a scratch copy was caught
+(`rust` 19/19, `python` 35/35), both on the session wire. `typescript` is not certified. It is built to `0.8.2.31` and
+was last measured at the retired check set, so its conformance does not hold at the current pin. Two of six runs
+today also lost its event-consumer cases (49/56), an intermittent fault not yet traced.
+
+**What changed in the bar.** A conformance failure that tests a proposal not yet in the spec, declared for that peer,
+no longer blocks certification. It is still counted in the report, as `failed_declared_draft`. The certification is
+now recomputed against the current pin on every check, so one made before the pin moved stops verifying when it does.
+Until today it was not, and all three earlier certifications had gone stale without any check noticing.
+
 ## 2026-12-21 (later): the five M1 peers are built to `0.8.4.18`, the delegated-mint rule included
 
-**Where things stand.** `go`, `haskell`, `lean`, `ocaml` and `swift` are built to `0.8.4.18`. A capability's delegation
+**Where things stand.** Nine peers are built to `0.8.4.18`: tier M1's `go`, `haskell`, `lean`, `ocaml` and `swift`,
+and `python`, `java`, `c` and `rust`, which caught up on 2026-12-21. The four measure 1077 of the 1095 checks (they host
+no signature-keep handler): `java` 615P/328W/1F/133S, `python` and `rust` 605/335/4/133, `c` 611/329/4/133, each FAIL a
+declared draft. The other 37 remain at `0.8.2.31`. For M1: A capability's delegation
 limits now bind every authority a peer mints because its holder asked: `request`, `configure` and `register` refuse a
 mint the presented chain forbids, a minted token carries the depth that remains and expires within the chain's least
 delegation lifetime, and a handshake under a configured policy entry is bounded by the chain that configured it. At the
@@ -26,6 +42,10 @@ to close it.
 minted under it. Measured with one test at each of the five: three peers ended the grant one handler down but left the
 grants two and three own-behalf handlers down running on authority their caller had lost. All five now read every
 grant in between, and the test fails on the old reading at each. Recorded as finding F371.
+
+**One open question for the text.** Where a caller's `max_delegation_ttl` is so large that the mint time plus it does
+not fit, the text gives two answers: its pseudocode with the overflow rule refuses the mint, and its own sentence says
+the lifetime test passes by construction. Every implementation we read admits it, and so do ours. Recorded as F372.
 
 **Next.** `java`, `python`, `c` and `rust` are brought to the 1095-check set and then to `0.8.4.18`.
 

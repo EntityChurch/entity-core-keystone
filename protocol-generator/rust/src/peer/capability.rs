@@ -808,6 +808,62 @@ fn check_delegation_caveats(parent: &Entity, child: &Entity, depth: usize, f: u6
     true
 }
 
+/// What §5.7's `mint_caveats` returns (core 0.8.4.18, `-N`): whether the chain denies a
+/// mint in the presented leaf's child's place, the least `max_delegation_ttl` in force
+/// (clamps the minted lifetime; never carried), and the `max_delegation_depth` a token
+/// minted under the chain carries (`Some(0)` on a denial: "nothing more than 0").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MintCarry {
+    pub denied: bool,
+    pub ttl: Option<u64>,
+    pub depth: Option<u64>,
+}
+
+fn caveat_uint(link: &Entity, k: &str) -> Option<u64> {
+    match link.field("delegation_caveats") {
+        Some(c @ Value::Map(_)) => match model::map_get(c, k) {
+            Some(Value::UInt(v)) => Some(*v),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// §5.7 `mint_caveats(chain, created_at)`, read from the 0.8.4.18 text: `chain` is
+/// `[leaf, ..., root]` (the presented capability's, or for stored authority the chain §6.2
+/// rule 4 reads). The minted authority stands as a child of the leaf; each link is its
+/// parent at depth `j`. A caveat not understood denies (`delegation_caveats_readable`, the
+/// pseudocode's first block of `check_delegation_caveats`).
+///
+/// OURS, F372 (2026-12-21): where `created_at + ttl` is not representable the synthetic
+/// child's `expires_at` saturates, so the ttl test passes ("The ttl test passes by
+/// construction"). §5.6 rule 3 forbids saturating a MINIMUM's term, and the child is not
+/// a token anyone encodes; read literally (term dropped → no `expires_at`) the child would
+/// be refused under any `max_delegation_ttl`. The minted token's own `expires_at` drops the
+/// term, as rule 4 says. Every M1 peer and `entity-core-go` saturate here too.
+pub fn mint_caveats(chain: &[Entity], created_at: u64, f: u64) -> MintCarry {
+    let ttl = chain.iter().filter_map(|l| caveat_uint(l, "max_delegation_ttl")).min();
+    let mut fields = vec![("created_at", Value::UInt(created_at))];
+    if let Some(t) = ttl {
+        fields.push(("expires_at", Value::UInt(created_at.saturating_add(t))));
+    }
+    let child = Entity::make("system/capability/token", model::map(fields));
+    let admitted = chain
+        .iter()
+        .enumerate()
+        .all(|(j, l)| delegation_caveats_readable(l) && check_delegation_caveats(l, &child, j, f, false));
+    if !admitted {
+        return MintCarry { denied: true, ttl, depth: Some(0) };
+    }
+    // Admitted: j + 1 <= max_delegation_depth wherever present, so no term is negative.
+    let depth = chain
+        .iter()
+        .enumerate()
+        .filter_map(|(j, l)| caveat_uint(l, "max_delegation_depth").map(|d| d - (j as u64 + 1)))
+        .min();
+    MintCarry { denied: false, ttl, depth }
+}
+
 // ── §5.5 chain collection ─────────────────────────────────────────────────────
 
 /// Walk to the root via `parent` hashes over `resolve`; `None` on over-depth or an

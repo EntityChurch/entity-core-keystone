@@ -49,12 +49,24 @@ final class ConvergenceRegressionTest {
         assertNull(Session.authenticateStructure(good));
     }
 
+    /*
+     * core -C Am. 9 row 66 (oracle session_amend_d9_extension_member_not_core_typed): deliver_token
+     * is a §3.2 member (system/hash) since 0.8.4.11, so member types judges it -- a value that is
+     * not a hash is 400 invalid_request ahead of the signature. This test asserted the opposite
+     * until 2026-12-21 (A-JAVA-047: "not judged", read as EXTENSION-INBOX's member); the ruling
+     * took the other reading, and the test moved with it rather than being deleted.
+     */
     @Test
-    void deliverTokenIsNotJudgedAtCoreMemberTypes() {
+    void deliverTokenIsJudgedAtCoreMemberTypes() {
         Entity params = Entity.make("primitive/any", V.emptyMap());
-        Entity exec = Entity.make("system/protocol/execute", V.obj("request_id", "t", "uri", "system/tree",
+        Entity bad = Entity.make("system/protocol/execute", V.obj("request_id", "t", "uri", "system/tree",
                 "operation", "get", "params", params.toCbor(), "deliver_token", 5L));
-        assertNull(Members.execute(exec));
+        Members.Fault f = Members.execute(bad);
+        assertNotNull(f, "deliver_token: 5 is refused at member types");
+        assertEquals("invalid_request", f.code());
+        Entity good = Entity.make("system/protocol/execute", V.obj("request_id", "t", "uri", "system/tree",
+                "operation", "get", "params", params.toCbor(), "deliver_token", params.hash()));
+        assertNull(Members.execute(good), "CONTROL: a deliver_token that is a system/hash is typed");
     }
 
     @Test

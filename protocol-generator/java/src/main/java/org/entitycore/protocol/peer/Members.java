@@ -96,10 +96,12 @@ public final class Members {
                 return bad("deliver_to.operation is not text");
             }
         }
-        // deliver_token is NOT judged here: §3.2 declares it with its meaning EXTENSION-INBOX's, and
-        // §5.2 "A peer MUST NOT refuse an extension's member at core member types" (A-JAVA-047,
-        // revised at Phase B: the oracle reads it as the extension's member).
-        for (String k : new String[] {"author", "capability"}) {
+        // deliver_token IS judged here: core -C Am. 9 row 66 rules that §3.2's members are core
+        // member types', and deliver_token has been one (system/hash) since 0.8.4.11, so
+        // deliver_token: 5 under a forged signature is 400 invalid_request, not 401. BEFORE (until
+        // 2026-12-21, A-JAVA-047): read as EXTENSION-INBOX's member and skipped ("A peer MUST NOT
+        // refuse an extension's member at core member types"); the ruling took the other reading.
+        for (String k : new String[] {"author", "capability", "deliver_token"}) {
             EcfValue x = V.present(d, k);
             if (x != null && !Hashes.decodes(V.bytes(x))) {
                 return bad(k + " is not a system/hash that decodes");
