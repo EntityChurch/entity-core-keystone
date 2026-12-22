@@ -713,7 +713,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   response signalled. A dialed session's reader thread returned on EOF with nothing after it, so when harness peer B
   broke the transport under a second echo, the outbound request waited forever and the oracle's
   `origination.a_send_the_transport_breaks_under_answers_503_and_is_not_resent` read no answer in 20 s (3 of 3 runs; the
-  row is new at the 97833e33 oracle, so the committed report never carried it). Fix: `read_loop` wraps the loop and, in
+  row is new at the `80f570c5…` oracle, so the committed report never carried it). Fix: `read_loop` wraps the loop and, in
   `finally`, sets `_read_ended` and notifies; `outbound` returns None on it and the caller answers `503
   connection_broken`. **Enforcement:** the oracle row, and `tests/peer/test_transport_break_ends_the_wait.py` (red before
   the fix). **Check at a new peer:** wherever a request waits on a connection, find what ends that wait when the read

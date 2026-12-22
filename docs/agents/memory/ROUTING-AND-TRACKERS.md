@@ -251,8 +251,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   being acted on rather than answered. Under the previous arrangement — packets mixed into
   `docs/status/` with the recipient encoded in the filename — the only way to find it was to read
   a whole tree, which is how seats learn days late that something addressed to them existed.
-  ⚠ **`entity-system-conformance` and `entity-core-rust` were BEHIND locally** (`de62199` against
-  `origin/dev` `5fd9ddb`; `047a919` against `8768a42`, which moved again to `31bd8ca` during the
+  ⚠ **`entity-system-conformance` and `entity-core-rust` were BEHIND locally** (one tip against another,
+  `origin/dev`'s, and the other the same, its remote moving again during the
   pass). **A checkout you have not pulled lists nothing new and looks exactly like a clean scan** —
   and the watermark then advances **past** packets never seen, which is a permanent miss rather
   than a late one. The tip in the line is the only thing that makes *"nothing new AND I checked"*
@@ -330,8 +330,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
 - **A DEADLINE WRITTEN INTO A TRACKER IS NOT WATCHED BY ANYTHING — K-10's "by the next re-pin"
   lapsed across three re-pins unnoticed (2026-11-29).** On 2026-09-16 we accepted formalization's
   offer to prove `IdPatternTrans`, and wrote a deadline: *if the patch has not landed by the next
-  oracle re-pin, we hand-roll it*. Re-pins then landed at `e4ca216` (11-12), at the `.39` pin and at
-  `14ac2151`, and each session's re-pin checklist (`oracle-bootstrap.sh`, `kprobe-gate`, the tracker
+  oracle re-pin, we hand-roll it*. Re-pins then landed at `9ef5f46b…` (11-12), at the `.39` pin and at
+  `2682128b…`, and each session's re-pin checklist (`oracle-bootstrap.sh`, `kprobe-gate`, the tracker
   catch-up) read nothing in this tracker's prose. It surfaced only because arch's status note listed
   K-10 as outstanding and somebody asked. **Mechanism:** a deadline keyed to an EVENT (a re-pin)
   rather than a date has no clock to compare against, and the event's own procedure does not know

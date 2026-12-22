@@ -12,7 +12,10 @@ _Updated: 2026-12-21 · oracle pin: the 1095-check set `80f570c5…` (the 9 peer
 current oracle pin: 23/23 required, 56/56 driver cases, and every named defect planted in a scratch copy was caught
 (`rust` 19/19, `python` 35/35), both on the session wire. `typescript` is not certified. It is built to `0.8.2.31` and
 was last measured at the retired check set, so its conformance does not hold at the current pin. Two of six runs
-today also lost its event-consumer cases (49/56), an intermittent fault not yet traced.
+today also lost its event-consumer cases (49/56). Traced and fixed: two handlers registered in the same millisecond
+received byte-identical grants, so one signature, and closing one handler removed it, which left the other's grant
+unsigned. Six runs since are 56/56. `rust` and `python` removed the same signature at in-process close, though not at
+the wire `unregister`; both now keep it, as the spec says, with a test each.
 
 **What changed in the bar.** A conformance failure that tests a proposal not yet in the spec, declared for that peer,
 no longer blocks certification. It is still counted in the report, as `failed_declared_draft`. The certification is
@@ -163,7 +166,7 @@ which is the opposite direction from the usual failure and just as wrong.
 
 ### The peer catch-up: 20 of 20 pinned to `0.8.2.31`, and what the sweep actually IS
 
-**Oracles built and anchor-matched** (`78db4a9`, fingerprint `8261a033…`, check set `866ef058…`), and
+**Oracles built and anchor-matched** (`7aa6f3de…`, fingerprint `8261a033…`, check set `866ef058…`), and
 the rig was proven before anything was touched: `python` re-measured **778 · 335P/336W/0F/107S**,
 identical to its tracked report.
 
@@ -273,7 +276,7 @@ taking two to four minutes — `KEEP=1` throughout, because the default prunes w
 
 ⛔ **`pharo` is the one thing this pass will not decide on its own.** `vm.zip: FAILED` is the digest
 check doing its job: `https://files.pharo.org/get-files/130/pharo-vm-Linux-x86_64-stable.zip` now
-serves different bytes (sha256 `e8ba5574`, 70,494,313 B) than the pinned sha256 `b4b344a8`. **The path publishes
+serves different bytes (70,494,313 B, and a different sha256) than the pinned download. **The path publishes
 only rolling names** — listed it: every Linux artifact there is `-stable` or `-latest`, with no
 versioned or archival URL — so re-pinning means accepting a new 70 MB VM binary sight-unseen, and it
 will rot again at the next republish. That is the same class the Koji migration exists to remove, and
@@ -624,7 +627,7 @@ measurement** — diff the roster against the peers the sweep commits actually m
 one command. `CONFORMANCE-MATRIX.md` footnote ¹³ carries the detail; the two rows now publish
 `0.8.2.21`.
 
-**✅ BOTH PEERS ARE SWEPT, later the same day** (`52620f9b` `fortran`, and `unison` after it). Each
+**✅ BOTH PEERS ARE SWEPT, later the same day** (`fortran` first, and `unison` after it). Each
 went **6 `arc-probe` rows owed → 0 of 15** and **5 of 6 §4.11 arms owed → 0 of 6**, every control
 green, with the census measured **twice per peer** so RULES A/G and RULE D are attributable
 separately. **`unison` moved 0 of 778 severities on both halves; `fortran` moved 0 on the first and
@@ -1234,7 +1237,7 @@ actually carry rather than from what we imagined they would.
    no runnable gate here, which is a bigger finding than this one. **No published conformance number
    moves**: the agility corpus is not in `--profile core`, and a second axis was red on two peers
    while the gated axis was green.
-3b. **`zig`'s intermittent process abort** — **MECHANISM REMOVED 2026-09-02 (`3d5db91`); the rate
+3b. **`zig`'s intermittent process abort** — **MECHANISM REMOVED 2026-09-02; the rate
    cannot be re-measured, and that is the honest state.** *(This item read "OPEN … not fixed" until
    2026-09-03, which was stale by a few hours — the fix landed the same session it was filed. The
    row asserting work is owed is the row people re-read, so it should have been the first thing

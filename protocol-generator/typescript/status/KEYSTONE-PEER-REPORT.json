@@ -4,7 +4,7 @@
   "contract_digest": "b5162f20d1e378381006ceefccb037d7b3548acbb6928021a7efdb2c35fe5306",
   "peer": "typescript",
   "generated_by": "tools/peer-contract/report.py",
-  "measured_at": "2026-12-21T22:47:09Z",
+  "measured_at": "2026-12-22T00:09:02Z",
   "verdict": "not-certified",
   "core_conformance": {
     "report": "protocol-generator/typescript/status/CONFORMANCE-REPORT.json",
@@ -99,7 +99,7 @@
           "id": "run.serve/bind-flag-honored",
           "pass": true,
           "control": true,
-          "observed": "addr=0.0.0.0:37119"
+          "observed": "addr=0.0.0.0:45447"
         }
       ],
       "verdict": "pass",
@@ -246,13 +246,13 @@
           "id": "embed.data/put-hash-is-content-hash",
           "pass": true,
           "control": false,
-          "observed": "200  hash=00d8a7e5aee38c87ee1b8d96a19f85a1e2ff01e29ef419d49461ff4ce9f6f3d60a accepted=true"
+          "observed": "200  hash=00e78152ccff0f4ba8d7535c876cbd01258a8eb70333f87650e2ff6f12aa64c663 accepted=true"
         },
         {
           "id": "embed.data/get-by-hash",
           "pass": true,
           "control": false,
-          "observed": "200  found=true type=contract/data-item marker=put-n3bb85d3fd207"
+          "observed": "200  found=true type=contract/data-item marker=put-na8c3bd01e8a4"
         },
         {
           "id": "embed.data/get-absent-not-found",
@@ -264,19 +264,19 @@
           "id": "embed.data/bind-visible-on-wire",
           "pass": true,
           "control": false,
-          "observed": "bind 200  accepted=true; wire get 200  type=contract/data-item marker=bind-n3bb85d3fd207"
+          "observed": "bind 200  accepted=true; wire get 200  type=contract/data-item marker=bind-na8c3bd01e8a4"
         },
         {
           "id": "embed.data/wire-write-visible-in-process",
           "pass": true,
           "control": false,
-          "observed": "put err=<nil>; get_at 200  found=true hash=00548b441db9a93c1c502f2eb9e3192b89d1938243815e2448be248c365d261b4c marker=wire-n3bb85d3fd207"
+          "observed": "put err=<nil>; get_at 200  found=true hash=009ce7d1d2d2226d8f3fa8a2e42133737fca7e75af6044ce9f320369e252462455 marker=wire-na8c3bd01e8a4"
         },
         {
           "id": "embed.data/bind-carries-context",
-          "pass": false,
+          "pass": true,
           "control": false,
-          "observed": "entries=0 last=\"\""
+          "observed": "entries=1 last=\"A|tree|/2KJZJp4wsMbzG7gY1awx936n4er96oRnNfo7gByACopWAg/app/contract/events/data|0051597e219d45e342a998a89b241f34e0b06e2f16e089989dc9ee15ef74185a97\""
         },
         {
           "id": "embed.data/unbind-removes",
@@ -286,9 +286,9 @@
         },
         {
           "id": "embed.data/unbind-carries-context",
-          "pass": false,
+          "pass": true,
           "control": false,
-          "observed": "entries=0 last=\"\""
+          "observed": "entries=2 last=\"A|tree|/2KJZJp4wsMbzG7gY1awx936n4er96oRnNfo7gByACopWAg/app/contract/events/data|0051597e219d45e342a998a89b241f34e0b06e2f16e089989dc9ee15ef74185a97\""
         },
         {
           "id": "embed.data/forged-hash-not-filed",
@@ -297,8 +297,7 @@
           "observed": "forge 200  constructible=true put_accepted=false bind_accepted=false; get(victim) 200  found=false; wire get 404 not_found"
         }
       ],
-      "verdict": "fail",
-      "reason": "failed: ['embed.data/bind-carries-context', 'embed.data/unbind-carries-context']",
+      "verdict": "pass",
       "binding": "Peer.contentStore: ContentStore::{put(entity) -> boolean, get(hash)}; Peer.tree: EntityTree::{put(path, entity, context?) -> boolean, get(path), remove(path, context?) -> boolean}; paths absolute /{peer}/...; a write whose Entity.contentHashHolds() is false returns false and stores nothing; DispatchContext.emitContext() is the context to pass"
     },
     {
@@ -314,7 +313,7 @@
           "id": "install.handler/witness",
           "pass": true,
           "control": false,
-          "observed": "200  witness=n3bb85d3fd207:app/contract/witness:e-n3bb85d3fd207"
+          "observed": "200  witness=na8c3bd01e8a4:app/contract/witness:e-na8c3bd01e8a4"
         },
         {
           "id": "install.handler/uninstalled-404",
@@ -438,25 +437,24 @@
       "cases": [
         {
           "id": "install.consumer/registration-order",
-          "pass": false,
+          "pass": true,
           "control": false,
-          "observed": "put=200  A@-1 B@-1 log=[]"
+          "observed": "put=200  A@1 B@2 log=[C|content|000adee826f258e228d3f06c02d21cef201355da8cef9535024e4c92569ab71ea4| A|tree|/2KJZJp4wsMbzG7gY1awx936n4er96oRnNfo7gByACopWAg/app/contract/events/1|0051597e219d45e342a998a89b241f34e0b06e2f16e089989dc9ee15ef74185a97 B|tree|/2KJZJp4wsMbzG7gY1awx936n4er96oRnNfo7gByACopWAg/app/contract/events/1|0051597e219d45e342a998a89b241f34e0b06e2f16e089989dc9ee15ef74185a97]"
         },
         {
           "id": "install.consumer/content-before-tree",
-          "pass": false,
+          "pass": true,
           "control": false,
-          "observed": "C@-1 A@-1"
+          "observed": "C@0 A@1"
         },
         {
           "id": "install.consumer/unregister-stops-delivery",
-          "pass": false,
+          "pass": true,
           "control": true,
-          "observed": "removed=false A@-1 B@-1"
+          "observed": "removed=true A@4 B@-1"
         }
       ],
-      "verdict": "fail",
-      "reason": "failed: ['install.consumer/registration-order', 'install.consumer/content-before-tree', 'install.consumer/unregister-stops-delivery']",
+      "verdict": "pass",
       "binding": "Peer.emit: EmitBus::{registerTreeConsumer, registerContentConsumer, registerConsumer} -> ConsumerId; EmitBus.unregisterConsumer(ConsumerId) -> boolean"
     },
     {
@@ -471,7 +469,7 @@
           "id": "install.evaluator/fallback-answers",
           "pass": true,
           "control": false,
-          "observed": "200  evaluated_by=\"contract-evaluator\" value=\"v-n3bb85d3fd207\""
+          "observed": "200  evaluated_by=\"contract-evaluator\" value=\"v-na8c3bd01e8a4\""
         },
         {
           "id": "install.evaluator/literal-floor-first",
@@ -576,19 +574,18 @@
       "cases": [
         {
           "id": "event.context/author-is-remote-caller",
-          "pass": false,
+          "pass": true,
           "control": true,
-          "observed": "A entry=\"\""
+          "observed": "A entry=\"A|tree|/2KJZJp4wsMbzG7gY1awx936n4er96oRnNfo7gByACopWAg/app/contract/events/1|0051597e219d45e342a998a89b241f34e0b06e2f16e089989dc9ee15ef74185a97\""
         },
         {
           "id": "event.context/sub-dispatch-write-attributed-to-caller",
-          "pass": false,
+          "pass": true,
           "control": false,
-          "observed": "entry=\"\""
+          "observed": "entry=\"A|tree|/2KJZJp4wsMbzG7gY1awx936n4er96oRnNfo7gByACopWAg/app/contract/events/sub|0051597e219d45e342a998a89b241f34e0b06e2f16e089989dc9ee15ef74185a97\""
         }
       ],
-      "verdict": "fail",
-      "reason": "failed: ['event.context/author-is-remote-caller', 'event.context/sub-dispatch-write-attributed-to-caller']",
+      "verdict": "pass",
       "binding": "TreeChangeEvent.context: EmitContext | null (author, callerCapability, handlerGrant, requestId, ...); carried through dispatchExecute sub-dispatches"
     },
     {
@@ -630,12 +627,12 @@
   ],
   "summary": {
     "required": 23,
-    "required_pass": 20,
+    "required_pass": 23,
     "modules": {
       "install.evaluator": "pass"
     },
     "driver_cases": 56,
-    "driver_cases_pass": 49
+    "driver_cases_pass": 56
   },
   "driver": {
     "version": "kpc-driver/2",
@@ -644,7 +641,7 @@
     },
     "setup_error": null,
     "ready_record": {
-      "addr": "0.0.0.0:37119",
+      "addr": "0.0.0.0:45447",
       "contract_host": {
         "depends_on": "entity-core-protocol-typescript",
         "package": "entity-core-protocol-typescript-contract-host"
@@ -662,8 +659,8 @@
     }
   },
   "delivery": {
-    "commit": "6fdd65f7689785dfe68d6511a8c114d41e8601fb",
-    "tree_dirty": true,
+    "commit": "66451fe5f6a1c96a073baf630cef7ae76428f9bf",
+    "tree_dirty": false,
     "artifacts": {
       "bare_host": {
         "path": "protocol-generator/typescript/dist/test/host.js",

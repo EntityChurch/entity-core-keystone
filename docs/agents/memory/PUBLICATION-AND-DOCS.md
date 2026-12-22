@@ -50,7 +50,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   A `dev` SHA has therefore **never** resolved for a public reader and never will. It is not
   degraded at release; **it was invalid on arrival for the audience we ship it to.**
   **It had already fired here, twice, and one instance was live.** Published `CONFORMANCE-MATRIX.md`
-  reads `665·0F @ e8524ed`; `e8524ed`, `33f35fd`, `b30a589`, `75c532e` resolve in **no repo in the
+  reads `665·0F` at an oracle commit; that commit and three others it cited resolve in **no repo in the
   checkout** — they died in go's 2026-07-10 mirror history rewrite. [ADR-0012] calls oracle-pinned
   conformance *"our single strongest credibility artifact,"* and on the public surface it was
   unverifiable by an outsider **and by us**.
@@ -103,14 +103,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   anything. 152 unreachable citations → **85**, all of them historical.
   **Two gate defects found while doing it, and both generalize past this repo.** (i) **A backtick
   span that WRAPS A LINE is invisible to a per-line scan.** `README.md` — the front door — published
-  ``…309P/337W/3F/106S\n@ c1b0708` `` and arch's `spec pins` never reported it, at 152 or at 85,
+  ``…309P/337W/3F/106S\n@ <a dev commit>` `` and arch's `spec pins` never reported it, at 152 or at 85,
   because the span opens on the previous line. That is the headline number on the credibility
   artifact anchored to a dead identifier, with the gate saying clean. **Scan the joined text, not
   lines** — recover the line number from the match offset. **A false negative in a gate is worse
   than a false positive, and this class correlates with prose quality**: the more carefully a
   document is wrapped, the better its citations hide. (ii) **A file that records both commits and
   digests hands out commit-shaped exemptions for free.** Our own first cut accepted any recorded hex
-  as an anchor prefix, and `oracle-pin.env` holds `commit = c1b0708c1679…`, so `c1b0708` matched it
+  as an anchor prefix, and `oracle-pin.env` holds `commit = c1b0708c1679…`, so the short form matched it
   and the bare-SHA check **passed a planted defect**. Harvest only 64-hex sha256 and explicitly
   truncated `…` forms; a bare 40-hex commit is never an anchor. **Both were caught by planting the
   defect, not by reading the code** — the regression suite is the enforcement point, and a gate

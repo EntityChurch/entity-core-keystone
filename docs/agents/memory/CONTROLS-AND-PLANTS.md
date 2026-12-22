@@ -403,10 +403,10 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   **AND THE FIRST THING IT FOUND WAS OUR OWN, EIGHT DAYS STALE: 13 published banners were still
   anchored on a dead dev SHA.** `status-banner.py` was built on 2026-08-28 specifically so a
   per-peer number would cite the **content digest** rather than the oracle's commit ([ADR-0012]
-  Am. 1) — and this file already records that *"the 2026-08-22 hand pass wrote `oracle
-  entity-core-go @ c1b0708` into all thirteen; generating the banner is what stopped that
+  Am. 1) — and this file already records that *"the 2026-08-22 hand pass wrote the oracle's
+  `entity-core-go` commit into all thirteen; generating the banner is what stopped that
   reaching the other twenty-six."* **What it does not say, because nobody checked, is that the
-  original thirteen were never regenerated.** They still named `c1b0708` — a `dev` commit that
+  original thirteen were never regenerated.** They still named the oracle's `dev` commit — one that
   resolves for no outside reader — in files that **publish** (`protocol-generator/**` sits
   outside every doc-root prefix and ships with no declaration). `pin-gate` did not see them: it
   is scoped to §1's pin column and `oracle-pin.env`, not to per-peer status files.
@@ -795,7 +795,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   input has found a defect other than its subject. (2) A WARN that says *non-critical* has still told you
   something: when a WARN names a core operation failing, check that operation's MUST before accepting the
   label. **Enforcement point:** `TestTreePutWithoutEntityRemovesTheBinding` (go★, and its equivalent in each M1
-  peer, planted red), and `tree_operations/cleanup` WARN→PASS in the executed-set diff at the 553f837 re-pin.
+  peer, planted red), and `tree_operations/cleanup` WARN→PASS in the executed-set diff at the `3eba062a…` re-pin.
   For the other 41 peers, the 41-peer tranche reads `tree_operations/cleanup` per peer. The grep count is a
   lead only, not a census.
 - **A FIXTURE THAT SATISFIES A NEW RULE FOR EVERY OLD TEST BLINDS THE OLD SUITE TO THE RULE'S ABSENCE (2026-11-19).**
@@ -838,7 +838,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - **A ROW THAT REACHES A DEFECT IS NOT A ROW THAT DETECTS IT — a cohort that passes while still carrying the defect is
   the measurement (2026-12-02, `-42-A` DRAFT 5 P4-b / K-02b-4).** DRAFT 5 rules a refused `authenticate`'s drain off
   (g), and says P4-b's input now outruns (g) by more than one message *"so P4-b reaches it"*. Measured on go's oracle at
-  `7e2b394`: **P4-b passed at go-gen and ocaml, ecs and tls13, while both still ended the drain at (g)** (go-gen's reader
+  At the candidate: **P4-b passed at go-gen and ocaml, ecs and tls13, while both still ended the drain at (g)** (go-gen's reader
   limit ≈131 KiB against 194 KiB of input). On loopback the `401` is already in the initiator's buffer when the early close
   lands, so the defect the row is cited for is invisible to it. Then the peers' own tests found the drain broken at
   **all five** (sizes caps, frame reads, the (f) timer cutting it) — none of it visible to any row. Same day, haskell's
@@ -848,7 +848,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   the plant step of every build (`plant.py` for the contract suite; per-peer plants named in each `-42-A` commit), and
   a "no byte" assertion is only written as *socket became readable → EOF*, never as *read timed out*.
   **Then (2026-12-02, DRAFT 6), both halves at once.** *Teeth shown:* go gave P4-b a clean-end-after-our-`CLOSE` arm at
-  `4d8a5999`; a plant in OUR go peer (the drain returning right after its `CLOSE`) failed **P4-b alone**, so the row now
+  At the next candidate, a plant in OUR go peer (the drain returning right after its `CLOSE`) failed **P4-b alone**, so the row now
   detects what it only reached. *A new reach-not-detect:* haskell's `CLOSE` after a refusal was written by a forked
   thread while the drain started at once; with the initiator's `CLOSE` already queued, `401` then a bare transport end,
   20/20 in its own test, and it passed every one of go's refusal rows, because **each row sends its `CLOSE` only after

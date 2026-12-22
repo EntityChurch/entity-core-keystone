@@ -329,7 +329,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   RULING IT ASKED FOR, AND IT GOES STALE SILENTLY BECAUSE NOTHING ABOUT IT LOOKS WRONG.** 2026-09-09,
   the §4.7 pre-hello `authenticate` census. We measured a **38/6/1** cohort split on 2026-08-30 and
   routed the normative question; arch folded it **the next day** (0.8.2.1, FM-1), we vendored it at
-  0.8.2.3 and swept the cohort at `5a53b75c`, and the oracle grew `connect_prehello_authenticate`.
+  0.8.2.3 and swept the cohort, and the oracle grew `connect_prehello_authenticate`.
   Re-measured today: **46 of 46 uniform**, split gone. The register and the matrix had recorded the
   *ruling* as closed; **the published TABLE of what the peers do was ten days stale in four places**
   and nothing could see it, because a dated measurement with a date on it reads as history whether
@@ -458,7 +458,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `output/scratch`, not the relabel. *What follows is the history, kept because the race it describes still exists for a
   container that relabels.*
   **RATIFIED 2026-09-15 — THE GUARD LANDED IN THE CENSUS AND NOWHERE ELSE, AND THE 41 HARNESSES IT
-  WAS NOT PORTED TO ARE THE ONES THAT PRODUCED THE NEXT OUTAGE.** `b91046c4` added the
+  WAS NOT PORTED TO ARE THE ONES THAT PRODUCED THE NEXT OUTAGE.** A later go commit added the
   refuse-to-start holder check to `run-cohort-census.sh` on 2026-09-15 at 10:06, for the `:Z`
   relabel race: two containers relabeling one host path collide, **every check still PASSES and only
   the report write loses**, so the oracle exits 0 and a stale JSON reads as a result. Measured the
@@ -590,7 +590,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   The other four M1 peers pass the full census, which is evidence, not a unit row — **a candidate** until each has it.
 
 - **A census driven by hand, outside `run-s4.sh`, skips six multisig rows unless the peer has a persistent identity
-  (2026-10-15, K-16).** Running go's oracle at `ee68ead` against the spike peers from an ad-hoc driver gave
+  (2026-10-15, K-16).** Running go's oracle against the spike peers from an ad-hoc driver gave
   `116 → 122` skips. The six were all `multisig.*` (*"no on-disk keypair matched peer_id"*): the validator co-signs AS
   the peer, and `run-s4.sh` makes that possible by provisioning `~/.entity/peers/conformance/keypair` (seed `0x11×32`)
   and starting the peer `--name conformance`. A driver that starts the peer ephemeral measures less and reports it
@@ -602,7 +602,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   without `--name`.
 - **go's live stream prints rows the summary never counts — a `-category` run's connectivity PREFLIGHT, and the
   nested connectivity runs inside `concurrency.t2_2_connection_churn` / `origination.reference_ready`
-  (2026-10-16, `af4c572`, `6e7e2f8`).** `connectivity.keepalive_ping_pong` prints `FAIL` at a peer without NETWORK
+  (2026-10-16).** `connectivity.keepalive_ping_pong` prints `FAIL` at a peer without NETWORK
   keepalive (both spike peers) and `PASS` at go's own peer, which is why go could not reproduce it; the JSON files
   the real row as `SKIP outside --profile core`, and under `-category` omits it entirely. *This entry used to blame
   `--profile core` and `-category` themselves; the cause is the preflight and the nested runs, which apply neither
@@ -619,10 +619,10 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   difference, or a finding. Replayed on the 2026-10-17 matrix, it lists the row.
 
 - **A ROW THAT GOES PASS → SKIP ON A RE-PIN WAS MEASURING NOTHING BEFORE (2026-11-12).** Our pinned `942 · 0F` (go
-  `b66e7eb`) carried four `signature_keep_*` rows as PASS at all five M1 peers. Their old message said so in plain
+  `1634746f…`) carried four `signature_keep_*` rows as PASS at all five M1 peers. Their old message said so in plain
   text: *"the target hosts no compute install (404) … the row is required only of a peer that hosts COMPUTE"*, a
   pass scored on a 404. go's G-K-09a-1 fix (gate on the claimed profile, never on a setup 404; GUIDE-CONFORMANCE §8
-  S1) turned them into SKIPs at `e4ca216`, and the P column fell by 5 with no peer change. Nothing in our gates
+  S1) turned them into SKIPs at `9ef5f46b…`, and the P column fell by 5 with no peer change. Nothing in our gates
   looks at a PASS's message, and a falling P with an unchanged F reads like noise. **When comparing two censuses,
   diff the per-row `severity`, not the summary**, and account for every PASS → SKIP as a coverage claim retracted.
   **Enforcement point:** none yet. Candidate: a census-to-census diff in `run-cohort-census.sh` that prints every
@@ -652,7 +652,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   The core profile's category list is the core text's own §9 enumeration, written before several core rules had
   checks, so whole categories of core rules (`preadmission_refusal`, `resolution_integrity`, `exclude_matrix`,
   `resource_effective`, `policy_dual_form`, `peer_id_form`) never run under `--profile core`. Measured at go M1
-  (`-profile full -only` the six, go `14ac2151`): 41 rows, 19 P, 22 F, and **not one F a peer defect** — 12
+  (`-profile full -only` the six, go `2682128b…`): 41 rows, 19 P, 22 F, and **not one F a peer defect** — 12
   order-dependent (a redial revoked the shared token), 2 asserting a MUST `0.8.3.27` withdrew (`request_id` on a
   pre-admission refusal), 8 driven through an extension handler a core peer does not serve; the same at all five, plus
   one at swift from a row that hard-codes go's 16 MiB frame maximum (swift's is 64 MiB). Nothing reads those rows,
@@ -678,10 +678,10 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 - **A RED IS ATTRIBUTED BY ITS OWN `spec_ref` READ AGAINST THE PEER'S TEXT — NEVER BY THE BATCH OR ORACLE IT
   ARRIVED WITH.** CANDIDATE, second shape of ORACLE-AND-PINS' ratified *"attribute new checks BY CATEGORY, never by
-  commit message"*. 2026-12-09: python, c and rust, measured `0F` at `227ca862` (`0.8.4.11`), showed 8/8/7 reds at the
-  `0.8.4.13` oracle `f2aa28ee`, and the pilot log called them "all `0.8.4.12`/`0.8.4.13` rows" three times, because
+  commit message"*. 2026-12-09: python, c and rust, measured `0F` at `d69f55d0…` (`0.8.4.11`), showed 8/8/7 reds at the
+  `0.8.4.13` oracle `c9e73748…`, and the pilot log called them "all `0.8.4.12`/`0.8.4.13` rows" three times, because
   that oracle was the `0.8.4.13` one. Read row by row on 2026-12-10, **four (rust three) were rules in the `0.8.4.11`
-  text** that `227ca862` had no row for (§5.4 `NEVER_MATCH`, §3.3 caller acceptance, §4.11 bounded close, §5.2 an absent
+  text** that `d69f55d0…` had no row for (§5.4 `NEVER_MATCH`, §3.3 caller acceptance, §4.11 bounded close, §5.2 an absent
   required member), and the matrix had published those rows as caught up to `0.8.4.11`. **Mechanism:** a newer oracle
   carries both new-fold rows and new rows for OLD text; the batch label fits the first and silently absorbs the second,
   and the result reads in the flattering direction. **Do:** for each red, read its `spec_ref`; a row citing a fold
@@ -692,7 +692,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - **A ROW WHOSE CONTROL IS A RATE MOVES WITH THROUGHPUT, NOT WITH YOUR CHANGE — diff the report ROW BY ROW before
   attributing a moved P/W count.** `security.renew_served_by_the_dialing_end` passes only when its control fires: a
   `429 rate_limited` within the renews one session sends in 3 s. A peer that is slower or faster than the bound's window
-  reads `WARN INCONCLUSIVE` instead. Measured 2026-12-21: lean read PASS at the e76822a4 and 97833e33 pins, WARN at the
+  reads `WARN INCONCLUSIVE` instead. Measured 2026-12-21: lean read PASS at the `b35e97eb…` and `80f570c5…` pins, WARN at the
   morning `-N` build (1286 renews, no 429), PASS again that night (429 within 827), with only the rule-3 reader changed in
   between; haskell reads WARN at every pin (1500 renews, no 429). The summary line said `631/324 → 632/323` and nothing
   else; a per-check severity diff against `git show HEAD:<report>` named the row in one pass. **Enforcement: none yet**

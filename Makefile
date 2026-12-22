@@ -204,6 +204,9 @@ lint:
 	@# CONFORMANCE-SUMMARY.json is the generated tier for a renderer to read (papers, PA-1221d-2): derived from the
 	@# roster, the pin, the draft rows and the committed reports. A copy that is not what those give fails here.
 	@python3 tools/conformance-summary.py --check --quiet
+	@# Every peer README opens with a GENERATED conformance line (roster + committed report + pin).
+	@# A hand-typed number there went stale at 35 of 36 READMEs (2026-12-21); this fails on drift.
+	@python3 tools/readme-status.py --check
 	@# Core -K's restart row cannot run in the oracle's census (a validator cannot restart a peer it
 	@# did not launch), so tools/k-probe/ measures it across two harness runs under one peer key.
 	@# Arch asked for it standing (A-17e-3): every M1 peer carries status/K-PROBE-REPORT.json taken

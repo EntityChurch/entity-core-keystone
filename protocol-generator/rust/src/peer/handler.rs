@@ -326,8 +326,9 @@ impl HandlerHandle {
         &self.pattern
     }
 
-    /// Unregister: dispatch index first, then the tree entries (handler, interface, grant,
-    /// grant signature). Types stay. Returns `true` only on the call that actually removed
+    /// Unregister: dispatch index first, then the tree entries (handler, interface, grant;
+    /// never the grant's signature, which another grant of identical content may share).
+    /// Types stay. Returns `true` only on the call that actually removed
     /// this registration.
     pub fn close(&self) -> bool {
         use std::sync::atomic::Ordering;

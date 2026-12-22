@@ -10,7 +10,7 @@ The answer, at S4, is **yes — identically.**
 
 ## Headline (S4)
 
-`validate-peer --profile core` (oracle `cb54f5b`, v7.72 §9.0):
+`validate-peer --profile core` (oracle, v7.72 §9.0):
 **`552 total · 269 pass · 194 warn · 0 fail · 89 skip` → PASS.**
 
 This is the **byte-for-byte same scoreboard** the C# peer reached after a multi-block

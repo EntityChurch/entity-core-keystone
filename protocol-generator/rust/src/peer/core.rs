@@ -625,12 +625,14 @@ impl Peer {
         minted.token
     }
 
+    /// The handler, its interface and its grant; NOT the grant's signature, as the wire
+    /// `unregister` (core §6.13(a): *"removes no signature"*) and the peer contract's
+    /// `install.remove` say. Two grants of identical content share one hash and so one
+    /// signature path; removing it at one close left the other grant unsigned (its dispatch
+    /// 403 permission_denied). BEFORE (until 2026-12-21): the signature was unbound here.
     fn unbind_handler_entities(&self, pattern: &str) {
         let grant_path = format!("/{}/system/capability/grants/{pattern}", self.local_peer);
-        if let Some(g) = self.store.get_at(&grant_path) {
-            let ghex = hex(&g.hash);
-            self.store
-                .unbind(&format!("/{}/system/signature/{ghex}", self.local_peer));
+        if self.store.get_at(&grant_path).is_some() {
             self.store.unbind(&grant_path);
         }
         self.store

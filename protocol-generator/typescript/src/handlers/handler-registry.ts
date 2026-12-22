@@ -169,8 +169,15 @@ export class HandlerRegistry {
     const grantPath = this.#absolutePath("system/capability/grants/" + pattern);
     const grant = this.#peer.tree.get(grantPath);
     if (grant !== undefined) {
-      this.#peer.tree.remove(this.#absolutePath("system/signature/" + grant.contentHashHex));
+      // The grant first, then its signature only if no other grant binds the same hash
+      // (identical content registered in the same millisecond). BEFORE (until 2026-12-21):
+      // the signature went unconditionally, so closing one handler left a second handler's
+      // grant unsigned and its dispatch 403 permission_denied, in whichever runs the two
+      // registrations shared a millisecond (the peer contract's install.consumer cases).
       this.#peer.tree.remove(grantPath);
+      if (!this.#peer.tree.boundUnder(this.#absolutePath("system/capability/grants/"), grant.contentHash)) {
+        this.#peer.tree.remove(this.#absolutePath("system/signature/" + grant.contentHashHex));
+      }
     }
     this.#peer.tree.remove(this.#absolutePath(pattern));
     this.#peer.tree.remove(this.#absolutePath("system/handler/" + pattern));

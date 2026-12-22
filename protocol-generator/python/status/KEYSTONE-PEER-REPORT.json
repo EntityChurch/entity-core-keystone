@@ -4,7 +4,7 @@
   "contract_digest": "b5162f20d1e378381006ceefccb037d7b3548acbb6928021a7efdb2c35fe5306",
   "peer": "python",
   "generated_by": "tools/peer-contract/report.py",
-  "measured_at": "2026-12-21T22:46:58Z",
+  "measured_at": "2026-12-22T00:01:40Z",
   "verdict": "certified",
   "core_conformance": {
     "report": "protocol-generator/python/status/CONFORMANCE-REPORT.json",
@@ -99,7 +99,7 @@
           "id": "run.serve/bind-flag-honored",
           "pass": true,
           "control": true,
-          "observed": "addr=0.0.0.0:36191"
+          "observed": "addr=0.0.0.0:36621"
         }
       ],
       "verdict": "pass",
@@ -247,13 +247,13 @@
           "id": "embed.data/put-hash-is-content-hash",
           "pass": true,
           "control": false,
-          "observed": "200  hash=00ebb7c040f6ae5c7120359b6af4a3e7ea7aac1b6b6087573b2171d330e522b297 accepted=true"
+          "observed": "200  hash=0038bc320b3aab35d35bb443d737042db792b1526ae94e8839a1d6f30cc7d2f215 accepted=true"
         },
         {
           "id": "embed.data/get-by-hash",
           "pass": true,
           "control": false,
-          "observed": "200  found=true type=contract/data-item marker=put-n13d7183f5f6e"
+          "observed": "200  found=true type=contract/data-item marker=put-nda4b50339bc6"
         },
         {
           "id": "embed.data/get-absent-not-found",
@@ -265,13 +265,13 @@
           "id": "embed.data/bind-visible-on-wire",
           "pass": true,
           "control": false,
-          "observed": "bind 200  accepted=true; wire get 200  type=contract/data-item marker=bind-n13d7183f5f6e"
+          "observed": "bind 200  accepted=true; wire get 200  type=contract/data-item marker=bind-nda4b50339bc6"
         },
         {
           "id": "embed.data/wire-write-visible-in-process",
           "pass": true,
           "control": false,
-          "observed": "put err=<nil>; get_at 200  found=true hash=00fec9938e9244baed487b54c703d3af0af2f13a5e4f6d629d71a876c2b3eaa722 marker=wire-n13d7183f5f6e"
+          "observed": "put err=<nil>; get_at 200  found=true hash=000dad016b4f22a18c689d5d1af800cacc712c0901caa69fe8da4069e02c20c690 marker=wire-nda4b50339bc6"
         },
         {
           "id": "embed.data/bind-carries-context",
@@ -314,7 +314,7 @@
           "id": "install.handler/witness",
           "pass": true,
           "control": false,
-          "observed": "200  witness=n13d7183f5f6e:app/contract/witness:e-n13d7183f5f6e"
+          "observed": "200  witness=nda4b50339bc6:app/contract/witness:e-nda4b50339bc6"
         },
         {
           "id": "install.handler/uninstalled-404",
@@ -470,7 +470,7 @@
           "id": "install.evaluator/fallback-answers",
           "pass": true,
           "control": false,
-          "observed": "200  evaluated_by=\"contract-evaluator\" value=\"v-n13d7183f5f6e\""
+          "observed": "200  evaluated_by=\"contract-evaluator\" value=\"v-nda4b50339bc6\""
         },
         {
           "id": "install.evaluator/literal-floor-first",
@@ -646,7 +646,7 @@
     },
     "setup_error": null,
     "ready_record": {
-      "addr": "0.0.0.0:36191",
+      "addr": "0.0.0.0:36621",
       "contract_host": {
         "depends_on": "entity-core-protocol-python",
         "package": "entity-core-protocol-python-contract-host"
@@ -664,12 +664,12 @@
     }
   },
   "delivery": {
-    "commit": "6fdd65f7689785dfe68d6511a8c114d41e8601fb",
-    "tree_dirty": true,
+    "commit": "5444dbf4334cb13c35af323c88626a45cccb33b1",
+    "tree_dirty": false,
     "artifacts": {
       "peer_wheel": {
         "path": "protocol-generator/python/output/contract/entity_core_protocol_python-0.1.0-py3-none-any.whl",
-        "sha256": "6eb87db01059253cccebc22389cc6c7661d76f0a9d4560a869c8d5c7ec2bb80f"
+        "sha256": "e32555ac2538068a39dcbd0152ff5a23c8ead944427229244915e0e50e9d55f5"
       },
       "contract_host_wheel": {
         "path": "protocol-generator/python/output/contract/entity_core_protocol_python_contract_host-0.1.0-py3-none-any.whl",

@@ -248,7 +248,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   recipient, a "you have never addressed this" lands as a correction to them and is checked by nobody.**
   *(The re-resolution that caught both is the standing rule paying out for the third time —* record the
   sibling HEAD an audit was taken against and re-resolve it at SIGN-OFF, not at audit time. *Drafted
-  against arch `06904ab`, signed off against `7792f61`, twenty commits later, and the delta withdrew
+  against arch, signed off, twenty commits later, and the delta withdrew
   two of the packet's four asks. Budget the re-resolution; it is not optional and it is minutes.)*
 
 - **A GAP IN THE SPEC DOES NOT PRODUCE A GAP IN THE CODE — IT PRODUCES WHATEVER THE EXISTING BRANCH
@@ -277,7 +277,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   branch accepts a root when the frame peer is *"merely among the signers"*; `go` also requires a
   verified signature, so the real tell is a **co-signed** root, and someone testing
   listed-but-unsigned finds it correctly refused and wrongly concludes they are clean. And
-  **a correction can land in the rule and miss its own restatement**: `05b7f74` fixed §1.4 in three
+  **a correction can land in the rule and miss its own restatement**: the fix changed §1.4 in three
   lines and left §9.1's conformance floor — the section a new implementation builds from — still
   publishing the withdrawn conditional. Check the floor, the summary and the index whenever a rule
   moves; that is this file's own harden-one-anchor rule, and it caught arch the day after it caught us.)*
@@ -356,7 +356,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
     then returns `targets[0]`). Three, not two — and the missed member is in the reproducing set,
     because the head selection is *why* it reproduces. Nobody re-read it: the sentence is
     well-formed, the four it names are correct, and the fifth is absent rather than wrong. It was
-    relayed into `entity-core-protocol` `564055f` §6 and two architecture packets before being
+    relayed into `entity-core-protocol` §6 and two architecture packets before being
     re-derived. **Enforcement: enumerate every member of a cohort BY NAME, including the ones the
     claim is not about.** A cohort sentence that does not sum to the roster is a defect regardless
     of whether its named members are right.
@@ -628,7 +628,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `scopeSubsetPre` call `splitSegs` and `matchesSeg`, which the file does NOT transcribe: it takes
   them from the current tree it was built inside.** So the "before" is a HYBRID unless those two are
   byte-identical across the interval, and nothing in the file said whether they were. Measured:
-  both unmoved (`3daa1bef718d`, `8c374edb1c12` at both commits) while the two transcribed functions
+  both unmoved (`3daa1bef718d…`, `8c374edb1c12…` at both commits) while the two transcribed functions
   did move — so the reconstruction is genuine and their result stands.
   **Enforcement: for any transcribed "before", list the symbols it CALLS but does not transcribe and
   hash each across the interval.** The two functions a reviewer opens are the transcribed ones; the
@@ -893,7 +893,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   of arch's state, which was in the session before any file was opened, already gave arch's conclusion on K1 and K6, the
   direction of K4 and K2's reading count. **Procedure:** (1) write the answers from the pinned text, each with its
   sentence; (2) list per item what was seen first, the relay included; (3) **commit and push that file before opening the
-  drafts or the reviews** (`8fda8699` → reply `-30-a`), so the order is a git fact and not a claim; (4) compare in a
+  drafts or the reviews** (reply `-30-a`), so the order is a git fact and not a claim; (4) compare in a
   separate document and leave the first unedited. **Payoff measured the same day:** the blind pass found a `.41` reading
   of G4 that neither arch nor go listed (`verify_request`'s PRECONDITION and §6.5's diagram both say *"every hash"*).
   That is the ratified *sweep must run over both moods* rule above, now at a fourth occurrence: the pseudocode comment
@@ -935,7 +935,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   it. A ruling scoped *"its own session"* (row 37) must be read against what the state is actually keyed by; the
   token is keyed by identity and may be reused across sessions. **Enforcement:** `tools/spec-wdiff.py`, promoted at
   this second occurrence. It prints every changed word run between two revisions, numbered, so each run is mapped to
-  a row and the unclaimed runs are counted (173 at `f64486f`, all claimed). The quote-the-home step is a reading
+  a row and the unclaimed runs are counted (173, all claimed). The quote-the-home step is a reading
   discipline with no gate. It stays a candidate until a third round shows whether it can be checked.
 - **"Go's peer does X" must name WHICH go peer: our generated `protocol-generator/go/` is not `entity-core-go` (2026-12-11,
   F366 / `-C` row 68).** Our `-10-c` §5 told arch that *"go's oracle and peer"* send no `capability` on an ambient

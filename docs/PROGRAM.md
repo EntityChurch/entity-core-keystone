@@ -192,7 +192,7 @@ with rust and py being routed the same day, so pinning to a moving HEAD buys a s
 
 Three documents under `docs/spec/`, declared and digest-pinned: the peer host contract (H1…H7), the
 `profile.toml` schema, and what a keystone peer is measured on beyond `--profile core`. Arch has
-accepted the boundary (`12f478c`: *"keystone accepted the host contract; the track opens and D1 was
+accepted the boundary (the commit recording it: *"keystone accepted the host contract; the track opens and D1 was
 never blocking"*). Blocks on nothing.
 
 **What is already proven, so nobody re-measures it.** The cohort-wide unknown is *not* "does this

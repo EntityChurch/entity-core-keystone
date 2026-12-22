@@ -354,7 +354,7 @@ The findings above came from **how** we built, not **which** language — so the
 
 - **GO-gate-first, and oracle-pin/fingerprint.** Conformance is the contract, not the version number.
   Every published number is `N·0F @ <oracle-commit>` with the P/W/F/S breakdown; a skip counts as a
-  failure. When the oracle re-normalized (`e8524ed` → `cc1970f`), the cohort's core-gate verdict was
+  failure. When the oracle re-normalized (`cc1970f`), the cohort's core-gate verdict was
   carried forward *provably* via a **comment/format-invariant fingerprint** of the 16-category set + the
   53-type floor (`8261a03…`), not re-asserted by hand — so "0-FAIL" means the same gate for every peer.
 

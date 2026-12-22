@@ -3,10 +3,10 @@
   "axis": "s3",
   "result": "GREEN",
   "rc": 0,
-  "seconds": 3,
+  "seconds": 4,
   "oracle_commit": "97833e33746c99320ecc70fa96667b4ff09697d4",
-  "tree_digest": "b29e348316240d7f9090adee866aa8662bb31ad438f67915e314a53b767e9bee",
-  "taken_at": "2026-12-21T19:36:24Z",
+  "tree_digest": "a197524be4e66d3e611e2e0c7976d6a1a6fe7f2bb90c6e6264a99e8fdf3d3b0b",
+  "taken_at": "2026-12-22T00:18:58Z",
   "log_tail": [
     "  PASS  \u00a74.4 connect:renew \u2192 200",
     "  PASS  clean teardown",

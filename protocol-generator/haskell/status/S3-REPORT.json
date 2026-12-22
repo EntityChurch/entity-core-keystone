@@ -3,10 +3,10 @@
   "axis": "s3",
   "result": "GREEN",
   "rc": 0,
-  "seconds": 5,
+  "seconds": 1,
   "oracle_commit": "97833e33746c99320ecc70fa96667b4ff09697d4",
-  "tree_digest": "7adfd9b427598571ccac1906c254b0507fd1929c433fd66b84d0ba9473c5ccbe",
-  "taken_at": "2026-12-21T19:34:36Z",
+  "tree_digest": "4d5fb36017ba4c0210d57566b4db73556e4742ad32192661e568b61692f7901c",
+  "taken_at": "2026-12-22T00:17:07Z",
   "log_tail": [
     "Test suite logged to:",
     "/work/protocol-generator/haskell/./dist-newstyle/build/x86_64-linux/ghc-9.8.4/entity-core-protocol-haskell-0.1.0.0/t/smoke/test/entity-core-protocol-haskell-0.1.0.0-smoke.log",

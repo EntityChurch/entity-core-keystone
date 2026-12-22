@@ -14,8 +14,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   STABILIZING?" IS A MEASURABLE QUESTION* (below, 2026-09-16): there a version count, here a counterpart's milestone name,
   stood in for the oracle. Due for ratification. It stays a candidate only because it has no gate yet. **What
   happened:** handoff 2026-12-13 (a) parked every re-pin behind arch's "core cut", whose content was the REVISION fold, an
-  extension. The operator asked what we were waiting on. A candidate oracle at go's tip (`d722bfe2`, 2026-12-14) gave M1 go
-  **exactly** the numbers of the `0ab5d64b` candidate from three days before (1093 · 614P/330W/13F/136S). The 21 names
+  extension. The operator asked what we were waiting on. A candidate oracle at go's tip (2026-12-14) gave M1 go
+  **exactly** the numbers of the candidate from three days before (1093 · 614P/330W/13F/136S). The 21 names
   added since the pin are `proc_*` (host/process, an extension) and two `put_remove_null_entity_*`, and the protocol's core
   text was still `0.8.4.15`. Nothing core was in flight, and a second M1 peer (ocaml) was brought up in the same session.
   **Mechanism:** a counterpart's word for its milestone ("cut", "fold") was copied into our plan as if it named the core.
@@ -71,14 +71,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   MUST, grep the pinned oracle's source (`git grep <code-or-field> <pin> -- cmd/internal/validate`) for a check that
   asserts the old behaviour — a source read before a build is cheaper than a red census after it.
   **Second shape, 2026-10-08 — a held rule built red blinds every row that uses it as a POSITIVE CONTROL.** Rev 6's
-  `system/hash` multi-granter `audience` was built and enforced on M1 against go `7f10079`, which sends rev 5's
+  `system/hash` multi-granter `audience` was built and enforced on M1 against go, which sends rev 5's
   `system/peer-id`. Expected: one held row red. Measured: **all eight `multisig.*` rows red**, because each one's
   positive control mints a valid root with the old `audience`, so the withdrawal, held-group and listed-not-signed
   work the unit added went unmeasured. **The hold therefore takes the form of a named switch, OFF = the rule is not
   read at all** (never "check it when present"), with the unit tests run with it ON, and the switch flipped at the
   re-pin. Before enforcing anything the pin contradicts, grep the pinned validator for how many rows *construct* the
   shape, not only how many *assert* it. *(2026-10-11: the `MULTI_GRANTER_AUDIENCE_REV6` switch is removed and rev 6 `audience` is the only behaviour. go's check set sends the `system/hash` form since rev 6. The held-group and withdrawal rows this entry names test mechanisms M1 has deleted (`ROUTING-2026-10-11-a-entity-system-architecture-revision-11-analysed-every-token-less-write-is-the-root-and-two-of-them-were-ours`). The switch pattern stands.)*
-- **TRACE WHAT A ROW READS BEFORE MATCHING IT — two of go `7f10079`'s rows asserted something the text does not say.**
+- **TRACE WHAT A ROW READS BEFORE MATCHING IT — two of go's rows asserted something the text does not say.**
   2026-10-08. `multisig.withdrawal_*` failed on all five M1 peers with *"withdrawal answered a primitive/any record"*;
   the brief assumed a `tree:get` of the binding, and all five builders' A1 traces found the binding correct and the
   `primitive/any` to be `revoke`'s own empty response — the row decodes the operation's response, for which the text
@@ -122,7 +122,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   pin, `8261a033… → 2c0d1a0c…`, on a TYPE-FLOOR add — `system/protocol/connect/session-proof` — with
   the category set unchanged. Still plan around it: it moves on the floor, never on new checks.)*
   **AND THE EXECUTED SET IS A FUNCTION OF THE RUN MODE, NOT ONLY OF THE BINARY (2026-10-13).** The
-  same `65e6b6d` validator runs 23 nonce-handshake `connectivity` probes on a plaintext connection and
+  same `95578d3d…` validator runs 23 nonce-handshake `connectivity` probes on a plaintext connection and
   not on a `-session` one, so `core_executed_check_set_digest` `95578d3d…` is a session-mode digest and
   a plaintext run of the identical binary would be "not comparable" for a reason that is not a peer.
   Enforcement: `run-cohort-census.sh` derives `SESSION=1` from the tier (`SESSION_TIERS`, default
@@ -131,7 +131,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   **A run-s4.sh invoked BY HAND for an M1 peer needs `-e SESSION=1` too (2026-10-15).** Without it the
   peer starts in its legacy mode, the encrypted oracle reads EOF on every handshake, and the run reports
   ~37 checks with a wall of `connectivity` FAILs that look like a broken peer. Read the total before any
-  row: a session-mode core run at `03e8b27` is 862.
+  row: a session-mode core run at `f216c639…` is 862.
   **A CATCH-UP PEER IS ON THE SESSION BUT NOT IN M1, so the census default drives it plaintext
   (2026-12-09, batch 2).** python (M2) and c (M3) under `CENSUS_PIN=227ca862 --to-status` exited
   `rc=3 STALE JSON` in one second each (the retired pins' reference peer is session-only:
@@ -154,7 +154,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - **A score is only a score if every peer was measured on the same checks — and that is now
   ENFORCED, not assumed.** `tools/check-set-gate.py` requires every report in a census to have
   executed the identical check set, pinned as `core_executed_check_set_digest` in
-  `tools/oracle-pin.env` (**`95578d3d…` = 828 checks @ `65e6b6d`, SESSION MODE**, re-pinned 2026-10-13 — the then-current `8c590c56…` = 798 checks @ `ab75f1a` (2026-10-05, plaintext) is retired, as are `b210e9b3…` = 797 checks @ `765b37a` (2026-10-01) and `7aa6f3de…` = 778 checks @ `78db4a9`, where the lower tiers stay by policy; the retired values are recorded
+  `tools/oracle-pin.env` (**`95578d3d…` = 828 checks, SESSION MODE**, re-pinned 2026-10-13 — the then-current `8c590c56…` = 798 checks (2026-10-05, plaintext) is retired, as are `b210e9b3…` = 797 checks (2026-10-01) and `7aa6f3de…` = 778 checks, where the lower tiers stay by policy; the retired values are recorded
   as `retired_core_executed_check_set_digest*` in that same file — **no two are comparable, so never
   diff a row across a re-pin**. This sentence itself named the 755-check set as current for three
   flips; `coherence-gate` check 6 now gates the class and found it here), and hard-fails on any
@@ -172,8 +172,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `check-set-gate.py` overlays `output/scratch/reverify/` on top of the census dir so a
   post-rebuild re-verification supersedes a stale census row — correct in intent, but the overlay
   was **unconditional**, and that directory is scoped to neither a run nor an oracle pin. Three
-  reports left there on 2026-08-17 at the retired `de8f807` pin (740 checks) therefore outranked
-  the fresh 2026-08-21 `c1b0708` census (755 checks) indefinitely, and the gate condemned
+  reports left there on 2026-08-17 at the retired `43c23708…` pin (740 checks) therefore outranked
+  the fresh 2026-08-21 census (755 checks) indefinitely, and the gate condemned
   `node-red` / `rust-wasm` / `rust-wasm-wasmtime` as non-comparable — **7 bad peers reported where
   the truth was 4** — on four-day-old evidence measured against a different check set. It reads
   exactly like a real finding: the diff it prints (*"NEVER RAN capability(5), type_system(10)"*) is
@@ -191,10 +191,10 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   the COMMITTED one): a gate that only reads gitignored scratch says nothing about what a CLONE
   shows.** Found 2026-08-22 in the release sweep. Every tracked
   `protocol-generator/<lang>/status/CONFORMANCE-REPORT.{md,json}` had drifted a full oracle pin
-  behind `CONFORMANCE-MATRIX.md` §1 — **38 peers at the retired `de8f807` 740-check set, 4 at 682,
+  behind `CONFORMANCE-MATRIX.md` §1 — **38 peers at the retired `43c23708…` 740-check set, 4 at 682,
   1 at 645, `io` unreadable, NONE at the current 755** — while §1 published fresh 755-check numbers.
-  Several `.md` files still led with `cc1970f`/`b30a589`-era banners quoting `552`/`576` totals from
-  oracle `cb54f5b`. **§1 was never wrong** (it is census-backed) — the defect is that the *only*
+  Several `.md` files still led with `cc1970f`-era banners quoting `552`/`576` totals from
+  oracle. **§1 was never wrong** (it is census-backed) — the defect is that the *only*
   numbers an adopter can read without re-running anything contradicted the published row, in the
   peer's own directory, and **every gate we had pointed at `output/scratch/`, which is gitignored.**
   **The cause was structural, and the structure was correct in isolation:** `run-cohort-census.sh`
@@ -268,7 +268,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   refuses in seconds. **Ask the cheap question before spending the hours.**
   **The good half, and it is the whole justification for content pinning — PROVEN, not argued.**
   Simulated the post-release world: a go clone whose `master` carries a **freshly authored commit
-  `592ff26`** (never seen by us, `c1b0708` unreachable by name) with the same tree. `oracle-bootstrap`
+  a commit we had never seen** (the pinned one unreachable by name) with the same tree. `oracle-bootstrap`
   falls back, matches both anchors, builds — and the resulting `validate-peer` is **byte-identical**
   to our pinned one (`c3827af8…`). **The commit hash is genuinely not needed; the digests are
   sufficient and the build is reproducible.** So the current gap is purely that go has not published
@@ -282,7 +282,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `guide_conformance = <sha256>` since `v0.8.2`, and **`grep -rn guide_conformance tools/ Makefile`
   returned exactly one line: the one that declares it.** Nothing read it, ever. Measured on landing a
   gate for it: pinned `7d59fee6…`, actual `204f4897…`, **17 commits elapsed** (`3deee05` 2026-08-24 →
-  `a671a37` 2026-09-16, +485/−31 lines), carrying **three cohort obligations that reached us through no
+  2026-09-16, +485/−31 lines), carrying **three cohort obligations that reached us through no
   channel** — §7a.2a's plural `reentry_*` carriers, *"pin the scaffold grant narrow"*, and §7a.1b's
   per-call `deadline_ms` `[MUST]` (**`grep -rl deadline_ms protocol-generator/*/src/` → 0 of 46**).
   **The mechanism is structural and it is the argument for the gate rather than for more diligence.**
@@ -429,7 +429,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 - **A CANDIDATE ORACLE CAN MAKE THE DOCUMENTED ENTRY POINT REPORT `FAIL` — AND EXIT NON-ZERO — ON A
   PEER THAT IS 0-FAIL, INCLUDING THE REFERENCE PEER.** Candidate (2026-09-08, and it is a re-pin
-  blocker rather than a peer defect). At go `78db4a9` (778 executed, then-current) `connectivity/
+  blocker rather than a peer defect). At go `7aa6f3de…` (778 executed, then-current) `connectivity/
   connect_ping_before_hello` SKIPs on any peer that does not serve the NETWORK-extension `ping`,
   and that skip is **not** in the §9.0 profile carve-out: the run prints `106 skip(s)
   auto-allowlisted … 1 skip(s) count as FAIL` and ends `Result: FAIL (un-allowlisted skips)` with
@@ -459,7 +459,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   did `go build ./entity-peer ./probe-peer` out of `$HOME/projects/entity-systems/entity-core-go`,
   printed the HEAD it used, warned if the tree was dirty, and carried on. Measured: that directory is
   **a different line of history altogether** — branch `main`, remote `digi`, subjects *"testing
-  validate continuation refinements"* — in which the pinned commit `f313028` **does not exist**. The
+  validate continuation refinements"* — in which the pinned commit **does not exist**. The
   canonical sibling is `<keystone>/../entity-core-go` (what `oracle-bootstrap.sh` defaults to) and it
   has the pin. So the gate reported `[FAIL] session established (§4.1 handshake) — authenticate
   failed`, which reads as an `ada` defect and is not one: pointed at the pinned artifacts it is
@@ -514,7 +514,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 - **Never raise `-timeout` to make a red run green — and read the human output, not just the
   JSON, to find out whether the budget held.** `-timeout` is a **GLOBAL** budget, not
-  per-category. **Its default is `10m` as of the `de8f807` oracle** (verify with
+  per-category. **Its default is `10m` as of the `43c23708…` oracle** (verify with
   `output/s4-oracles/validate-peer -h | grep -A2 timeout` — it was 60 s at earlier pins, and
   this file recorded 60 s until 2026-08-17; the nine harnesses once flagged for defaulting to
   5–15 min are mostly at-or-under the current default, so re-check before citing that as drift).
@@ -548,11 +548,11 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   move the pin.** Enforcement: the path filter in `validate_sources()`; regression-test it by adding a
   `.Declare("x")` inside any `_test.go` and confirming the digest does not move. **Comparison
   consequence:** every digest recorded before this fix (`43c23708…`, `3cfd272f…`, `f3a1516d…`,
-  `8574f9d6…`) used the old method and is NOT comparable to a new one — `de8f807` recomputed under the
+  `8574f9d6…`) used the old method and is NOT comparable to a new one — `43c23708…` recomputed under the
   new method is `06ca8e10…` (1120 names). Never diff across the method boundary.
 
 - **RATIFIED (FOURTH AND FIFTH BLINDNESS) — `check_set_digest`'s EXTRACTION MISSES A REGISTRATION FORM, AND A
-  CANDIDATE THEN PRINTS THE PIN'S OWN DIGEST WHILE ADDING A CHECK (2026-10-21).** The go `b8ce950` candidate added
+  CANDIDATE THEN PRINTS THE PIN'S OWN DIGEST WHILE ADDING A CHECK (2026-10-21).** The then-current go candidate (`23552437…`) added
   `security/signature_ingestion_skips_a_held_slot` and printed `a24b86c3…`, byte-identical to the pin. Its row is
   `r.Declare(rowIngestHeldSlot, …)` with `const rowIngestHeldSlot = "…"`, and pattern (b) resolved a const only if
   its NAME began with `name`. Measured, not guessed: five more `row*` names were already invisible at the pin (the
@@ -563,11 +563,11 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   name — the same shape as the spec's D-class findings. **Enforcement point (new):** `declare_unread()` in
   `oracle-bootstrap.sh` lists every `Declare` argument the extraction cannot read (an identifier with no literal
   definition, or anything neither literal, identifier, nor a `+` concatenation) and WARNs at every bootstrap; it is
-  silent at `b8ce950` and names both planted forms. **What it still cannot read is disclosed, not hidden:** names
-  computed at run time and checks recorded with no `Declare` — 514 of the 870 names M1 executed at `b8ce950`, by
+  silent at `23552437…` and names both planted forms. **What it still cannot read is disclosed, not hidden:** names
+  computed at run time and checks recorded with no `Declare` — 514 of the 870 names M1 executed at `23552437…`, by
   an executed-minus-declared count. That gap is why `core_executed_check_set_digest`, not this digest, is the
   per-row anchor, and why the executed-set diff (+1, none removed, no verdict moved) is the re-pin's evidence.
-  **Comparison:** the method changed; the `dc839a4` pin recomputes to `57e61801…` under it. Never diff across.
+  **Comparison:** the method changed; the `96437c8d…` pin recomputes to `57e61801…` under it. Never diff across.
 
 - **RATIFIED (third occurrence — and a FOURTH landed 2026-08-21 at `de8f807 → c1b0708`): an upstream
   that is "all extension work" can still move the
@@ -589,9 +589,9 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   and one that is, does. Nine files changed here; only `capability.go` was in the core set.
   Do NOT reason from `git log --oneline`, and do not treat a quiet-looking subject line as
   evidence. (Corollary, same session: **a sibling-repo audit conclusion has a shelf life of
-  hours when the sibling is actively moving.** Our `4d47573` audit read arch at `cb5df2c` and
-  correctly concluded "we owe nothing yet"; the CAP fold landed at `bdb48f2` **83 minutes
-  later**. Record the sibling HEAD an audit was taken against — `4d47573` did — and re-resolve
+  hours when the sibling is actively moving.** Our audit read arch at its HEAD of the moment and
+  correctly concluded "we owe nothing yet"; the CAP fold landed **83 minutes
+  later**. Record the sibling HEAD an audit was taken against — that audit did — and re-resolve
   it at sign-off, not at audit time.)
 
 - **`-category <name>` OVERRIDES the `--profile core` carve-out — a category driven directly is NOT
@@ -625,7 +625,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `--profile core` IS ASKED BY NO CORE CENSUS, AND EVERY SEAT'S `0F` IS SILENT ON IT.** *First (2026-10-13,
   0.8.3.26):* the session became core by a fold, and go's validator kept `session`/`session_layer` outside core;
   `-profile full -category session_layer` found a lean defect the pinned census could not see. *Second (K-C-19, go
-  `b66e7eb`):* nothing moved by a fold. **§9.0's own enumeration omits `resource_effective`** while §11 names its
+  `1634746f…`):* nothing moved by a fold. **§9.0's own enumeration omits `resource_effective`** while §11 names its
   vector `CORE-RESOURCE-EFFECTIVE-1` core, go's map matches §9.0 exactly (so its drift test passes), and go filed two
   new §6.2 `register` rows there. All five M1 peers failed both (a pattern target installed at `200`) while reading
   `942 · 0F` (F207). **Mechanism:** the profile is a classification, and nobody re-asks it when a check is ADDED to a
@@ -638,7 +638,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   **Enforcement point: that re-pin step, manual.** ⬜ **An automated gate is OWED:** a `-profile full` run against
   the reference peer at candidate time, flagging any check outside `coreProfileCategories` whose description cites
   core. Routed upstream both times (ours `ROUTING-2026-10-13-a-…` §3 item 5; F207 / A-K45-2 / G-K45-1).
-- **THE MIRROR SHAPE (third occurrence of the root, 2026-11-09, candidate go `3099c3f`) — AN EXTENSION ROW FILED
+- **THE MIRROR SHAPE (third occurrence of the root, 2026-11-09, candidate go) — AN EXTENSION ROW FILED
   INSIDE A CORE CATEGORY FAILS EVERY CORE-ONLY PEER, AND THE ORACLE AUTHOR'S GATE CANNOT SEE IT.** go added
   `authz_mint_foreign_granter_subset_{role_assign,role_define,identity_configure,continuation_deliver_to}` to
   `authz`, and `tree_root_key_absolute` / `tree_prefix_slash_tracking_config` (EXTENSION-TREE §3.4.1/§3.4.1a) to
@@ -653,9 +653,9 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `ROUTING-2026-11-09-a-…`). Never relax the row here; the re-pin waits or ships with the six disclosed by name.
 - **READ A PROBE'S `ref` COLUMN ONLY AFTER THE RE-PIN, AND RETIRE THE OLD DIGESTS AT EVERY RE-PIN (2026-10-18).**
   `tools/amend-probe/` starts go's reference peer from `output/s4-oracles/`, the PINNED build. An early run before
-  the `ac298cd` re-pin compared M1 against the previous cut, so D-9's `deliver_token` row and the authored `d7` rows
-  read as splits that the new cut does not have. Separately, the `8dab8b9` and `0d18c3b` re-pins recorded their RE-PIN
-  notes but no `retired_*` entries in `tools/oracle-pin.env`. Both were added at the `ac298cd` re-pin, by hand.
+  the then-current `eb9585af…` re-pin compared M1 against the previous cut, so D-9's `deliver_token` row and the authored `d7` rows
+  read as splits that the new cut does not have. Separately, the `d2237b05…` and `c8214dbe…` re-pins recorded their RE-PIN
+  notes but no `retired_*` entries in `tools/oracle-pin.env`. Both were added at the `eb9585af…` re-pin, by hand.
   **Enforcement point:** the order in the K-31-1 commit — install the pin, then run the probe; a `ref` read
   against a candidate sets `REF_DIR=output/s4-oracles-cand-<sha>` (added to `run.py` the same day). The retired entries have none yet; a
   candidate check is that every executed digest named in a RE-PIN note appears as current or `retired_*`.
@@ -663,12 +663,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - **THREE different digests go by the name `check_set_digest`, so compare by method, never by name.** ⬜ candidate,
   second occurrence (2026-11-26; 2026-12-01). (1) Ours in `tools/oracle-bootstrap.sh` / `PROVENANCE.txt` /
   `oracle-pin.env`'s `check_set_digest` hashes the sorted *declared check names*. (2) **`validate-peer`'s own JSON
-  report field `check_set_digest`** (`sha256:675233b1…` at go `8f2aefec`) is a third measure. (3) go's per-pass values
+  report field `check_set_digest`** (`sha256:675233b1…` at the then-current go `3b589ba1…`) is a third measure. (3) go's per-pass values
   in its packets hash the *declaring source plus its helpers*. And the one we PUBLISH as the anchor is none of the
   three: `core_executed_check_set_digest`, which `tools/check-set-gate.py` computes as sha256 over the sorted
   `category/name` list of a report's executed checks (the then-current `3b589ba1…` at that oracle, 2026-12-01). *This entry used to say two.*
   **The second occurrence, 2026-12-01:** a drafted A-01b-1 packet named the JSON field `675233b1…` as the executed
-  set, and the session's report the day before cited the same field for `934d066e`. Caught only because the pin edit
+  set, and the session's report the day before cited the same field for the previous pin. Caught only because the pin edit
   needed the gate's value and the two did not match. **Mechanism:** one name for four measures, and the JSON field is
   the one in front of you when you read a report. **Third occurrence, 2026-12-09:** the catch-up pilot log carried
   *"`PROVENANCE.txt` gives `1990eeab…` while every report carries `89a72376…` — not reconciled"* as an open loose end
@@ -692,7 +692,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   re-pins, so retire it by hand in that commit.
 
 - **A RE-PIN IS TWO EDITS TO `tools/oracle-pin.env`, AND THE SECOND ONE'S ABSENCE PRINTS AS "INCOMPLETE MEASUREMENT".**
-  (2026-12-02, the DRAFT 6 re-pin to `4d8a5999`.) `REPIN=1 tools/oracle-bootstrap.sh` installs the binaries and moves
+  (2026-12-02, the DRAFT 6 re-pin.) `REPIN=1 tools/oracle-bootstrap.sh` installs the binaries and moves
   NOTHING in the pin file; the census then exits 3 (*"the installed oracle is not the pinned oracle"*) until `ref`,
   `commit` and `check_set_digest` are edited. After the census, the check-set gate fails all five with *"NOT scored on the
   reference check set … INCOMPLETE MEASUREMENT"*, which reads like a starved run and is only the pin's
@@ -703,7 +703,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   starved"* instead of the starved-run message when that holds.
 
 - **"WAITING ON GO'S ORACLE" IS A CLAIM, AND IT ROTS BY THE HOUR (2026-12-07).** K-07f-1's handoff said the re-measure
-  waited on go's oracle carrying H-1/H-2. Go had pushed them (`34cc3b98`, in `890e97e4`) before that handoff was written,
+  waited on go's oracle carrying H-1/H-2. Go had pushed them (in the then-current `1e33e6ce…`) before that handoff was written,
   and its own packet said *"keystone re-measures once against this oracle at its pace"*; the next session found it
   only because it read go's packet. **Mechanism:** a dependency recorded as prose is never re-asked. **Enforcement
   point, until it is a tool:** before carrying a "waits on go" line, run
@@ -720,11 +720,11 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `spec_pin`. At a re-pin, move the line and run `tools/status-banner.py` for each M1 peer.
 
 - **AN ORACLE NAMED "THE ORACLE FOR SPEC X" CAN CARRY ROWS FOR DRAFTS PAST X; COUNT ITS NEW ROWS BY `spec_ref` BEFORE
-  YOU SUMMARISE THEM.** 2026-12-10: go's `-10-a` named `e76822a4` as M1's `0.8.4.15` oracle, and our tracker had already
+  YOU SUMMARISE THEM.** 2026-12-10: go's `-10-a` named `b35e97eb…` as M1's `0.8.4.15` oracle, and our tracker had already
   summarised it from go's `-09-j` as *"three new rows"*. The unchanged M1 peers ran it on 2026-12-10 at **1084 checks, 25 more than
-  `f2aa28ee`, 14 or 15 FAIL**: four `-L` rows (folded at `0.8.4.14`), §4.7's dial row, and **ten rows citing core `-N`
+  `c9e73748…`, 14 or 15 FAIL**: four `-L` rows (folded at `0.8.4.14`), §4.7's dial row, and **ten rows citing core `-N`
   DRAFT 1 and `-M` DRAFT 1**, drafts arch said reach us at their fold (`-09-f`). Arch had ruled the same shape once
-  already (`3871582d`, `-09-e` §1: not our pin). **Mechanism:** go builds drafts continuously, so "the oracle at spec
+  already (`-09-e` §1: not our pin). **Mechanism:** go builds drafts continuously, so "the oracle at spec
   X" means "the newest oracle that is at least X", and a summary written from a packet counts what the packet
   mentions, not what the binary runs. **Rule:** before rowing an oracle as a pin, run the unchanged M1 peers against it
   and classify every FAIL by its `spec_ref` (folded at the snapshot, or `DRAFT`). **Enforcement:** the draft rows an M1
@@ -738,7 +738,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - **An oracle row can keep a reading alive after the pinned spec removed it, and every oracle-tuned peer follows it
   (2026-12-11, core `-C` Am. 9 row 66).** `deliver_token` joined §3.2's EXECUTE block at 0.8.4.11 (core `-E`). Go's D-9
   row (`session_amend_d9_extension_member_not_core_typed`) still asserted *"a member §3.2 does not declare"* → `401` for
-  it at our pin `e76822a4`. So the M1 go peer, swept from 0.8.2.31 to 0.8.4.15, never added it to member types, and
+  it at our pin `b35e97eb…`. So the M1 go peer, swept from 0.8.2.31 to 0.8.4.15, never added it to member types, and
   passed. Only the text-only java build typed it, and the ruling sided with java. **Mechanism:** a sweep reads the
   spec diff, but a member added to a declared block changes the meaning of a check that names no section. That check
   stays green against the old behaviour. **Rule:** when a snapshot adds a member to a block a check judges (§3.2, a

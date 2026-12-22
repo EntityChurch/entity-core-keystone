@@ -114,8 +114,8 @@
    "edits": [
     {
      "file": "src/handlers/handler-registry.ts",
-     "anchor": "import { CapabilityToken } from \"../capability/index.js\";",
-     "replacement": "import { CapabilityToken, SeedPolicy } from \"../capability/index.js\";"
+     "anchor": "import { CapabilityToken, GrantEntry, Scope } from \"../capability/index.js\";",
+     "replacement": "import { CapabilityToken, GrantEntry, Scope, SeedPolicy } from \"../capability/index.js\";"
     },
     {
      "file": "src/handlers/handler-registry.ts",

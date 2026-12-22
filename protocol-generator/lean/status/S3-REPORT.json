@@ -3,12 +3,12 @@
   "axis": "s3",
   "result": "GREEN",
   "rc": 0,
-  "seconds": 60,
+  "seconds": 62,
   "oracle_commit": "97833e33746c99320ecc70fa96667b4ff09697d4",
   "tree_digest": "c7a36b84b108f6ce56231a0919b276866840c41a05b4f01b551ab5fcfa09f8b6",
-  "taken_at": "2026-12-21T19:35:36Z",
+  "taken_at": "2026-12-22T00:18:09Z",
   "log_tail": [
-    "selftest-floor: the selftest ran 59 s (bound 600 s)",
+    "selftest-floor: the selftest ran 60 s (bound 600 s)",
     "verdict-core selftest: 3015 pass \u00b7 0 fail (of 3015)",
     "selftest-floor: OK \u2014 3015 of 3015 passed, 0 failed (floor 3015)"
   ]

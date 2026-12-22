@@ -119,7 +119,9 @@ def tree_digest(root, peer):
     committed after it is the same tree: keyed on tracked files only, committing it moved the digest with no
     content change (2026-12-02, four of five M1 peers on their DRAFT 5 commits)."""
     base = f"protocol-generator/{peer}/"
-    rels = [r for r in peer_files(root, base) if not r.startswith(base + "status/")]
+    # README.md opens with a line GENERATED from status/ (tools/readme-status.py), so it moves with every
+    # census exactly as status/ does, and prose cannot change a smoke result (2026-12-21).
+    rels = [r for r in peer_files(root, base) if not r.startswith(base + "status/") and r != base + "README.md"]
     for d in external_inputs(root, peer):  # declared out-of-tree inputs (check 5 keeps the list complete)
         rels += peer_files(root, d + "/") if (root / d).is_dir() else [d]
     h = hashlib.sha256()
@@ -227,6 +229,12 @@ def self_test():
         subprocess.run(["git", "-C", str(t), "add", "-A"], check=True)
         return r
     assert check(tree(status_only)) == [], check(tree(status_only))
+
+    def readme_only(r, t):  # the generated README line moves with every census; it does not invalidate S3
+        (t / "protocol-generator" / "go" / "README.md").write_text("# go\nchanged\n")
+        subprocess.run(["git", "-C", str(t), "add", "-A"], check=True)
+        return r
+    assert check(tree(readme_only)) == [], check(tree(readme_only))
 
     def untracked_then_tracked(r, t):  # a file new at the run and committed after it is not a moved tree
         (t / "protocol-generator" / "go" / "src" / "b_test.go").write_text("package a\n")

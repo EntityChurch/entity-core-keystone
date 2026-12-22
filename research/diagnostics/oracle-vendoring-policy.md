@@ -40,7 +40,7 @@ provenance.
 ## 2. Provenance hygiene — build ONCE into repo-root, never per-peer
 
 **The 649-vs-653 lesson.** Two binaries built from the *same* commit label
-(`33f35fd`) differed by +4 warns because they were built at different times / trees and
+ differed by +4 warns because they were built at different times / trees and
 dropped into different locations (one peer-local, one repo-root). Conformance numbers that
 should be identical diverged purely from build provenance.
 
@@ -55,7 +55,7 @@ Rules:
    commits are authored fresh at the release boundary ([ADR-0027]), so a `dev` SHA resolves for
    no outside reader, and a mirror history rewrite can take it away from us too. **This
    document proves it against itself** — the two commits its own worked example is built on,
-   `33f35fd` and `e8524ed`, resolve in no repo in the checkout today. The figure is
+   the two earliest pinned commits, resolve in no repo in the checkout today. The figure is
    `N·0F @ <core_executed_check_set_digest>`, backed by `core_gate_fingerprint` +
    `check_set_digest` for the oracle build; all three are in `tools/oracle-pin.env`, all three
    are derived from the oracle's own content, and all three survive anything that happens to a

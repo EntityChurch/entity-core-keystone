@@ -10,6 +10,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
+- A CONTENT-ADDRESSED GRANT IS SHARED BY EVERY HANDLER WHOSE GRANT HAS THE SAME BYTES — so a close that removes "its" signature can unsign a neighbour
 - A NEW SEAM MUST BE ORDERED BEHIND THE BEHAVIOUR A CHECK ALREADY DRIVES, OR IT CAN MOVE A CONFORMANCE NUMBER
 - A PEER CAN OFFER TWO SURFACES FOR ONE OPERATION, AND THE ORACLE DRIVES EXACTLY ONE OF THEM — the other is the one an extension host is told to use
 - The extensibility boundary is research, not a one-off
@@ -21,6 +22,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ---
 
+- **A CONTENT-ADDRESSED GRANT IS SHARED BY EVERY HANDLER WHOSE GRANT HAS THE SAME BYTES — so a close that removes "its" signature can unsign a neighbour.** 2026-12-21: typescript (0.8.2.31) failed 7 peer-contract cases in about a third of runs, with `log=[]`. The trace showed consumers receiving every event while the driver's call to `app/contract/probe` answered `403 permission_denied`, and only after `close_removable`. `removable` and `probe` both have an empty grant scope; registered in the same millisecond, their grants are `createRoot(local, local, [], nowMs)`, byte-identical, so one hash and one `system/signature/{hash}`. Close removed that path. **Mechanism:** a path keyed by content hash is shared state whenever two writers can produce the same bytes, and a millisecond timestamp makes the collision timing-dependent, so the symptom presents as a flake. 0.8.4.18 closes it twice (`unregister` *"removes no signature"*; an empty-scope compiled handler *"receives no grant"*), but rust and python, built to that text, kept the signature at the wire `unregister` and removed it at the in-process close. Same seam, two surfaces, only one of them read against the sentence. **Enforcement:** `rust/tests/handler_close_signature.rs`, `python/tests/peer/test_handler_close_signature.py` (close keeps the signature) and `typescript/test/handler-close-shared-grant.test.ts` (pinned clock, two identical grants: closing one keeps the other signed). Each control is red on the unfixed code. **Not swept:** the 37 peers at 0.8.2.31 carry the old wire rule, so two wire `register`s with the same requested scope in one millisecond collide there too. That closes at each catch-up. Before calling an intermittent red a flake, diff what the failing run's prior case removed.
 - **A NEW SEAM MUST BE ORDERED BEHIND THE BEHAVIOUR A CHECK ALREADY DRIVES, OR IT CAN MOVE A
   CONFORMANCE NUMBER.** Candidate (first occurrence, `typescript` H7, 2026-09-04; the enforcement
   point is exact). Adding an installable evaluator to the §6.13(a) entity-native path is only safe
@@ -163,7 +165,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   on `tools/put-probe`, and it moved NO conformance check.** This is the first ACCEPT-side rule of
   the whole `0.8.2.x` arc and it was new implementation on every peer, not a re-vendor: measured
   first at **0 of 46 conformant**, with 36 peers accepting-and-storing a two-key `{type, data}`
-  submission. The pinned oracle (`f313028`, executed set `d30c3dd0…`) carries no vector on this
+  submission. The pinned oracle (executed set `d30c3dd0…`) carries no vector on this
   surface — its own `put` inputs all carry a well-formed `content_hash` — so **the ladder is
   additive at this check set, verified per-check against every committed report rather than by
   summary.** The oracle re-pin that WILL gate it is still deliberately open (`go` is 54+ commits
@@ -229,7 +231,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   vocabularies~~ — **closed 2026-08-30**, the grep returns nothing and the three now read
   `313P/336W` / `312P/337W` / `312P/337W` against the cohort-standard `312P/337W` (the fix lowered
   the pass count by 282; see the type-registry entry above).
-  ~~`asm-arm64`/`riscv64` never received b6371d7's four `host.s` hardenings~~ — **ported 2026-08-30;
+  ~~`asm-arm64`/`riscv64` never received the four `host.s` hardenings the other ISAs got~~ — **ported 2026-08-30;
   `r3_connection_flood` WARN→PASS on both, all three ISA rows now `313P/336W`, and the cohort finding
   moves 44/2 → 42/4.** `cobol` skips two concurrency checks its 65535-byte
   frame cap and 8192-byte entity ceiling make unreachable.

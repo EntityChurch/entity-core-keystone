@@ -173,7 +173,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   remediation): `.gitignore` un-ignores `bin/` for ocaml/rust/cobol/apl/smalltalk/fortran/
   julia (interpreted/JIT entrypoint SOURCE, not a compiled-binary dir) but never gained an
   entry for forth — so `protocol-generator/forth/bin/peer.fs` was **never committed**, from
-  S3 (`0267303`) through S4/S5-complete, even though every prior session's green report
+  S3 through S4/S5-complete, even though every prior session's green report
   (`682·0F` etc.) was real and reproducible *from that session's own working tree*: the file
   existed locally, `git add .` silently skipped it every time (no error, no warning), and it
   never propagated to a fresh clone or `git worktree add` — which is exactly how this session
@@ -198,7 +198,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   propagate" is a claim about a build graph, not about the child.
   **Second shape, 2026-10-17 — a NEW tool borrowing another tool's binaries.** `tools/amend-probe/`'s
   first `run.py` reused `output/channel-interop/bin/<peer>/host`, and every one of those five hosts
-  predated the `authenticate.grant` fix (`2e617d3d`), so the probe would have measured the code the
+  predated the `authenticate.grant` fix, so the probe would have measured the code the
   fix replaced and reported it as the cohort. Caught by the agent writing it, not by any check.
   **Enforcement:** `amend-probe/run.py` builds from the tree by default (`REUSE_INTEROP=1` is the
   explicit opt-in). The general rule: a tool that reads another tool's `output/` directory inherits

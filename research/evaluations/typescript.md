@@ -1,7 +1,7 @@
 # Evaluation — TypeScript / Node.js
 
 **Author:** keystone operators (peer #2 S1 foundation pass)
-**Purpose:** Ground the choices in `protocol-generator/typescript/profile.toml` with an audit trail, and de-risk the **native-first** codec decision against what the reference impls (Go/Rust/Python) and peer #1 (C#) actually had to do. TypeScript is **peer #2** — arch-blessed (commit `b49a844`, "TS for peer #2") and the long-documented landscape #2 pick.
+**Purpose:** Ground the choices in `protocol-generator/typescript/profile.toml` with an audit trail, and de-risk the **native-first** codec decision against what the reference impls (Go/Rust/Python) and peer #1 (C#) actually had to do. TypeScript is **peer #2** — arch-blessed (commit, "TS for peer #2") and the long-documented landscape #2 pick.
 
 > **Why TS is the right peer #2 (keystone-thesis note).** Every peer touched so far had a native safety net — Go/Rust/Python exist as hand-written references; C# could byte-check against the rust/c FFI codec. **TypeScript is the first peer with no sibling that already knows the answer** — pure spec → peer in an ecosystem we have zero native reference for. That is the actual test of "does the spec carry everything" (S8 convergence). It runs `--profile core` from day one (the headline v7.72 inheritance); no hand-maintained scoreboard.
 

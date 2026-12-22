@@ -16,7 +16,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `0.8.4.15` re-pin briefed go, haskell, lean, ocaml and swift at once. Two of the brief's instructions were wrong:
   it sent `resource` on the third-peer dial (the oracle's credential does not cover `system/handler/…`: go and ocaml
   each hit the 403 independently), and it closed the dialed session (which turned the dialing-end renew rows red).
-  The session cost 3.32 h with 610 overseer turns plus five builders (`COST-LEDGER.csv`, session `a4091131`), and
+  The session cost 3.32 h with 610 overseer turns plus five builders (`COST-LEDGER.csv`, session `a4091131…`), and
   the same lesson was paid for more than once. The 41-peer sweeps have run *vanguard first* since `0.8.2.31`;
   every M1 re-pin since has fanned out. **Mechanism:** a parallel launch freezes the brief at its least-informed
   version, and the M1 cohort is small enough that fanning out *looks* cheap. **Do:** `ORCHESTRATION.md` *"One peer
@@ -25,7 +25,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   **Enforcement point: none yet, so this is theater until one lands.** The candidate check: in the cost ledger, a re-pin
   session's pilot row must precede every other builder's row.
 
-- CURRENT STATE 2026-08-21 — the `c1b0708` re-pin IS landed; M1 is 5/5 at 0-FAIL
+- CURRENT STATE 2026-08-21 — the 2026-08-21 re-pin IS landed; M1 is 5/5 at 0-FAIL
 - BRING ONE OR TWO PEERS ALL THE WAY TO THE TARGET BEFORE SWEEPING 45 — IT IS THE ONLY THING THAT ANSWERS "IS THE TEXT IMPLEMENTABLE AS WRITTEN", AND IT PAYS FOR ITSELF IN ONE CORRECTION
 - A CATCH-UP'S SESSION STEP BREAKS EVERY HARNESS THAT DIALS THE PEER, NOT ONLY THE ORACLE — SO THE WIRE A HARNESS SPEAKS IS DECLARED PER PEER, NEVER GUESSED, AND A CATCH-UP RE-RUNS THE PLANTS AS WELL AS THE REPORT
 - A PORT CARRIES THE REFERENCE'S NON-TEXT ARTIFACTS ACROSS, AND FINDS ~NOTHING ABOUT THE TEXT — THE DISCOVERY CHANNEL IS A BLIND READ USED AS A COVERAGE INSTRUMENT
@@ -86,13 +86,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `check_grant_covers` read resources in the local frame and skipped `constraints_declared`; lean's and
   go's call sites accepted a non-token entity as a capability. **Mechanism:** a transcription with no
   live caller is checked by nothing, and a twin with a live caller is checked only on the inputs its
-  author pictured. **Enforcement (2026-12-07, peers at `e1aec507`):** all five call the named
+  author pictured. **Enforcement (2026-12-07, peers):** all five call the named
   function at both sites, with rows on every separating input any builder found (peers scoped away,
   `system/capability`'s `constraint_keys`, `frame_of` a foreign granter, a non-token entity, a null
   capability where built) and a plant per row. *(This entry said "enforcement owed" and named only
   shape 1.)* After G1 no core input separates the two at these sites; the rows guard the named
   function itself. Promotion waits on a third shape outside `check_grant_covers`.
-- **CURRENT STATE 2026-08-21 — the `c1b0708` re-pin IS landed; M1 is 5/5 at 0-FAIL.** Both anchors
+- **CURRENT STATE 2026-08-21 — the 2026-08-21 re-pin IS landed; M1 is 5/5 at 0-FAIL.** Both anchors
   moved (oracle `de8f807 → c1b0708`, spec snapshot `v0.8.0 → v0.8.2`), `--tier M1` initially came
   back **0 of 5**, and all five were then fixed to **`755 · 0F — 312P/337W/0F/106S`**, identical
   across the five. `tools/tier-status.py --gate` exits 0. The failures were never regressions:
@@ -189,7 +189,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   or accepted by name (pilot log, the convergence section).
 
 - **IN A CATCH-UP, PORT THE REFERENCE'S MODULE WHOLE, NOT ITS FAILING ROWS ONE BY ONE — ONE `capability` PORT CLOSED 91 OF 194.** CANDIDATE 2026-12-08 (python pilot, step 1). **What happened:** python went 194F → 0F at go
-  `227ca862` in five milestones; the decisive one was porting `capability.py` whole from go's `capability.go` and
+  `d69f55d0…` in five milestones; the decisive one was porting `capability.py` whole from go's `capability.go` and
   `peer_scope.go` (159 → 68 with the session remainder), because the `0.8.2.31` `verify_request` differed from `0.8.4.11` in ~15
   places that no row-by-row reading would have enumerated. Whole cost of steps 0+1: ~0.18M output to python plus
   ~0.08M around it — near a fresh build's median, not M1's 6-7x. **Mechanism:** a follow-mode catch-up is translation;
@@ -206,7 +206,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `included` is not a measurement of the session.
 
 - **A PEER BEHIND THE MANDATORY SESSION CANNOT BE MEASURED BY TODAY'S ORACLE AT ALL — ITS PRE-CONTROL IS "UNMEASURABLE", NEVER A FAIL COUNT, AND THE SESSION LAYER IS STEP ZERO OF ANY CATCH-UP.** CANDIDATE 2026-12-08 (first occurrence). **What happened:** the catch-up pilots'
-  pre-build control (`tools/run-cohort-census.sh python c` at go `227ca862`) wrote NO report for either:
+  pre-build control (`tools/run-cohort-census.sh python c` at go `d69f55d0…`) wrote NO report for either:
   `refpeer: ERROR … entity-peer has no plaintext mode (session only)`, rc 3, the census flagging the
   on-disk JSON as stale. **Mechanism:** go's reference peer and the oracle now speak only the §4.0 session
   (`-channel ecs|tls13|plain`; even `plain` is the session's framing and `hello`/`authenticate` handshake, not
@@ -509,7 +509,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `capability/tests.rs`, `core.rs` and `type_defs.rs` (multisig k-of-n, the PD-2 outbound gate, scope-kind subset, F40,
   §5.4 matching, the tree ladder). The builder's message said *"cargo test 90 passed"* against 101 the commit before,
   and nothing flagged the drop. 18 of the 21 still held at 0.8.4.11 and were restored, each shown red under a one-line
-  plant (`2344d5c3`). **Mechanism:** the oracle measures the wire, so a rule it covers stays green while the peer's own
+  plant. **Mechanism:** the oracle measures the wire, so a rule it covers stays green while the peer's own
   units for it vanish; a unit count is printed and never compared. **Recipe rule:** a whole-module port re-expresses the
   module's tests against the new API, and drops one only with the section that retired its rule. **Enforcement point:
   none yet.** Proposed: a check that diffs the set of test names across a commit range for a peer and fails on any

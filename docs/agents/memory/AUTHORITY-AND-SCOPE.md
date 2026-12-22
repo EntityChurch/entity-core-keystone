@@ -34,7 +34,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   the pin drives only *not listed*. **Mechanism:** a rule stated about a path (or a conjunction) is implemented at the
   first writer (or conjunct) a test reaches, and the test is written from the same reading. **Enforcement:** each M1
   peer now has a dispatch-path row deleting a marker through `unregister` and a *listed, unsigned* M6 row (commits
-  `00ba7386`…`9041169e`); the wire vectors are asked of go (`-07-a` §4.2a). **When you build a reservation, grep for
+  `00ba7386…`–`9041169e…`); the wire vectors are asked of go (`-07-a` §4.2a). **When you build a reservation, grep for
   every `unbind`/`delete`/`bind` reachable from a handler — not just the tree's — and give each its row.**
   **Superseded in part, 2026-10-11 — the reservation itself is deleted from M1, and this entry drew the wrong conclusion from its own evidence.** It used to end at *"enforce it at every writer"*. A rule that has to be re-enforced at every writer is not a property of the thing it protects. Revision 11 said the same of the seam rule (*"a rule that must be re-enforced at every mint is not a property of tokens"*). Landed §6.2 had already rejected a path reservation: *"there is no mechanism to forbid raw `tree:put`, and there should not be."* Writes under the revocation subtrees are now governed by the ordinary capability check. **What survives is the enumeration lesson, for a rule that does belong:** grep every writer before claiming a path is guarded. **And add this question:** when a rule needs N enforcement sites, ask whether it should exist before building the Nth.
 
@@ -474,7 +474,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   per row and was read as a property of the oracle.* **Second shape:** M1 go's `register`/`unregister` did a
   raw `system/handler/` prefix test on the target as sent (§6.2 says *"read as `effective_targets(
   EXECUTE.resource, local_peer_id)[0]`"*), so `/{local}/system/handler/x` answered `400 invalid_resource`.
-  Every register row for months sent the relative form; go `06dc70d`'s C DRAFT 10 register-retention row is
+  Every register row for months sent the relative form; go `1634746f…`'s C DRAFT 10 register-retention row is
   the first to send the absolute one, and the defect surfaced as a FAIL on a row about *retention*, not
   about addressing — read the message, not the row name. **Enforcement:** each M1 peer's K-C-15 test
   registers at all three spellings and a foreign one (`TestKC15RegisterPatternIsTheEffectiveTarget` in go;

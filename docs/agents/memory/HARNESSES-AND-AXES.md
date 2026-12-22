@@ -310,8 +310,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
     genuinely off-limits externs (crypto, peerid, `write_all`) aborting.
   - **BISECT THE UNIT, DO NOT ATTRIBUTE IT TO THE LAST INTERESTING COMMIT.** With the crash gone, two
     ACCEPT assertions failed and the obvious culprit was the §1.4 address gate that had just landed on
-    exactly these peers. **It was not:** `0d2c45e` never touched `grant_scope_ok`. Measured 11/0 at
-    `ab00ccf` and `041443c`, 9/2 from `f3acd7f`, **one line of diff** — `resource_matches` →
+    exactly these peers. **It was not:** the sweep commit never touched `grant_scope_ok`. Measured 11/0 at
+    `ab00ccf` and `041443c`, 9/2, **one line of diff** — `resource_matches` →
     the §5.5a-aware `resources_cover_target`. The fixture granted a bare `*`, which §5.5a makes
     GRANTER-LOCAL, and the synthetic token has no granter: **a test about the PEERS dimension was
     failing on RESOURCES.** The peer was never wrong, and both REJECT directions passed throughout,
@@ -788,7 +788,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   binaries — the tidy loop's status is not the build's.
 - **A FLAG DETECTOR KEYED TO ONE SPELLING BREAKS WHEN THE BINARY DROPS EVERY SPELLING (2026-10-16, third
   generation).** `refpeer.sh` picks the reference peer's and validator's transport flag from the binary: first
-  `-session`, then (go `566da02`) `-temporary-plaintext`. go `8dab8b9` removed both — the session is its only
+  `-session`, then (go) `-temporary-plaintext`. go `d2237b05…` removed both — the session is its only
   mode — and the detector grepped for `temporary-plaintext`, missed, fell back to `-session`, and the reference
   exited `flag provided but not defined: -session`; the census wrote no report. It failed loud, which is the only
   reason it cost one run. Fixed: `_transport_flag` reads the flag set from the binary's own `-h` (`^  -session$`,
@@ -797,12 +797,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `|| exit 3`. **Do:** at every re-pin, `<binary> -h | grep -E '^  -(session|temporary|channel|plain)'` on BOTH
   the validator and the reference peer before the first census.
   ⚠ **Superseded in part 2026-10-25 — "neither flag" has TWO meanings, and `-h` cannot tell them apart.** This entry
-  said a binary with neither flag is session-only. A binary from BEFORE the session (go `78db4a9`, the retired 778
+  said a binary with neither flag is session-only. A binary from BEFORE the session (go `7aa6f3de…`, the retired 778
   set that the lower tiers are measured at) also declares neither, and the exit 3 refused every lower-tier run
   against it (`has no plaintext mode (session only)`). Neither binary mentions the session in `-h`. So
   `_transport_flag` now asks the binary's CONTENT: with no `Noise_NN` compiled in, it predates the session and is
-  plaintext only, and `SESSION=1` against it exits 3 instead. Measured: 0 in both `78db4a9` binaries, 1 in
-  `b8ce950` and `ac298cd`. **Do:** when a measurement needs a RETIRED pin, use `CENSUS_PIN=<retired ref>
+  plaintext only, and `SESSION=1` against it exits 3 instead. Measured: 0 in both `7aa6f3de…` binaries, 1 in
+  `23552437…` and `eb9585af…`. **Do:** when a measurement needs a RETIRED pin, use `CENSUS_PIN=<retired ref>
   tools/run-cohort-census.sh`, never `ORACLE=`. `ORACLE=` stamps the roster with the CURRENT ref and gates against
   the current digest. `CENSUS_PIN` labels, stamps and gates against the retired entry in `oracle-pin.env`, and it
   refuses unless `output/s4-oracles-<ref>/PROVENANCE.txt` names that commit.
@@ -811,7 +811,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   you read it (`riscv64`, 2026-10-25).
 - **A worktree under `/tmp` crashed `make lint` (2026-10-16).** `doc-standard-gate`'s counterpart scan stats every
   sibling of the repo root, and `/tmp` holds `systemd-private-*` directories it may not read: `PermissionError`, lint
-  red for a reason unrelated to the tree. Fixed on `spike/plain` (`10daf687`): an unreadable sibling is skipped, not
+  red for a reason unrelated to the tree. Fixed on `spike/plain`: an unreadable sibling is skipped, not
   fatal. **It reaches `dev` with the M1 carry**; until then, run `make lint` for a `/tmp` worktree from a checkout
   beside the real siblings, or expect this.
 - **TWO HARNESS RUNS ARE A RESTART: SAME PEER KEY, NONE OF THE STATE (2026-11-19).** Every cohort harness writes
@@ -836,7 +836,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   sweep every client that holds one across the operation that replaces it, including the harnesses.**
   **A fourth client was missed, and the enforcement point below could not see it:** haskell's own S3 smoke
   (`test/Smoke.hs`, `run-s3.sh`) renews at step 1c and kept presenting authenticate's token, so it read **11/24 for
-  five days** after the peer adopted -P (`938afd6f`, which fixed the `-check` client in the same commit). Nothing
+  five days** after the peer adopted -P (which fixed the `-check` client in the same commit). Nothing
   noticed, because no sign-off runs `run-s3.sh`: the census, the restart probe and interop are the M1 sign-off set, and
   none of them runs a peer's smoke. Fixed 2026-12-02 (adopts renew's grant; 25/25).
   **Enforcement point:** the channel-interop matrix (`tools/channel-interop/run.sh`) at every re-pin, **and

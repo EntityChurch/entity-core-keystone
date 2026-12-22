@@ -686,7 +686,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   only on their pairs with go and haskell.
 - **A new check on the CALLER's side locks out every counterpart that has not built the sender's side yet
   (2026-10-15, F113).** The `plain` spike made both M1 spike peers discard unsigned responses (§3a). Against go's
-  oracle at `03e8b27` both went from 3 F to 9 F: the six were reentry rows, where the peer dials out and the
+  oracle at `f216c639…` both went from 3 F to 9 F: the six were reentry rows, where the peer dials out and the
   oracle's side answers unsigned. With caller verification off, 3 F. The proposal staged K-1/K-2 as *emit first,
   enforce second* and did not stage §3a, so the same lockout would hit every seat. **Mechanism:** a receive-side
   `MUST` is only safe once every sender emits. **Enforcement:** any spike or build adding a receive-side refusal
@@ -694,7 +694,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   reporting.
 
 - **A request_id counter that restarts per connection breaks F108, and it was in every seat we looked at
-  (2026-10-16).** go found it in its caller (go `6506c3e`); the same day both keystone M1 spike peers had it in all
+  (2026-10-16).** go found it in its caller (go); the same day both keystone M1 spike peers had it in all
   three allocators (Go client `"req-N"`, Go and Haskell outbound `"out-N"`). A resend after a reconnect gets the
   first send's id, and over a binding that adds no default `expires_at` the first send's bytes, so a kept answer to
   the first verifies on the second. The earlier fix to the same allocators (atomic increment, 2026-10-01) made ids
@@ -811,7 +811,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 - **A STOCK Ed25519/Ed448 VERIFIER IS NOT §7.3's EXACT SET — and OpenSSL's Ed448 is COFACTORED, so a refusal set bolted in front of it still accepts too much.** Found 2026-12-09 (catch-up batch 2, python). python's `verify_ed25519` was a bare
   `cryptography` (OpenSSL) call: it answered `200` to a capability link signed with the identity point as `A` and `R`,
-  `S = 0` (go `f2aa28ee`'s `request_path_signature_strict_verification_exact_set`; absent at `227ca862`, so python's
+  `S = 0` (go `c9e73748…`'s `request_path_signature_strict_verification_exact_set`; absent at `d69f55d0…`, so python's
   `0F` there was silent on it). **Mechanism:** OpenSSL decides the cofactorless equation for Ed25519 and nothing
   else of the set — no small-order refusal. For **Ed448 it does not even decide the equation as the set needs:** its
   curve448 is decaf-based, the 4-torsion is quotiented away, and it ACCEPTED `ed448-strict`'s

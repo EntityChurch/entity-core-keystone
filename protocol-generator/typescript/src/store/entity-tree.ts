@@ -113,6 +113,22 @@ export class EntityTree {
   }
 
   /**
+   * Whether `hash` is bound at any path under `prefix`, at any depth. Two handlers whose
+   * grants have identical content (same granter, empty scope, same millisecond) share one
+   * content hash and so one `system/signature/{hash}`: a close must not remove a signature
+   * another live grant still rests on.
+   */
+  boundUnder(prefix: string, hash: Uint8Array): boolean {
+    const normalized = prefix.endsWith("/") ? prefix : prefix + "/";
+    for (const [key, value] of this.#index) {
+      if (key.startsWith(normalized) && hashEqual(value, hash)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * One level of entries under `prefix` (a path ending in `/`). Each name maps to
    * its bound hash (if any) and whether deeper child paths exist (§3.9).
    */

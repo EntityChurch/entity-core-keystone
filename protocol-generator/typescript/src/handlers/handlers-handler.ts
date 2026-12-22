@@ -113,8 +113,11 @@ export class HandlersHandler implements Handler {
     const grant = ctx.peer.tree.get(abs(ctx, "system/capability/grants/" + pattern));
     if (grant !== undefined) {
       const grantHashHex = new CapabilityToken(grant).contentHashHex;
-      ctx.peer.tree.remove(abs(ctx, "system/signature/" + grantHashHex));
       ctx.peer.tree.remove(abs(ctx, "system/capability/grants/" + pattern));
+      // Only if no other grant binds the same hash (see HandlerRegistry's close).
+      if (!ctx.peer.tree.boundUnder(abs(ctx, "system/capability/grants/"), grant.contentHash)) {
+        ctx.peer.tree.remove(abs(ctx, "system/signature/" + grantHashHex));
+      }
     }
     ctx.peer.tree.remove(abs(ctx, pattern));
     ctx.peer.tree.remove(abs(ctx, "system/handler/" + pattern));

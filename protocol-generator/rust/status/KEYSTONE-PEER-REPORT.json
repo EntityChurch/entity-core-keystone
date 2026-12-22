@@ -4,7 +4,7 @@
   "contract_digest": "b5162f20d1e378381006ceefccb037d7b3548acbb6928021a7efdb2c35fe5306",
   "peer": "rust",
   "generated_by": "tools/peer-contract/report.py",
-  "measured_at": "2026-12-21T22:46:17Z",
+  "measured_at": "2026-12-21T23:59:49Z",
   "verdict": "certified",
   "core_conformance": {
     "report": "protocol-generator/rust/status/CONFORMANCE-REPORT.json",
@@ -99,7 +99,7 @@
           "id": "run.serve/bind-flag-honored",
           "pass": true,
           "control": true,
-          "observed": "addr=0.0.0.0:35751"
+          "observed": "addr=0.0.0.0:35893"
         }
       ],
       "verdict": "pass",
@@ -246,13 +246,13 @@
           "id": "embed.data/put-hash-is-content-hash",
           "pass": true,
           "control": false,
-          "observed": "200  hash=001bb69a0296a62653f8a239fe271f808576ce0f87e5462bb9b88991a70ddc3e70 accepted=true"
+          "observed": "200  hash=00d8d1bc195dcca339dee9c655758aa0ddd09e662ba82b2ad15b88b0085da8942d accepted=true"
         },
         {
           "id": "embed.data/get-by-hash",
           "pass": true,
           "control": false,
-          "observed": "200  found=true type=contract/data-item marker=put-n1f1d4d86883c"
+          "observed": "200  found=true type=contract/data-item marker=put-ne4d28749c061"
         },
         {
           "id": "embed.data/get-absent-not-found",
@@ -264,13 +264,13 @@
           "id": "embed.data/bind-visible-on-wire",
           "pass": true,
           "control": false,
-          "observed": "bind 200  accepted=true; wire get 200  type=contract/data-item marker=bind-n1f1d4d86883c"
+          "observed": "bind 200  accepted=true; wire get 200  type=contract/data-item marker=bind-ne4d28749c061"
         },
         {
           "id": "embed.data/wire-write-visible-in-process",
           "pass": true,
           "control": false,
-          "observed": "put err=<nil>; get_at 200  found=true hash=003d99fad470d5845b2d50b4496e3f2fb4710071920f9a2de60df7703939f12c20 marker=wire-n1f1d4d86883c"
+          "observed": "put err=<nil>; get_at 200  found=true hash=00a91f1335cd29f2f1fc7c5e6d7b693814c15c3c766abce9079cde6925617215f2 marker=wire-ne4d28749c061"
         },
         {
           "id": "embed.data/bind-carries-context",
@@ -313,7 +313,7 @@
           "id": "install.handler/witness",
           "pass": true,
           "control": false,
-          "observed": "200  witness=n1f1d4d86883c:app/contract/witness:e-n1f1d4d86883c"
+          "observed": "200  witness=ne4d28749c061:app/contract/witness:e-ne4d28749c061"
         },
         {
           "id": "install.handler/uninstalled-404",
@@ -469,7 +469,7 @@
           "id": "install.evaluator/fallback-answers",
           "pass": true,
           "control": false,
-          "observed": "200  evaluated_by=\"contract-evaluator\" value=\"v-n1f1d4d86883c\""
+          "observed": "200  evaluated_by=\"contract-evaluator\" value=\"v-ne4d28749c061\""
         },
         {
           "id": "install.evaluator/literal-floor-first",
@@ -643,7 +643,7 @@
     },
     "setup_error": null,
     "ready_record": {
-      "addr": "0.0.0.0:35751",
+      "addr": "0.0.0.0:35893",
       "contract_host": {
         "depends_on": "entity-core-protocol-rust",
         "package": "entity-core-protocol-rust-contract-host"
@@ -661,16 +661,16 @@
     }
   },
   "delivery": {
-    "commit": "6fdd65f7689785dfe68d6511a8c114d41e8601fb",
-    "tree_dirty": true,
+    "commit": "5444dbf4334cb13c35af323c88626a45cccb33b1",
+    "tree_dirty": false,
     "artifacts": {
       "bare_host": {
         "path": "protocol-generator/rust/target/release/entity-peer-host",
-        "sha256": "c6fe134905891eedf6c4b3a47202c1724c3dccfa4e766643b02209c4008e8469"
+        "sha256": "01a5f78aca45f74e88c27344c941cc057cffe7e6b8ba46c9b3e5aca93acca4ec"
       },
       "contract_host": {
         "path": "protocol-generator/rust/contract/host/target/release/kpc-host",
-        "sha256": "1b1e14c56b7dbba5a6bd95b86fa473787db5ca30958a23f97bd415c0506a844d"
+        "sha256": "cabc55e86211c0e1d71964f4d917f7eb2c66039d4f54f59293ee3cdeb6ccbb19"
       }
     },
     "toolchain_image": {

@@ -1170,9 +1170,11 @@ class Peer:
     def _unbind_handler_entities(self, pattern: str) -> None:
         local = self.local_peer
         grant_path = "/" + local + "/system/capability/grants/" + pattern
-        g = self.store.get_at(grant_path)
-        if g is not None:
-            self.store.unbind("/" + local + "/system/signature/" + g.hash.hex())
+        # NOT the grant's signature, as the wire `unregister` (core §6.13(a): "removes no
+        # signature") and the peer contract's install.remove say: two grants of identical
+        # content share one hash and one signature path, so removing it at one close left the
+        # other grant unsigned (403 permission_denied). BEFORE (until 2026-12-21): unbound here.
+        if self.store.get_at(grant_path) is not None:
             self.store.unbind(grant_path)
         self.store.unbind("/" + local + "/" + pattern)
         self.store.unbind("/" + local + "/system/handler/" + pattern)
