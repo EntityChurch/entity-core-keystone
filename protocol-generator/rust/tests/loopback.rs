@@ -12,13 +12,11 @@
 //! means the peer talks to the network at the wire level and the §6.6 dispatch
 //! chain + §5 authority surface are end-to-end correct over a real socket.
 
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use entity_core_protocol::peer::core::Conn;
 use entity_core_protocol::peer::model::{self, Entity};
-use entity_core_protocol::peer::transport::{self, Io};
+use entity_core_protocol::peer::transport;
 use entity_core_protocol::peer::{CreateOptions, Peer};
 use entity_core_protocol::value::{Key, Value};
 
@@ -83,25 +81,10 @@ fn two_peer_loopback_over_real_tcp() {
         }
     });
 
-    // ── initiator: dial + run its reader loop so replies demux (N7) ──────────
-    let stream = TcpStream::connect(("127.0.0.1", bound_port)).expect("dial responder");
-    transport::set_no_delay(&stream);
-    let read_stream = stream.try_clone().expect("clone read half");
-    let teardown_stream = stream.try_clone().expect("clone teardown half");
-    let io = Io::new(stream).expect("io");
-    let conn = Arc::new(Mutex::new(Conn::new()));
-
-    let reader_peer = initiator.clone();
-    let reader_conn = conn.clone();
-    let reader_io = io.clone();
-    let reader = thread::spawn(move || {
-        transport::read_loop(reader_peer, reader_conn, reader_io, read_stream);
-    });
-
-    // ── handshake ────────────────────────────────────────────────────────────
+    // ── initiator: dial over `ecs`, authenticate the responder, authenticate ──
     println!("Handshake:");
-    let mut session =
-        transport::initiate(initiator.clone(), io.clone(), conn.clone()).expect("handshake");
+    let mut session = transport::dial(initiator.clone(), "127.0.0.1", bound_port, Some(&remote))
+        .expect("handshake");
     check(
         "remote peer_id matches responder",
         session.remote_peer_id == remote,
@@ -199,9 +182,6 @@ fn two_peer_loopback_over_real_tcp() {
     }
 
     // ── teardown ─────────────────────────────────────────────────────────────
-    io.close();
-    transport::shutdown(&teardown_stream);
-    let _ = reader.join();
     let _ = serve.join();
 
     println!(

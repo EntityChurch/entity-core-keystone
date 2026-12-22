@@ -19,7 +19,7 @@
 //! still refuses, deliberately, because the pinned oracle still gates it (F61).
 //! - **An installed [`ExpressionEvaluator`] takes the fallback arm (H7).** The
 //!   built-in `compute/literal` path answers first; the evaluator only sees bodies the
-//!   peer would otherwise refuse with `501 unsupported_expression`.
+//!   peer would otherwise refuse with `501 unsupported_operation`.
 //!
 //! # Where the container is read
 //!
@@ -408,7 +408,7 @@ pub struct ExpressionRequest<'a> {
 ///
 /// Consulted only for a body the built-in `compute/literal` path does not answer.
 /// Return `None` for a body this evaluator does not recognise — the peer then answers
-/// its own `501 unsupported_expression`, so evaluators compose rather than having to
+/// its own `501 unsupported_operation`, so evaluators compose rather than having to
 /// claim every shape. A panic is answered `500 internal_error`.
 pub trait ExpressionEvaluator: Send + Sync {
     fn evaluate(&self, request: &ExpressionRequest<'_>, ctx: &HandlerContext<'_>)

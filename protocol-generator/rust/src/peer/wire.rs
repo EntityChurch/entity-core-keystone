@@ -157,31 +157,86 @@ pub fn pre_admission_refusal(e: &WireError) -> (u64, &'static str, &'static str)
 /// The same classification for a failure AT THE DECODER rather than at the framing layer:
 /// a complete frame that never became an Envelope. See [`pre_admission_refusal`] for the
 /// table and for why the tag arm keeps its own code.
-pub fn decode_refusal(e: &ModelError) -> (u64, &'static str, &'static str) {
+/// A receive-boundary failure, by CAUSE (§4.11's order: size → framing → nesting depth
+/// → non-canonical ECF → the closed wrapper → the entity test → hash format → the
+/// root's binding → the `included` key bindings). Size is [`WireError::PayloadTooLarge`],
+/// judged at the length prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Boundary {
+    /// Not one RFC 8949 well-formed item (§4.7 framing arm).
+    Framing,
+    /// Nesting past the declared bound (§4.10 (d)).
+    Nesting,
+    /// Well-formed and not canonical ECF (§4.7's class).
+    NonCanonical(crate::CodecError),
+    /// The wrapper, the entity test, hash format, or a hash binding.
+    Model(ModelError),
+}
+
+/// The receive boundary over one complete frame payload.
+pub fn decode_frame(payload: &[u8]) -> Result<Envelope, Boundary> {
+    match super::wf::check(payload) {
+        super::wf::Wf::Malformed => return Err(Boundary::Framing),
+        super::wf::Wf::Deep => return Err(Boundary::Nesting),
+        super::wf::Wf::Ok => {}
+    }
+    let v = crate::cbor::decode(payload).map_err(Boundary::NonCanonical)?;
+    model::envelope_of_cbor(&v).map_err(Boundary::Model)
+}
+
+/// The `(status, code, message)` §4.11 assigns a boundary failure's CAUSE.
+pub fn decode_refusal(e: &Boundary) -> (u64, &'static str, &'static str) {
     match e {
-        // §5.2a (0.8.2.24 N4/N5): "A peer that refuses at the decode boundary MUST answer
-        // `400 hash_mismatch` [MUST]" and, in the same breath, "`400 non_canonical_ecf` is
-        // NOT conformant here [MUST]". A mis-keyed `included` entry carries no tag and its
-        // encoding IS canonical; what is false is the claim the KEY makes, so the remedy
-        // `non_canonical_ecf` selects (*re-encode*) sends an honest caller to the wrong
-        // layer. This peer answered `non_canonical_ecf` for every decode-boundary refusal
-        // until 0.8.2.24 (measured on the wire: arc-probe B1/B2).
-        ModelError::ContentHashMismatch | ModelError::IncludedKeyMismatch => (
+        Boundary::Framing | Boundary::Nesting => {
+            (400, "invalid_request", "frame did not decode into an envelope")
+        }
+        Boundary::NonCanonical(_) => (
+            400,
+            "non_canonical_ecf",
+            "the frame decodes as CBOR and is not canonical ECF",
+        ),
+        Boundary::Model(ModelError::ContentHashMismatch | ModelError::IncludedKeyMismatch) => (
             400,
             "hash_mismatch",
             "an entity was addressed by a hash that does not bind to it",
         ),
-        ModelError::Codec(crate::CodecError::TagRejected) => (
+        Boundary::Model(ModelError::UnsupportedFormat) => (
             400,
-            "non_canonical_ecf",
-            "CBOR tags are forbidden anywhere in an entity data field",
+            "unsupported_content_hash_format",
+            "a content_hash names a format this peer does not run",
         ),
-        _ => (400, "invalid_request", "frame did not decode into an envelope"),
+        Boundary::Model(_) => (400, "invalid_request", "frame did not decode into an envelope"),
     }
 }
 
-/// Write a length-prefixed frame. The caller serializes concurrent writes (the
-/// transport holds a mutex over the shared stream).
+/// §3.3 at the responder: the response names the envelope it answers (`request`;
+/// `None` for a refusal at or before the receive boundary) and carries the responder's
+/// signature over its root in `included`.
+pub fn seal_response(
+    env: &Envelope,
+    request_name: Option<&[u8]>,
+    signer: &super::identity::Identity,
+) -> Envelope {
+    let mut root = env.root.clone();
+    if let (Some(name), Value::Map(kvs)) = (request_name, &root.data) {
+        let mut kvs: Vec<(Key, Value)> = kvs
+            .iter()
+            .filter(|(k, _)| !matches!(k, Key::Text(t) if t == "request"))
+            .cloned()
+            .collect();
+        kvs.push((Key::Text("request".into()), Value::Bytes(name.to_vec())));
+        crate::cbor::sort_map(&mut kvs);
+        root = Entity::make(&root.typ, Value::Map(kvs));
+    }
+    let mut out = Envelope::new(root);
+    for e in env.included.values() {
+        out.included.insert(e.hash.clone(), e.clone());
+    }
+    let sig = signer.sign_entity(&out.root);
+    out.included.insert(sig.hash.clone(), sig);
+    out
+}
+
 pub fn write_frame(stream: &mut impl Write, payload: &[u8]) -> Result<(), WireError> {
     let hdr = (payload.len() as u32).to_be_bytes();
     stream.write_all(&hdr)?;
@@ -215,6 +270,10 @@ pub struct ExecuteFields<'a> {
     pub resource: Option<Value>,
     pub author: Option<&'a [u8]>,
     pub capability: Option<&'a [u8]>,
+    /// §3.2: required with `author` — the peer the request is addressed to.
+    pub audience: Option<&'a str>,
+    /// §3.2 / §4.2a: the author's deadline; an unprotected request carries one.
+    pub expires_at: Option<u64>,
 }
 
 /// Build an EXECUTE entity (§3.2).
@@ -233,6 +292,12 @@ pub fn make_execute(f: ExecuteFields) -> Entity {
     }
     if let Some(r) = f.resource {
         pairs.push((Key::Text("resource".into()), r));
+    }
+    if let Some(a) = f.audience {
+        pairs.push((Key::Text("audience".into()), model::text(a)));
+    }
+    if let Some(x) = f.expires_at {
+        pairs.push((Key::Text("expires_at".into()), Value::UInt(x)));
     }
     Entity::make("system/protocol/execute", Value::Map(pairs))
 }
@@ -309,18 +374,19 @@ mod tests {
 
         // §5.2a / §1.8 resolution integrity. 0.8.2.24 pins this and rules
         // non_canonical_ecf NON-CONFORMANT here.
-        assert_eq!(decode_refusal(&ModelError::IncludedKeyMismatch), (400, "hash_mismatch",
-            "an entity was addressed by a hash that does not bind to it"));
-        assert_eq!(decode_refusal(&ModelError::ContentHashMismatch).1, "hash_mismatch");
-        // ENTITY-CBOR-ENCODING §5.4 — the tag-policy arm keeps its own code.
-        assert_eq!(decode_refusal(&ModelError::Codec(crate::CodecError::TagRejected)).1,
+        let m = |e: ModelError| decode_refusal(&Boundary::Model(e)).1;
+        assert_eq!(m(ModelError::IncludedKeyMismatch), "hash_mismatch");
+        assert_eq!(m(ModelError::ContentHashMismatch), "hash_mismatch");
+        assert_eq!(m(ModelError::UnsupportedFormat), "unsupported_content_hash_format");
+        assert_eq!(m(ModelError::BadEntity), "invalid_request");
+        assert_eq!(decode_refusal(&Boundary::NonCanonical(crate::CodecError::TagRejected)).1,
             "non_canonical_ecf");
-        // Everything else that never becomes an Envelope.
-        assert_eq!(decode_refusal(&ModelError::BadEntity).1, "invalid_request");
-        assert_eq!(decode_refusal(&ModelError::Codec(crate::CodecError::Truncated)).1,
-            "invalid_request");
+        assert_eq!(decode_refusal(&Boundary::Framing).1, "invalid_request");
+        assert_eq!(decode_refusal(&Boundary::Nesting).1, "invalid_request");
+        assert_eq!(decode_frame(&[0x82, 0x01]).err(), Some(Boundary::Framing));
+        assert!(matches!(decode_frame(&[0xBF, 0xFF]), Err(Boundary::NonCanonical(_))),
+            "an indefinite-length map is well-formed and not ECF");
 
-        // framing_refusal separates "owed a frame" from "the connection simply ended".
         assert!(framing_refusal(&WireError::PayloadTooLarge));
         assert!(framing_refusal(&WireError::Truncated));
         assert!(!framing_refusal(&WireError::Closed));
@@ -354,17 +420,24 @@ mod tests {
             ])
         };
         assert_eq!(
-            envelope_of_cbor(&envelope_with(vec![0x11; 33])).unwrap_err(),
+            envelope_of_cbor(&envelope_with(vec![0x00; 33])).unwrap_err(),
             ModelError::IncludedKeyMismatch,
             "a mis-keyed included entry is a RESOLUTION-INTEGRITY fault"
         );
+        // A key under a format this peer does not run is §4.11's format row, judged
+        // before any binding; one that does not decode at all is malformed.
+        assert_eq!(
+            envelope_of_cbor(&envelope_with(vec![0x11; 33])).unwrap_err(),
+            ModelError::UnsupportedFormat
+        );
+        assert_eq!(envelope_of_cbor(&envelope_with(vec![0x00; 5])).unwrap_err(), ModelError::BadEntity);
 
         // A CORRECTLY keyed entry whose entity carries a wrong content_hash is the same
         // class (§1.8 item 1) and takes the same code.
         let tampered = Value::Map(vec![
             (Key::Text("type".into()), model::text(&good.typ)),
             (Key::Text("data".into()), good.data.clone()),
-            (Key::Text("content_hash".into()), model::bytes(&[0x22; 33])),
+            (Key::Text("content_hash".into()), model::bytes(&[0x00; 33])),
         ]);
         assert_eq!(entity_of_cbor(&tampered).unwrap_err(), ModelError::ContentHashMismatch);
 

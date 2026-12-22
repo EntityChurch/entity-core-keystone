@@ -29,6 +29,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - RATIFIED, SECOND OCCURRENCE — A BRIEF THAT DICTATES A MECHANISM ACROSS TWO CODE SITES SPLITS EACH PEER FROM ITSELF; BRIEF THE INVARIANT THAT TIES THE SITES
 - A FUNCTION THE SPEC GIVES AS PSEUDOCODE DRIFTS IN EVERY GENERATED PEER AT ONCE, AND A 0F CENSUS CANNOT SEE IT — the oracle's rows drive the inputs its author pictured, and the handler's re-check masks the rest
 - WHERE THE TEXT NAMES THE FUNCTION TO CALL, A PEER CALLING ITS NEAR-TWIN IS CONFORMANT ONLY UNTIL THE TWO DIVERGE — and nothing watches the day they do
+- A WHOLE-MODULE PORT DELETED 21 UNIT TESTS AND THE CENSUS STAYED AT 0F — nothing in the pipeline notices a test that stops existing
 
 - **A FUNCTION THE SPEC GIVES AS PSEUDOCODE DRIFTS IN EVERY GENERATED PEER AT ONCE, AND A 0F CENSUS CANNOT SEE IT — the oracle's rows drive the inputs its author pictured, and the handler's re-check masks the rest.** CANDIDATE 2026-10-20 (first occurrence). **What happened:** the K-34 probe split one input,
   `targets: ["/not-a-peer-id/x"]` — `404` at lean and ocaml, `403` at go, haskell, swift and go's reference.
@@ -487,3 +488,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   peers.** A split means the draft is silent. Do not harmonize before the ruling: building our guess five times
   only hides the evidence. **Enforcement point:** the brief's "list every choice the draft did not settle" line,
   and the packet's per-peer split table (`ROUTING-2026-11-12-a` §4).
+
+- **A WHOLE-MODULE PORT DELETED 21 UNIT TESTS AND THE CENSUS STAYED AT 0F — nothing in the pipeline notices a test that stops existing** (2026-12-09, rust, catch-up batch 2; candidate, first occurrence). Recipe note 11 (*port whole modules,
+  not rows*) took rust's `capability.rs` from 129F to 0F in one commit, and the same commit deleted 21 unit tests in
+  `capability/tests.rs`, `core.rs` and `type_defs.rs` (multisig k-of-n, the PD-2 outbound gate, scope-kind subset, F40,
+  §5.4 matching, the tree ladder). The builder's message said *"cargo test 90 passed"* against 101 the commit before,
+  and nothing flagged the drop. 18 of the 21 still held at 0.8.4.11 and were restored, each shown red under a one-line
+  plant (`2344d5c3`). **Mechanism:** the oracle measures the wire, so a rule it covers stays green while the peer's own
+  units for it vanish; a unit count is printed and never compared. **Recipe rule:** a whole-module port re-expresses the
+  module's tests against the new API, and drops one only with the section that retired its rule. **Enforcement point:
+  none yet.** Proposed: a check that diffs the set of test names across a commit range for a peer and fails on any
+  removal the commit message does not name. That needs a per-language test-name extractor, so it is owed, not built.

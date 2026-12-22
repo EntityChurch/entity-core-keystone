@@ -34,6 +34,7 @@ exclude = [
     "output/",
     "target/",
     "contract/",
+    "tools/",
     "status/",
     "arch/",
     "profile.toml",
@@ -52,6 +53,19 @@ path = "src/lib.rs"
 ed25519-dalek = { version = "=2.2.0", default-features = false }
 # SHA-256 (content_hash floor) + SHA-384 (agility, native). 0.10.x stable line.
 sha2          = { version = "=0.10.9", default-features = false }
+# ── the `ecs` channel binding (ENTITY-CHANNEL-ECS 1.3; core 0.8.4.11 §4.0a) ──
+# Strict Ed25519 (§7.3): byte-level canonicity + small-order tests on A and R need the
+# point type itself. Already in the closure at this exact version (ed25519-dalek's).
+curve25519-dalek = { version = "=4.1.3", default-features = false }
+# X25519 (the `ee` token). `static_secrets` so the known-answer replay can install the
+# corpus's fixed ephemerals; live sessions draw fresh ones from /dev/urandom per handshake.
+x25519-dalek  = { version = "=2.0.1", default-features = false, features = ["static_secrets"] }
+# ML-KEM-768 (FIPS 203; the `e1`/`ekem1` tokens). `deterministic` exposes keygen from
+# (d, z) and Encaps from m, so the live path feeds /dev/urandom bytes in and the replay
+# feeds the corpus's seeds — no rand_core RNG plumbing, byte-exact vectors.
+ml-kem        = { version = "=0.2.1", default-features = false, features = ["deterministic"] }
+# ChaCha20-Poly1305 (transport messages and the handshake's EncryptAndHash).
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
 
 [[bin]]
 # S2 conformance harness: the Rust analogue of go's `wire-conformance emit-canonical`.

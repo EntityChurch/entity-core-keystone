@@ -124,6 +124,9 @@ pub fn entity_of_cbor(c: &Value) -> Result<Entity, ModelError> {
     let data = map_get(c, "data").cloned().ok_or(ModelError::BadEntity)?;
     let e = Entity::make(&typ, data);
     if let Some(Value::Bytes(carried)) = map_get(c, "content_hash") {
+        if classify_hash(carried) == HashClass::Unrun {
+            return Err(ModelError::UnsupportedFormat);
+        }
         if carried != &e.hash {
             return Err(ModelError::ContentHashMismatch);
         }
@@ -131,8 +134,47 @@ pub fn entity_of_cbor(c: &Value) -> Result<Entity, ModelError> {
     Ok(e)
 }
 
-/// A protocol envelope (§3.1): a root entity plus a content-addressed bundle of
-/// included entities keyed by content_hash.
+/// How a `system/hash` value reads at the receive boundary (§1.2, §4.11). Only `0x00`
+/// (ecfv1-sha256, a 32-byte digest) is run here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HashClass {
+    Ok,
+    /// Does not decode: empty, a truncated or non-minimal varint, no digest.
+    Malformed,
+    /// Decodes, under a format this peer does not run, whatever its length.
+    Unrun,
+    /// A format this peer runs, at the wrong width (malformed, §4.11).
+    WrongWidth,
+}
+
+pub fn classify_hash(h: &[u8]) -> HashClass {
+    let (code, n) = match crate::varint::decode(h) {
+        Ok(r) => r,
+        Err(_) => return HashClass::Malformed,
+    };
+    if n >= h.len() {
+        return HashClass::Malformed;
+    }
+    if code != 0x00 {
+        return HashClass::Unrun;
+    }
+    if h.len() != n + 32 {
+        return HashClass::WrongWidth;
+    }
+    HashClass::Ok
+}
+
+/// §3.1's closed wrapper + `core/entity`'s test: an entity map directly in a frame's
+/// envelope holds exactly `type` (non-empty text), `data` and `content_hash` (a byte
+/// string), and nothing else.
+fn wire_entity_shape(v: &Value) -> bool {
+    let Value::Map(kvs) = v else { return false };
+    kvs.len() == 3
+        && matches!(map_get(v, "type"), Some(Value::Text(t)) if !t.is_empty())
+        && map_get(v, "data").is_some()
+        && matches!(map_get(v, "content_hash"), Some(Value::Bytes(_)))
+}
+
 #[derive(Clone, Debug)]
 pub struct Envelope {
     pub root: Entity,
@@ -170,10 +212,31 @@ impl Envelope {
             .iter()
             .map(|(k, e)| (Key::Bytes(k.clone()), e.to_cbor()))
             .collect();
+        // §3.1: an `included` that would be null or empty is written ABSENT — absent and
+        // empty are one fact, and the wire gives one fact one spelling.
+        if inc_pairs.is_empty() {
+            return Value::Map(vec![(Key::Text("root".into()), self.root.to_cbor())]);
+        }
         Value::Map(vec![
             (Key::Text("root".into()), self.root.to_cbor()),
             (Key::Text("included".into()), Value::Map(inc_pairs)),
         ])
+    }
+
+    /// §3.3's name of an envelope (a response's `request`): SHA-256 over the ECF array
+    /// `[root.content_hash, every included key in ECF §1.3 order]` (encoded length first,
+    /// then bytewise), as a `system/hash` under `0x00`. One function for the caller (over
+    /// the envelope it writes) and the responder (over the envelope it received).
+    pub fn name(&self) -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        let mut keys: Vec<&Vec<u8>> = self.included.keys().collect();
+        keys.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        let mut arr = vec![Value::Bytes(self.root.hash.clone())];
+        arr.extend(keys.into_iter().map(|k| Value::Bytes(k.clone())));
+        let pre = crate::cbor::encode(&Value::Array(arr));
+        let mut out = vec![0x00];
+        out.extend_from_slice(&Sha256::digest(&pre));
+        out
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -183,27 +246,66 @@ impl Envelope {
 
 /// Build an envelope from a decoded `cbor::Value`. Validates each `included` key
 /// matches its entity hash (§3.1).
+/// Parse a FRAME's envelope map — the receive boundary after the whole-frame canonical
+/// decode — refusing cause-major (§4.11's order): the closed wrapper (§3.1) and the
+/// entity test → hash format over every `content_hash` and `included` key (malformed
+/// wins over unsupported) → the root's binding → the `included` key bindings. What
+/// passes is an envelope [`Envelope::name`] identifies (§3.3).
 pub fn envelope_of_cbor(c: &Value) -> Result<Envelope, ModelError> {
-    let root_src = map_get(c, "root").ok_or(ModelError::BadEntity)?;
-    let root = entity_of_cbor(root_src)?;
-    let mut included = BTreeMap::new();
-    if let Some(Value::Map(kvs)) = map_get(c, "included") {
-        for (k, v) in kvs {
-            let key_bytes = match k {
-                Key::Bytes(b) => b.clone(),
-                _ => return Err(ModelError::BadEntity),
-            };
-            let e = entity_of_cbor(v)?;
-            if key_bytes != e.hash {
-                return Err(ModelError::IncludedKeyMismatch);
-            }
-            included.insert(key_bytes, e);
+    let Value::Map(top) = c else { return Err(ModelError::BadEntity) };
+    let root_c = map_get(c, "root");
+    let inc_c = map_get(c, "included");
+    let expect = 1 + inc_c.is_some() as usize;
+    let Some(root_c) = root_c else { return Err(ModelError::BadEntity) };
+    if top.len() != expect || !wire_entity_shape(root_c) {
+        return Err(ModelError::BadEntity);
+    }
+    let pairs: &[(Key, Value)] = match inc_c {
+        None => &[],
+        Some(Value::Map(kvs)) if !kvs.is_empty() => kvs,
+        Some(_) => return Err(ModelError::BadEntity),
+    };
+    for (k, v) in pairs {
+        if !matches!(k, Key::Bytes(_)) || !wire_entity_shape(v) {
+            return Err(ModelError::BadEntity);
         }
+    }
+    let mut hashes: Vec<&[u8]> = Vec::new();
+    if let Some(Value::Bytes(h)) = map_get(root_c, "content_hash") {
+        hashes.push(h);
+    }
+    for (k, v) in pairs {
+        if let Key::Bytes(kb) = k {
+            hashes.push(kb);
+        }
+        if let Some(Value::Bytes(h)) = map_get(v, "content_hash") {
+            hashes.push(h);
+        }
+    }
+    let mut unrun = false;
+    for h in hashes {
+        match classify_hash(h) {
+            HashClass::Malformed | HashClass::WrongWidth => return Err(ModelError::BadEntity),
+            HashClass::Unrun => unrun = true,
+            HashClass::Ok => {}
+        }
+    }
+    if unrun {
+        return Err(ModelError::UnsupportedFormat);
+    }
+    let root = entity_of_cbor(root_c)?;
+    let mut included = BTreeMap::new();
+    for (k, v) in pairs {
+        let e = entity_of_cbor(v)?;
+        let Key::Bytes(kb) = k else { unreachable!() };
+        if kb != &e.hash {
+            return Err(ModelError::IncludedKeyMismatch);
+        }
+        included.insert(kb.clone(), e);
     }
     Ok(Envelope { root, included })
 }
 
-/// Decode a length-prefixed frame payload into an envelope.
 pub fn envelope_of_frame(payload: &[u8]) -> Result<Envelope, ModelError> {
     let v = crate::cbor::decode(payload).map_err(ModelError::Codec)?;
     envelope_of_cbor(&v)
@@ -214,6 +316,8 @@ pub fn envelope_of_frame(payload: &[u8]) -> Result<Envelope, ModelError> {
 pub enum ModelError {
     /// A map lacked the `type`/`data` an entity requires.
     BadEntity,
+    /// A `content_hash` or `included` key under a format this peer does not run.
+    UnsupportedFormat,
     /// A carried content_hash disagreed with the recomputed one (§1.8).
     ContentHashMismatch,
     /// An `included` key did not equal its entity's content_hash (§3.1).

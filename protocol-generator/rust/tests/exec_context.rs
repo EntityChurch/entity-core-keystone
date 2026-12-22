@@ -18,14 +18,12 @@
 //! values the extension itself supplies, so a peer scores 33/34 either way — nothing
 //! that exists today can see this.
 
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use entity_core_protocol::peer::core::Conn;
 use entity_core_protocol::peer::model::{self, Entity};
 use entity_core_protocol::peer::store::ExecContext;
-use entity_core_protocol::peer::transport::{self, Io};
+use entity_core_protocol::peer::transport;
 use entity_core_protocol::peer::{CreateOptions, Peer};
 use entity_core_protocol::value::{Key, Value};
 
@@ -70,21 +68,8 @@ fn remote_put() -> (Vec<Option<ExecContext>>, Vec<u8>, Vec<u8>) {
         }
     });
 
-    let stream = TcpStream::connect(("127.0.0.1", bound_port)).expect("dial responder");
-    transport::set_no_delay(&stream);
-    let read_stream = stream.try_clone().expect("clone read half");
-    let teardown_stream = stream.try_clone().expect("clone teardown half");
-    let io = Io::new(stream).expect("io");
-    let conn = Arc::new(Mutex::new(Conn::new()));
-    let reader_peer = initiator.clone();
-    let reader_conn = conn.clone();
-    let reader_io = io.clone();
-    let reader = thread::spawn(move || {
-        transport::read_loop(reader_peer, reader_conn, reader_io, read_stream);
-    });
-
-    let mut session =
-        transport::initiate(initiator.clone(), io.clone(), conn.clone()).expect("handshake");
+    let mut session = transport::dial(initiator.clone(), "127.0.0.1", bound_port, Some(&remote))
+        .expect("handshake");
 
     let body = Entity::make("primitive/any", model::map(vec![("v", Value::UInt(1))]));
     let params = Entity::make(
@@ -101,8 +86,7 @@ fn remote_put() -> (Vec<Option<ExecContext>>, Vec<u8>, Vec<u8>) {
         "tree:put must be accepted for this measurement to mean anything"
     );
 
-    let _ = teardown_stream.shutdown(std::net::Shutdown::Both);
-    let _ = reader.join();
+    session.close();
     let _ = serve.join();
 
     let contexts = seen.lock().unwrap().clone();
@@ -139,7 +123,9 @@ fn h8_remote_put_attributes_the_remote_caller() {
 
     // "Under what authority?" (§7.2) — both authorities the write ran under.
     assert!(ctx.caller_capability.is_some(), "no caller_capability");
-    assert!(ctx.handler_grant.is_some(), "no handler_grant");
+    // `system/tree` declares `max_scope` alone and runs with NO grant (§6.9, §6.8), so
+    // the write's second authority is the serve bound, and the slot is truthfully absent.
+    assert!(ctx.handler_grant.is_none(), "system/tree has no own grant to report");
     assert_eq!(ctx.handler_pattern, "system/tree");
     assert_eq!(ctx.operation, "put");
     assert!(!ctx.request_id.is_empty(), "no request_id");

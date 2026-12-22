@@ -226,6 +226,16 @@ edition_2021             = true                    # edition 2021 (settled), not
 # Cargo.lock at S2.
 ed25519-dalek     = "2.2.0"                        # released 2025-07-09 (~11mo) — Ed25519 sign/verify/keygen, deterministic
 sha2              = "0.10.9"                        # released 2025-04-30 (~13mo) — SHA-256 (floor) + SHA-384 (agility, native)
+# ── added 2026-12-09, catch-up 0.8.2.31 → 0.8.4.11: the `ecs` channel binding (ENTITY-CHANNEL-ECS 1.3)
+# and §7.3 strict verification. RustCrypto / dalek family only; each release >=30 days old at pin time.
+curve25519_dalek  = "4.1.3"                        # already transitive (ed25519-dalek's), now DIRECT — §7.3 strict Ed25519 needs the point type (canonical encoding + small-order tests on A and R)
+x25519_dalek      = "2.0.1"                        # released 2024-02-07 — X25519 (the Noise `ee` token); feature static_secrets for the known-answer replay
+ml_kem            = "0.2.1"                        # released 2024-08-17 — ML-KEM-768, FIPS 203 (`e1`/`ekem1`); feature deterministic: KeyGen from (d, z), Encaps from m — live path feeds /dev/urandom, replay feeds the corpus seeds byte-exact. Its kem dep is held at 0.3.0-pre.0 in Cargo.lock (0.3.0 final needs rand_core 0.10 / hybrid-array 0.4 and does not build with ml-kem 0.2.1)
+chacha20poly1305  = "0.10.1"                       # released 2022-08-10 — ChaCha20-Poly1305 (handshake EncryptAndHash + transport messages); feature alloc
+# new transitive: aead 0.5.2, chacha20 0.9.1, cipher 0.4.4, poly1305 0.8.0, universal-hash 0.5.1, inout 0.1.4,
+# opaque-debug 0.3.1, hybrid-array 0.2.3, kem 0.3.0-pre.0, rand_core 0.6.4, sha3 0.10.9, keccak 0.1.6,
+# zeroize 1.9.1 (held below 1.9.2, released 2026-11-17, inside the 30-day window). HMAC-SHA-256 for Noise's
+# HKDF is hand-rolled over sha2 (two HMAC calls; no hmac/hkdf crate).
 # transitive (pinned in Cargo.lock at S2, each verified >=30d): curve25519-dalek 4.1.3
 # (2024-06-18; 4.2.0 YANKED, 5.0 pre-release only), signature 2.x, ed25519 2.x, digest 0.10.x.
 # NO thiserror, NO anyhow, NO serde, NO tokio, NO bs58, NO ciborium (all hand-rolled /

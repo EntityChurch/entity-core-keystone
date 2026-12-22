@@ -64,7 +64,7 @@ elixir	M2	78db4a9	0.8.2.31	production BEAM; native agility
 java	M2	78db4a9	0.8.2.31	major ecosystem
 kotlin	M2	78db4a9	0.8.2.31	JVM; sealed-Result + coroutines
 python	M2	227ca862	0.8.2.31	clean-room build; its 0.8.2.31 → 0.8.4.11 catch-up ported from go; large-ecosystem adoption
-rust	M2	78db4a9	0.8.2.31	clean-room; compile-enforced store safety
+rust	M2	227ca862	0.8.2.31	clean-room; compile-enforced store safety
 typescript	M2	78db4a9	0.8.2.31	major ecosystem
 ada	M3	78db4a9	0.8.2.31	structural store-safety via protected objects
 c	M3	227ca862	0.8.2.31	ubiquitous; found A-C-009

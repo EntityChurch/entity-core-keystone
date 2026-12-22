@@ -186,3 +186,130 @@ status only. A committed `.cargo/config.toml` would have leaked a host-specific 
 pinned a vendor tree into git review.
 **Escalation:** operator — S4 build-mechanism local decision; re-derivable from `Cargo.lock`
 on any box (`cargo vendor --locked output/vendor`). Not a spec issue.
+
+---
+
+# Catch-up `0.8.2.31 → 0.8.4.11` (2026-12-09) — derivability gaps
+
+Read against `spec-data/v0.8.4.11/`. Each entry: what this peer needed, what the text gave, and where
+the rest came from. **Kind** is one of *spec finding* (the text should say it), *guidance* (belongs
+beside the text, not in it), *corpus* (a test artifact, not text).
+
+## A-RUST-009: ECS transport nonce — how "the count of messages" becomes a 96-bit nonce
+
+**Section:** ENTITY-CHANNEL-ECS §3 (*"The nonce is the count of messages in that direction from zero"*).
+**Needed:** the byte encoding of the transport nonce for ChaCha20-Poly1305 (12 bytes).
+**Text gives:** the counter, not its encoding. §2 names *Noise revision 34* for the handshake, and the
+reader has to assume the transport messages reuse Noise's ChaChaPoly nonce (4 zero bytes ‖ 64-bit
+little-endian counter) although §3 is not a Noise transport (it adds a type byte and its own `len16`).
+**Found in:** the Noise specification (rev 34 §12.3), outside the snapshot; confirmed only by the
+`session` corpus's transport rows. A big-endian or high-placed counter is an equally natural reading.
+**Kind:** spec finding (one sentence in §3).
+
+## A-RUST-010: which `Split()` key carries which direction
+
+**Section:** ECS §2 *Keys* (*"each side holds two cipher states"*), §3.
+**Needed:** whether the first `Split()` output encrypts initiator→responder.
+**Text gives:** nothing; the corpus labels them `k1`/`k2` with no direction.
+**Found in:** Noise rev 34 §5.2 (`Split` returns `(c1, c2)`, c1 for initiator→responder), outside the
+snapshot; the corpus's transport rows (`dir: i2r` sealed under `k1`) confirm it.
+**Kind:** spec finding (or a field in the corpus).
+
+## A-RUST-011: the Noise machinery the binding rests on is not in the snapshot
+
+**Section:** ECS §2 (*"Noise (revision 34) NN with KEM tokens e1 and ekem1"*).
+**Needed:** `InitializeSymmetric` (`h = HASH(name)` because the 44-byte name exceeds HASHLEN),
+`MixHash`, `MixKey` over HKDF(HMAC-SHA-256) with two outputs, `EncryptAndHash` with `ad = h`, and that
+an `EncryptAndHash` with no key yet is the identity (so `e1`'s `ek` travels in the clear).
+**Text gives:** the token definitions for `e1`/`ekem1` (precise — this is the part ECS claims
+authority for) and the empty-payload rule; everything below them is by reference to an external,
+unvendored document.
+**Found in:** Noise rev 34 §5. The `session` corpus caught nothing because nothing was wrong on the
+first replay — but a peer without Noise to hand cannot derive the binding from the snapshot.
+**Kind:** guidance (a pinned reference, or a short pseudocode appendix).
+
+## A-RUST-012: the known-answer seeds are FIPS 203's *internal* inputs
+
+**Section:** ECS §7; corpus `test-vectors/session/` (`initiator_mlkem768_seed_d_z`, `responder_encaps_m`).
+**Needed:** which ML-KEM entry points the corpus seeds feed — a 64-byte `(d, z)` into
+`ML-KEM.KeyGen_internal` and a 32-byte `m` into `ML-KEM.Encaps_internal` — so a replay can be
+byte-exact without injecting `(ct, ss)`.
+**Text gives:** §7 says the set is replayed "from both ends"; it names no FIPS 203 interface.
+**Found in:** the corpus field names. `ml-kem`'s `deterministic` feature exposes exactly these two
+internals, so this peer replays with no injection (python had to inject).
+**Kind:** corpus (its README should name the two FIPS 203 functions).
+**Correction (lead review, 2026-12-09):** the corpus already names both. Its `CHANGELOG.md` *Fields* table
+(`inputs`) reads *"the initiator's ML-KEM-768 seed `d ‖ z` (FIPS 203 `KeyGen_internal`) and the responder's
+encapsulation randomness `m` (`Encaps_internal`)"*. The gap is where a porter looks: this one read the field names and
+not the corpus's own documentation. It is not a gap in the corpus.
+
+## A-RUST-013: the corpus path ECS §7 names is not the one this repo carries
+
+**Section:** ECS §7 (`test-vectors/channel-bindings/ecs-session-vectors.json`).
+**Needed:** the known-answer set.
+**Found in:** `protocol-generator/shared/test-vectors/session/session-vectors.json` (same values, per
+its CHANGELOG). Recipe note 10; logged again because a text-first reader hits it.
+**Kind:** corpus/citation.
+
+## A-RUST-014: how far the step-1 port is a text derivation (read this before the entries below)
+
+**Scope statement, not a gap.** Recipe note 11 says *port whole modules*. `src/peer/capability.rs`
+(§5) and `src/peer/builtins.rs` (§6.2, §6.3, §7a) were translated whole from the keystone `python`
+peer (itself ported from go), with the text read section by section for the places listed below and
+NOT re-derived rule by rule. So the absence of an entry here for a §5.2 rule means *translated and not
+checked against the text*, not *derivable from the text*. The entries that follow are the places
+where I did go to the text and found it silent or found the reference carrying a non-text artifact.
+Two non-text artifacts were refused rather than carried (both pilot findings): `DISCARD_RECORD_MS` /
+`max(F, R)` (`capability::validity_verdict` is §5.5's predicate exactly), and `forbidden_pattern`
+(§6.1 *"The protocol places no additional constraint on the `system/*` prefix"* — a `register` at
+`system/*` is authorized by the caller's capability like any other).
+
+## A-RUST-015: a `register`/`unregister` target that is not `system/handler/{pattern}`
+
+**Section:** §6.2 *Resource carries the install path*, §3.3's 400 row.
+**Needed:** the code for a single concrete effective target outside `system/handler/`.
+**Text gives:** the three arity/shape codes (`ambiguous_resource`, `path_required`,
+`malformed_resource` for a pattern) and nothing for a concrete path in the wrong namespace.
+**Found in:** the reference answered `400 invalid_resource`, a code in no spec code set (verify
+2026-12-08: reclassified as ours). This peer answers **`400 malformed_resource`** — §3.3 defines it
+as *"a resource target is present and is not a usable path for this operation"*, which is this case.
+**Kind:** spec finding (one sentence in §6.2), decided here so arch can disagree.
+
+## A-RUST-016: the built-ins' own-grant scopes, and `system/tree`'s `max_scope`
+
+**Section:** §6.2 *No default grant*, *Handlers handler — write authorization*; §6.8; §6.9.
+**Needed:** what scope each built-in declares.
+**Text gives:** the rule (*"receives exactly the scope it declares"*; `system/tree` declares
+`max_scope` alone and has no grant) and, at §6.2, that *"a compiled built-in's direct writes are
+bounded by its operation, not by its grant"* — so a built-in needs no own grant for its own writes.
+**Decided here (from the reference's values):** `system/handler` declares tree `put` on `*`;
+`system/capability` declares tree `put` on `policy/*` and `revocations/*`; `dispatch-outbound`
+declares the §7a.1 narrow echo grant; `system/tree`'s `max_scope` is `get`/`put` on `*` and `/*/*`;
+`system/protocol/connect` and `system/validate/echo` declare nothing and run with no grant. Each
+write is additionally checked against the declaring handler's own grant (`own_put`) — stricter than
+§6.2 requires, never wider.
+**Kind:** guidance (an implementer's choice the text deliberately leaves; recorded so it is visible).
+
+## A-RUST-017: the type floor came from a keystone render of the text, not from the text directly
+
+**Section:** §9.5 (*"A core block determines its published entity"*).
+**Needed:** 54 published entities, byte-exact.
+**Found in:** `shared/tools/render-type-floor` run with `--spec spec-data/v0.8.4.11` (its output
+sha256 equals the 2026-12-09 core-set entry), turned into Rust declarations by the new
+`tools/gen-typedefs.py`; the peer renders them natively. The tool reads only the vendored text, so
+the floor is text-derived — but by a parser this peer did not write. The committed core corpus is
+now rendered from `0.8.4.13`, where `system/handler` gains `expression`; the unit test pins that
+exactly one type differs.
+**Kind:** none against the spec; a corpus note (the committed corpus no longer describes `0.8.4.11`).
+
+## A-RUST-018: `effective_targets` returns survivors normalized, and a `resource` without `targets` reads as absent
+
+**Section:** core §5.2 `effective_targets` (*"the RAW survivor, not ct"*), §3.3.
+**Found:** on review of the step-1 test restoration (2026-12-09), not by the oracle. (1) `capability.rs` returns
+`normalize_uri(t)` (`entity://P/a` → `/P/a`), where §5.2 returns each survivor as the caller wrote it. Step 1's test
+`effective_targets_keep_the_two_empties_apart` asserts the normalized form. This was translated from python, which does
+the same (pilot convergence, *"Text vs implementations"*); the cohort review judged it not observable, since every
+consumer normalizes. (2) A `resource` map with no `targets` key gets the absent-resource answer. Over the wire the
+member-type check refuses it with `400` first; in-process sub-dispatch is not established either way.
+**Kind:** a divergence from the text in this peer, not observable on the wire today. It is kept as found and not
+changed ahead of a check (keystone rule).

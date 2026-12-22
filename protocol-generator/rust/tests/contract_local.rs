@@ -6,14 +6,12 @@
 // The requirement-prefix names use a double underscore on purpose (report.py matches it).
 #![allow(non_snake_case)]
 
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use entity_core_protocol::peer::capability;
-use entity_core_protocol::peer::core::Conn;
 use entity_core_protocol::peer::model::{self, hex, Entity};
-use entity_core_protocol::peer::transport::{self, Io};
+use entity_core_protocol::peer::transport;
 use entity_core_protocol::peer::{
     CreateOptions, HandlerContext, HandlerResult, HandlerSpec, OperationSpec, Peer, PeerConfig,
     SeedPolicy,
@@ -54,7 +52,7 @@ fn embed_create__two_peers_in_one_process_and_a_listenerless_peer() {
 }
 
 /// Serve one connection from `responder`, authenticate `initiator`, and return the session.
-fn session(responder: Arc<Peer>, initiator: Arc<Peer>) -> (transport::Session, Vec<thread::JoinHandle<()>>, TcpStream) {
+fn session(responder: Arc<Peer>, initiator: Arc<Peer>) -> (transport::Session, Vec<thread::JoinHandle<()>>) {
     let listener = transport::listen(0).unwrap();
     let port = listener.local_addr().unwrap().port();
     let serving = responder.clone();
@@ -63,15 +61,8 @@ fn session(responder: Arc<Peer>, initiator: Arc<Peer>) -> (transport::Session, V
             transport::serve_connection(serving, s);
         }
     });
-    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let read = stream.try_clone().unwrap();
-    let teardown = stream.try_clone().unwrap();
-    let io = Io::new(stream).unwrap();
-    let conn = Arc::new(Mutex::new(Conn::new()));
-    let (p, c, i) = (initiator.clone(), conn.clone(), io.clone());
-    let reader = thread::spawn(move || transport::read_loop(p, c, i, read));
-    let s = transport::initiate(initiator, io, conn).expect("handshake");
-    (s, vec![serve, reader], teardown)
+    let s = transport::dial(initiator, "127.0.0.1", port, Some(&responder.local_peer)).expect("handshake");
+    (s, vec![serve])
 }
 
 #[test]
@@ -100,7 +91,7 @@ fn context_authority_chain__in_chain_accepts_and_not_in_chain_denies() {
         )
         .unwrap()
         .detach();
-    let (mut s, threads, teardown) = session(responder.clone(), initiator);
+    let (mut s, threads) = session(responder.clone(), initiator);
     let uri = format!("/{}/app/chain", responder.local_peer);
     let r = s.execute(&uri, "ask", any(vec![]), None).expect("response");
     assert_eq!(r.root.uint_field("status"), Some(200), "{:?}", r.root);
@@ -110,7 +101,7 @@ fn context_authority_chain__in_chain_accepts_and_not_in_chain_denies() {
         &r, &responder.store, &responder.local_peer, &[0u8; 33], &responder.identity.identity_hash
     ));
     let _ = hex(&[]);
-    let _ = teardown.shutdown(std::net::Shutdown::Both);
+    s.close();
     for t in threads {
         let _ = t.join();
     }

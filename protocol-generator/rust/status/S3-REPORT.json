@@ -1,0 +1,15 @@
+{
+  "peer": "rust",
+  "axis": "s3",
+  "result": "GREEN",
+  "rc": 0,
+  "seconds": 0,
+  "oracle_commit": "f2aa28ee88ae6e42621b233027025c2b2f69255c",
+  "tree_digest": "7eff343b6262f2448590f3dcd41249b66e9e65e154e7e088101c686adb5e4f49",
+  "taken_at": "2026-12-10T02:51:32Z",
+  "log_tail": [
+    "Teardown clean.   ->   LOOPBACK: 6 pass, 0 fail",
+    "test two_peer_loopback_over_real_tcp ... ok",
+    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+  ]
+}

@@ -23,17 +23,23 @@
 //! store is the only shared mutable state and is structurally race-safe (a shared
 //! unsynchronized store is a compile error — the §4.8 floor, free in Rust).
 
+mod builtins;
 pub mod capability;
 pub mod core;
+pub mod ecs;
 pub mod handler;
 pub mod host;
 pub mod identity;
-mod json;
+pub mod member_types;
+pub(crate) mod json;
 pub mod model;
 pub mod seed_policy;
+pub mod session;
 pub mod store;
 pub mod transport;
+pub mod wf;
 pub mod type_defs;
+mod type_floor;
 pub mod wire;
 
 pub use core::{Conn, CreateOptions, Peer, PeerConfig};

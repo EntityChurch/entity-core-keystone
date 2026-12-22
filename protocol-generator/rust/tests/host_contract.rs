@@ -11,16 +11,14 @@
 //! `compute/literal` body can produce it, so a peer with no live container cannot pass
 //! on the fallback path.
 
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use entity_core_protocol::peer::capability as cap;
-use entity_core_protocol::peer::core::Conn;
 use entity_core_protocol::peer::model::{self, hex, Entity, Envelope};
 use entity_core_protocol::peer::seed_policy::{self, SeedPolicyEntry};
-use entity_core_protocol::peer::transport::{self, Io, Session};
+use entity_core_protocol::peer::transport::{self, Session};
 use entity_core_protocol::peer::{
     CreateOptions, ExpressionEvaluator, ExpressionRequest, FnHandler, HandlerContext,
     HandlerResult, LocalExecute, OperationSpec, Peer, PeerConfig, RegisterError, SeedPolicy,
@@ -33,7 +31,6 @@ struct Rig {
     session: Session,
     responder: Arc<Peer>,
     initiator: Arc<Peer>,
-    teardown: TcpStream,
     threads: Vec<thread::JoinHandle<()>>,
 }
 
@@ -48,7 +45,7 @@ impl Rig {
 
 impl Drop for Rig {
     fn drop(&mut self) {
-        let _ = self.teardown.shutdown(std::net::Shutdown::Both);
+        self.session.close();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -68,21 +65,13 @@ fn connect(responder: Arc<Peer>, initiator_seed: u8) -> Rig {
             transport::serve_connection(serving, stream);
         }
     });
-    let stream = TcpStream::connect(("127.0.0.1", port)).expect("dial");
-    transport::set_no_delay(&stream);
-    let read_stream = stream.try_clone().unwrap();
-    let teardown = stream.try_clone().unwrap();
-    let io = Io::new(stream).unwrap();
-    let conn = Arc::new(Mutex::new(Conn::new()));
-    let (rp, rc, ri) = (initiator.clone(), conn.clone(), io.clone());
-    let reader = thread::spawn(move || transport::read_loop(rp, rc, ri, read_stream));
-    let session = transport::initiate(initiator.clone(), io, conn).expect("handshake");
+    let session = transport::dial(initiator.clone(), "127.0.0.1", port, Some(&responder.local_peer))
+        .expect("handshake");
     Rig {
         session,
         responder,
         initiator,
-        teardown,
-        threads: vec![reader, serve],
+        threads: vec![serve],
     }
 }
 
@@ -450,7 +439,7 @@ fn h7_the_built_in_floor_answers_first_and_the_evaluator_takes_the_fallback() {
     let lit0 = rig.exec("app/lit", "run", any(vec![]), None);
     assert_eq!(result(&lit0).field("value"), Some(&Value::UInt(50)));
     let dbl0 = rig.exec("app/dbl", "run", any(vec![]), None);
-    assert_eq!((status(&dbl0), code(&dbl0).as_str()), (501, "unsupported_expression"));
+    assert_eq!((status(&dbl0), code(&dbl0).as_str()), (501, "unsupported_operation"));
 
     responder.set_expression_evaluator(Some(Arc::new(Doubler { calls: calls.clone() })));
 
@@ -466,7 +455,7 @@ fn h7_the_built_in_floor_answers_first_and_the_evaluator_takes_the_fallback() {
 
     // Declined: the peer's 501 stands, discriminated on the body, not the status.
     let oth = rig.exec("app/oth", "run", any(vec![]), None);
-    assert_eq!((status(&oth), code(&oth).as_str()), (501, "unsupported_expression"));
+    assert_eq!((status(&oth), code(&oth).as_str()), (501, "unsupported_operation"));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
     responder.set_expression_evaluator(None);
@@ -491,7 +480,7 @@ fn h9_path_permission_one_accept_and_a_deny_per_dimension() {
         )]),
     );
     let ok = |op: &str, path: &str, handler: &str| {
-        cap::check_path_permission(op, path, &token, handler, &local)
+        cap::check_path_permission(op, path, &token, handler, &local, None)
     };
     // The accept case validates the fixture.
     assert!(ok("get", "app/data/x", "app/content"), "accept");

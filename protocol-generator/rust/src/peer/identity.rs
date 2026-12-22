@@ -72,7 +72,6 @@ impl Identity {
             model::map(vec![
                 ("target", model::bytes(&target.hash)),
                 ("signer", model::bytes(&self.identity_hash)),
-                ("algorithm", model::text("ed25519")),
                 ("signature", model::bytes(&sig)),
             ]),
         )
@@ -106,29 +105,22 @@ fn sign_hash(seed: &[u8; 32], hash: &[u8]) -> [u8; 64] {
 
 /// Verify a `system/signature` entity against the signer's `system/peer` entity.
 /// The §5.2 signer-hash binding is the caller's responsibility.
+/// Whether `sig_entity` (a `system/signature`) verifies over its `target` under
+/// `signer_peer`'s key — §7.3's exact strict set. Only `ed25519` is run: any other
+/// `key_type` does not verify here (§7.3: a key type whose verification a peer does not
+/// run is refused).
 pub fn verify_signature(sig_entity: &Entity, signer_peer: &Entity) -> bool {
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-    let target = match sig_entity.bytes_field("target") {
-        Some(t) => t,
-        None => return false,
-    };
-    let sig_bytes = match sig_entity.bytes_field("signature") {
-        Some(s) if s.len() == 64 => s,
-        _ => return false,
-    };
-    let pub_bytes = match signer_peer.bytes_field("public_key") {
-        Some(p) if p.len() == 32 => p,
-        _ => return false,
-    };
-    let mut pk = [0u8; 32];
-    pk.copy_from_slice(pub_bytes);
-    let mut sg = [0u8; 64];
-    sg.copy_from_slice(sig_bytes);
-    let vk = match VerifyingKey::from_bytes(&pk) {
-        Ok(k) => k,
-        Err(_) => return false,
-    };
-    vk.verify(target, &Signature::from_bytes(&sg)).is_ok()
+    if signer_peer.text_field("key_type") != Some("ed25519") {
+        return false;
+    }
+    match (
+        sig_entity.bytes_field("target"),
+        sig_entity.bytes_field("signature"),
+        signer_peer.bytes_field("public_key"),
+    ) {
+        (Some(t), Some(sg), Some(pk)) => crate::signature::verify_ed25519_strict(pk, t, sg),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

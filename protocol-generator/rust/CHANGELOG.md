@@ -5,6 +5,60 @@ All notable changes to this peer. Spec-version tracked literally per keystone li
 
 ## [Unreleased]
 
+### Fixed — unit coverage the step-1 rewrite deleted
+- **18 unit tests restored** against the `0.8.4.11` API (13 in `capability/tests.rs`, 5 in
+  `core.rs`): §3.6 K-of-N accept + M3/M4/M6 flips and the single-sig superset, §5.4 patterns and
+  `canonicalize`, §5.2 typed scope matching (the F40 cases), the path-scope-only sentinel, §5.6's
+  typed `scope_subset`, §5.2 `effective_targets`' two empties, §1.4 PD-2 (multi-sig root never
+  relaxes, single-sig does, one gate and one exemption, `peer_relative_of`), and the built-ins:
+  §3.3's ladder, selection from the effective set, §6.3's handler-level path check and listing
+  filter, and the §7a.1 echo. Each re-read in the text first; each shown non-vacuous by a one-line
+  plant that turns it red. `capability.rs` behaviour unchanged.
+- **Not restored, because the text moved:** `deletion_marker_omitted_from_listing` (§9.5: *a
+  marker put at a path is an ordinary binding*), and two arms of the old `effective_targets` test
+  — an unmatchable caller exclude is now *"MUST cover every target"* (§5.2, §5.4), and a
+  `resource` with no `targets` reading ABSENT is not in the text. `core_type_count_is_53` and
+  `type_registry_renders_byte_identical_to_vector_set` were already replaced at step 1
+  (`core_type_count_is_54`, `type_floor_equals_the_core_render`).
+
+### Changed — catch-up `0.8.2.31 → 0.8.4.11`, step 1: the §5 core, the dispatch chain, the built-ins, the type floor
+- **`capability.rs` rewritten whole** to §5 at `0.8.4.11`: one validity predicate on the verifier's
+  clock (§5.5), the carried-chain collection and `verify_request`'s order, deferred
+  expired / not-yet-valid / revoked / no-issuance-record verdicts, every-link revocation, issuance
+  records, strict scope readability, constraints declared by the target handler, delegation
+  caveats, the PD-2 outbound gate with target-minted relaxation.
+- **The dispatch chain (§6.5)**: address → `audience` → `expires_at` and the carried-request rule
+  (§4.2a) → signature → `request_expired` → chain → resource admission → resolution → scope → the
+  deferred verdicts → the handler's own grant (`permission_denied`, §6.8) → 501.
+- **Built-ins (`builtins.rs`)**: tree (`limit`/`offset`, `mode`, removal, `expected_hash`, the
+  serve bound), capability (`request` under the policy ceiling, `delegate`, `revoke` authorized on
+  its marker, `configure` on its policy path), handlers (the five writes, `minted_under`), and
+  `dispatch-outbound` with `reentry_ancestors`. Built-ins declare their own grants; `system/tree`
+  declares `max_scope` alone. No `system/type` handler is registered.
+- **The §9.5 floor (54 types)** is generated (`tools/gen-typedefs.py`) from the floor
+  `render-type-floor` renders from the `0.8.4.11` blocks; `system/deletion-marker` publishes
+  `fields: {}`.
+- Entity-native handlers with no runnable body answer `501 unsupported_operation` (§6.1).
+
+### Changed — catch-up `0.8.2.31 → 0.8.4.11`, step 0: the `ecs` session
+- **The connection is an `ecs` session** (ENTITY-CHANNEL-ECS 1.3; core §4.0–§4.2, §4.6, §4.7):
+  Noise `NNhfs` with X25519 + ML-KEM-768 and ChaCha20-Poly1305 transport messages
+  (`peer::ecs`), the responder's first frame (`hello` + session proof, `skew_ms`), the
+  initiator's `authenticate` with its session proof, `connect:renew`. The `hello` operation and
+  the nonce legs are gone. The known-answer `session` corpus replays byte-exact from both ends.
+- **BREAKING (in-crate API): `transport::dial(local, host, port, expect)`** replaces
+  `transport::initiate`; `Peer::dispatch(&Conn, &Envelope) -> Envelope`; `Peer::authenticate`.
+- **The receive boundary (§3.1, §4.11)**: a lenient well-formedness walk (`peer::wf`) before the
+  strict decode, the closed wrapper, hash-format classification, every cause its own code.
+  **An empty `included` is written absent** (§3.1).
+- **Every response is signed and names its request** (§3.3); a caller accepts a response only on
+  that test. **§5.2's member-types step** (`peer::member_types`).
+- **§7.3 strict Ed25519** in front of `ed25519-dalek` (`signature::verify_ed25519_strict`):
+  `ed25519-strict` 11/11 verdicts; `ed448-strict` 25/25 refused (Ed448 is not run here).
+  Signatures carry no `algorithm`. Tokens carry a `nonce`.
+- **New crates:** `x25519-dalek 2.0.1`, `ml-kem 0.2.1`, `chacha20poly1305 0.10.1`, and
+  `curve25519-dalek 4.1.3` direct (see `profile.toml` `[deps]`).
+
 ### Changed — the keystone peer contract (v2.0-draft.1); rust is certified against it
 - **BREAKING: `Peer::register_handler` is the SDK shape now** (`SDK-OPERATIONS` §11.6):
   `register_handler(self: &Arc<Peer>, HandlerSpec, body) -> Result<HandlerHandle, RegisterError>`.
