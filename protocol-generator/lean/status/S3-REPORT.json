@@ -3,13 +3,13 @@
   "axis": "s3",
   "result": "GREEN",
   "rc": 0,
-  "seconds": 47,
-  "oracle_commit": "227ca862a37a865df1c3bf910a2a4a0d6e01522f",
-  "tree_digest": "6aa26b9319b82997103766c34f1574961bfe474f574a2851ba6b53fa1a86eeab",
-  "taken_at": "2026-12-08T23:01:09Z",
+  "seconds": 46,
+  "oracle_commit": "f2aa28ee88ae6e42621b233027025c2b2f69255c",
+  "tree_digest": "eaaeba9e175d396ec6e7174aa37f1608ab0c7177bfd419a61dda2a8312f260c0",
+  "taken_at": "2026-12-09T22:39:55Z",
   "log_tail": [
     "Build completed successfully (58 jobs).",
-    "verdict-core selftest: 2847 pass \u00b7 0 fail (of 2847)",
-    "selftest-floor: OK \u2014 2847 of 2847 passed, 0 failed (floor 2847)"
+    "verdict-core selftest: 2930 pass \u00b7 0 fail (of 2930)",
+    "selftest-floor: OK \u2014 2930 of 2930 passed, 0 failed (floor 2930)"
   ]
 }

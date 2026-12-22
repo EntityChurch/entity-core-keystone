@@ -75,13 +75,17 @@ struct TypeDef: Sendable {
     var ext: String? = nil          // "extends"
     var fields: [(String, FSpec)] = []
     var layout: [String] = []
+    /// The block writes `fields`, even when empty: a type publishes `fields` exactly as its block
+    /// writes it (`-C` Am. 5 row 57; F354: deletion-marker's `"fields": {}`).
+    /// BEFORE (until 2026-12-09): an empty fields map was omitted.
+    var writesFields: Bool = false
 
     /// Render the `system/type` data map (omit-empty). Declaration order of fields
     /// is preserved within the `fields` sub-map; the codec re-sorts keys canonically.
     func toData() -> CBORValue {
         var pairs: [(String, CBORValue)] = [("name", .text(name))]
         if let e = ext { pairs.append(("extends", .text(e))) }
-        if !fields.isEmpty {
+        if writesFields || !fields.isEmpty {
             let fieldPairs = fields.map { ($0.0, $0.1.toData()) }
             pairs.append(("fields", .textMap(fieldPairs)))
         }
@@ -330,9 +334,12 @@ public enum TypeRegistry {
         // -E E2a: §3.7's blocks are the home, and a block determines its published entity.
         // BEFORE (until 2026-12-07): both omitted `constraint_keys`, and the manifest extended
         // system/handler/interface with a required `pattern`.
+        // core 0.8.4.13 -J (§3.7): + `expression` (system/hash, optional) — the content hash of
+        // the expression bound at `expression_path` when `register` ran. Was ff85b74c…1719.
         TypeDef(name: "system/handler", fields: [
             ("interface", ref("system/tree/path")),
             ("expression_path", opt(ref("system/tree/path"))),
+            ("expression", opt(ref("system/hash"))),
             ("internal_scope", opt(arrayOf(spGrantEntry))),
             ("max_scope", opt(arrayOf(spGrantEntry))),
             ("constraint_keys", opt(arrayOf(ref("primitive/string")))),
@@ -437,7 +444,7 @@ public enum TypeRegistry {
             ("operation", opt(ref("primitive/string"))),
             ("uri", ref("system/tree/path")),
         ]),
-        TypeDef(name: "system/deletion-marker"),
+        TypeDef(name: "system/deletion-marker", writesFields: true),
     ]
 
     /// The 54 core-type names (§9.5) — derived from the declarations (single source).

@@ -96,6 +96,10 @@ inductive OutboundResult where
   wrapper, signed over its root by the peer asked, naming the envelope sent) and is
   malformed — a required field missing, or an error status with no `code` (the reason). -/
   | protocolError (why : String)
+  /-- -I (core 0.8.4.12 §6.8 `open_connection_only`, §6.12 `no_open_connection`): the dispatch
+  was marked and found no session established with its target. NOTHING was sent and no session
+  was begun (caller-side `503 no_open_connection`). -/
+  | noOpenConnection
 
 instance : Nonempty OutboundResult := ⟨.closed⟩
 
@@ -1445,12 +1449,13 @@ G4/G7 and -41-C G10/G11 settle it (the drafts at protocol 51ce6d6):
    chain_depth_exceeded`; a `parent` under an unrun format the named `400`; one that does not
    decode or is not carried `403`.
 5. the `minted_under` test over that collection (B C-10); `null` is absent.
-5a. every collected link a `system/capability/token` (-H H1) carrying no `handlers`/`resources`
-   pattern that canonicalizes to `NEVER_MATCH` (§5.5, 0.8.4.11) — `chainStructurallyValid` → `403`.
-6. every address that collection reached, format-tested (G4, `chainHasUnrunAddress`).
-7. every other link test (`chainOutcomeOf`), then validity, revocation (`isRevokedE` walks the
-   same carried links; its marker reads stay store reads) and the issuance record — the last
-   three DECIDED here and ANSWERED by `dispatch` after scope.
+5a. §5.5's pass (1), over every link, the STRUCTURAL tests: a `system/capability/token` (-H
+   H1), M3 (`m3Valid`, -K K2, 0.8.4.13), and no `handlers`/`resources` pattern that
+   canonicalizes to `NEVER_MATCH` (0.8.4.11) — `chainStructurallyValid` → `403`.
+6. pass (2), every address that collection reached, format-tested (G4, `chainHasUnrunAddress`).
+7. passes (3) root trust and (4) link by link (`chainOutcomeOf`), then validity, revocation
+   (`isRevokedE` walks the same carried links; its marker reads stay store reads) and the
+   issuance record — the last three DECIDED here and ANSWERED by `dispatch` after scope.
 
 BEFORE (until 2026-12-01): the chain was collected and walked through `included` ∪ the
 store (G7's disclosure); the leaf grantee also had to resolve through the store; and an
@@ -1538,8 +1543,25 @@ It still authenticates as this peer — §5.2a's auth class is a separate questi
 whether any capability covers the request. -/
 def outboundDispatch (peer : Peer) (conn : Conn) (uri operation : String) (params : Entity)
     (resource : Option Value) (capability : Option Entity)
-    (granterPeers capabilitySignatures : List Entity) (deadlineMs : Option Nat := none) :
+    (granterPeers capabilitySignatures : List Entity) (deadlineMs : Option Nat := none)
+    (openConnectionOnly : Bool := false) (targetPeer : Option String := none) :
     IO (Option OutboundResult) := do
+  -- -I (core 0.8.4.12 §6.8 *`open_connection_only`* [MUST], §6.12 `no_open_connection`): a dispatch
+  -- made under the mark MUST NOT begin a session or dial; it rides a session already established
+  -- with its target (`targetPeer`), in either direction, or fails `.noOpenConnection` with NO frame
+  -- sent. This peer's only outbound road is the §6.11 seam of the session the request arrived on
+  -- (it keeps no table of other sessions and never dials from a handler), so the one session it
+  -- can ride is `conn`, and only when `conn` is established and its authenticated peer IS the
+  -- target. A send that then fails answers as any send does (`.closed` / `.timedOut`), and the
+  -- mark adds no resend (this peer resends nothing). Enforced HERE, the seam every handler-made
+  -- outbound EXECUTE takes, so no caller can skip it.
+  if openConnectionOnly then
+    let est ← conn.established.get
+    let remote ← conn.remotePeerId.get
+    let withTarget := est && (match remote, targetPeer with
+      | some r, some t => r == t
+      | _, _ => false)
+    if !withTarget || (← conn.outbound.get).isNone then return some .noOpenConnection
   match ← conn.outbound.get with
   | none => pure none
   | some send =>
@@ -2664,6 +2686,18 @@ def mintBounded (peer : Peer) (callerCap : Option Entity) (reqGrants : List Valu
     (env : Option Envelope := none) (policy : Option Entity := none) : IO Outcome := do
   if let some refusal := mintReadabilityRefusal reqGrants then return refusal
   if let some refusal := mintPeersRefusal reqGrants then return refusal
+  -- §5.4 (*"a capability carrying an unmatchable PATH-SCOPE pattern is INVALID [MUST]. At mint, at
+  -- delegation ... `400 invalid_path` at an authoring surface (§6.2 `request` / `delegate`)"*),
+  -- §1.4: a requested grant any of whose `handlers` or `resources` patterns, include or exclude,
+  -- canonicalizes to `NEVER_MATCH` (`*/x`) is refused before the subset bound, so `403
+  -- scope_exceeds_authority` is only real excess; `operations` and `peers` are not reached. The
+  -- one scan `verify_capability_chain` runs (`grantsCarryUnmatchablePattern`), over the asked
+  -- grants. Oracle row `request_never_match_pattern_400_invalid_path`. BEFORE (until
+  -- 2026-12-09): `*/x` in an include fell to the subset bound (`403 scope_exceeds_authority`),
+  -- and in an exclude it was minted — a token every verifier then refuses.
+  if EntityCore.Capability.grantsCarryUnmatchablePattern peer.localPeer
+      (make "system/capability/token" (.map [(.text "grants", .array reqGrants)])) then
+    return err 400 "invalid_path" (some "a requested handlers or resources pattern canonicalizes to NEVER_MATCH")
   -- Landed §6.2 request step 3: the MATCHED policy entry is a second ceiling when one
   -- matched ("step 3 only enforces bounds that exist"). Read through `seedEntryGrants`, the
   -- same reading the handshake gives it; an EMPTY entry bounds every non-empty ask (CAP-2).
@@ -2833,7 +2867,22 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
     (match params.bind (fun p => bytesField p "token") with
      | none => pure (err 400 "unexpected_params" (some "revoke: missing token"))
      | some tokenH =>
-       if isZeroHash tokenH then pure (err 400 "unexpected_params" (some "revoke: zero token"))
+       -- `ZERO_HASH` itself (the 33 bytes `0x00 ‖ 0x00×32`, recognized by value, §1.2) is never a
+       -- content hash, so it names no token: `400 invalid_params` (`-C` Am. 5 row 59, ruled
+       -- 2026-12-09, built ahead of its fold; BEFORE: `400 unexpected_params`). Recognized by value (`classifyHash`'s `.zero`),
+       -- never as "every byte zero" (`isZeroHash`, which `delegate` still uses).
+       if classifyHash tokenH == .zero then pure (err 400 "invalid_params" (some "revoke: zero token"))
+       -- Core 0.8.4.13 §1.2 (*"no other byte string is the zero hash ... judged as any other
+       -- system/hash at that site"*), §5.2 (`params.data` is the handler's to judge): a `token`
+       -- that does not decode as a `system/hash` (empty, a truncated or non-minimal or over-long
+       -- varint, a code with an empty digest, a `0x00` digest that is not 32 bytes) fails
+       -- `revoke-request`'s input type, `400 invalid_params`, and nothing is written. Oracle row
+       -- `revoke_token_other_zero_spellings_400_invalid_params` (`h''`, `h'00'`, `0x00 ‖ 0x00×31`,
+       -- `0x00 ‖ 0x00×33`). A well-formed hash no token has is revoked as before (`200`).
+       -- BEFORE (until 2026-12-09): every all-zero byte string was the zero token (`400
+       -- unexpected_params`), and a non-zero one that does not decode wrote a marker (`200`).
+       else if (match classifyHash tokenH with | .malformed | .wrongWidth => true | _ => false) then
+         pure (err 400 "invalid_params" (some "revoke: params.token is not a system/hash"))
        else do
          let markerPath := revocationMarkerPath peer.localPeer tokenH
          -- §6.2 *`revoke` and `configure` are authorized on the path they write* [MUST]
@@ -2972,6 +3021,16 @@ def registerPattern (localPeer : String) (exec : Entity) : Except Outcome String
 def isReservedSystemPattern (pattern : String) : Bool :=
   pattern == "system" || pattern.startsWith "system/"
 
+/-- -J (core 0.8.4.13 §3.7, §6.2 `process_registration`'s `bound_hash(manifest.data.expression_path)`):
+the content hash of the entity bound at `expressionPath` (read in this peer's frame, as dispatch
+reads it), or `none` when nothing is bound there — a path bound to a deletion marker is absent, as
+everywhere in this store. `register` records it on the handler as `expression`; dispatch compares
+the binding it finds with it (`recordedExpressionRefusal`). -/
+def boundExpressionHash (peer : Peer) (expressionPath : String) : IO (Option ByteArray) := do
+  match ← EntityCore.Store.getAt peer.store (canonPath peer.localPeer expressionPath) with
+  | some e => pure (if e.typ == "system/deletion-marker" then none else some e.hash)
+  | none => pure none
+
 /-- -F Amendment 5 F17 (§14.4; §6.2 `register`, *"presented = authority_of_this_access(request,
 ctx); own_act = ctx.peer_own_act; if not own_act and presented is null: return error(403,
 "capability_denied")"*): the authority a `register`'s access runs under, as an EXPLICIT state of
@@ -3076,10 +3135,18 @@ def register (peer : Peer) (exec : Entity) (auth : RegisterAuthority)
             return err 403 "capability_expired" (some "register: the presented capability's expires_at is not later than now")
         let interfaceRel := "system/handler/" ++ pattern
         let abs (rel : String) : String := "/" ++ peer.localPeer ++ "/" ++ rel
+        -- -J (core 0.8.4.13 §3.7, §6.2 `process_registration`): `expression` is the hash of the
+        -- expression bound at `expression_path` WHEN `register` RAN, absent when none is bound
+        -- (or there is no `expression_path`). Dispatch runs only that expression (§6.1 step 2).
+        -- BEFORE (until 2026-12-09): no `expression`; dispatch ran whatever was bound later.
+        let expression ← match expressionPath with
+          | some p => boundExpressionHash peer p
+          | none => pure none
         -- (1) handler manifest at the pattern path
         let handlerE := make "system/handler"
           (.map ((.text "interface", .text interfaceRel) ::
                  (match expressionPath with | some p => [(.text "expression_path", .text p)] | none => [])
+                 ++ (match expression with | some h => [(.text "expression", .bytes h)] | none => [])
                  ++ (match internalScope with | some s => [(.text "internal_scope", s)] | none => [])
                  ++ (match maxScope with | some s => [(.text "max_scope", s)] | none => [])
                  ++ (match constraintKeys with | some k => [(.text "constraint_keys", k)] | none => [])))
@@ -3491,6 +3558,20 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
         else if n.toNat > maxDeadlineMs then .error "dispatch-outbound deadline_ms exceeds what this peer can honour"
         else .ok (some n.toNat)
       | some _ => .error "dispatch-outbound deadline_ms must be an unsigned integer"
+    -- -I scaffold (brief for 0.8.4.13; in no authored contract yet): `open_connection_only: true`
+    -- in params marks THIS handler's own outbound sub-request (§6.8: *"added by a handler to a
+    -- sub-request it dispatches"*). Absent or `false` → unmarked; any other value → `400
+    -- invalid_params` (fail closed: a mark the handler cannot read is never read as "unmarked").
+    -- It is a handler PARAM, never an EXECUTE member: an inbound EXECUTE starts a context
+    -- without the mark (§6.8 *"It is never placed on the wire"*), and the outbound EXECUTE built
+    -- below carries no such member.
+    let markE : Except String Bool := match field p "open_connection_only" with
+      | none => .ok false
+      | some (.bool b) => .ok b
+      | some _ => .error "dispatch-outbound open_connection_only must be a boolean"
+    match markE with
+    | .error msg => pure (err 400 "invalid_params" (some msg))
+    | .ok openConnectionOnly =>
     match deadline with
     | .error msg => pure (err 400 "invalid_params" (some msg))
     | .ok deadlineMs =>
@@ -3573,7 +3654,11 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
           else
             -- The ancestors travel with the granters: `outboundDispatch` puts both in `included`.
             match ← outboundDispatch peer conn target operation inner (some resource)
-                     cred (ancestors ++ granters) capSigs deadlineMs with
+                     cred (ancestors ++ granters) capSigs deadlineMs
+                     (openConnectionOnly := openConnectionOnly) (targetPeer := some targetPeer) with
+            -- -I (§6.12): marked, and no session established with the target: no frame sent.
+            | some .noOpenConnection =>
+                pure (err 503 "no_open_connection" (some "open_connection_only: no session established with the target"))
             -- ASCII-ONLY WIRE STRING (see the forbidden_pattern note above): the
             -- `§6.11` this message used to carry is encoded and sent.
             -- §3.3's 503 default (post-0.8.3.24 rev 1, X-10): no reentry seam is a GENERIC
@@ -3725,6 +3810,31 @@ def operationImplemented (peer : Peer) (pattern : String) (op : String) : IO Boo
         match ← EntityCore.Store.getAt peer.store (canonPath peer.localPeer exprPath) with
         | some expr => pure (expr.typ == "compute/literal")
         | none => pure false
+
+/-- -J, core 0.8.4.13 §6.1 entity-native dispatch step 2 (*"Run the expression `register`
+recorded [MUST]. The binding at `expression_path` MUST have the hash the handler's `expression`
+records. A binding with another hash, or a binding where `register` recorded none, is refused 403
+`permission_denied` without invoking the evaluator ... An unbound `expression_path` is §6.1's No
+runnable body, unchanged"*), §6.8 item 1. Asked after the handler-grant validation (step 1) and
+before operation-existence, of a handler that runs code from the tree — one with no body this peer
+bound (`bodyBound`) and with an `expression_path`. `none` = nothing to refuse: a compiled body, no
+`expression_path`, an unbound one (dispatch answers `501` as before), or a binding whose hash is
+the one recorded. A recorded `expression` that is not a byte string records no hash. -/
+def recordedExpressionRefusal (peer : Peer) (pattern : String) : IO (Option Outcome) := do
+  if ← bodyBound peer pattern then return none
+  match ← EntityCore.Store.getAt peer.store pattern with
+  | none => pure none
+  | some he => match textField he "expression_path" with
+    | none => pure none
+    | some exprPath =>
+      match ← boundExpressionHash peer exprPath with
+      | none => pure none
+      | some bound =>
+        let refuse := some (err 403 "permission_denied"
+          (some "the expression bound at expression_path is not the one register recorded"))
+        match field he "expression" with
+        | some (.bytes recorded) => pure (if baEq recorded bound then none else refuse)
+        | _ => pure refuse
 
 def internalErrorResponse (env : Envelope) : Option Envelope :=
   let requestId := (textField env.root "request_id").getD ""
@@ -3974,6 +4084,10 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
               -- 0.8.3.40: the `once` step that followed this one is gone with `once`; a
               -- request carrying `once` is served as if the member were absent (§2.10).
               let op := (textField exec "operation").getD ""
+              -- -J (§6.1 step 2): a tree-supplied expression that `register` did not record is
+              -- `403 permission_denied`, without invoking the evaluator — after the grant (step
+              -- 1), before operation-existence (`501`).
+              if let some refusal := (← recordedExpressionRefusal peer pattern) then pure refusal else
               if !(← operationImplemented peer pattern op) then
                 pure (err 501 "unsupported_operation" (some s!"{stripLocal peer pattern}: {op}"))
               -- Our drift 1: a language-native body only where the peer installed it.

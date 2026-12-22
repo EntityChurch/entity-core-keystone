@@ -123,6 +123,7 @@ handshake_state        = { hypothesis = "LEAKS to host — §4 handshake connect
 codec_crypto_io        = { hypothesis = "SEAM — canonical CBOR + Ed25519/SHA + sockets + store byte I/O are host/libentitycore_codec by definition; crypto re-enters SQL as app-defined functions", outcome = "seam (confirmed S1/S2, exercised S3)", finding = "The seam boundary is drawn at bytes/CBOR/crypto/sockets/store-IO; crypto RE-ENTERS SQL as app-defined functions (ed25519_verify called from the verify ladder + k_of_n + root-trust). At S3 those functions are exercised inside the running queries over real signatures — the tight-seam move pays off: the verify SEQUENCING stays in SQL, only the primitive crosses the C-ABI." }
 
 [build]
+external_inputs = ["ffi-generator/c-abi/spec"]   # out-of-tree sources this peer's build reads; tools/s3-gate.py hashes them with the tree and fails on an undeclared one
 system            = "sql files + c host + amalgamated sqlite"  # gcc-compile the C host (links libentitycore_codec + the SQLite amalgamation + the .sql query files as embedded strings/resources); author the .sql
 headless_runner   = "the compiled C host binary (peer), --name NAME identity, --validate for the conformance handlers"
 build_tool        = "gcc + cmake (codec) — no package-manager build; the C host is a single-artifact compile"

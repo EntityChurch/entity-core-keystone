@@ -26,14 +26,27 @@ let encode (n : int) : string =
    content_hash format code (Model.of_cbor, Peer.admit_put). Until 2026-10-07 this
    accepted 81 00 as 1, so a hello whose peer_id carried it was answered 200 where
    §4.7 pins 400 invalid_request (candidate oracle go@6e786f7,
-   connect_hello_non_minimal_varint_peer_id_invalid_request). A value wider than
-   OCaml's 63-bit int is refused too (it cannot name an allocated code). *)
+   connect_hello_non_minimal_varint_peer_id_invalid_request).
+
+   AT MOST NINE BYTES (core §7.3 *One encoding*, ENTITY-CBOR-ENCODING §4.5): "A varint of
+   more than one byte whose final byte is 0x00, or of more than nine bytes, is malformed".
+   A minimal NINE-byte varint DECODES: it is a code, one no allocation names, so at a
+   content_hash it is a format this peer does not run (400 unsupported_content_hash_format),
+   not a malformed hash. Its value is up to 2^63 - 1, one bit wider than OCaml's int: a
+   value at or above 2^62 is read as [max_int] -- it names no allocated code either way, and
+   no caller does arithmetic on a code it does not run.
+   BEFORE (until 2026-12-09): an eighth continuation byte was "overflow", so the nine-byte
+   minimal 80x8 01 was malformed (400 invalid_request at an included key; oracle d5f4d5cb,
+   format_agility/varint_format_code_one_encoding_at_three_sites). PLANT P-V9: test/m1_r13.ml. *)
 let decode (s : string) (pos : int) : int * int =
   let rec go i shift acc =
     if i >= String.length s then failwith "Varint.decode: truncated";
-    if shift >= 56 then failwith "Varint.decode: overflow";
+    if i - pos >= 9 then failwith "Varint.decode: more than nine bytes";
     let b = Char.code s.[i] in
-    let acc = acc lor ((b land 0x7f) lsl shift) in
+    let acc =
+      if shift = 56 && b land 0x7f >= 0x40 then max_int   (* >= 2^62: wider than int *)
+      else acc lor ((b land 0x7f) lsl shift)
+    in
     if b land 0x80 = 0 then begin
       if b = 0 && i > pos then failwith "Varint.decode: non-minimal encoding (Y-2)";
       (acc, i - pos + 1)

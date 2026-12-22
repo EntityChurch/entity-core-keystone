@@ -1336,6 +1336,7 @@ static ec_value *build_system_deletion_marker(void)
 {
     ec_value *m = ec_map(); if (!m) goto fail;
     if (put_t(m, "name", "system/deletion-marker")) goto fail;
+    if (put_v(m, "fields", ec_map())) goto fail;   /* F354: publishes fields: {} */
     return m;
 fail:
     ec_value_free(m);

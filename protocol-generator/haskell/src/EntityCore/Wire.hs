@@ -35,11 +35,13 @@ module EntityCore.Wire
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import Data.Maybe (isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 
 import EntityCore.Codec.CBOR (decode, decodeSalvage, encode)
 import EntityCore.Codec.Error (CodecError (..))
+import EntityCore.Codec.Varint (varintDecode)
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Model
 
@@ -50,8 +52,9 @@ import EntityCore.Model
 -- address gate, because "the address gate cannot gate a @uri@ that is not text".
 -- Such an envelope has passed the receive boundary (every hash binds, the wrapper
 -- is closed), so its signed @400 invalid_request@ names it as @request@ (§3.3) and
--- carries its @request_id@. An ABSENT top-level member is not judged here; the step
--- that needs it refuses its absence.
+-- carries its @request_id@. An ABSENT required member (@request_id@, @uri@,
+-- @operation@, @params@) is judged here too (core 0.8.4.13 §5.2); an absent
+-- optional one is not.
 --
 -- Amendment DRAFT 2 (PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-
 -- CONTRADICTS-ITSELF):
@@ -76,6 +79,13 @@ executeMistyped e =
            -- before signature and authority (and "" is D-8's value for a refusal
            -- that read none, so it keeps its single meaning).
            || not (present isNonEmptyText "request_id")
+           -- core 0.8.4.13 §5.2 ("member types judges presence"; §3.2: request_id,
+           -- uri, operation and params are not optional): an ABSENT required member
+           -- is 400 invalid_request here, the order's first step.
+           -- BEFORE (until 2026-12-09): an absent top-level member was not judged
+           -- here ("the step that needs it refuses its absence"), so an EXECUTE with
+           -- no request_id or no params answered 200, no uri 404, no operation 501.
+           || any (\k -> isNothing (field e k)) ["request_id", "uri", "operation", "params"]
            -- -41-B G4 (DRAFT 6): `author` and `capability` are `system/hash`, judged at
            -- member types by whether they DECODE (§4.11's row: a truncated varint, an
            -- empty digest); a format the peer does not run decodes and is G4's named
@@ -96,18 +106,18 @@ executeMistyped e =
 -- | The declared-type tests 'executeMistyped' applies (§3.2 and the types it
 -- names). @opt k ok m@: member @k@ of map @m@ absent, or of its type; @req@: present
 -- and of its type.
--- | A @system/hash@ that decodes: an unsigned LEB128 format varint that is not
--- truncated (at most 9 bytes), followed by a non-empty digest.
+-- | A @system/hash@ that decodes: a format varint in its ONE encoding, followed by a
+-- non-empty digest. §7.3 *One encoding* (core 0.8.4.13): "a decoder refuses any other
+-- [than the minimal encoding]. A varint of more than one byte whose final byte is
+-- 0x00, or of more than nine bytes, is malformed: ... as a content_hash, 400
+-- invalid_request" — read by the codec's one decoder ('varintDecode').
+-- BEFORE (until 2026-12-09): a private reader that bounded the length at nine bytes
+-- but accepted a non-minimal code, so @capability = 80 00 ‖ digest@ passed member
+-- types and answered 403 capability_denied at the lookup.
 isDecodingHash :: Value -> Bool
-isDecodingHash (VBytes b) = go (0 :: Int) b
-  where
-    go n x
-      | n >= 9 = False
-      | otherwise = case BS.uncons x of
-          Nothing -> False
-          Just (c, rest)
-            | c .&. 0x80 == 0 -> not (BS.null rest)
-            | otherwise -> go (n + 1) rest
+isDecodingHash (VBytes b) = case varintDecode b of
+  Right (_, digest) -> not (BS.null digest)
+  Left _ -> False
 isDecodingHash _ = False
 
 isText, isBytes, isUInt, isPathList :: Value -> Bool

@@ -1211,6 +1211,19 @@
         "ByteSize": null,
         "Constraints": null
       },
+      "expression": {
+        "TypeRef": "system/hash",
+        "Optional": true,
+        "ArrayOf": null,
+        "MapOf": null,
+        "UnionOf": null,
+        "TypeParam": "",
+        "TypeArgs": null,
+        "Default": null,
+        "KeyType": "",
+        "ByteSize": null,
+        "Constraints": null
+      },
       "expression_path": {
         "TypeRef": "system/tree/path",
         "Optional": true,

@@ -1024,6 +1024,17 @@ func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, 
 	if refusal, refused := mintPeersRefusal(reqGrantsV); refused {
 		return refusal
 	}
+	// §1.4 / §5.4 (CORE-EXCLUDE-UNMATCHABLE-1's second arm): a requested grant any of whose
+	// `handlers` or `resources` patterns, include or exclude, canonicalizes to NEVER_MATCH
+	// is an invalid capability, refused at this authoring surface 400 invalid_path — after
+	// the request is read (readability, the `peers` form) and before the subset bound,
+	// which would otherwise answer an exclude that carves out nothing as scope excess.
+	// `operations` and `peers` are id-scope and never scanned (§5.4).
+	// BEFORE (until 2026-12-09): `*/x` reached the subset bound, 403
+	// scope_exceeds_authority; `*/x` in an exclude was minted.
+	if grantsHaveUnmatchablePathScope(p.localPeer, reqGrantsV) {
+		return errOutcome(400, "invalid_path", "a requested handlers or resources pattern canonicalizes to NEVER_MATCH")
+	}
 	if !ctx.hasCap || !bound.within(reqGrantsV) {
 		return errOutcome(403, "scope_exceeds_authority", "")
 	}
@@ -1211,11 +1222,24 @@ func (h capabilityHandler) revoke(ctx *dispatchCtx) outcome {
 	p, exec := h.p, ctx.exec
 	params, _ := paramsEntity(exec)
 	tokenH, ok := params.Bytes("token")
+	// -C Am. 5 row 59 (ruled 2026-12-09, built ahead of its fold): ZERO_HASH ITSELF — exactly
+	// 0x00 ‖ 0x00×32 — is never a content hash, so it names no token: 400 invalid_params.
+	// BEFORE (until 2026-12-09): ZERO_HASH answered 400 unexpected_params. Every other spelling of zero is not the zero hash (§1.2: "No other
+	// byte string is the zero hash … judged as any other system/hash is at that site"),
+	// and a revoke-request.token that does not decode, or is the wrong width for its
+	// format, fails the operation's input type: params.data is the handler's to judge,
+	// 400 invalid_params (§5.2, §6.2) — h'', h'00', 0x00 ‖ 0x00×31, 0x00 ‖ 0x00×33.
+	// BEFORE (until 2026-12-09): isZeroHash (any run of zero bytes) answered all five
+	// 400 unexpected_params.
 	switch {
 	case !ok:
 		return errOutcome(400, "unexpected_params", "revoke: missing token")
-	case isZeroHash(tokenH):
-		return errOutcome(400, "unexpected_params", "revoke: zero token")
+	case isZeroHashValue(tokenH):
+		return errOutcome(400, "invalid_params", "revoke: zero token")
+	}
+	switch classifyHash(tokenH) {
+	case hashMalformed, hashWrongWidth:
+		return errOutcome(400, "invalid_params", "revoke: token is not a well-formed system/hash")
 	}
 	markerRel := "system/capability/revocations/" + hexOf(tokenH)
 	// §6.2 (0.8.3.42): `revoke` is authorized on the path it writes —
@@ -1568,6 +1592,15 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	handlerPairs := []cbor.Pair{cbor.Entry("interface", cbor.Text(interfaceRel))}
 	if hasExpr && exprPath.Kind == cbor.KindText {
 		handlerPairs = append(handlerPairs, cbor.Entry("expression_path", exprPath))
+		// -J (core 0.8.4.13 §6.2 process_registration): `expression` records
+		// bound_hash(expression_path) — the content hash of the entity bound there NOW,
+		// read in the frame dispatch reads it in (entityNativeDispatch) — and is absent
+		// when nothing is bound. Dispatch runs only the expression recorded here (§6.1).
+		if exprAbs, ok := canonicalize(p.localPeer, exprPath.Text); ok {
+			if bound, ok := p.store.GetAt(exprAbs); ok {
+				handlerPairs = append(handlerPairs, cbor.Entry("expression", cbor.Bytes(bound.Hash)))
+			}
+		}
 	}
 	if hasInternal {
 		handlerPairs = append(handlerPairs, cbor.Entry("internal_scope", internalScope))
@@ -1759,6 +1792,17 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 	if nPresent != 0 && nPresent != 3 {
 		return errOutcome(400, "invalid_params", "dispatch-outbound reentry authority is all-or-none")
 	}
+	// §6.8 `open_connection_only` (core 0.8.4.12 -I), the GUIDE scaffold: `open_connection_only:
+	// true` in params marks THIS handler's own outbound sub-request. It is a mark the handler
+	// adds, never removes: `false` (or absent) leaves an inherited mark set. Present and not a
+	// boolean is the handler's params failing their type, 400 invalid_params.
+	openOnly := ctx.openConnectionOnly
+	if ov, present := params.Field("open_connection_only"); present && ov.Kind != cbor.KindNull {
+		if ov.Kind != cbor.KindBool {
+			return errOutcome(400, "invalid_params", "open_connection_only must be a boolean")
+		}
+		openOnly = openOnly || ov.Bool
+	}
 	hasCred := nPresent == 3
 	// GUIDE-CONFORMANCE §7a.1 `reentry_ancestors` (built with -37-A's wire rows, 0.8.3.39):
 	// the credential's parent links, leaf's parent first up to and including the root.
@@ -1854,8 +1898,21 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 		return errOutcome(403, "capability_denied", "outbound sub-dispatch not authorized by the handler grant")
 	}
 
+	// §6.8 `open_connection_only` (-I): under the mark the dispatch rides a session already
+	// established with the target, in either direction, or fails 503 no_open_connection,
+	// caller-side — no frame sent, nothing dialed, no session begun. Decided after the
+	// authorization above (an unauthorized dispatch is 403 whatever sessions exist). A send
+	// over the session it rides that then fails answers below as any send does
+	// (connection_broken or recv_timeout), never no_open_connection, and is not resent.
+	// Unmarked, the dispatch answers on the inbound connection as before.
+	via := ctx.conn
+	if openOnly {
+		if via = p.openSessionWith(ctx.conn, targetPeer); via == nil {
+			return errOutcome(503, "no_open_connection", "open_connection_only: no session is established with "+targetPeer)
+		}
+	}
 	// The ancestors travel with the granters: outboundDispatch puts both in `included`.
-	env, ok, timedOut := p.outboundDispatch(ctx.conn, target, operation, inner, capability, append(ancestors, granterPeers...), capSigs, resource, deadline)
+	env, ok, timedOut := p.outboundDispatch(via, target, operation, inner, capability, append(ancestors, granterPeers...), capSigs, resource, deadline)
 	if timedOut {
 		// §6.11(c) expiry surfaces as recv_timeout (§7a.1b).
 		return errOutcome(503, "recv_timeout", "outbound reentry exceeded deadline_ms")
@@ -1866,7 +1923,7 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 		// closed before the response is §6.12's more-specific `connection_broken`.
 		// BEFORE (2026-10-05): both were `no_outbound_seam`, a code no specification
 		// defines.
-		if ctx.conn.outbound == nil || (deadline > 0 && ctx.conn.outboundWithin == nil) {
+		if via == nil || via.outbound == nil || (deadline > 0 && via.outboundWithin == nil) {
 			return errOutcome(503, "service_unavailable", "no live section 6.11 reentry connection")
 		}
 		return errOutcome(503, "connection_broken", "the section 6.11 reentry connection closed before the response")

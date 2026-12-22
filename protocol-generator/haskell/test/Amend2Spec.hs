@@ -221,7 +221,9 @@ spec = describe "K-31-1: amendment DRAFT 2 (the fold corrected where it contradi
       b <- onWire (getWith "d2d" [])
       map code [a, b] `shouldBe` [(400, "invalid_request"), (200, "")]
     it "(D2d) the declared types, in full: resource-target, bounds, delivery-spec, core/entity" $ do
-      let ex extra = makeEntity "system/protocol/execute" (VMap ([(VText "request_id", VText "d2"), (VText "uri", VText "/x"), (VText "operation", VText "get")] ++ extra))
+      -- (core 0.8.4.13 §5.2: an absent required member is mistyped, so every fixture
+      -- carries params; before 2026-12-09 these omitted it.)
+      let ex extra = makeEntity "system/protocol/execute" (VMap ([(VText "request_id", VText "d2"), (VText "uri", VText "/x"), (VText "operation", VText "get")] ++ [(VText "params", good) | VText "params" `notElem` map fst extra] ++ extra))
           good = entityToCbor (makeEntity "primitive/any" (VMap []))
           rows =
             [ ("resource targets absent", [(VText "resource", VMap [(VText "exclude", VArray [VText "a"])])], True)
@@ -239,7 +241,7 @@ spec = describe "K-31-1: amendment DRAFT 2 (the fold corrected where it contradi
             ]
       [(n, executeMistyped (ex m)) | (n, m, _) <- rows] `shouldBe` [(n, w) | (n, _, w) <- rows :: [(String, [(Value, Value)], Bool)]]
     it "(D2e) typing a path checks string-ness only: a `../x` target is well-typed, so it reaches admission (400 invalid_path)" $ do
-      let ex = makeEntity "system/protocol/execute" (VMap [(VText "request_id", VText "d2"), (VText "uri", VText "/x"), (VText "operation", VText "get"), (VText "resource", VMap [(VText "targets", VArray [VText "../x"])])])
+      let ex = makeEntity "system/protocol/execute" (VMap [(VText "request_id", VText "d2"), (VText "uri", VText "/x"), (VText "operation", VText "get"), (VText "params", entityToCbor (makeEntity "primitive/any" (VMap []))), (VText "resource", VMap [(VText "targets", VArray [VText "../x"])])])
       executeMistyped ex `shouldBe` False
 
   -- ── D-4 ──────────────────────────────────────────────────────────────────

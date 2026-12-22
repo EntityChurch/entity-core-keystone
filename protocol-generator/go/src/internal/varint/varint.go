@@ -23,6 +23,15 @@ var ErrTruncated = errors.New("varint: truncated")
 // ErrOverflow is returned when a varint does not fit in a uint64.
 var ErrOverflow = errors.New("varint: value overflows uint64")
 
+// ErrTooLong is returned for a varint of more than MaxLen bytes: §7.3 *One encoding*
+// (core 0.8.4.13) — "a varint of more than one byte whose final byte is 0x00, or of
+// more than nine bytes, is malformed". A ten-byte varint is malformed even when its
+// value fits a uint64 (80×9 01 is 2^63).
+var ErrTooLong = errors.New("varint: more than nine bytes")
+
+// MaxLen is the longest varint §7.3 admits.
+const MaxLen = 9
+
 // Encode appends the unsigned LEB128 encoding of v to dst and returns the
 // extended slice.
 func Encode(dst []byte, v uint64) []byte {
@@ -46,9 +55,13 @@ func Decode(b []byte) (value uint64, n int, err error) {
 	var shift uint
 	for i := 0; i < len(b); i++ {
 		c := b[i]
-		if i == 9 && c > 0x01 {
-			// The 10th byte may only contribute the top bit of a uint64.
-			return 0, 0, ErrOverflow
+		if i == MaxLen {
+			// §7.3 One encoding: a tenth byte makes the varint malformed, whatever
+			// value it would carry. BEFORE (until 2026-12-09): a tenth byte of 0x01
+			// was admitted (the top bit of a uint64), so 80×9 01 decoded as code 2^63
+			// and a hash under it answered unsupported_content_hash_format, not 400
+			// invalid_request.
+			return 0, 0, ErrTooLong
 		}
 		value |= uint64(c&0x7f) << shift
 		if c&0x80 == 0 {

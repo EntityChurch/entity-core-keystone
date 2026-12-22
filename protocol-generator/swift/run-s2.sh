@@ -28,6 +28,15 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 694 -> 706 (2026-12-09, the M1 re-pin core 0.8.4.11 -> 0.8.4.13): Core08413Tests, 12 cases — -K K1
+# (a carrier is not denied for its own caveats; a link delegated from it is), -K K2 (pass 1 — type, M3,
+# NEVER_MATCH — precedes pass 2's formats), -J (`expression` recorded at register; only it runs: 403
+# permission_denied, unbound 501), -I x4 (`open_connection_only`: no session 503 no_open_connection with no
+# frame, an open session either direction carries, a failed send keeps the transport's code, never on the
+# wire), §6.9a seed records, member-type presence, revoke's other zero spellings 400 invalid_params, `*/x`
+# at mint 400 invalid_path, the nine-byte varint bound. Changed in place: RestrictionFailClosedTests (the
+# presented token's own unknown caveat moved from deny to antecedent, -K K1), TypeRegistryTests (system/handler
+# ff85b74c… -> 580b25a3…, -J). Plants in Core08413Tests' header.
 # RAISED 680 -> 694 (2026-12-08, K-08l-1, core 0.8.4.11: §5.5's four tests at every link, the root and stored
 # authority included; §3.10's three types published; `validate` 501): K08lTests, 14 cases — the root's created_at
 # test (single-signer, chain root, K-of-N root), the own grant / minted-under entry / persisted-chain root / seed
@@ -432,7 +441,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-694}"
+FLOOR="${SWIFT_TEST_FLOOR:-706}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

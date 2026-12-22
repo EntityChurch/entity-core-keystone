@@ -44,6 +44,22 @@ never a drop-list.
 
 ---
 
+## 2026-12-09 (later) — the core set re-rendered from `ENTITY-CORE-PROTOCOL` 0.8.4.13; one type moved
+
+The core set is rendered from the newest vendored text, which is now 0.8.4.13. **One type moved,
+`system/handler`**: it gains `expression` (`system/hash`, optional; the hash of the expression bound
+at `expression_path` when `register` ran). Its content hash moves `ff85b74c…` → `580b25a3…`. The other
+58 types are byte-identical; a few source line numbers in `type-registry-core-shapes.json` moved with
+the text above them.
+
+| artifact | sha256 |
+|---|---|
+| `type-registry-core-vectors.cbor` | `baa0324ffee685c9256a8a514f4707dc740128bff091b3b3f0598799ac89e60b` |
+| `type-registry-core-vectors.diag` | `a7e5ff5f348d8c88017c922c2b5c6b562d24247c6330a37ed43db1a96b74977b` |
+| `type-registry-core-shapes.json` | `0f012f8c6ae1d1c0a168f55987e33ef4eeb28162e01f462dfa2d460973f3e043` |
+
+The harvest set is untouched.
+
 ## 2026-12-09 — the core floor, rendered from the specification's blocks; three artifacts added
 
 **Three artifacts are new. The three harvest artifacts did not change**, byte for byte.

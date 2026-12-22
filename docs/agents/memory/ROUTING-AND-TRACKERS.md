@@ -340,3 +340,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   `docs/status/TRACKER-*.md` for `⏱ DEADLINE:` before it closes. Candidate for a check in
   `oracle-bootstrap.sh`: refuse "nothing to do" while an open deadline names the re-pin. First
   occurrence, so an anti-pattern entry, not a discipline.
+
+- **A PACKET COMMITTED ON `dev` WHILE OUR WORKTREE SITS ON A BRANCH IS INVISIBLE TO AN INBOX THAT
+  READS WORKTREES.** 2026-12-09: our `-09-a` went on `dev` while the worktree was on
+  `repin-0.8.4.13`; arch's inbox lists each seat's checked-out tree, did not list it, and arch
+  found it only by reading our `dev` (arch `-09-e` §5, `-09-g` to meta). **Mechanism:** delivery is
+  *"commit it and they read it"*, and *what they read* is a property of THEIR tool, not of our
+  branch model. **Rule:** send from `dev`, with the worktree on `dev`; land a long-running branch
+  before sending, or say in the packet that the tree they will read is not the one it describes.
+  Arch has recorded the tool defect against its inbox. **Enforcement point, not yet built:**
+  `watermark-scan --sending` should refuse when `git branch --show-current` is not `dev`. First
+  occurrence: anti-pattern, candidate for that check.

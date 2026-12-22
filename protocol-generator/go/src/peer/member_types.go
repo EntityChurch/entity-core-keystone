@@ -21,14 +21,25 @@ import "github.com/entity-core/entity-core-protocol-go/internal/cbor"
 // Typing a path checks string-ness only — validate_absolute_path is never called here,
 // so the `invalid_path` arms (§6.5's address gate, F128's resource admission) stay
 // reachable. A field §3.2 does not declare is open content (§2.10; D-9: a mistyped
-// `deliver_token` is not a core 400). Absence of a required top-level member is the
-// dispatch's to judge (a missing `uri` is §6.5's invalid_path), as before.
+// `deliver_token` is not a core 400).
+//
+// A REQUIRED member that is absent is not of its declared type either (§3.2: `request_id`,
+// `uri`, `operation` and `params` are not optional; §5.2 member types judges presence), so
+// it is 400 invalid_request here, the order's first step (executeRequiredMembers).
+// BEFORE (until 2026-12-09): "absence of a required top-level member is the dispatch's to
+// judge" — a request with no `request_id` or no `params` was served 200, one with no
+// `uri` answered 404 handler_not_found, one with no `operation` 501.
 //
 // BEFORE (2026-10-18, DRAFT 2): the top level only, by CBOR kind — `resource: {targets:
 // 5}` reached check_permission (403 capability_denied), `params` was not typed at all
 // (`params = {}` was served 200), and before establishment nothing typed an
 // `authenticate` (`audience: 1` established the session).
 func executeFieldsTyped(exec Entity) bool {
+	for _, k := range executeRequiredMembers {
+		if _, ok := exec.Field(k); !ok {
+			return false
+		}
+	}
 	for k, typed := range executeMemberTypes {
 		if v, ok := exec.Field(k); ok && !typed(v) {
 			return false
@@ -36,6 +47,11 @@ func executeFieldsTyped(exec Entity) bool {
 	}
 	return true
 }
+
+// executeRequiredMembers are the members §3.2 declares without `optional: true`. (`author`
+// and `capability` are optional in the block; their absence is the signature step's 401
+// and the chain step's 403, §5.2.)
+var executeRequiredMembers = []string{"request_id", "uri", "operation", "params"}
 
 // executeMemberTypes is §3.2's declaration of system/protocol/execute, one predicate per
 // member. Order-independent by construction: each predicate is total and the step's

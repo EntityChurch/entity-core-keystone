@@ -397,7 +397,15 @@ kat() {
 #         from the leaf, the first failing link decides). Re-pointed, count unchanged: m1_c5's
 #         published-type count 56 -> 59.
 #         Red first: "selftest: 24 of 3325 FAILED" (23 new rows + the re-pointed count).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3325}"
+#  3416 = 3325 + 91 (2026-12-09, the M1 re-pin 0.8.4.11 -> 0.8.4.13; test/m1_r13.ml): K1 13 (-K K1:
+#         a caveat's carrier is not denied for it, its child is), K2 4 (-K K2: minted_under and the
+#         structural pass, M3 included, before the format pass), J 14 (-J: register records
+#         `expression`, dispatch runs only it), I 19 (-I: open_connection_only through
+#         dispatch-outbound), S5 5 (§6.9a item 4), MT 5 (member types' presence), RZ 6 (revoke's
+#         other zero spellings), NM 7 (NEVER_MATCH at request), V9 18 (nine-byte varints at three
+#         sites). Rewritten, count unchanged: m1_rules R-j (2)/(3), m1_s13's carrier row, m1_rev11 B6.
+#         Red first: "selftest: 39 of 3416 FAILED".
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3416}"
 
 core() {
   local out

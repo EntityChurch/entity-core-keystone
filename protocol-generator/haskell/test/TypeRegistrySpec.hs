@@ -142,8 +142,11 @@ aheadOfCorpus =
     -- system/handler; the manifest as its block states it (no `extends`, `pattern`
     -- optional, + `constraint_keys`). Ours equals the go pilot's pin of the oracle's
     -- render of the spec's block (go 92d8350d); the corpus still carries the old shapes.
+    -- core 0.8.4.13 (-J, 2026-12-09): + `expression` (system/hash, optional). Ours is
+    -- the type floor rendered from the 0.8.4.13 text; without it, ff85b74c…1719 (the
+    -- 0.8.4.11 render, the go oracle d5f4d5cb's census expectation).
     ( "system/handler"
-    , (Just "dd2302c241b75a2f412b6208b0140782dcc1443280a27c27a5baa4d6c0919935", "ff85b74c69279650e303b920b324fc3828e54ac0594ec58341e60a6884641719")
+    , (Just "dd2302c241b75a2f412b6208b0140782dcc1443280a27c27a5baa4d6c0919935", "580b25a301788f341c39355fe73bc437b75f6969aca52271f622cbc4e12c7c25")
     )
   , ( "system/handler/manifest"
     , (Just "cae7ff32dada03996aaf05682ef7413746606e7c31ba47e025e9c26d63f1e2e7", "c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9")
@@ -153,6 +156,12 @@ aheadOfCorpus =
     -- block (its type_system_bounds_match message); without it, cd0b0a87…422d (corpus).
     ( "system/bounds"
     , (Just "cd0b0a87f5ce9ad61852eec0c842de30e55ffdf4fd472936827a4f3bb90e422d", "af53b40263acc7eb6ec66237cc7bfc3a82da24ba18e11443e1a43fba836af05e")
+    )
+  , -- F354 / -C Am. 5 row 57 (2026-12-09): `"fields": {}` as NTS §4.9 writes it. Ours
+    -- equals the type floor rendered from the text (type-registry-core-vectors); the
+    -- harvest corpus omits `fields` (2a887a7e…), which arch ruled wrong.
+    ( "system/deletion-marker"
+    , (Just "2a887a7ed8cf9c479c1f5038e4ea8aa39108e1b5cf5c7850dff857968c068dc0", "e165826008b460b1dc812e3a592621df068490aa8edf4a4cfb104e721c7e342f")
     )
   ]
 

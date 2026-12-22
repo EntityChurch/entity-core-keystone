@@ -191,6 +191,7 @@ header_ext        = ".hpp"                    # C++ headers use .hpp (distinguis
 hex_case          = "lowercase"               # std::format("{:02x}") / std::hex is lowercase by default for ALL address-space tree-path hex (§3.4/§3.5) — pinned explicitly; NEVER {:02X}/std::uppercase. (A-CL-009 avoided by default, like C, but PINNED.)
 
 [build]
+external_inputs = ["ffi-generator/c-abi/entity-core-codec-ffi-c"]   # out-of-tree sources this peer's build reads; tools/s3-gate.py hashes them with the tree and fails on an undeclared one
 # BUILD SYSTEM = CMake (per the slate row 3: "vcpkg/conan + CMake"). This is the EXPLICIT
 # slate decision and the C++ ecosystem standard — UNLIKE the C peer (plain GNU make). C++
 # has no single universal build tool, but CMake is the de-facto standard that vcpkg AND

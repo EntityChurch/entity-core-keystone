@@ -167,7 +167,9 @@ spec = describe "K-32-1: amendment DRAFT 3 (D-10–D-14)" $ do
       b <- onWire (get "d11d" (targets [pth] []) [])
       map code [a, b] `shouldBe` [(400, "path_required"), (200, "")]
     it "(D11d) executeMistyped: targets [] and request_id \"\" are mistyped; targets [P] with exclude [] is not" $ do
-      let ex = setMembers (makeEntity "system/protocol/execute" (VMap [(VText "request_id", VText "r"), (VText "uri", VText "/x"), (VText "operation", VText "get")]))
+      -- (core 0.8.4.13 §5.2: an absent required member is mistyped, so every fixture
+      -- carries params; before 2026-12-09 these omitted it.)
+      let ex = setMembers (makeEntity "system/protocol/execute" (VMap [(VText "request_id", VText "r"), (VText "uri", VText "/x"), (VText "operation", VText "get"), (VText "params", entityToCbor (makeEntity "primitive/any" (VMap [])))]))
           rows =
             [ ("targets []", ex [(VText "resource", VMap [(VText "targets", VArray [])])], True)
             , ("request_id \"\"", ex [(VText "request_id", VText "")], True)

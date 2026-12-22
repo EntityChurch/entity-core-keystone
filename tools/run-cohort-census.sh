@@ -46,6 +46,9 @@
 #   tools/run-cohort-census.sh --to-status go rust   # refresh TRACKED status reports
 #   tools/run-cohort-census.sh --to-status --tier M1,M2
 #   CONCURRENCY=2 tools/run-cohort-census.sh    # default 1 (see below)
+#   ORACLE_FLAGS="-require-open-connection-only"   # extra validate-peer flags, word-split, forwarded on the
+#                                                 # run_podman paths and lean's; printed in the header line.
+#                                                 # Every other row ignores it (one would need its own forward).
 #   SESSION_TIERS=M1 (default)                  # tiers measured in encrypted-session mode (see session_for)
 #
 # CONCURRENCY defaults to 1, deliberately: every run-s4.sh bind-mounts the repo
@@ -137,7 +140,7 @@ run_podman() {
   podman run $PODMAN_RUN_CAPS --rm "$@" ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
     ${SESSION:+-e SESSION="$SESSION"} \
     -v "$REPO_ROOT":/work:Z "$image" \
-    sh /work/protocol-generator/"$peer"/run-s4.sh -profile core \
+    sh /work/protocol-generator/"$peer"/run-s4.sh -profile core ${ORACLE_FLAGS:-} \
     -json-out "$(jout_for "$peer")"
 }
 
@@ -147,7 +150,7 @@ run_podman_timeout() {
   podman run $PODMAN_RUN_CAPS --rm "$@" ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
     ${SESSION:+-e SESSION="$SESSION"} \
     -v "$REPO_ROOT":/work:Z "$image" \
-    sh /work/protocol-generator/"$peer"/run-s4.sh -profile core -timeout "$budget" \
+    sh /work/protocol-generator/"$peer"/run-s4.sh -profile core ${ORACLE_FLAGS:-} -timeout "$budget" \
     -json-out "$(jout_for "$peer")"
 }
 
@@ -245,7 +248,7 @@ census_one() {
     io)
       run_direct "$peer" -profile core -timeout 15m -json-out "$jout" >>"$log" 2>&1; rc=$? ;;
     lean)
-      INCONTAINER=0 run_direct "$peer" -profile core -json-out "$jout" >>"$log" 2>&1; rc=$? ;;
+      INCONTAINER=0 run_direct "$peer" -profile core ${ORACLE_FLAGS:-} -json-out "$jout" >>"$log" 2>&1; rc=$? ;;
     # ---- Mode A: JSON_OUT env only (no "$@" forwarding) ----
     python|ruby)
       run_direct_envjson "$peer" >>"$log" 2>&1; rc=$? ;;
@@ -363,7 +366,7 @@ census_one() {
   fi
 }
 export -f session_for oracle_for census_one run_direct run_direct_envjson run_podman run_podman_timeout jout_for hostout_for
-export REPO_ROOT OUT LOGS PODMAN_RUN_CAPS DEST PROBE SESSION_TIERS
+export REPO_ROOT OUT LOGS PODMAN_RUN_CAPS DEST PROBE SESSION_TIERS ORACLE_FLAGS
 export ORACLE REFPEER 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
@@ -564,7 +567,7 @@ if [ "${#PEERS[@]}" -eq 0 ]; then
   echo "census: nothing to run${TIER_SEL:+ for tier(s) $TIER_SEL} — every selected peer is already at $CUR_REF"
   exit 0
 fi
-echo "census: ${#PEERS[@]} peer(s)${TIER_SEL:+, tier(s) $TIER_SEL} @ oracle $CUR_REF${SESSION_TIERS:+ [session mode for tier(s) $SESSION_TIERS]}${ORACLE:+ -- OVERRIDDEN: ORACLE=$ORACLE (the pin above is NOT what ran)}${REFPEER:+ REFPEER=$REFPEER}"
+echo "census: ${#PEERS[@]} peer(s)${TIER_SEL:+, tier(s) $TIER_SEL} @ oracle $CUR_REF${SESSION_TIERS:+ [session mode for tier(s) $SESSION_TIERS]}${ORACLE_FLAGS:+ [oracle flags: $ORACLE_FLAGS]}${ORACLE:+ -- OVERRIDDEN: ORACLE=$ORACLE (the pin above is NOT what ran)}${REFPEER:+ REFPEER=$REFPEER}"
 
 printf '%s\n' "${PEERS[@]}" | xargs -P "$CONCURRENCY" -I{} bash -c 'census_one "$@"' _ {}
 

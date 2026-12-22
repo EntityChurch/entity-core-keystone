@@ -99,6 +99,10 @@ type typeDef struct {
 	extends string
 	fields  []field
 	layout  []string
+	// writesFields: the block writes `fields`, even when it is empty — the type publishes
+	// `fields` exactly as its block writes it (-C Am. 5 row 57; F354: deletion-marker's
+	// `"fields": {}`). BEFORE (until 2026-12-09): an empty fields map was omitted.
+	writesFields bool
 }
 
 func def(name string) typeDef { return typeDef{name: name} }
@@ -106,6 +110,7 @@ func def(name string) typeDef { return typeDef{name: name} }
 func (t typeDef) withExtends(e string) typeDef { t.extends = e; return t }
 func (t typeDef) withFields(fs ...field) typeDef {
 	t.fields = fs
+	t.writesFields = true
 	return t
 }
 func (t typeDef) withLayout(ls ...string) typeDef { t.layout = ls; return t }
@@ -117,7 +122,7 @@ func (t typeDef) data() cbor.Value {
 	if t.extends != "" {
 		p = append(p, cbor.Entry("extends", cbor.Text(t.extends)))
 	}
-	if len(t.fields) > 0 {
+	if t.writesFields || len(t.fields) > 0 {
 		fp := make([]cbor.Pair, len(t.fields))
 		for i, fl := range t.fields {
 			fp[i] = cbor.Pair{Key: cbor.Text(fl.name), Val: fl.spec.data()}
@@ -372,9 +377,13 @@ func coreTypeDefs() []typeDef {
 		// -E E2a: §3.7's blocks are the home, and a block determines its published entity.
 		// BEFORE (until 2026-12-07): both omitted constraint_keys, and the manifest extended
 		// system/handler/interface with a required pattern (two type_system WARNs).
+		// -J (core 0.8.4.13 §3.7): + `expression` (system/hash, optional) — the hash of the
+		// expression bound at expression_path when `register` ran (§6.2); dispatch runs
+		// only that expression (§6.1). Without it, ff85b74c…1719.
 		def("system/handler").withFields(
 			f("interface", fref("system/tree/path")),
 			f("expression_path", opt(fref("system/tree/path"))),
+			f("expression", opt(fref("system/hash"))),
 			f("internal_scope", opt(farray(spGrantEntry))),
 			f("max_scope", opt(farray(spGrantEntry))),
 			f("constraint_keys", opt(farray(fref("primitive/string")))),
@@ -481,7 +490,7 @@ func coreTypeDefs() []typeDef {
 			f("operation", opt(fref("primitive/string"))),
 			f("uri", fref("system/tree/path")),
 		),
-		def("system/deletion-marker"),
+		def("system/deletion-marker").withFields(),
 	}
 }
 

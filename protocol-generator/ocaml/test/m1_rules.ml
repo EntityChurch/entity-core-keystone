@@ -302,9 +302,10 @@ let register_body (p : Peer.t) pattern ?expr () =
 let r_d ~check =
   let p = rd_peer () in
   let cover = [ "app/rd/*" ] and ops = [ "compute" ] in
-  register_body p "app/rd/ok" ~expr:"app/rd/ok-expr" ();
+  (* RE-POINTED 2026-12-09 (core 0.8.4.13 §6.1 step 2, -J): the body is bound BEFORE register, which records its hash; bound after, register recorded none and dispatch is 403. *)
   Store.bind p.Peer.store ~path:(abs p "app/rd/ok-expr")
     (Model.make ~typ:"compute/literal" (Cbor.Map [ (Cbor.Text "value", Cbor.Uint 7L) ]));
+  register_body p "app/rd/ok" ~expr:"app/rd/ok-expr" ();
   (* Row A, the antecedent: grant valid, body present, caller covered. It must stay
      green under every plant below. *)
   check "R-d ANTECEDENT: valid grant + body + covered caller -> 200"
@@ -338,16 +339,18 @@ let r_d ~check =
   register_body p "app/rd/dangling" ~expr:"app/rd/nothing-here" ();
   check "R-d row 7b: valid grant, expression_path names nothing -> 501 unsupported_operation"
     (drive p ~handlers:cover ~ops "app/rd/dangling" "compute" = (501, "unsupported_operation"));
-  register_body p "app/rd/exotic" ~expr:"app/rd/exotic-expr" ();
+  (* RE-POINTED 2026-12-09 (core 0.8.4.13 §6.1 step 2, -J): the body is bound BEFORE register, which records its hash; bound after, register recorded none and dispatch is 403. *)
   Store.bind p.Peer.store ~path:(abs p "app/rd/exotic-expr")
     (Model.make ~typ:"compute/lambda" (Cbor.Map []));
+  register_body p "app/rd/exotic" ~expr:"app/rd/exotic-expr" ();
   check "R-d row 7c: valid grant, an expression kind this peer cannot evaluate -> 501 unsupported_operation"
     (drive p ~handlers:cover ~ops "app/rd/exotic" "compute" = (501, "unsupported_operation"));
   (* Row 1: grant ABSENT, caller covered. PLANT D1: skip validation (pass through). *)
   let p = rd_peer () in
-  register_body p "app/rd/ok" ~expr:"app/rd/ok-expr" ();
+  (* RE-POINTED 2026-12-09 (core 0.8.4.13 §6.1 step 2, -J): the body is bound BEFORE register, which records its hash; bound after, register recorded none and dispatch is 403. *)
   Store.bind p.Peer.store ~path:(abs p "app/rd/ok-expr")
     (Model.make ~typ:"compute/literal" (Cbor.Map [ (Cbor.Text "value", Cbor.Uint 7L) ]));
+  register_body p "app/rd/ok" ~expr:"app/rd/ok-expr" ();
   unbind_grant p "app/rd/ok";
   check "R-d row 1: grant absent, caller covered -> 403 permission_denied"
     (drive p ~handlers:cover ~ops "app/rd/ok" "compute" = (403, "permission_denied"));
@@ -377,9 +380,10 @@ let r_d ~check =
      handler's real grant re-minted, so the ONLY variable is the defect named. *)
   let fresh () =
     let p = rd_peer () in
-    register_body p "app/rd/ok" ~expr:"app/rd/ok-expr" ();
+    (* RE-POINTED 2026-12-09 (core 0.8.4.13 §6.1 step 2, -J): the body is bound BEFORE register, which records its hash; bound after, register recorded none and dispatch is 403. *)
     Store.bind p.Peer.store ~path:(abs p "app/rd/ok-expr")
       (Model.make ~typ:"compute/literal" (Cbor.Map [ (Cbor.Text "value", Cbor.Uint 7L) ]));
+    register_body p "app/rd/ok" ~expr:"app/rd/ok-expr" ();
     p
   in
   let local_grant (p : Peer.t) ?created_at ?expires_at () =
@@ -900,24 +904,52 @@ let r_j ~check =
      | Some ([ ("", 413) ], slow, next) -> List.mem ("slow", 200) slow && List.mem ("next", 200) next
      | _ -> false);
   (Session.close_transport b);
-  (* (2) antecedent: IDLE -> the close is a choice and this peer takes it.
-     PLANT J2: always drain-and-continue (the counter is then dead code) -- the drain
-     waits for a body that never comes, so no EOF arrives within the bound. *)
+  (* (2) and (3) REWRITTEN 2026-12-09 (core §4.10(a) / §4.11, SUITE §7 (f) arm (c), driven at
+     0.8.4.13 by oracle d5f4d5cb's session_layer/core_preadmission_multiplex_inflight_survives):
+     on an established session the declared body is skipped and the session CONTINUES, idle
+     or not -- "Continuing is therefore the only disposition that is conformant on every
+     connection". They asserted the opposite: (2) "an oversize prefix on an IDLE connection
+     -> 413, then the connection closes"; (3) "after its request is answered the connection
+     is idle again (counter back to 0) -> oversize closes". The closing arm was what the
+     oracle met: a request the caller still awaited was already answered here, so the count
+     read idle and the session ended under it.
+     PLANT P-OV (the idle close restored: close when [inflight_count] is 0) -> (2) and (3)
+     red; (1) stays green. *)
+  let body b =
+    (try
+       let chunk = String.make 65536 '\000' in
+       let left = ref (16 * 1024 * 1024 + 1) in
+       while !left > 0 do
+         let n = min !left 65536 in
+         Session.send_data b (String.sub chunk 0 n);
+         left := !left - n
+       done
+     with _ -> ())
+  in
   let b, _, _, _ = rj_serve () in
-  check "R-j ANTECEDENT: an oversize prefix on an IDLE connection -> 413, then the connection closes"
-    (bounded_ok ~secs:5. (fun () -> write_all b oversize_prefix; read_until b (fun _ -> false))
-     = Some ([ ("", 413) ], true));
+  check "R-j an oversize frame on an IDLE established connection -> 413, its body skipped, the connection keeps serving"
+    (bounded_ok ~secs:20. (fun () ->
+       write_all b oversize_prefix;
+       let first, ended = read_until b (fun _ -> true) in
+       body b;
+       write_all b (exec_frame "next");
+       (first, ended, read_until b (fun (rid, _) -> rid = "next")))
+     = Some ([ ("", 413) ], false, ([ ("next", 200) ], false)));
   (Session.close_transport b);
-  (* (3) the counter comes back down. PLANT J3: never decrement. *)
+  (* (3) a request answered just before the oversize frame: the in-flight count is back to
+     0, and the session still continues. *)
   let b, io, _, _ = rj_serve () in
-  check "R-j after its request is answered the connection is idle again (counter back to 0) -> oversize closes"
-    (bounded_ok ~secs:5. (fun () ->
+  check "R-j after its request is answered (counter back to 0) an oversize frame -> 413, skipped, the connection keeps serving"
+    (bounded_ok ~secs:20. (fun () ->
        write_all b (exec_frame "quick");
        let got, _ = read_until b (fun (rid, _) -> rid = "quick") in
        let idle = wait_for ~secs:2. (fun () -> Transport.inflight_count io = 0) in
        write_all b oversize_prefix;
-       (got, idle, read_until b (fun _ -> false)))
-     = Some ([ ("quick", 200) ], true, ([ ("", 413) ], true)));
+       let first, _ = read_until b (fun _ -> true) in
+       body b;
+       write_all b (exec_frame "after");
+       (got, idle, first, read_until b (fun (rid, _) -> rid = "after")))
+     = Some ([ ("quick", 200) ], true, [ ("", 413) ], ([ ("after", 200) ], false)));
   (Session.close_transport b)
 
 (* ── R-h — deadline_ms on dispatch-outbound, at the REQUEST layer

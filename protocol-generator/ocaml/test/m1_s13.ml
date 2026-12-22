@@ -72,7 +72,12 @@ let s13 ~check =
       (None, known, Capability.Allow, "antecedent: a known caveat on the presented token");
       (null_known, None, Capability.Allow, "antecedent: a known caveat that is null reads as absent (§5.7)");
       (unknown, None, Capability.Deny, "an unknown caveat on a parent");
-      (None, unknown, Capability.Deny, "an unknown caveat on the presented token (no child to check it against)");
+      (* INVERTED 2026-12-09 (core 0.8.4.13 §5.7, -K K1): "The carrier itself is not denied
+         for its own caveats. They are read when a link is delegated from it" -- the
+         presented token has no link delegated from it, so its unknown caveat denies
+         nothing. (It was Deny, S-13 rev 3's per-LINK reading; the parent row above and
+         test/m1_r13.ml's K1 rows keep the delegation half.) *)
+      (None, unknown, Capability.Allow, "an unknown caveat on the presented token (no child to check it against)");
       (ill_typed, None, Capability.Deny, "a known caveat of the wrong type");
       (nd_ill_typed, None, Capability.Deny, "no_delegation that is not a bool");
       (not_map, None, Capability.Deny, "delegation_caveats that is not a map") ]

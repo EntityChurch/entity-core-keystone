@@ -91,6 +91,7 @@ def sendOn (d : Dialed) (env : Envelope) : IO (Nat × String × Bool) := do
   | .closed => pure (0, "no verified response (connection_broken)", false)
   | .notAdmitted => pure (0, "not admitted", false)
   | .protocolError why => pure (0, s!"protocol_error ({why})", false)
+  | .noOpenConnection => pure (0, "no_open_connection", false)
 
 /-- The responses a tap saw, in arrival order. -/
 abbrev Seen := IO.Ref (Array Envelope)

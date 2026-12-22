@@ -22,19 +22,32 @@ public enum Varint {
         return out
     }
 
+    /// The longest varint §7.3 *One encoding* admits: nine bytes (63 bits of value).
+    public static let maxBytes = 9
+
     /// Decode a varint from `bytes` starting at `offset`. Returns the value and
-    /// the new offset past the varint. Throws on truncation or overlong (>10-byte)
-    /// encodings. Rejects non-minimal encodings (a trailing 0x00 continuation
-    /// group that adds no value) per canonical-varint discipline.
+    /// the new offset past the varint. Throws on truncation or on a varint of more
+    /// than `maxBytes` (nine) bytes. Rejects non-minimal encodings (a trailing 0x00
+    /// continuation group that adds no value) per canonical-varint discipline.
+    ///
+    /// core 0.8.4.13 §7.3 *One encoding* `[MUST]` (CBOR §4.5): "A varint of more than one byte
+    /// whose final byte is `0x00`, or of more than nine bytes, is malformed." The length bound is
+    /// asked BEFORE a tenth byte is read, so every site that decodes through here — an `included`
+    /// key and a `content_hash` (`Wire.hashForm`, 400 invalid_request), the EXECUTE's `capability`
+    /// (member types, 400 invalid_request), a carried `parent` (`Capability.collectCarried`, 403
+    /// capability_denied), a peer-id — reads a ten-byte code as malformed, never as a format.
+    /// BEFORE (until 2026-12-09): the bound was ten bytes (`shift >= 64`), so `80×9 01` decoded as
+    /// the format code 2^63 (400 unsupported_content_hash_format) and `80×9 02` overflowed to
+    /// the code 0x00 — a ten-byte spelling of the floor format.
     public static func decode(_ bytes: [UInt8], at offset: Int) throws(CodecError) -> (value: UInt64, next: Int) {
         var result: UInt64 = 0
         var shift: UInt64 = 0
         var idx = offset
         while true {
             guard idx < bytes.count else { throw .truncated }
+            if idx - offset >= maxBytes { throw .malformed("varint longer than nine bytes (§7.3 One encoding)") }
             let byte = bytes[idx]
             idx += 1
-            if shift >= 64 { throw .malformed("varint overflow") }
             result |= UInt64(byte & 0x7f) << shift
             if (byte & 0x80) == 0 {
                 // Minimal-encoding check: a multi-byte varint whose final group is

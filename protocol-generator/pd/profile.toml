@@ -63,6 +63,7 @@ style             = "message-graph"           # Pd's native model: depth-first r
 concurrency_shape = "single-thread-reactive"  # the THIRD §7b shape after #31 (flow-clone) and #32 (single-threaded-block): a reactive message graph. §6.11 multi-connection demux is the sharp edge.
 
 [build]
+external_inputs = ["ffi-generator/c-abi/entity-core-codec-ffi-c", "ffi-generator/c-abi/spec"]   # out-of-tree sources this peer's build reads; tools/s3-gate.py hashes them with the tree and fails on an undeclared one
 system            = "pd-patches + c-external"  # gcc-compile the [ecodec] C external (.pd_linux) against m_pd.h + libentitycore_codec; author the .pd patches
 headless_runner   = "pd -nogui -noaudio"       # proven headless (GO gate); the Pd GUI opens the same patches for visualization
 interpreter_harness= "harness/run-patch.mjs (planned)"  # S4: an oracle-driven interpreter over the REAL .pd text — the #32 run-blocks.mjs analog (see PHASE-S1 / PATCH-DESIGN)

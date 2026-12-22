@@ -429,7 +429,8 @@ public actor Connection {
                 // The peer's session view is established before the caller resumes and before
                 // the next frame is read (the read loop awaits this).
                 await peer.establishInitiatorSession(connID, remotePeerID: auth.remotePeerID,
-                                                     remoteIdentityHash: auth.remoteIdentityHash)
+                                                     remoteIdentityHash: auth.remoteIdentityHash,
+                                                     outbound: makeOutbound())
                 markEstablished()
             }
         }

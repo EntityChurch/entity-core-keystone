@@ -311,8 +311,9 @@ let f9 ~check =
   let cc = establish p c in
   let reg pattern =
     let k, ks = Peer.mint_token p ~grantee_hash:(h c) ~grants:reg_grants () in
-    let s = register p cc ~by:c ~cap:(k, ks) ~manifest:(body pattern) pattern in
+    (* RE-POINTED 2026-12-09 (core 0.8.4.13 §6.1 step 2, -J): the body is bound BEFORE register, which records its hash; bound after, register recorded none and dispatch is 403. *)
     bind_body p pattern;
+    let s = register p cc ~by:c ~cap:(k, ks) ~manifest:(body pattern) pattern in
     (s, k)
   in
   let s, k = reg "app/d41/f9r" in

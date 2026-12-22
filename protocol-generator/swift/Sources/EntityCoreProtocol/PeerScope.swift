@@ -87,6 +87,23 @@ extension Capability {
         return nil
     }
 
+    /// §5.4's rule at an AUTHORING surface (core 0.8.4.13 §5.4: "At mint, at delegation … a
+    /// capability any of whose `handlers` or `resources` scope patterns canonicalizes to
+    /// `NEVER_MATCH` MUST be refused — `400 invalid_path` at an authoring surface (§6.2 `request`
+    /// / `delegate`)"): a requested grant carrying such a pattern in its `handlers` or `resources`
+    /// include OR exclude is `400 invalid_path`. Never `operations` or `peers` (§5.4: the sentinel
+    /// has no meaning on an id-scope dimension). The same scan the chain step makes per link
+    /// (`carriesUnmatchablePathPattern`), here over the requested grants. Asked after the
+    /// readability and `peers` refusals (so every grant here reads) and before the subset bound,
+    /// so `403 scope_exceeds_authority` stays real excess.
+    /// BEFORE (until 2026-12-09): not asked at mint; `*/x` as a resources include failed the
+    /// subset bound (`403 scope_exceeds_authority`), and in an exclude it was MINTED — an
+    /// exclusion that excludes nothing.
+    static func mintUnmatchablePatternRefusal(_ grants: [CBORValue], localPeerID: String) -> (status: UInt64, code: String)? {
+        let link = Entity(type: "system/capability/token", data: .textMap([("grants", .array(grants))]))
+        return carriesUnmatchablePathPattern(link, localPeerID: localPeerID) ? (400, "invalid_path") : nil
+    }
+
     /// §3.6 rule 1 at mint (`configure`, `request`, `delegate`): a `peers` value that is
     /// neither `*` nor a peer-id is refused — 400 `invalid_request` when it does not
     /// decode as a peer-id (or is not a text string at all), 400 `unsupported_key_type`

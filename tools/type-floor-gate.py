@@ -51,13 +51,9 @@ HARVEST_DIAG = "type-registry-vectors.diag"
 ROSTER = ROOT / "tools" / "peer-tiers.tsv"
 
 # A divergence is declared with the value the peers DO pin, so it is pinned both ways.
-DECLARED = {
-    "system/deletion-marker": (
-        "2a887a7ed8cf9c479c1f5038e4ea8aa39108e1b5cf5c7850dff857968c068dc0",
-        "register F354: NTS §4.9 writes `\"fields\": {}` and ECF §4.1 Rule 6 forbids dropping it; the "
-        "peers publish the type without `fields`. Fixed at each peer when a conformance check drives it.",
-    ),
-}
+# F354 (system/deletion-marker without `fields`) was declared here until 2026-12-09, when the M1 peers
+# published `"fields": {}` for the oracle that compares floor types by hash; the gate saw it close.
+DECLARED: dict[str, tuple[str, str]] = {}
 
 # Minimum number of floor types a peer's pins must cover (check 3).
 MIN_COVERAGE = {"go": 54, "ocaml": 54, "haskell": 54, "swift": 53, "lean": 8}
@@ -294,13 +290,13 @@ def self_test() -> int:
                     del data["fields"]["chain_depth"]
                     r["data"] = gen.ecf(data)
 
-        def close_f354(rows):  # the corpus written as the peers publish: the declared divergence closes
+        def reopen_f354(rows):  # the corpus loses deletion-marker's empty `fields`, as F354 had it
             for r in rows:
                 if r["name"] == "system/deletion-marker":
                     r["data"] = gen.ecf({"name": "system/deletion-marker"})
 
         plant("bounds-without-chain_depth", drop_field, "system/bounds: the peer's test pins")
-        plant("deletion-marker-without-fields", close_f354, "system/deletion-marker: declared divergence CLOSED")
+        plant("deletion-marker-without-fields", reopen_f354, "system/deletion-marker: the peer's test pins")
     return 1 if fails else 0
 
 

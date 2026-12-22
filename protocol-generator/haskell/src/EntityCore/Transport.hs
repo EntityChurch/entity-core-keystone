@@ -522,20 +522,22 @@ readLoop cio onExecute = loop
           sendCloseMsg ch
         FrOversize declared -> do
           -- §4.10(a) / §4.11: 413, correlated by nothing (the body is unread). The
-          -- prefix completed, so with ADMITTED requests in flight the stream is
-          -- resynchronized by discarding exactly the declared length and the
-          -- session continues; idle, this side closes.
+          -- prefix completed, so the stream is resynchronized by discarding exactly
+          -- the declared length, in bounded chunks ('discardPlain', never buffered
+          -- whole), and the session continues (§4.11: "Continuing is therefore the
+          -- only disposition that is conformant on every connection"; SUITE §7
+          -- CORE-PREADMISSION-REFUSAL-1 (f) over member (c)).
+          -- BEFORE (until 2026-12-09): an IDLE session (this side's in-flight count
+          -- 0) was closed instead. The count drops when this side has WRITTEN its
+          -- answer, so a request whose answer was still on its way to the caller
+          -- read as idle and the session closed under the caller's 16 MiB write
+          -- (oracle row session_layer.core_preadmission_multiplex_inflight_survives:
+          -- "connection reset by peer"). Before establishment nothing changes:
+          -- 'readFirstFrame' is not this loop.
           let (status, code) = preAdmissionRefusal (Left FrameTooLarge)
           refusePreAdmission cio Nothing "" status code
-          inflight <- readTVarIO (ioInflight cio)
-          if inflight > 0
-            then do
-              okD <- discardPlain ch declared
-              when okD loop
-            else
-              -- idle: nothing admitted is unanswered, so this side's CLOSE goes now;
-              -- the stream is not resynchronized, so the transport ends with it
-              sendCloseMsg ch
+          okD <- discardPlain ch declared
+          when okD loop
         FrOk payload -> do
           atomically $ modifyTVar' (ioTap cio) (fmap (\(n, l) -> (n + 1, either (const Nothing) Just (envelopeOfFrame payload) : l)))
           handleFrame payload

@@ -318,7 +318,8 @@ public enum Wire {
     /// (§3.2) present without its declared type, `uri`, `operation`, `audience` and `deliver_to`
     /// included. After `503 session_closing` and before the address gate; the envelope has
     /// passed the receive boundary, so its refusal (400 `invalid_request`) NAMES it. An ABSENT
-    /// member is not judged here: dispatch refuses what its absence breaks. Members §3.2 does
+    /// REQUIRED member (`request_id`, `uri`, `operation`, `params`) is refused here too (core
+    /// 0.8.4.13 §5.2); an absent optional one is not judged. Members §3.2 does
     /// not declare are open content (§2.10) and never judged — there is no `deliver_token` on
     /// an EXECUTE; that field is SUBSCRIPTION's. BEFORE (DRAFT 7): `deliver_token` was typed
     /// here as bytes and `deliver_to` not at all.
@@ -339,6 +340,13 @@ public enum Wire {
         guard root.type == executeType else { return false }
         let d = root.data
         guard case .map = d else { return true }
+        // core 0.8.4.13 §5.2 / §3.2 (member types judges PRESENCE): `request_id`, `uri`,
+        // `operation` and `params` are not optional, so an EXECUTE missing any of them is
+        // `400 invalid_request` here, the order's first step, ahead of the address gate, the
+        // signature and `501`. BEFORE (until 2026-12-09): an absent member was not judged here
+        // ("dispatch refuses what its absence breaks"), so a missing `request_id` or `params` was
+        // served 200, a missing `uri` answered 404 and a missing `operation` 501.
+        for k in ["request_id", "uri", "operation", "params"] where d.mapValue(k) == nil { return true }
         // primitive/string, system/tree/path, system/peer-id: text.
         for k in ["request_id", "uri", "operation", "audience"] {
             if let v = d.mapValue(k), v.textValue == nil { return true }

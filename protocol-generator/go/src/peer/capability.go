@@ -1215,6 +1215,12 @@ func delegationCaveatsReadable(link Entity) bool {
 // child_ttl is the link's own `expires_at − created_at`, which its bytes fix. A link with
 // no created_at (required by the token type) fixes nothing and is refused.
 func checkDelegationCaveats(parent, child Entity, depth, F uint64, asSender bool) bool {
+	// §5.7 (-K K1): "check_delegation_caveats says so before it reads any caveat" — an
+	// unknown key, a non-map block, or a defined caveat of the wrong type on the PARENT
+	// denies this child (and so every link delegated from the parent).
+	if !delegationCaveatsReadable(parent) {
+		return false
+	}
 	caveats, ok := parent.Field("delegation_caveats")
 	if !ok || caveats.Kind != cbor.KindMap {
 		return true
@@ -1705,11 +1711,13 @@ func verifyCollectedChain(localPeer, rootPeer string, chain []Entity, resolve re
 		if !temporalFieldsRepresentable(current) {
 			return VerdictAuthzDeny
 		}
-		// S-13 (post-0.8.3.25 rev 3): a restriction this peer cannot read denies —
-		// checked on every link, including the presented one, which has no child.
-		if !delegationCaveatsReadable(current) {
-			return VerdictAuthzDeny
-		}
+		// -K K1 (core 0.8.4.13 §5.7): a link's delegation_caveats are read when a link is
+		// delegated FROM it — checkDelegationCaveats, at the child's delegation step below —
+		// and "the carrier itself is not denied for its own caveats". An unknown key or a
+		// malformed caveat denies every link delegated from its carrier, never the carrier.
+		// BEFORE (S-13, post-0.8.3.25 rev 3, until 2026-12-09): delegationCaveatsReadable
+		// ran here on EVERY link, the presented one included, so a carrier presented alone
+		// was 403 capability_denied for a restriction on a delegation that never happened.
 		// G-2 (S-8 rev 7, §5.7): a FUTURE-DATED link — created_at later than F + S — is
 		// 403 capability_not_yet_valid: the predicate's not-yet-valid arm applied to
 		// created_at, the link acceptable once F advances. Every link, deferred like the
@@ -1780,8 +1788,9 @@ func chainIsTokens(chain []Entity) bool {
 // system/capability/token (-H H1, chainIsTokens), and no link carries a `handlers` or
 // `resources` pattern, include or exclude, that canonicalizes to NEVER_MATCH (§5.4 *a
 // capability carrying an unmatchable PATH-SCOPE pattern is INVALID*, core 0.8.4.11). Both
-// are 403 capability_denied. The multi-granter shape (root-only, N >= 2, threshold, no
-// duplicates) is multisigShape's, asked of the root by multisigRootOK.
+// are 403 capability_denied. So is the multi-granter shape (root-only, N >= 2, threshold,
+// no duplicates; multisigShape), asked of every link here (-K K2) and again of the root by
+// multisigRootOK.
 // The one predicate for both callers that order it: verifyCollectedChain (every caller of
 // §5.5's walk) and verifyRequest, which asks it before the address-format test (§5.5
 // runs the structural loop first).
@@ -1790,6 +1799,20 @@ func chainStructurallyValid(localPeer string, chain []Entity) bool {
 		return false
 	}
 	for _, link := range chain {
+		// -K K2 (core 0.8.4.13 §5.2 *The order*, pass 1; §5.5's M3 loop): a link whose
+		// granter is a multi-granter is structurally tested HERE, over every link, before
+		// the format pass — root-only, N >= 2, 2 <= threshold <= N, no duplicate signer.
+		// A granter map that does not read as a multi-granter (signers not an array of
+		// byte strings, threshold not a uint) fails the same test (multisigShape).
+		// BEFORE (until 2026-12-09): M3 was asked only of the root, inside root trust
+		// (multisigRootOK), after chainHasUnrunAddress — so a threshold-1 root above a
+		// leaf whose granter is under an unrun format answered 400
+		// unsupported_content_hash_format instead of 403 capability_denied.
+		if isMultisig(link) {
+			if _, ok := multisigShape(link); !ok {
+				return false
+			}
+		}
 		if linkHasUnmatchablePathScope(localPeer, link) {
 			return false
 		}
@@ -1811,6 +1834,13 @@ func chainStructurallyValid(localPeer string, chain []Entity) bool {
 // request under its OTHER grant (no matcher ever reads the pattern) answered 200.
 func linkHasUnmatchablePathScope(localPeer string, link Entity) bool {
 	grants, _ := link.Field("grants")
+	return grantsHaveUnmatchablePathScope(localPeer, grants)
+}
+
+// grantsHaveUnmatchablePathScope is linkHasUnmatchablePathScope's scan over a grants list
+// as written — a link's `grants`, or the grants a caller asks a mint for (§5.4: "At mint,
+// at delegation, and at chain verification … MUST be refused", mintBounded).
+func grantsHaveUnmatchablePathScope(localPeer string, grants cbor.Value) bool {
 	for _, g := range asList(grants) {
 		if g.Kind != cbor.KindMap {
 			continue
@@ -1976,6 +2006,10 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 			return VerdictAuthzDeny
 		}
 	}
+	// -K K2 (core 0.8.4.13 §5.2): every other link test runs in §5.5's passes — (1) the
+	// structural pass over every link (the type, M3, NEVER_MATCH: chainStructurallyValid),
+	// (2) the format pass over every link (chainHasUnrunAddress), (3) the root's trust and
+	// (4) link by link from the leaf (verifyCollectedChain). The first failing test decides.
 	// -H H1: the type test is the first of verify_capability_chain's structural tests,
 	// so it precedes the format test below (a non-token link is 403, never the 400 an
 	// address inside it would otherwise draw). verifyCollectedChain asks it again.

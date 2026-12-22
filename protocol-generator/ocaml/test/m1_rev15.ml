@@ -134,8 +134,9 @@ let r2 ~check =
   let cc = establish p c in
   let reg ?expires_at pattern =
     let k, ks = Peer.mint_token p ~grantee_hash:(h c) ?expires_at ~grants:reg_grants () in
-    let s = register p cc ~by:c ~cap:(k, ks) ~manifest:(body pattern) pattern in
+    (* RE-POINTED 2026-12-09 (core 0.8.4.13 §6.1 step 2, -J): the body is bound BEFORE register, which records its hash; bound after, register recorded none and dispatch is 403. *)
     bind_body p pattern;
+    let s = register p cc ~by:c ~cap:(k, ks) ~manifest:(body pattern) pattern in
     (s, k)
   in
   let s, tk = reg "app/r2/rv" in
@@ -289,9 +290,10 @@ let r7 ~check =
   let c = Identity.of_seed (String.make 32 '\xe4') in
   let cc = establish p c in
   let tk, tks = Peer.mint_token p ~grantee_hash:(h c) ~grants:reg_grants () in
+  (* RE-POINTED 2026-12-09 (core 0.8.4.13 §6.1 step 2, -J): the body is bound BEFORE register, which records its hash; bound after, register recorded none and dispatch is 403. *)
+  bind_body p "app/r7/h";
   row ~check "R7 ANTECEDENT: register under T (T's grantee is the caller) -> 200"
     (register p cc ~by:c ~cap:(tk, tks) ~manifest:(body "app/r7/h") "app/r7/h") ok200;
-  bind_body p "app/r7/h";
   let g = grant_entity p "app/r7/h" in
   check "R7 ANTECEDENT: the grant's granter (the local peer) is not its parent's grantee (the caller)"
     (Option.bind g (fun g -> Model.bytes_field g "granter") = Some (h p.Peer.identity)

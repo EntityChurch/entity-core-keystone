@@ -228,7 +228,14 @@ signature and authority. `exclude: []` states no minimum and is well-typed; the 
 
 **D-9 (F149) and F126: ONLY §3.2's members.** `deliver_token` is EXTENSION-SUBSCRIPTION's,
 and a member nothing in §3.2 declares is an open-type field this check does not judge
-(§2.10): a peer MUST NOT refuse an extension's member at core member types. -/
+(§2.10): a peer MUST NOT refuse an extension's member at core member types.
+
+**Presence (core §3.2, §5.2 *Member types judges presence and cardinality*; oracle row
+`session_member_types_absent_required_member_invalid_request`).** `request_id`, `uri`,
+`operation` and `params` are not optional (§3.2's block declares no `optional` on them): an
+EXECUTE missing one is `400 invalid_request` here, the order's first step. BEFORE (until
+2026-12-09): `is` read an ABSENT member as well-typed, so no `request_id` and no `params` were
+served `200`, no `uri` answered `404 handler_not_found` and no `operation` `501`. -/
 def executeFieldsTyped (exec : Entity) : Bool :=
   let is (k : String) (ok : Value → Bool) : Bool :=
     match field exec k with | none => true | some v => ok v
@@ -261,7 +268,8 @@ def executeFieldsTyped (exec : Entity) : Bool :=
     | .map _ => (match mapGet v "uri" with | some (.text _) => true | _ => false)
                 && member v "operation" isText
     | _ => false
-  ["request_id", "uri", "operation", "audience"].all (is · isText)
+  ["request_id", "uri", "operation", "params"].all (fun k => (field exec k).isSome)
+    && ["request_id", "uri", "operation", "audience"].all (is · isText)
     && is "request_id" isNonEmptyText   -- D-11: "any non-empty string"
     -- -41-B G4 (DRAFT 6): `author` and `capability` are `system/hash`, judged at member
     -- types by whether they DECODE (§4.11's row: a truncated varint, an empty digest). An

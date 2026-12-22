@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import time
 
+from .capability import VALIDITY_SKEW_MS
 from .identity import Identity, peer_entity_of_public_key, peer_id_of_public_key
 from .model import Entity, Envelope
 
@@ -50,6 +51,7 @@ def responder_first_frame(identity: Identity, binding: bytes, channel: str) -> E
         "timestamp": now_ms(),
         "hash_formats": [HASH_FORMAT],
         "key_types": [KEY_TYPE],
+        "skew_ms": VALIDITY_SKEW_MS,  # §5.5: this verifier's declared S
     })
     proof, sig = session_proof(identity, "responder", binding, channel, hello)
     return Envelope.of(hello, identity.peer_entity, proof, sig)

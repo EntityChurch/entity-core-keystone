@@ -91,7 +91,9 @@ var floorTypeHashes = map[string]string{
 	// manifest as its block states it (no `extends`, `pattern` optional, + `constraint_keys`);
 	// each equal to the oracle's render of the spec's block at go 92d8350d (was dd2302c2…9935
 	// and cae7ff32…e2e7).
-	"system/handler":                  "ff85b74c69279650e303b920b324fc3828e54ac0594ec58341e60a6884641719",
+	// -J (core 0.8.4.13 §3.7): + `expression` (system/hash, optional); equal to the type
+	// floor rendered from the 0.8.4.13 text (was ff85b74c…1719).
+	"system/handler":                  "580b25a301788f341c39355fe73bc437b75f6969aca52271f622cbc4e12c7c25",
 	"system/handler/interface":        "a8b9f03f9692f9b39a1040dd2139afcf8a49b3746719ae5681a1dbd32f7e621a",
 	"system/handler/manifest":         "c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9",
 	"system/handler/operation-spec":   "60c6ae4d8e3291c0eba09b50a14c4679d6ed6204893fbedc4b6b0127a74dc32d",
@@ -116,7 +118,7 @@ var floorTypeHashes = map[string]string{
 	// the spec's block (go 14ac2151's type_system_*_match "local" hash):
 	// `operation` optional (core §3.11, NATIVE §10.7); required, dd3caa62…a70c.
 	"system/delivery-spec":   "dd6866ff29054b5cb22e4f39e705f6a60d0a4002cc0c379373659b2a99714e1e",
-	"system/deletion-marker": "2a887a7ed8cf9c479c1f5038e4ea8aa39108e1b5cf5c7850dff857968c068dc0",
+	"system/deletion-marker": "e165826008b460b1dc812e3a592621df068490aa8edf4a4cfb104e721c7e342f", // F354: `"fields": {}` as NTS §4.9 writes it (-C Am. 5 row 57); was 2a887a7e… (fields omitted)
 }
 
 // TestCoreTypeRegistryByteIdentical renders every §9.5 floor type from the

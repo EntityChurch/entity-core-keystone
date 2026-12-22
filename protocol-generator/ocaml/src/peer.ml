@@ -876,12 +876,28 @@ let mint_token (t : t) ~grantee_hash ?parent ?minted_under ?created_at ?expires_
    Answers [`Reply env], [`No_seam] (no reentrant connection: 503 service_unavailable),
    [`Closed] (it closed before the response: 503 connection_broken, §6.12) or
    [`Timeout] (the deadline expired; the caller surfaces 503 recv_timeout). *)
-let outbound_dispatch (t : t) (conn : conn) ~(uri : string) ~(operation : string)
+(* core 0.8.4.12 §6.8 `open_connection_only` / §6.12 `no_open_connection` (-I), the
+   [?open_connection_only] mark of the execution context this send is made under: "an
+   outbound dispatch made under the context MUST NOT begin a session (§4), or dial a
+   transport, to reach its target: it is carried by a session already established with the
+   target, in either direction, or it fails 503 no_open_connection (§6.12)" -- caller-side,
+   [`No_open_connection], and no frame is sent. This peer's ONLY outbound route is the
+   session the dispatching request arrived on ([conn.outbound], the §6.11 reentry seam): it
+   never dials from a dispatch, and it keeps no table of other live sessions it could send
+   on. So under the mark a send rides [conn] when that session is established and its other
+   end IS the target (the [audience] below), and is [`No_open_connection] otherwise -- a
+   target that is not the session's peer, or no session at all. A send over the session that
+   then fails answers as any send does ([`Closed] / [`Timeout]), never
+   [`No_open_connection], and the mark adds no resend (there is none). The mark is never
+   placed on the wire: nothing below writes it into the EXECUTE.
+   Unmarked, nothing changes: a target that is not the session's peer is still sent on the
+   session, as before. *)
+let outbound_dispatch (t : t) (conn : conn) ?(open_connection_only = false) ~(uri : string) ~(operation : string)
     ~(params : Model.entity) ?(resource : Cbor.t option) ?(deadline_ms : int64 option)
     ~(capability : Model.entity option)
     ~(granter_peers : Model.entity list) ~(capability_signatures : Model.entity list) ()
-    : [ `Reply of Model.envelope | `No_seam | `Closed | `Timeout ] =
-  let send : (Model.envelope -> [ `Reply of Model.envelope | `No_seam | `Closed | `Timeout ]) option =
+    : [ `Reply of Model.envelope | `No_seam | `Closed | `Timeout | `No_open_connection ] =
+  let send : (Model.envelope -> [ `Reply of Model.envelope | `No_seam | `Closed | `Timeout | `No_open_connection ]) option =
     match deadline_ms, conn.outbound, conn.outbound_within with
     | None, Some send, _ ->
         Some (fun req -> match send req with Some e -> `Reply e | None -> `Closed)
@@ -890,19 +906,25 @@ let outbound_dispatch (t : t) (conn : conn) ~(uri : string) ~(operation : string
         Some (fun req -> match within req d with `Reply e -> `Reply e | `Closed -> `Closed | `Timeout -> `Timeout)
     | _ -> None
   in
+  (* The audience is the peer the uri names; a peer-relative uri names the
+     session's other end, where the request is sent. *)
+  (* [uri] has passed dispatch_path at the one caller (dispatch-outbound refuses a
+     NO_PEER target with 400 invalid_path before it gets here), so [named] is a
+     peer-id. *)
+  let named = Capability.extract_peer ~local_peer:t.local_peer uri in
+  let audience =
+    if String.equal named t.local_peer then Option.value ~default:named conn.remote_peer_id else named
+  in
+  let rides_open_session =
+    conn.established && (not conn.ended)
+    && (match conn.remote_peer_id with Some r -> String.equal r audience | None -> false)
+  in
   match send with
+  | _ when open_connection_only && not rides_open_session -> `No_open_connection
+  | None when open_connection_only -> `No_open_connection
   | None -> `No_seam   (* no reentrant connection → seam unavailable *)
   | Some send ->
       let request_id = next_out_request_id conn in
-      (* The audience is the peer the uri names; a peer-relative uri names the
-         session's other end, where the request is sent. *)
-      (* [uri] has passed dispatch_path at the one caller (dispatch-outbound refuses a
-         NO_PEER target with 400 invalid_path before it gets here), so [named] is a
-         peer-id. *)
-      let named = Capability.extract_peer ~local_peer:t.local_peer uri in
-      let audience =
-        if String.equal named t.local_peer then Option.value ~default:named conn.remote_peer_id else named
-      in
       if Wire.names_connect_path uri then
         (* Amendment DRAFT 2 D-6, the sender's half (§4.2a MUST): a connect EXECUTE is SENT
            with no `author` and no `capability` -- and so no signature, no audience and
@@ -2228,6 +2250,19 @@ let mint_bounded (t : t) ?(included = []) ?(policy : (Cbor.t list * int64 option
   match mint_peers_refusal req_grants with
   | Some refusal -> refusal
   | None ->
+  (* core §5.4 (driven at 0.8.4.13): "a capability any of whose `handlers` or `resources`
+     scope patterns canonicalizes to NEVER_MATCH MUST be refused -- 400 invalid_path at an
+     authoring surface (§6.2 request / delegate)". Include OR exclude, as §5.5's pass reads
+     it; never `operations` or `peers`. After the readability 400s (a scope must read before
+     a pattern in it can be canonicalized) and BEFORE the subset bound's 403, which is an
+     authority answer to a capability that cannot exist.
+     BEFORE (until 2026-12-09): a requested `*/x` reached the subset bound and answered 403
+     scope_exceeds_authority -- or minted, where the caller's grant covered it (oracle
+     d5f4d5cb, capability/request_never_match_pattern_400_invalid_path).
+     PLANT P-NM: test/m1_r13.ml. *)
+  if Capability.grants_have_never_match ~local_peer:t.local_peer req_grants then
+    err 400 "invalid_path" ~message:"a requested handlers or resources pattern canonicalizes to NEVER_MATCH (section 5.4)"
+  else
   let bound_cap =
     match holder, parent with
     | None, _ -> Ok caller_cap
@@ -2410,7 +2445,26 @@ and capability_handler_as (t : t) ~included (exec : Model.entity)
   | "revoke" -> (
       match Option.bind params (fun p -> Model.bytes_field p "token") with
       | None -> err 400 "unexpected_params" ~message:"revoke: missing token"
-      | Some token_h when is_zero_hash token_h -> err 400 "unexpected_params" ~message:"revoke: zero token"
+      (* -C Am. 5 row 59 (ruled 2026-12-09, built ahead of its fold): ZERO_HASH is never a
+         content hash, so it names no token: 400 invalid_params.
+         BEFORE (until 2026-12-09): ZERO_HASH answered 400 unexpected_params. *)
+      | Some token_h when String.equal token_h Capability.zero_hash -> err 400 "invalid_params" ~message:"revoke: zero token"
+      (* core §1.2 ZERO_HASH ("no other byte string is the zero hash; judged as any other
+         system/hash at that site") and §5.2 (`params.data` is the handler's to judge):
+         `h''`, `h'00'`, 32 and 34 zero bytes are not the zero hash, and a `token` that does
+         not decode -- or decodes under the format this peer runs at the wrong width -- fails
+         revoke-request's input type: 400 invalid_params. A well-formed hash no token has
+         still writes its marker, 200; one under a format this peer does not run is not
+         judged here (it names nothing this peer can hold).
+         BEFORE (until 2026-12-09): [is_zero_hash] read EVERY all-zero byte string as the
+         zero hash, 400 unexpected_params (oracle d5f4d5cb,
+         capability/revoke_token_other_zero_spellings_400_invalid_params).
+         PLANT P-RZ: test/m1_r13.ml. *)
+      | Some token_h
+        when (match Capability.classify_hash token_h with
+              | Capability.H_malformed | Capability.H_wrong_width -> true
+              | _ -> false) ->
+          err 400 "invalid_params" ~message:"revoke: the token does not decode as a system/hash"
       (* Authorization is the ordinary check, already run by the dispatcher: the
          caller's presented capability covers system/capability:revoke on the target
          (landed section 6.2: "no carve-out, no granter-identity check"). D2 deletes case
@@ -2710,12 +2764,24 @@ let register (t : t) ~(authority : [ `Presented of Model.entity option | `Handle
           | _ ->
           let interface_rel = "system/handler/" ^ pattern in
           let abs rel = "/" ^ t.local_peer ^ "/" ^ rel in
+          (* core 0.8.4.13 §3.7 / §6.2 process_registration (-J): `expression` is
+             bound_hash(manifest.data.expression_path) -- the content hash of the expression
+             bound at `expression_path` WHEN REGISTER RAN, read at the path dispatch reads
+             ([entity_native_dispatch]: [Capability.canonicalize] in the local frame);
+             "absent when expression_path is absent or was unbound". Dispatch runs only
+             that expression (§6.1 step 2). BEFORE (until 2026-12-09): not recorded, and
+             dispatch evaluated whatever the path held at dispatch time. *)
+          let expression =
+            Option.bind expression_path (fun ep ->
+                Store.hash_at t.store ~path:(Capability.canonicalize ~local_peer:t.local_peer ep))
+          in
           (* (1) handler manifest (dispatch target) at the pattern path. *)
           let handler_e =
             Model.make ~typ:"system/handler"
               (Cbor.Map
                  ((Cbor.Text "interface", Cbor.Text interface_rel)
                   :: (match expression_path with Some p -> [ (Cbor.Text "expression_path", Cbor.Text p) ] | None -> [])
+                  @ (match expression with Some e -> [ (Cbor.Text "expression", Cbor.Bytes e) ] | None -> [])
                   @ (match internal_scope with Some s -> [ (Cbor.Text "internal_scope", s) ] | None -> [])
                   (* max_scope is the handler's SERVE BOUND (§6.3, 0.8.3.2): it must
                      survive onto the handler entity or serve_bound cannot see it. It
@@ -3032,6 +3098,18 @@ let signature_handler (t : t) ?included ~(caller_cap : Model.entity option) (exe
    handler_not_found". All three arms answered private spellings until 2026-10-01
    (501 no_handler_body, 404 expression_not_found, 501 unsupported_expression). Only
    reached after [dispatch] validated the handler's own grant. *)
+(* core 0.8.4.13 §6.1 step 2 (-J): "Run the expression `register` recorded [MUST]. The
+   binding at `expression_path` MUST have the hash the handler's `expression` records. A
+   binding with another hash, or a binding where `register` recorded none, is refused 403
+   permission_denied (§3.3) without invoking the evaluator ... An unbound `expression_path`
+   is §6.1's *No runnable body*, unchanged." Asked after the grant check (step 1, which
+   [dispatch] ran before calling here) and before the expression is even read for its kind,
+   so an unevaluable kind under a mismatched hash is the 403, not a 501 (§6.8 item 1: "a
+   dispatch runs only the expression `register` recorded", the grant step). A recorded
+   `expression` that is present and not bytes records no hash, and is refused as none.
+   BEFORE (until 2026-12-09): no hash was recorded or compared, so a party with tree write
+   at `expression_path` -- and not `register` -- changed the code a registered handler ran.
+   PLANT P-J: test/m1_r13.ml. *)
 let entity_native_dispatch (t : t) (handler_path : string) : outcome =
   match Store.get_at t.store ~path:handler_path with
   | None -> err 404 "handler_not_found" ~message:handler_path
@@ -3042,6 +3120,8 @@ let entity_native_dispatch (t : t) (handler_path : string) : outcome =
           let abs = Capability.canonicalize ~local_peer:t.local_peer expr_path in
           match Store.get_at t.store ~path:abs with
           | None -> err 501 "unsupported_operation" ~message:("expression_path names nothing: " ^ abs)
+          | Some expr when Model.bytes_field he "expression" <> Some expr.Model.hash ->
+              err 403 "permission_denied" ~message:("the expression bound is not the one register recorded: " ^ abs)
           | Some expr when String.equal expr.typ "compute/literal" -> (
               match Model.field expr "value" with
               | Some value ->
@@ -3179,9 +3259,25 @@ let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
         | Some (Cbor.Array l) -> (try `List (List.map Model.of_cbor l) with _ -> `Bad)
         | Some _ -> `Bad
       in
+      (* core 0.8.4.12 §6.8 `open_connection_only` (-I), the scaffold: `open_connection_only:
+         true` in params makes this handler MARK ITS OWN outbound sub-request ("added by a
+         handler to a sub-request it dispatches"), so the one send below is made under the
+         mark ([outbound_dispatch]). The field is in no authored contract yet (keystone logs
+         it as a finding); read as a boolean, and a present value that is not one is 400
+         invalid_params like every other malformed member here (fail closed: a mistyped
+         restriction never reads as its absence). The mark is never forwarded: the outbound
+         params are [value] alone. *)
+      let open_connection_only =
+        match Model.field p "open_connection_only" with
+        | None | Some (Cbor.Bool false) -> Ok false
+        | Some (Cbor.Bool true) -> Ok true
+        | Some _ -> Error "open_connection_only must be a boolean"
+      in
       match Model.field p "value", deadline with
       | None, _ -> err 400 "invalid_params" ~message:"dispatch-outbound requires value"
       | Some _, Error m -> err 400 "invalid_params" ~message:m
+      | Some _, Ok _ when Result.is_error open_connection_only ->
+          err 400 "invalid_params" ~message:"open_connection_only must be a boolean"
       | Some value, Ok _ when n_present <> 0 && n_present <> 3 ->
           ignore value;
           err 400 "invalid_params" ~message:"dispatch-outbound reentry authority is all-or-none"
@@ -3266,8 +3362,9 @@ let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
                 err 403 "capability_denied"
                   ~message:"outbound sub-dispatch not authorized by the handler grant"
               else
+                let open_connection_only = Result.value ~default:true open_connection_only in
                 match
-                  outbound_dispatch t conn ~uri:target ~operation ~params:inner ~resource
+                  outbound_dispatch t conn ~open_connection_only ~uri:target ~operation ~params:inner ~resource
                     ?deadline_ms ~capability:cred
                     (* The ancestors travel with the granters: [outbound_dispatch] puts both
                        in the envelope's [included]. *)
@@ -3279,6 +3376,9 @@ let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
                    transport that closed before the response. UNTIL X-10 both were
                    `no_outbound_seam`, a code no spec defines. PLANT X10p. *)
                 | `No_seam -> err 503 "service_unavailable" ~message:"no live section 6.11 reentry connection"
+                (* §6.12: caller-side, no frame was sent and no session was begun. *)
+                | `No_open_connection ->
+                    err 503 "no_open_connection" ~message:"open_connection_only: no session established with the target"
                 | `Closed -> err 503 "connection_broken" ~message:"the reentry connection closed before the response"
                 (* §6.11(c) expiry surfaces as recv_timeout (§7a.1b). *)
                 | `Timeout -> err 503 "recv_timeout" ~message:"outbound reentry exceeded deadline_ms"
@@ -3422,7 +3522,18 @@ let execute_mistyped (exec : Model.entity) : bool =
   in
   let delivery_spec = record [ ("uri", true, is_text); ("operation", false, is_text) ] in
   let present_not ok k = match Model.field exec k with None -> false | Some v -> not (ok v) in
-  present_not nonempty_text "request_id"
+  (* core 0.8.4.13 §5.2 *Member types judges presence*: "An absent required member is
+     refused here". §3.2 declares four required members of an EXECUTE -- `request_id`,
+     `uri`, `operation`, `params` -- so each, ABSENT, is 400 invalid_request at this step,
+     ahead of every later one (the address gate, the signature, handler resolution).
+     BEFORE (until 2026-12-09): "An ABSENT member is not judged here", so an EXECUTE with
+     no `uri` reached handler resolution (404), no `operation` the handler (501), and no
+     `request_id` or no `params` was served 200 (oracle d5f4d5cb,
+     session_layer/session_member_types_absent_required_member_invalid_request).
+     PLANT P-MT: test/m1_r13.ml. *)
+  let absent k = Model.field exec k = None in
+  List.exists absent [ "request_id"; "uri"; "operation"; "params" ]
+  || present_not nonempty_text "request_id"
   || List.exists (present_not is_text) [ "uri"; "operation"; "audience" ]
   (* -41-B G4 (DRAFT 6): member types judges a system/hash by whether it DECODES (a format
      varint and a non-empty digest; §4.11's "does not decode" row) -- `h''` or `h'02'` is

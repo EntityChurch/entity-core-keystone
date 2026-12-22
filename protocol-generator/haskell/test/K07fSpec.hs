@@ -187,8 +187,12 @@ spec = describe "pass 2 K-07f-1: -H, -F Amendment 3, -G Amendment 1, drifts 1 an
             let x = linkAs ty (hOwner h) (hClient h) Nothing [grantOf ["app/h3"] ["run"] ["*", "/*/*"]]
                 g = tok (hOwner h) (hOwner h) Nothing [] [(VText "minted_under", VBytes (entHash x))]
             Store.putEntity (peerStore (hPeer h)) x
-            bindAt h "app/h3-expr" (makeEntity "compute/literal" (VMap [(VText "value", VUInt 42)]))
-            bindAt h "app/h3" (makeEntity "system/handler" (VMap [(VText "interface", VText "system/handler/app/h3"), (VText "expression_path", VText "app/h3-expr")]))
+            -- core 0.8.4.13 §6.1 step 2 (-J): dispatch runs only the expression the
+            -- handler's `expression` records, so the fixture records it (as register
+            -- would). Before 2026-12-09 the handler carried no `expression`.
+            let lit = makeEntity "compute/literal" (VMap [(VText "value", VUInt 42)])
+            bindAt h "app/h3-expr" lit
+            bindAt h "app/h3" (makeEntity "system/handler" (VMap [(VText "interface", VText "system/handler/app/h3"), (VText "expression_path", VText "app/h3-expr"), (VText "expression", VBytes (entHash lit))]))
             bindOwnGrant h "app/h3" g
             now <- nowMsIO
             v <- either Left (const (Right ())) <$> ownGrantVerdict (hPeer h) now "app/h3"

@@ -644,7 +644,25 @@
 #         `chain_depth`, at the oracle's render of the block (go f87c55c8). The other two rows
 #         (§5.5's NEVER_MATCH pass, bare listing entries) are measured by the oracle, not here.
 #         PROOF_FLOOR unchanged.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2847}"
+#   2930 = 2026-12-09, M1 re-pin core 0.8.4.11 -> 0.8.4.13 (`m13Cases`, + 83): K1 10 (-K §5.7: a
+#         carrier is admitted for its own caveats, a link delegated from it is 403) · K2 13 (-K §5.2/§5.5:
+#         M3 in the structural pass, before the address-format pass; `m3Valid`) · J 10 (-J: `register`
+#         records `expression`; dispatch refuses another binding 403 permission_denied, unbound stays 501;
+#         the published block) · I 10 (-I `open_connection_only` through dispatch-outbound) · SD 4 (§6.9a
+#         item 4) · MT 5 (absent request_id/uri/operation/params -> 400 invalid_request) · RV 8 (revoke.token
+#         that does not decode -> 400 invalid_params; ZERO_HASH unchanged) · NM 7 (*/x at mint -> 400
+#         invalid_path) · VI 16 (a varint over nine bytes is malformed, three sites). RE-DERIVED, not counted:
+#         S13's carrier row deny -> allow (K1); E2a's system/handler pin ff85b74c… -> 580b25a3… (-J); R-d (7b)
+#         (A2), fRegister (F-7/F-8/F-9) and H-3's fixture bind the expression before `register` / record it
+#         (-J); G4m's member-types fixture carries `params`. PLANTED red in scratch copies, restored from a
+#         green copy: batch 1 (36 red, each item's own rows only) — K1a carrier denied again (S13 carrier +
+#         4 K1), K2 M3 out of the structural pass (3), J dispatch check off (3), I mark ignored (3), MT
+#         presence off (4), RV invalid_params arm off (6), NM mint check off (5), VI length bound off (7);
+#         batch 2 (19 red) — K1b the parent's readability dropped (4 K1 + 4 S13), J register records nothing
+#         (3 J + R-d 7b/A2 + F-7/F-8/F-9 x4), SD owner record dropped (SD + KD-K7). PROOF_FLOOR unchanged:
+#         `walk_allow_cons`/`walk_allow_head` re-derived for the gate without `delegationCaveatsReadable`,
+#         76 graded, standard axioms only.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2930}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

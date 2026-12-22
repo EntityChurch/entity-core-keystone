@@ -194,6 +194,12 @@ extension Peer {
         for key in ["max_scope", "internal_scope", "expression_path"] {
             if let v = manifest?.mapValue(key) { handlerFields.append((key, v)) }
         }
+        // core 0.8.4.13 -J (§6.2 `process_registration`): `expression: bound_hash(expression_path)`
+        // — the content hash of the expression bound there NOW, absent when none is bound (and
+        // when `expression_path` is absent). Dispatch runs only this expression (`expressionAdmission`).
+        if let ep = manifest?.mapValue("expression_path"), let bound = await expressionBoundHash(ep) {
+            handlerFields.append(("expression", .bytes(bound)))
+        }
         let handlerEntity = try Model.make(type: "system/handler", fields: handlerFields)
         // K9: the peer's own register of a compiled handler with no grant scope — writes 1 and 5.
         if case .ownAct = authority, manifest?.mapValue("expression_path") == nil,
@@ -560,7 +566,8 @@ extension Peer {
         // invalid_request, BEFORE the subset bound — 403 is reserved for real excess.
         // Then (0.8.3.21) a minted capability carries only peer-ids — a `peers` value
         // that decodes in a form §1.5 does not admit is 400 unsupported_key_type.
-        if let r = Capability.mintReadabilityRefusal(requested) ?? Capability.mintPeersRefusal(requested) {
+        if let r = Capability.mintReadabilityRefusal(requested) ?? Capability.mintPeersRefusal(requested)
+            ?? Capability.mintUnmatchablePatternRefusal(requested, localPeerID: localPeerID) {
             return try errorResponse(requestID: requestID, status: r.status, code: r.code)
         }
         guard let callerCap = ctx.callerCapability else {
@@ -678,10 +685,25 @@ extension Peer {
         guard let p = params(ctx.execute), let token = p.bytesAt("token") else {
             return try errorResponse(requestID: requestID, status: 400, code: "unexpected_params")
         }
-        // v7.62 §10: revoke-request.token MUST be non-zero (an all-zero hash is the
-        // null/create-only sentinel, never a real cap hash).
-        if token.allSatisfy({ $0 == 0 }) {
-            return try errorResponse(requestID: requestID, status: 400, code: "unexpected_params")
+        // `ZERO_HASH` ITSELF — the 33 bytes, recognized by value (§1.2) — is never a content hash,
+        // so it names no token: `400 invalid_params` (`-C` Am. 5 row 59, ruled 2026-12-09, built
+        // ahead of its fold). BEFORE (until 2026-12-09): `400 unexpected_params`.
+        if token == Capability.zeroHash {
+            return try errorResponse(requestID: requestID, status: 400, code: "invalid_params")
+        }
+        // core 0.8.4.13 §1.2 / §5.2 / §6.2 `revoke`: no other byte string is the zero hash; each
+        // is judged as any other `system/hash` at this site, and one that does not decode — empty,
+        // a code with no digest (`h'00'`), the floor code at a width other than 33 (32 or 34 zero
+        // bytes) — fails the operation's input type. `params.data` is the handler's to judge:
+        // `400 invalid_params`. (A well-formed hash naming no token is still a marker write, 200.)
+        // BEFORE (until 2026-12-09): `token.allSatisfy { $0 == 0 }` read `h''`, `h'00'` and every
+        // all-zero width as the zero hash, `400 unexpected_params`; a non-zero malformed token
+        // was written as a marker, 200.
+        switch Capability.hashRead(token) {
+        case .malformed, .wrongWidth:
+            return try errorResponse(requestID: requestID, status: 400, code: "invalid_params")
+        case .ok, .unrun, .zero:
+            break
         }
         let path = revocationMarkerPath(token)
         // §6.2 *`revoke` and `configure` are authorized on the path they write* (0.8.3.42):
@@ -750,7 +772,8 @@ extension Peer {
         guard let p = params(ctx.execute), let requested = p.arrayAt("grants") else {
             return try errorResponse(requestID: requestID, status: 400, code: "invalid_request")
         }
-        if let r = Capability.mintReadabilityRefusal(requested) ?? Capability.mintPeersRefusal(requested) {
+        if let r = Capability.mintReadabilityRefusal(requested) ?? Capability.mintPeersRefusal(requested)
+            ?? Capability.mintUnmatchablePatternRefusal(requested, localPeerID: localPeerID) {
             return try errorResponse(requestID: requestID, status: r.status, code: r.code)
         }
         guard let parentHash = p.bytesAt("parent") else {
@@ -984,6 +1007,18 @@ extension Peer {
             }
             deadlineMs = ms
         }
+        // core 0.8.4.12 -I (§6.8 `open_connection_only`), the scaffold's spelling: the oracle sets
+        // `open_connection_only: true` in params and this handler MARKS ITS OWN OUTBOUND
+        // SUB-REQUEST. (That param is in no authored contract yet — keystone logs it.) A present
+        // value that is not a boolean is `400 invalid_params`, before anything is sent. `false`
+        // removes nothing: a context that already carries the mark keeps it (no handler removes it).
+        var openConnectionOnly = ctx.openConnectionOnly
+        if let v = p.mapValue("open_connection_only") {
+            guard case let .bool(b) = v else {
+                return try errorResponse(requestID: requestID, status: 400, code: "invalid_params")
+            }
+            if b { openConnectionOnly = true }
+        }
         // The triple is ALL-OR-NONE (§7a.1): all three present selects the PRESENTED
         // arm, all three absent selects the AMBIENT arm, and a PARTIAL set is 400
         // invalid_params — a partial credential is malformed, not ambient. An empty
@@ -1040,6 +1075,34 @@ extension Peer {
             return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
         }
 
+        // THE ROUTE (core 0.8.4.12 -I, §6.8 / §6.12). Unmarked: the §6.13b reentry seam, the
+        // session the request arrived on, as before. MARKED (`open_connection_only`): the
+        // sub-request MUST NOT begin a session or dial — this peer never dials from here anyway —
+        // and rides a session ALREADY ESTABLISHED with its target, in either direction: the
+        // inbound one when the target is the peer at its other end (a peer-relative target is
+        // the caller, §6.11's seam), else another established session with the target
+        // (`openSessionSeam`). With none it fails `503 no_open_connection`, caller-side: no frame
+        // is sent and no session is begun. A send over the chosen session that fails answers as
+        // any send does (below: `connection_broken`, `recv_timeout`, `session_closing`), never
+        // `no_open_connection`, and is not resent.
+        var route = outbound
+        var routeAudience = ctx.sessionPeerID
+        if openConnectionOnly {
+            // The authorization gate above resolved the same target (`outboundTargetPeer`), so a
+            // `nil` here cannot be reached; it is refused as no open session, sending nothing.
+            guard let targetPeer = await outboundTargetPeer(target, ctx: ctx) else {
+                return try errorResponse(requestID: requestID, status: 503, code: "no_open_connection")
+            }
+            if targetPeer == ctx.sessionPeerID {
+                route = outbound
+            } else if let seam = openSessionSeam(to: targetPeer) {
+                route = seam
+                routeAudience = targetPeer
+            } else {
+                return try errorResponse(requestID: requestID, status: 503, code: "no_open_connection")
+            }
+        }
+
         // We AUTHOR the reentry EXECUTE with our own key (author = us == grantee), sign
         // it, and bundle the reentry cap + its granter peers + our author identity + the
         // cap signatures + our exec signature into `included` (self-contained chain).
@@ -1055,7 +1118,7 @@ extension Peer {
         let outExec = try Wire.buildExecute(
             requestID: Wire.freshRequestID(), uri: target, operation: op, params: outParams,
             author: identity.identityHash, capability: hasCred ? capEnt?.contentHash : nil,
-            resourceTargets: nil, audience: ctx.sessionPeerID)
+            resourceTargets: nil, audience: routeAudience)
         let execSig = try identity.signatureEntity(target: outExec.hash)
         var execIncluded: [BuiltEntity] = []
         if hasCred, let c = capEnt {
@@ -1077,7 +1140,7 @@ extension Peer {
         let outEnvBytes = try Wire.encodeEnvelope(root: outExec, included: execIncluded)
         let respEnv: Envelope
         do {
-            respEnv = try await outbound(outEnvBytes, deadlineMs)
+            respEnv = try await route(outEnvBytes, deadlineMs)
         } catch OutboundError.recvTimeout {
             // §6.11(c) expiry surfaces as `recv_timeout` (§7a.1b), 503 — the deadline
             // the caller set, not a fault of this peer's.
@@ -1134,6 +1197,23 @@ extension Peer {
     /// handed that alone cannot resolve a single link — every credential then reads as
     /// invalid and the legitimate reentry is refused. The bundle merges them in, plus
     /// whatever the store already holds for the chain.
+    /// §1.4 `target_peer` of a sub-dispatch's `target`, ONE reading for the authorization gate
+    /// (`authorizeOutboundSubDispatch`) and the route (`open_connection_only`, core 0.8.4.12 -I):
+    /// `extract_peer(uri, local_peer_id)`, and where that is the local peer (a peer-relative
+    /// target), the CALLER — the destination of the §6.11 seam. The caller's `system/peer`
+    /// resolves through the REQUEST'S VIEW (D8); one that does not resolve is `nil`, a refusal —
+    /// never the local peer as the destination (BEFORE, 2026-10-11: it stayed `localPeerID`, and
+    /// Dimension 4 then passed vacuously on the default `{include: [local]}`).
+    func outboundTargetPeer(_ target: String, ctx: HandlerContext) async -> String? {
+        let localPeerID = identity.peerID
+        let targetPeerID = Capability.extractPeer(target, localPeerID: localPeerID)
+        guard targetPeerID == localPeerID, let callerHash = ctx.callerIdentityHash else { return targetPeerID }
+        var callerPeer = ctx.included[HashKey(callerHash)]
+        if callerPeer == nil { callerPeer = await store.getByHash(callerHash) }
+        guard let cp = callerPeer else { return nil }
+        return Capability.peerIDOf(cp)
+    }
+
     func authorizeOutboundSubDispatch(
         target: String, operation: String, cred: Entity?, granters: [Entity],
         capSigs: [Entity], ancestors: [Entity] = [], ctx: HandlerContext
@@ -1159,17 +1239,7 @@ extension Peer {
         // NO_PEER (a target dispatch_path refuses) is never equal to `localPeerID`, so it never
         // takes the caller-fallback below, and `peersMatch` refuses it in every grant. The
         // handler answers it 400 invalid_path before this gate is reached (D DRAFT 2 item 1).
-        var targetPeerID = Capability.extractPeer(target, localPeerID: localPeerID)
-        if targetPeerID == localPeerID, let callerHash = ctx.callerIdentityHash {
-            // The caller's `system/peer` resolves through the REQUEST'S VIEW (D8). One that
-            // does not resolve is a REFUSAL — never the local peer as the destination
-            // (BEFORE, 2026-10-11: it stayed `localPeerID`, and Dimension 4 then passed
-            // vacuously on the default `{include: [local]}`).
-            var callerPeer = ctx.included[HashKey(callerHash)]
-            if callerPeer == nil { callerPeer = await store.getByHash(callerHash) }
-            guard let cp = callerPeer, let pid = Capability.peerIDOf(cp) else { return false }
-            targetPeerID = pid
-        }
+        guard let targetPeerID = await outboundTargetPeer(target, ctx: ctx) else { return false }
 
         var bundle = ctx.included
         // `ancestors` (§7a.1 `reentry_ancestors`, 0.8.3.39): the credential's parent links.

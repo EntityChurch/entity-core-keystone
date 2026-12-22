@@ -141,6 +141,7 @@ module_names      = "Hierarchical.UpperCamelCase" # EntityCore.Codec.CBOR, Entit
 file_names        = "MatchModulePath"          # src/EntityCore/Codec/CBOR.hs for module EntityCore.Codec.CBOR (Cabal convention)
 
 [build]
+external_inputs = ["ffi-generator/c-abi/entity-core-codec-ffi-c", "ffi-generator/c-abi/spec"]   # out-of-tree sources this peer's build reads; tools/s3-gate.py hashes them with the tree and fails on an undeclared one
 build_tool        = "cabal"                    # cabal-install + a .cabal file; cabal.project.freeze is the committed lockfile (S11)
 build_command     = "cabal build"
 test_command      = "cabal test"               # hspec via cabal test-suite; also `cabal run conformance` for the corpus harness

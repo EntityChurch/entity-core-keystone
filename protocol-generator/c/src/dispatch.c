@@ -1548,7 +1548,7 @@ static void cap_revoke(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
     size_t tn = 0;
     const uint8_t *th = params ? ec_ent_bytes(params, "token", &tn) : NULL;
     if (!th) { outcome_err(out, 400, "unexpected_params", "revoke: missing token"); ec_entity_unref(params); return; }
-    if (is_zero_bytes(th, tn)) { outcome_err(out, 400, "unexpected_params", "revoke: zero token"); ec_entity_unref(params); return; }
+    if (is_zero_bytes(th, tn)) { outcome_err(out, 400, "invalid_params", "revoke: zero token") /* -C Am. 5 row 59 */; ec_entity_unref(params); return; }
     char *hex = ec_hex(th, tn);
     size_t rn = (hex ? strlen(hex) : 0) + 48;
     char *marker_rel = malloc(rn);

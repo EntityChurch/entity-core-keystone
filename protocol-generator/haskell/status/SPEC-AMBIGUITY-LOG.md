@@ -726,3 +726,33 @@ already 92/92 `ecs` and 89/89 `tls13` here before any change: every fix below is
 - **Tests:** `test/Draft6Spec.hs` +6, (K-02d-1 a) a stall past the deadline after the decision ends the session at it
   with no byte, (K-02d-1 b) a 1 s stall under a 1.5 s deadline leaves the drain 0.5 s; per binding. Red x6 before
   (GotTimeout), green after. `run-s2.sh` floor 1147 -> 1153.
+
+## 2026-12-09 — the M1 re-pin core `0.8.4.11 → 0.8.4.13`: readings taken where the text did not decide
+
+Built: -K K1 (§5.7, the carrier admitted; its caveats read when a link is delegated from it), -K K2 (§5.2 *The
+order*'s four passes, M3 in the structural pass), -J (§3.7 / §6.1 step 2 / §6.2: `expression` recorded at register,
+dispatch runs only it), -I (§6.8 `open_connection_only`, §6.12 `no_open_connection`), and the oracle-driven rows
+(member types' presence, revoke's other zero spellings, `NEVER_MATCH` at mint, §7.3 *One encoding*, the author's
+deadline before every chain refusal, the oversize frame on an established session). Tests: `test/Repin0813Spec.hs`,
+LiveSpec's -I block. Readings (ours, each fail-closed, each for arch to overrule):
+
+- **-I, the gate order.** A marked dispatch-outbound runs §1.4's PD-2 authorization first (`403 capability_denied`),
+  then looks for an open session (`503 no_open_connection`). §6.8 does not order the two.
+- **-I, the scaffold field.** `open_connection_only` other than a boolean in dispatch-outbound's params is
+  `400 invalid_params`, nothing sent (the field is in no authored contract; reading it as absent would widen).
+- **-I, "a session already established with the target, in either direction".** The serving session when its
+  authenticated peer is the target, else any established session in the peer's in-memory index
+  (`peerOpenSessions`, kept by `recordConnection`) whose peer is the target and whose outbound seam is up. Target
+  ids compare as text: a non-canonical spelling matches no session (`no_open_connection`). A closing session is
+  still established; a send on it answers `503 session_closing`, as any send does.
+- **-J, the order inside dispatch.** A bound expression whose hash is not the recorded one is `403
+  permission_denied` even when its kind is one this peer cannot evaluate (`501`): step 2 precedes evaluation.
+- **`NEVER_MATCH` at mint (§5.4).** At `request` / `delegate`, after the readability (`400 invalid_request`) and
+  the `peers`-form refusals, before the subset bound (`403`). `configure` is not given the rule: §5.4 names
+  `request` / `delegate` as the authoring surfaces.
+- **revoke's token (§1.2, §5.2).** Every token that does not decode or has a wrong width is `400 invalid_params`,
+  not only the zero spellings; `ZERO_HASH` itself keeps `400 unexpected_params` (-C Am. 5 row 59, not folded); a
+  well-formed token under a format this peer does not run still writes its marker (`200`), unchanged.
+- **§4.11, the oversize frame.** After establishment the declared body is skipped and the session continues
+  whether or not anything is in flight (the text permits closing only after establishing nothing admitted is
+  outstanding; this peer's in-flight count drops at its own write, which is not the caller's view).

@@ -28,6 +28,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A REFUSAL REACHED BY `throw` INTO A GENERIC CATCH IS NOT THE REFUSAL THE SOURCE APPEARS TO STATE — and the clause that states it can be DEAD CODE that has never once run
 - A REFUSAL THAT EXISTS BUT CANNOT BE REACHED IS A §4.9(c) SILENT DROP — check that the answer path is REACHABLE, not just present
 - THE §2.4a NEGATIVE HALF NEEDS A CONSTRUCTOR, NOT AN ASSERTION — a refusal observed through the raw primitive is the bypass the rule exists to forbid
+- A STOCK Ed25519/Ed448 VERIFIER IS NOT §7.3's EXACT SET — and OpenSSL's Ed448 is COFACTORED, so a refusal set bolted in front of it still accepts too much
 - TWO SITES FOR ONE REFUSAL, AND ONLY THE ONE THAT RUNS FIRST IS OBSERVABLE — so correcting the other is a measurable NO-OP that reads as "the fix did not work."
 - THE TWO ML-KEM PROVIDERS UNDER THE C-ABI, AS MEASURED — seed formats, the ek check, and where an NNhfs implementation diverges
 - A BYTES-FED COUNTER IS NOT §4.10(g)'S COUNT — a transport message still arriving cannot be judged until it is whole, so a sans-IO channel needs a second counter, and a read mark alone can be held still
@@ -806,3 +807,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   rejected, rightly: that writes a persistence obligation into the core. **The rule that holds:** non-persistence
   must be safe by construction; when a loss widens authority, the fix is that ABSENCE REFUSES, never that something must
   survive. **Enforcement point:** the probe (a measurement) until arch rules K-P-13; then a census check expecting `403`.
+
+- **A STOCK Ed25519/Ed448 VERIFIER IS NOT §7.3's EXACT SET — and OpenSSL's Ed448 is COFACTORED, so a refusal set bolted in front of it still accepts too much.** Found 2026-12-09 (catch-up batch 2, python). python's `verify_ed25519` was a bare
+  `cryptography` (OpenSSL) call: it answered `200` to a capability link signed with the identity point as `A` and `R`,
+  `S = 0` (go `f2aa28ee`'s `request_path_signature_strict_verification_exact_set`; absent at `227ca862`, so python's
+  `0F` there was silent on it). **Mechanism:** OpenSSL decides the cofactorless equation for Ed25519 and nothing
+  else of the set — no small-order refusal. For **Ed448 it does not even decide the equation as the set needs:** its
+  curve448 is decaf-based, the 4-torsion is quotiented away, and it ACCEPTED `ed448-strict`'s
+  `mixed_order_A_cofactored_only` and `mixed_order_R` after the three byte-level refusals were in front of it. So
+  Ed448 is decided whole in python (`_edwards_strict.ed448_verify_strict`, RFC 8032 affine arithmetic). **Any peer whose
+  Ed448 is an OpenSSL binding has this defect** (most scripting-language crypto wraps OpenSSL). **Enforcement point:**
+  the unit test that runs both keystone corpora against the peer's own verify function
+  (`python/tests/peer/test_strict_verification.py` is the pattern: every vector's `expect`, accept AND refuse); a
+  catch-up peer runs it before its census. A census row covers Ed25519 links only.

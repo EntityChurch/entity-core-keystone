@@ -7,7 +7,7 @@
   `.dedicated` thread (blocking recv never starves the compute pool). The reader
   demuxes inbound frames by root type — an EXECUTE_RESPONSE is routed to its awaiting
   outbound caller by `request_id` (an `IO.Promise`); an EXECUTE is dispatched on the
-  task pool so a handler that originates an outbound EXECUTE (§6.13(b)) and awaits its
+  task pool, at `Task.Priority.max` (see `readLoop`), so a handler that originates an outbound EXECUTE (§6.13(b)) and awaits its
   response does NOT block the reader. Either end may send an EXECUTE once the session
   is established (§4.1): the same loop serves a session this peer accepted and one it
   dialed. Encrypt-and-write is one step under one lock (§6.11 (a′), `Session.sendStream`).
@@ -282,8 +282,21 @@ partial def readLoop (cio : ConnIO) (onExecute : Envelope → IO Unit) : IO Loop
       let admitted ← cio.inflight.atomically do
         if ← cio.closeSent.get then pure false
         else modify (· + 1); pure true
+      -- Dispatched at `Task.Priority.max`, so an admitted request waits for the next FREE
+      -- pool worker, never FIFO behind every default-priority task already queued. Lean's
+      -- pool is FIFO within a priority and its width is not fixed: at most the host's
+      -- hardware threads, and it grows only when an enqueue finds no idle worker, so a burst
+      -- of queued work can run on however few workers already existed. BEFORE (until
+      -- 2026-12-09): default priority, so an admitted request started only after the whole
+      -- queue ahead of it, about (queued / width) task-holds — Selftest S5 §4.0(3) (256 ×
+      -- 300 ms queued, 3000 ms budget) answered at 2401 ms at width 32, but the burst left the
+      -- pool at 15 / 10 / 3 workers in some CPU-contended runs (that queue then drained in
+      -- 6.0 s / 7.8 s / 25.8 s, and the first iteration went red). Now the answer follows one
+      -- hold (~300 ms) at any width; the planted defect (`conn.closing` set at their CLOSE)
+      -- still turns that row 503 ×3.
       if admitted then
         let _ ← IO.asTask (tryFinally (onExecute env) (cio.inflight.atomically (modify (· - 1))))
+          Task.Priority.max
     readLoop cio onExecute
 
 /-- Answer one inbound EXECUTE through the peer's dispatch (§4.8): per-request

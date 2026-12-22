@@ -357,8 +357,9 @@ let b4a ~check =
   let cc = establish p c in
   let reg ?expires_at ?created_at pattern =
     let k, ks = Peer.mint_token p ~grantee_hash:(h c) ?created_at ?expires_at ~grants:reg_grants () in
-    let s = register p cc ~by:c ~cap:(k, ks) ~manifest:(body pattern) pattern in
+    (* RE-POINTED 2026-12-09 (core 0.8.4.13 §6.1 step 2, -J): the body is bound BEFORE register, which records its hash; bound after, register recorded none and dispatch is 403. *)
     bind_body p pattern;
+    let s = register p cc ~by:c ~cap:(k, ks) ~manifest:(body pattern) pattern in
     (s, k)
   in
   let s, tk = reg "app/b4/h" in
@@ -377,8 +378,9 @@ let b4a ~check =
   let s, _ = reg ~expires_at:(Int64.add n 3_600_000L) "app/b4/long" in
   row ~check "B4 ANTECEDENT: register under a token valid for an hour -> 200" s ok200;
   row ~check "B4 ANTECEDENT: ... its handler runs -> 200" (call p cc ~by:c "app/b4/long") ok200;
-  ignore (register_demo p "app/b4/self" (body "app/b4/self"));
+  (* RE-POINTED 2026-12-09 (core 0.8.4.13 §6.1 step 2, -J): the body is bound BEFORE register, which records its hash; bound after, register recorded none and dispatch is 403. *)
   bind_body p "app/b4/self";
+  ignore (register_demo p "app/b4/self" (body "app/b4/self"));
   row ~check "B4 ANTECEDENT: a handler the peer registered itself (no parent) runs -> 200" (call p cc ~by:c "app/b4/self") ok200;
   (* A grant whose parent resolves nowhere in durable state: S-7 reads it as revoked. *)
   let orphan, _ =
@@ -462,11 +464,12 @@ let b5 ~check =
   check "B5 ANTECEDENT: before register, the store holds neither link nor C1's or C's system/peer"
     (not (held root.Model.hash || held leaf.Model.hash || held c1.Identity.peer_entity.Model.hash || held c.Identity.peer_entity.Model.hash));
   let cc = establish p c in
+  (* RE-POINTED 2026-12-09 (core 0.8.4.13 §6.1 step 2, -J): the body is bound BEFORE register, which records its hash; bound after, register recorded none and dispatch is 403. *)
+  bind_body p "app/b5/h";
   row ~check "B5 register under a delegated chain (L -> C1 -> C) -> 200"
     (wire p cc ~by:c ~uri:"system/handler" ~op:"register" ~params:(reg_req ~manifest:(body "app/b5/h") "app/b5/h")
        ~target:"system/handler/app/b5/h" ~cap_h:leaf.Model.hash
        [ root; rts; leaf; lfs; lpe p; c1.Identity.peer_entity; junk; junk_sig ]) ok200;
-  bind_body p "app/b5/h";
   check "B5 both links are durable" (held root.Model.hash && held leaf.Model.hash);
   let slot (who : Identity.t) (target : Model.entity) = "/" ^ who.Identity.peer_id ^ "/system/signature/" ^ Model.hex target.Model.hash in
   check "B5 each link's verified signature is bound at its granter's slot"

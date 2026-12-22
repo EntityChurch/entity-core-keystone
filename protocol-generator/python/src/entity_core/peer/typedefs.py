@@ -78,7 +78,7 @@ def _type_def(
     d: dict[str, Any] = {"name": name}
     if extends is not None:
         d["extends"] = extends
-    if fields:
+    if fields is not None:
         d["fields"] = {fname: fspec for fname, fspec in fields}
     if layout:
         d["layout"] = list(layout)
@@ -353,7 +353,7 @@ def _core_type_defs() -> list[dict]:
             ("operation", _opt(_fref("primitive/string"))),
             ("uri", _fref("system/tree/path")),
         ]),
-        _type_def("system/deletion-marker"),
+        _type_def("system/deletion-marker", fields=[]),  # F354: publishes fields: {}
     ]
 
 

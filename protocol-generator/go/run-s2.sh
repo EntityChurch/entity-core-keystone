@@ -326,7 +326,11 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        a future created_at is not_yet_valid before an expired or empty interval (red before).
 #  483 = 0.8.4.11 §5.5, 2026-12-08: + K-08l-1 the stored-authority walker applies created_at at every
 #        link, entry and root included (k08l_test.go) — a past not_before no longer hides it (red before).
-FLOOR="${GO_TEST_FLOOR:-483}"
+#  496 = M1 re-pin 0.8.4.11 → 0.8.4.13, 2026-12-09: + thirteen rows (m1_08413_test.go) — -K K1/K2,
+#        -J (two), -I open_connection_only (three), the §6.9a seed records, member types'
+#        required members (two), revoke's other zero spellings, */x at mint, §7.3's varint
+#        One encoding at three sites; each planted red. TestS13's carrier row inverted (K1).
+FLOOR="${GO_TEST_FLOOR:-496}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

@@ -316,17 +316,26 @@ let read_loop ?(on_other : Model.envelope -> unit = fun _ -> ()) ?(on_response :
     | exception _ -> `Ended
     | `Close -> `Peer_close
     | `Oversize declared ->
-        (* §4.10(a): the 413 is always emitted. With an admitted request in flight the
-           peer MUST NOT close (§4.11), so exactly the declared length is discarded and
-           the loop continues; idle, this peer takes its choice and closes. *)
+        (* §4.10(a): the 413 is always emitted, and on an established session the declared
+           body is SKIPPED without buffering it ([Session.discard]: one transport message at
+           a time) and the session continues -- whether or not this peer counts a request in
+           flight. §4.11: "Continuing is therefore the only disposition that is conformant on
+           every connection, and a peer that closes must first establish that nothing
+           admitted is outstanding"; SUITE §7 (f) binds arm (c). A request the caller still
+           awaits may already be answered on this side, so this peer's own in-flight count
+           cannot establish that, and it no longer closes on it. Before establishment
+           nothing changes (§4.2 governs; that loop is not this one).
+           BEFORE (until 2026-12-09): idle by [inflight_count], this peer closed after the
+           413; with a fast request answered before the oversize prefix was read, the caller
+           saw the session end under a request it still awaited (oracle d5f4d5cb,
+           session_layer/core_preadmission_multiplex_inflight_survives: broken pipe).
+           PLANT P-OV: test/m1_rules.ml R-j's rewritten rows. *)
         let status, code = Wire.pre_admission_refusal Wire.Frame_too_large in
         refuse_pre_admission io ~request_id:"" ~status ~code;
-        if inflight_count io > 0 then
-          (match Session.discard s declared with
-           | () -> loop ()
-           | exception Session.Abort _ -> `Abort
-           | exception _ -> `Ended)
-        else `Ended
+        (match Session.discard s declared with
+         | () -> loop ()
+         | exception Session.Abort _ -> `Abort
+         | exception _ -> `Ended)
     | `Frame payload -> (
         match Wire.envelope_of_frame payload with
         | exception _ when refused_frame_is_response payload ->

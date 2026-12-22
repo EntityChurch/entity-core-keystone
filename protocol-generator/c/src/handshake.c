@@ -65,7 +65,8 @@ ec_status ec_hs_responder_first_frame(const ec_identity *id, const uint8_t bindi
               kv(m, "protocols", one_text_array(EC_HS_PROTOCOL)) &&
               kv(m, "timestamp", ec_int_u(ec_now_ms())) &&
               kv(m, "hash_formats", one_text_array(EC_HS_HASH_FORMAT)) &&
-              kv(m, "key_types", one_text_array(EC_HS_KEY_TYPE));
+              kv(m, "key_types", one_text_array(EC_HS_KEY_TYPE)) &&
+              kv(m, "skew_ms", ec_int_u(EC_VALIDITY_SKEW_MS));   /* §5.5: this verifier's declared S */
     if (!ok) { ec_value_free(m); return EC_ERR_OOM; }
     ec_entity *hello = NULL;
     ec_status st = ec_entity_make_owning(EC_HS_HELLO_TYPE, m, &hello);

@@ -92,6 +92,10 @@ let overrides =
     ("system/peer", "fea300f94cf967a54bbabec15a7c3484c2de197f4df7944acb1494c729a4c553");
     ("system/delivery-spec", "dd6866ff29054b5cb22e4f39e705f6a60d0a4002cc0c379373659b2a99714e1e");
     ("system/protocol/error", "9d4fd215bfd959da470a072326125e9ce90211a39ecaf4c0adfdf63349c1d5a7");
+    (* F354 / -C Am. 5 row 57 (2026-12-09): `"fields": {}` as NTS 4.9 writes it, equal to the
+       type floor rendered from the text (type-registry-core-vectors); the harvest corpus omits
+       `fields` (2a887a7e...), which arch ruled wrong. *)
+    ("system/deletion-marker", "e165826008b460b1dc812e3a592621df068490aa8edf4a4cfb104e721c7e342f");
     ("system/protocol/connect/hello", "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3");
     ("system/protocol/connect/authenticate", "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371");
     (* The fold (0.8.3.28 §3.8) declares `channel` and `declarations` WITHOUT optional:
@@ -111,7 +115,12 @@ let overrides =
        it -- no `extends`, `pattern` optional, + `constraint_keys`. Each equal to the go
        pilot's pin, the oracle's render of the spec's block at go 92d8350d (the shared corpus
        still carries dd2302c2...9935 and cae7ff32...e2e7). *)
-    ("system/handler", "ff85b74c69279650e303b920b324fc3828e54ac0594ec58341e60a6884641719");
+    (* core 0.8.4.13 §3.7 (-J, 2026-12-09): system/handler gains `expression` (system/hash,
+       optional) -- ff85b74c...1719 -> 580b25a3...7c25, the digest of the type floor rendered
+       from the 0.8.4.13 text, given to this round as the expected floor. The oracle
+       at go d5f4d5cb still publishes ff85b74c...: its type census reads 1 FAIL here until go
+       publishes the new block. *)
+    ("system/handler", "580b25a301788f341c39355fe73bc437b75f6969aca52271f622cbc4e12c7c25");
     ("system/handler/manifest", "c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9");
     (* core 0.8.4.11 §3.11 (2026-12-08, K-08r-1 R4; oracle f87c55c8's
        type_system_bounds_match: "field chain_depth: in the block (primitive/uint?), not

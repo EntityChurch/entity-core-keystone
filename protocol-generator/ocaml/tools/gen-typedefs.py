@@ -109,6 +109,7 @@ OVERRIDES = {
                     'resource_limits': {'TypeRef': 'system/resource-limits', 'Optional': True}}},
     'system/handler': {'Name': 'system/handler',
          'Fields': {'constraint_keys': {'Optional': True, 'ArrayOf': {'TypeRef': 'primitive/string'}},
+                    'expression': {'TypeRef': 'system/hash', 'Optional': True},
                     'expression_path': {'TypeRef': 'system/tree/path', 'Optional': True},
                     'interface': {'TypeRef': 'system/tree/path'},
                     'internal_scope': {'Optional': True, 'ArrayOf': {'TypeRef': 'system/capability/grant-entry'}},
@@ -203,6 +204,10 @@ HEADER = r'''(* GENERATED from test-vectors type-registry-shapes.json (the cross
    ONE ADDITION (2026-12-08, core 0.8.4.11 §3.11, K-08r-1 R4): system/bounds is the spec's
    block -- + `chain_depth: {type_ref: "primitive/uint", optional: true}` (the shared corpus
    cd0b0a87...422d -> the block af53b402...f05e, pinned in test/type_registry.ml).
+   ONE ADDITION (2026-12-09, core 0.8.4.13 §3.7, -J): system/handler gains `expression:
+   {type_ref: "system/hash", optional: true}` -- the hash of the expression bound at
+   `expression_path` when `register` ran (ff85b74c...1719 -> 580b25a3...7c25, the type floor
+   rendered from the 0.8.4.13 text; pinned in test/type_registry.ml).
    THE HAND EDITS ARE NOW THE GENERATOR'S (2026-12-08): every type above that differs from
    the shared shapes is a full replacement in tools/gen-typedefs.py's OVERRIDES table, and
    the connect session-proof is in its order, so `python3 protocol-generator/ocaml/tools/gen-typedefs.py`

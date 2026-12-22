@@ -78,7 +78,13 @@ spec = describe "S-13: delegation_caveats fail closed, on every link (post-0.8.3
     , (Nothing, known, Allow, "antecedent: a known caveat on the presented token")
     , (nullKnown, Nothing, Allow, "antecedent: a known caveat that is null reads as absent (§5.7)")
     , (unknown, Nothing, Deny, "an unknown caveat on a parent")
-    , (Nothing, unknown, Deny, "an unknown caveat on the presented token (no child to check it against)")
+    -- core 0.8.4.13 §5.7 (-K K1): "The carrier itself is not denied for its own
+    -- caveats. They are read when a link is delegated from it." SUPERSEDED in place:
+    -- until 2026-12-09 this row read "an unknown caveat on the presented token (no
+    -- child to check it against)" and wanted Deny.
+    , (Nothing, unknown, Allow, "the carrier of an unknown caveat, presented with no child beneath it, is admitted (K1)")
+    , (Nothing, notMap, Allow, "the carrier of a delegation_caveats that is not a map, no child beneath it, is admitted (K1)")
+    , (Nothing, ndIllTyped, Allow, "the carrier of no_delegation: 0 (not a bool), no child beneath it, is admitted (K1)")
     , (illTyped, Nothing, Deny, "a known caveat of the wrong type")
     , (ndIllTyped, Nothing, Deny, "no_delegation that is not a bool")
     , (notMap, Nothing, Deny, "delegation_caveats that is not a map")

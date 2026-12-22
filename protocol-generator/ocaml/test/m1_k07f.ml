@@ -139,10 +139,15 @@ let h3 typ c =
   let mid = link ~typ ~parent:r ~granter:x ~grantee:w wide in
   Store.put_entity p.Peer.store mid;
   let pat = "app/k07f/h3" in
+  (* RE-POINTED 2026-12-09 (core 0.8.4.13 §6.1 step 2, -J): the handler entity written here
+     stands in for register's write, so it carries the `expression` register records (the
+     hash of the bound body); without it dispatch is 403 permission_denied. *)
+  let body = Model.make ~typ:"compute/literal" (m [ ("value", Cbor.Uint 7L) ]) in
   Store.bind p.Peer.store ~path:(abs p pat)
     (Model.make ~typ:"system/handler"
-       (m [ ("interface", Cbor.Text ("system/handler/" ^ pat)); ("expression_path", Cbor.Text (pat ^ "-expr")) ]));
-  Store.bind p.Peer.store ~path:(abs p (pat ^ "-expr")) (Model.make ~typ:"compute/literal" (m [ ("value", Cbor.Uint 7L) ]));
+       (m [ ("interface", Cbor.Text ("system/handler/" ^ pat)); ("expression_path", Cbor.Text (pat ^ "-expr"));
+            ("expression", Cbor.Bytes body.Model.hash) ]));
+  Store.bind p.Peer.store ~path:(abs p (pat ^ "-expr")) body;
   let g, gs = Peer.mint_token p ~grantee_hash:(h p.Peer.identity) ~minted_under:mid.Model.hash ~grants:[] () in
   Store.bind p.Peer.store ~path:(Capability.grant_path_for ~local_peer:p.Peer.local_peer pat) g;
   Store.bind p.Peer.store ~path:(abs p ("system/signature/" ^ Model.hex g.Model.hash)) gs;

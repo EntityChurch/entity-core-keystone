@@ -175,6 +175,17 @@ type dispatchCtx struct {
 	// which no request and no wire route reaches.
 	ownBehalf    bool
 	handlerGrant Entity
+
+	// openConnectionOnly is §6.8's `open_connection_only` (core 0.8.4.12 -I): while set,
+	// an outbound dispatch made under this context MUST NOT begin a session or dial — it
+	// rides a session already established with its target (openSessionWith) or fails 503
+	// no_open_connection. It is NEVER read from the wire: every context runChain and the
+	// connect route build leave it false ("an inbound EXECUTE starts a context without
+	// it"). A handler that dispatches under a marked context passes it on, and none
+	// clears it. This peer's one outbound dispatch is dispatch-outbound's, which also
+	// marks its own sub-request when its params ask (GUIDE scaffold); it has no internal
+	// sub-dispatch and no deliver_to delivery, so there is no other inheritor today.
+	openConnectionOnly bool
 }
 
 // accessAuthority is §14.4's `authority_of_this_access(request, ctx)` (core -F Am. 5
@@ -600,7 +611,7 @@ func (p *Peer) deriveSeedGrants(remotePeer Entity, remotePeerID string) cbor.Val
 // deadline > 0 applies GUIDE-CONFORMANCE §7a.1b's per-request deadline; timedOut
 // reports its expiry, which the caller surfaces as recv_timeout.
 func (p *Peer) outboundDispatch(c *conn, uri, operation string, params Entity, capability Entity, granterPeers, capSigs []Entity, resource cbor.Value, deadline time.Duration) (env Envelope, ok bool, timedOut bool) {
-	if c.outbound == nil {
+	if c == nil || c.outbound == nil {
 		return Envelope{}, false, false
 	}
 	requestID := c.nextOutRequestID()
@@ -856,6 +867,19 @@ func (p *Peer) entityNativeDispatch(handlerPath string) outcome {
 	expr, ok := p.store.GetAt(abs)
 	if !ok {
 		return errOutcome(501, "unsupported_operation", "expression_path names nothing: "+abs)
+	}
+	// -J (core 0.8.4.13 §6.1 entity-native dispatch step 2; §6.8 item 1): "Run the
+	// expression `register` recorded [MUST]." Reached only after step 1 (the handler
+	// grant, validateOwnGrantCode in runChain). A binding whose hash is not the handler's
+	// recorded `expression` — or a binding where `register` recorded none (absent, or not
+	// a byte string: nothing a register writes) — is 403 permission_denied WITHOUT
+	// invoking the evaluator: "the code did not come through register, and the grant is
+	// evidence only for code that did". An unbound expression_path stays §6.1's *No
+	// runnable body* (501, above).
+	// BEFORE (until 2026-12-09): whatever was bound at expression_path at dispatch time
+	// ran, so tree write at that path (without `register`) replaced the handler's body.
+	if recorded, ok := he.Bytes("expression"); !ok || !bytesEqual(recorded, expr.Hash) {
+		return errOutcome(403, "permission_denied", "the expression bound at expression_path is not the one register recorded")
 	}
 	if expr.Type == "compute/literal" {
 		if value, ok := expr.Field("value"); ok {

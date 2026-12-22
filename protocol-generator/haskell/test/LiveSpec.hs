@@ -120,6 +120,40 @@ outboundParams extra =
         )
     )
 
+-- | dispatch-outbound aimed at @target@ (any §1.4 spelling).
+outboundTo :: Text -> [(Value, Value)] -> Entity
+outboundTo target extra =
+  makeEntity
+    "primitive/any"
+    ( VMap
+        ( [ (VText "target", VText target)
+          , (VText "operation", VText "echo")
+          , (VText "value", VMap [(VText "ping", VUInt 1)])
+          ]
+            ++ extra
+        )
+    )
+
+-- | 'reentryCred' minted by @granter@ (the peer the dispatch is aimed at) to the peer.
+reentryCredBy :: Identity -> H -> [(Value, Value)]
+reentryCredBy cl h =
+  let sc xs = VMap [(VText "include", VArray (map VText xs))]
+      g = VMap [(VText "handlers", sc ["*"]), (VText "resources", sc ["*", "/*/*"]), (VText "operations", sc ["*"]), (VText "peers", sc ["*"])]
+      cap =
+        makeEntity
+          "system/capability/token"
+          ( VMap
+              [ (VText "granter", VBytes (idIdentityHash cl))
+              , (VText "grantee", VBytes (idIdentityHash (hOwner h)))
+              , (VText "grants", VArray [g])
+              , (VText "created_at", VUInt 1)
+              ]
+          )
+   in [ (VText "reentry_capability", entityToCbor cap)
+      , (VText "reentry_granter", entityToCbor (idPeerEntity cl))
+      , (VText "reentry_cap_signature", entityToCbor (signEntity cl cap))
+      ]
+
 -- | The §7a.2a reentry credential, minted by the CLIENT — the connection's
 -- authenticated remote — to the peer: "you may dispatch back to me". Since Q-R R8
 -- (2026-10-03) these rows run on an ESTABLISHED connection, so the §6.11 seam's
@@ -178,15 +212,7 @@ expectRefusal sock st code = do
     GotEnv env -> let (_, s, c) = statusCode env in (s, c) `shouldBe` (st, Just code)
     other -> expectationFailure ("expected a " ++ show st ++ " coded frame, got " ++ show other)
 
--- | The session closes: this side sees the other end's CLOSE (a graceful close,
--- §4.0) or the transport's end.
-expectEof :: WConn -> IO ()
-expectEof sock = do
-  g <- readFrameT 3000000 sock
-  case g of
-    GotEof -> pure ()
-    GotClose -> pure ()
-    other -> expectationFailure ("expected the session to close, got " ++ show other)
+-- (expectEof, the idle-close row's helper, went with that row on 2026-12-09.)
 
 -- ── R-h transport rows: a dialled session whose remote the test drives ─────────
 
@@ -251,8 +277,13 @@ spec = do
           GotEnv env -> let (rid, st, _) = statusCode env in (rid, st) `shouldBe` ("held", 200)
           other -> expectationFailure ("the in-flight request lost its response: " ++ show other)
 
-    -- PLANT J2: always drain (never close). PLANT J3: never decrement the count.
-    it "(2) antecedent: oversize on an IDLE connection (a request already answered) -> 413, then close" $
+    -- core 0.8.4.13 §4.11 / SUITE §7 CORE-PREADMISSION-REFUSAL-1 (f), M1 re-pin item
+    -- 11: after establishment the oversize frame's declared body is skipped and the
+    -- session continues, idle or not. SUPERSEDED in place: until 2026-12-09 this row was
+    -- "(2) antecedent: oversize on an IDLE connection (a request already answered) ->
+    -- 413, then close" (option (b)), and the close raced the caller's in-flight view.
+    -- PLANT J2′: restore the idle close → red.
+    it "(2) oversize on an IDLE established session (a request already answered) -> 413, the declared body is skipped, and the session continues (a new request -> 200)" $
       withLive $ \h sock -> do
         sendEnv sock (execEnv h "e1" "system/validate/echo" "echo" (makeEntity "primitive/any" (VMap [])))
         g <- readFrameT bound sock
@@ -262,7 +293,13 @@ spec = do
         threadDelay 100000 -- the count is released just after the response write
         _ <- sendRaw sock oversizeHeader
         expectRefusal sock 413 "payload_too_large"
-        expectEof sock
+        sent <- sendRaw sock (BS.replicate (maxFrame + 1) 0)
+        sent `shouldBe` True
+        sendEnv sock (execEnv h "e2" "system/validate/echo" "echo" (makeEntity "primitive/any" (VMap [])))
+        g2 <- readFrameT bound sock
+        case g2 of
+          GotEnv env -> let (rid, st, _) = statusCode env in (rid, st) `shouldBe` ("e2", 200)
+          other -> expectationFailure ("the session did not continue after the 413: " ++ show other)
 
     -- §4.0 (0.8.3.26): a CLOSE that is not on a frame boundary is a malformed
     -- message — the session ends with NO byte, whatever is in flight (nothing the
@@ -277,6 +314,60 @@ spec = do
         case g of
           GotEof -> pure ()
           other -> expectationFailure ("expected the session to end with no byte, got " ++ show other)
+
+  -- core 0.8.4.13 §6.8 `open_connection_only` / §6.12 `no_open_connection` (-I, M1
+  -- re-pin item 4), through the §7a scaffold: `open_connection_only: true` in
+  -- dispatch-outbound's params marks the handler's own outbound sub-request.
+  -- PLANT I1: ignore the mark (ride the serving session whatever the target) → (I1) red.
+  -- PLANT I2: answer every marked dispatch 503 no_open_connection → (I2) (I3) red.
+  -- PLANT I4: read a non-boolean mark as absent → (I4) red.
+  describe "-I: open_connection_only — a marked dispatch rides an open session or fails 503 no_open_connection" $ do
+    let mark = [(VText "open_connection_only", VBool True)]
+    it "(I1) no session with the target: 503 no_open_connection, and no frame reaches anyone" $
+      withLive $ \h sock -> do
+        let z = ident 0x77
+        sendEnv sock (execEnv h "i1" "system/validate/dispatch-outbound" "dispatch" (outboundTo ("/" <> idPeerId z <> "/system/validate/echo") (reentryCredBy z h ++ mark)))
+        g <- readFrameT bound sock
+        case g of
+          GotEnv env -> statusCode env `shouldBe` ("i1", 503, Just "no_open_connection")
+          other -> expectationFailure ("expected the 503, got " ++ show other)
+        -- No stray EXECUTE: the follow-up echo's answer is the very next frame (a
+        -- short-timeout read is not usable here — this harness reports an interrupted
+        -- read as GotEof; see DX1).
+        sendEnv sock (execEnv h "i1b" "system/validate/echo" "echo" (makeEntity "primitive/any" (VMap [(VText "ping", VUInt 1)])))
+        g2 <- readFrameT bound sock
+        case g2 of
+          GotEnv env -> let (rid, st, _) = statusCode env in (rid, st) `shouldBe` ("i1b", 200)
+          other -> expectationFailure ("expected the echo's 200 next, got " ++ show other)
+    it "(I2) the target is the session's peer: the sub-request rides the open session and is relayed (200); the mark is not on the wire" $
+      withLive $ \h sock -> do
+        out <- admitHeld h sock "i2" mark
+        let onWire = case out of
+              Just req -> case entData (envRoot req) of
+                VMap kvs -> any ((== VText "open_connection_only") . fst) kvs
+                  || maybe False (\pe -> case entData pe of VMap pk -> any ((== VText "open_connection_only") . fst) pk; _ -> False) (entityField (envRoot req) "params")
+                _ -> False
+              Nothing -> True
+        onWire `shouldBe` False
+        answer (hClient h) sock out
+        g <- readFrameT bound sock
+        case g of
+          GotEnv env -> let (rid, st, _) = statusCode env in (rid, st) `shouldBe` ("i2", 200)
+          other -> expectationFailure ("the marked dispatch was not relayed: " ++ show other)
+    it "(I3) a send over the open session that fails answers as any send does (503 recv_timeout), never no_open_connection" $
+      withLive $ \h sock -> do
+        _ <- admitHeld h sock "i3" (mark ++ [(VText "deadline_ms", VUInt 300)])
+        g <- readFrameT bound sock
+        case g of
+          GotEnv env -> statusCode env `shouldBe` ("i3", 503, Just "recv_timeout")
+          other -> expectationFailure ("expected 503 recv_timeout, got " ++ show other)
+    it "(I4) open_connection_only that is not a boolean -> 400 invalid_params, nothing sent" $
+      withLive $ \h sock -> do
+        sendEnv sock (execEnv h "i4" "system/validate/dispatch-outbound" "dispatch" (outboundParams (reentryCred h ++ [(VText "open_connection_only", VText "yes")])))
+        g <- readFrameT bound sock
+        case g of
+          GotEnv env -> statusCode env `shouldBe` ("i4", 400, Just "invalid_params")
+          other -> expectationFailure ("expected 400, got " ++ show other)
 
   -- Post-0.8.3.30 D DRAFT 2 item 1, §4 row (a), live: "nothing is dispatched" is
   -- observable here as no reentry EXECUTE reaching the client's socket. The target is

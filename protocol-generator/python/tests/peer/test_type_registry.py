@@ -69,7 +69,7 @@ FLOOR_TYPE_HASHES = {
     "system/bounds": "af53b40263acc7eb6ec66237cc7bfc3a82da24ba18e11443e1a43fba836af05e",
     "system/resource-limits": "a506c55bda1df601290c11700a2b6321f3032ec6f0dcbded64b82cfeda608bd1",
     "system/delivery-spec": "dd6866ff29054b5cb22e4f39e705f6a60d0a4002cc0c379373659b2a99714e1e",
-    "system/deletion-marker": "2a887a7ed8cf9c479c1f5038e4ea8aa39108e1b5cf5c7850dff857968c068dc0",
+    "system/deletion-marker": "e165826008b460b1dc812e3a592621df068490aa8edf4a4cfb104e721c7e342f",  # F354: fields: {} (-C Am. 5 row 57); was 2a887a7e… (fields omitted)
 }
 
 

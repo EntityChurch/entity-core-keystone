@@ -8,10 +8,10 @@ package peer
 // "fields that only add remain MUST-ignore" asks a verifier to classify a field it
 // does not know, and that is routed back (our packet -06-c, L-17).
 //
-// The rule is read per LINK, not per parent→child step: the landed walk consults a
-// parent's caveats only when it has a child, so an unknown caveat on the presented
-// token itself was never looked at. A restriction the verifier cannot read is a
-// restriction it cannot honour, wherever it sits.
+// SUPERSEDED by -K K1 (core 0.8.4.13 §5.7, 2026-12-09): the rule is read per parent→child
+// step again — "an unknown key in a link's caveats denies every link delegated from it
+// … The carrier itself is not denied for its own caveats." (Until then it was read per
+// LINK, so an unknown caveat on the presented token itself denied it.)
 //
 // Malformed is unreadable too: a delegation_caveats that is not a map, or a known
 // caveat of the wrong type, used to read as "no caveat" (fail open).
@@ -74,7 +74,12 @@ func TestS13DelegationCaveatsFailClosed(t *testing.T) {
 		{nil, known, VerdictAllow, "antecedent: a known caveat on the presented token"},
 		{nullKnown, nil, VerdictAllow, "antecedent: a known caveat that is null reads as absent (§5.7)"},
 		{unknown, nil, VerdictAuthzDeny, "an unknown caveat on a parent"},
-		{nil, unknown, VerdictAuthzDeny, "an unknown caveat on the presented token (no child to check it against)"},
+		// -K K1 (core 0.8.4.13 §5.7): the carrier is not denied for its own caveats; they
+		// deny every link delegated from it. INVERTED 2026-12-09 (was VerdictAuthzDeny,
+		// S-13's per-link reading) — and the malformed shapes on the leaf likewise.
+		{nil, unknown, VerdictAllow, "an unknown caveat on the presented token: no link is delegated from it"},
+		{nil, notMap, VerdictAllow, "a non-map delegation_caveats on the presented token"},
+		{nil, ndIllTyped, VerdictAllow, "no_delegation not a bool on the presented token"},
 		{illTyped, nil, VerdictAuthzDeny, "a known caveat of the wrong type"},
 		{ndIllTyped, nil, VerdictAuthzDeny, "no_delegation that is not a bool"},
 		{notMap, nil, VerdictAuthzDeny, "delegation_caveats that is not a map"},

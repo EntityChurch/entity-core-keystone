@@ -102,12 +102,20 @@ public final class HandlerContext: @unchecked Sendable {
     /// every context dispatch builds (a wire request always serves its caller). Distinct from
     /// `handlerGrant`, which is the TARGET handler's own grant.
     public let ownBehalfGrant: Entity?
+    /// core 0.8.4.12 -I (§6.8 `open_connection_only` `[MUST]`): while set, an outbound dispatch
+    /// made under this context MUST NOT begin a session or dial; it rides a session already
+    /// established with its target, in either direction, or fails `503 no_open_connection`
+    /// (§6.12). Every sub-request dispatched under the context inherits it and no handler removes
+    /// it. It is NEVER on the wire: every context dispatch builds for an inbound EXECUTE starts
+    /// without it (`false`), whatever the EXECUTE carries.
+    public let openConnectionOnly: Bool
     init(execute: Entity, included: [HashKey: Entity], pattern: String, suffix: String,
          resourceTarget: Capability.ResourceTarget?, callerIdentityHash: [UInt8]?,
          callerCapability: Entity?, handlerGrant: Entity? = nil,
          serveBound: [Capability.GrantEntry]?, callerFrame: String? = nil, outbound: OutboundDispatch?,
          sessionPeerID: String? = nil, matchedGrant: Capability.GrantEntry? = nil,
-         ownBehalfGrant: Entity? = nil) {
+         ownBehalfGrant: Entity? = nil, openConnectionOnly: Bool = false) {
+        self.openConnectionOnly = openConnectionOnly
         self.execute = execute; self.included = included; self.pattern = pattern
         self.suffix = suffix; self.resourceTarget = resourceTarget
         self.callerIdentityHash = callerIdentityHash; self.callerCapability = callerCapability
@@ -514,6 +522,35 @@ public actor Peer {
         return Peer.compiledNoGrantScope(h)
     }
 
+    /// core 0.8.4.13 -J: the content hash of what is bound at a handler's `expression_path` now —
+    /// `register`'s `bound_hash(manifest.data.expression_path)` and dispatch's binding, one read.
+    /// `nil` when nothing is bound, when the value is not a path (text), or when it canonicalizes
+    /// to `neverMatch` (§5.4: such a path is never resolved against the tree).
+    func expressionBoundHash(_ expressionPath: CBORValue?) async -> [UInt8]? {
+        guard let t = expressionPath?.textValue else { return nil }
+        let path = Capability.canonicalize(t, frame: localPeerID)
+        guard path != Capability.neverMatch else { return nil }
+        return await store.hashAt(path: path)
+    }
+
+    /// What -J's dispatch step 2 decides for the handler resolved at `pattern` (absolute).
+    enum ExpressionAdmission: Equatable {
+        /// Not an entity-native handler, or its `expression_path` is unbound (→ §6.1's 501), or the
+        /// binding is the expression `register` recorded.
+        case proceed
+        /// A binding whose hash differs from the recorded `expression`, or one where `register`
+        /// recorded none (absent, or not a byte string) → 403 permission_denied.
+        case refuse
+    }
+
+    func expressionAdmission(pattern: String) async -> ExpressionAdmission {
+        guard let h = await store.getAt(path: pattern), h.type == "system/handler",
+              let ep = h.data.mapValue("expression_path") else { return .proceed }
+        guard let bound = await expressionBoundHash(ep) else { return .proceed }
+        guard let recorded = h.data.bytesAt("expression"), recorded.elementsEqual(bound) else { return .refuse }
+        return .proceed
+    }
+
     /// §6.5 item 1's exception and §6.2's install rule, ONE predicate (M1 alignment A3): a
     /// COMPILED handler (no `expression_path`) whose grant scope is empty (`grantScopeEmpty` —
     /// `requested_scope` and `internal_scope` only; `max_scope` never counts). Install asks it of
@@ -603,6 +640,7 @@ public actor Peer {
         let s = Session(); sessions[id] = s; return s
     }
     func dropSession(_ id: Int) async {
+        sessionSeams[id] = nil
         guard let s = sessions.removeValue(forKey: id) else { return }
         await recordEnded(s)
     }
@@ -643,13 +681,34 @@ public actor Peer {
     /// The INITIATOR's half of establishment: its `authenticate` answered 200, after it had
     /// authenticated the responder from the first frame (§4.7). From here an EXECUTE the
     /// responder sends on the session is served like any other (§4.1 symmetry).
-    func establishInitiatorSession(_ id: Int, remotePeerID: String, remoteIdentityHash: [UInt8]) async {
+    func establishInitiatorSession(_ id: Int, remotePeerID: String, remoteIdentityHash: [UInt8],
+                                   outbound: OutboundDispatch? = nil) async {
         let s = session(id)
         s.role = .initiator
         s.established = true
         s.remotePeerID = remotePeerID
         s.remoteIdentityHash = remoteIdentityHash
+        if let o = outbound { sessionSeams[id] = o }
         await recordEstablished(s)
+    }
+
+    /// core 0.8.4.12 -I: each ESTABLISHED session's outbound seam (the transport's "send an
+    /// EXECUTE over this session and await its answer"), by session id, whichever end began it.
+    /// Set when the session establishes, removed when it is dropped. Read only by
+    /// `openSessionSeam`, which is how an outbound dispatch under `open_connection_only` finds a
+    /// session already established with its target instead of beginning one.
+    private var sessionSeams: [Int: OutboundDispatch] = [:]
+
+    /// The seam of a session ALREADY ESTABLISHED with `peerID`, in either direction (§6.8
+    /// `open_connection_only`), or `nil` — never a dial. Lowest session id first, so the choice
+    /// is stable.
+    func openSessionSeam(to peerID: String) -> OutboundDispatch? {
+        for id in sessionSeams.keys.sorted() {
+            guard let s = sessions[id], s.established, !s.ended, s.remotePeerID == peerID,
+                  let seam = sessionSeams[id] else { continue }
+            return seam
+        }
+        return nil
     }
 
     /// A fresh session id for an initiator session. Negative, so it can never collide with a
@@ -762,6 +821,9 @@ public actor Peer {
         // §3.13: a session that just established gets its `system/connection` entry, written
         // before the response goes out.
         if sess.established, sess.connectionPath == nil { await recordEstablished(sess) }
+        // -I: the session's outbound seam, known once it is established (the responder's half;
+        // the initiator's is `establishInitiatorSession`'s), for `open_connection_only`'s route.
+        if sess.established, sessionSeams[connID] == nil, let o = outbound { sessionSeams[connID] = o }
         return DispatchResult(response: response, included: included)
     }
 
@@ -998,6 +1060,17 @@ public actor Peer {
         let ownGrant = await validateOwnGrant(pattern: handlerPatternRel)
         let grantless = ownGrant == nil ? await isNoGrantScopeHandler(pattern: handlerPatternRel) : false
         if ownGrant == nil && !grantless {
+            return (try? errorResponse(requestID: reqID, status: 403, code: "permission_denied")) ?? fallbackError()
+        }
+        // core 0.8.4.13 -J (§6.1 entity-native dispatch step 2, §6.8 item 1): an entity-native
+        // handler runs ONLY the expression `register` recorded. After the grant check (step 1):
+        // a binding at `expression_path` whose hash is not the handler's recorded `expression`,
+        // or a binding where `register` recorded none, is `403 permission_denied`, and the
+        // evaluator is not invoked — the code did not come through `register`, and the grant is
+        // evidence only for code that did. An UNBOUND `expression_path` is §6.1's *No runnable
+        // body*, `501` below, unchanged. (This peer has no evaluator, so a binding that matches
+        // reaches the same `501`.)
+        if case .refuse = await expressionAdmission(pattern: resolved.pattern) {
             return (try? errorResponse(requestID: reqID, status: 403, code: "permission_denied")) ?? fallbackError()
         }
 

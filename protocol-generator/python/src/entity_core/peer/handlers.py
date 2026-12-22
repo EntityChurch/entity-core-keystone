@@ -874,7 +874,7 @@ class CapabilityHandler:
         if token_h is None:
             return Outcome.err(400, "unexpected_params", "revoke: missing token")
         if _is_zero_hash(token_h):
-            return Outcome.err(400, "unexpected_params", "revoke: zero token")
+            return Outcome.err(400, "invalid_params", "revoke: zero token")  # -C Am. 5 row 59
         marker_rel = "system/capability/revocations/" + token_h.hex()
         if not p.check_grant_covers("system/capability", "revoke", resource_target(marker_rel),
                                     ctx.caller_cap if ctx.has_cap else None, cap_resolve(ctx.included, p.store)):

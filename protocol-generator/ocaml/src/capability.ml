@@ -1306,7 +1306,21 @@ let delegation_caveats_readable (link : Model.entity) : bool =
    target, so a forward-dated link within its cap was refused at the sender.
    PLANT (measured 2026-11-27): ignore [as_sender] -> 4 red (m1_fold39 "37A A-b" and the
    three "RA A-b" rows). *)
+(* core 0.8.4.13 §5.7 (-K K1): "an unknown key in a link's caveats denies every link
+   delegated from it, 403 capability_denied ... The carrier itself is not denied for its own
+   caveats. They are read when a link is delegated from it (`check_delegation_caveats`)" --
+   and so is a non-map block and an ill-typed defined caveat, which "check_delegation_caveats
+   says so before it reads any caveat". So the readability test is HERE, on the PARENT, and
+   nowhere on a link's own caveats.
+   BEFORE (until 2026-12-09, S-13 rev 3): [chain_verdict] asked [delegation_caveats_readable]
+   of EVERY link, the leaf included, so the carrier of an unknown key, presented alone with
+   grants covering the request, was 403 (oracle d5f4d5cb,
+   security/restriction_caveat_carrier_admitted).
+   PLANT P-K1 (the per-link carrier test put back in [chain_verdict]): test/m1_r13.ml's
+   header. *)
 let check_delegation_caveats ?(as_sender = false) ~(f : int64) ~(parent : Model.entity) ~(child : Model.entity) ~(depth : int) () : bool =
+  if not (delegation_caveats_readable parent) then false
+  else
   match Model.field parent "delegation_caveats" with
   | None -> true
   | Some caveats ->
@@ -1378,7 +1392,11 @@ let carries_minted_under (e : Model.entity) : bool =
    excluded ["*/secret"] -- an exclude no matcher reads -- verified, and a request for a
    scope the grant's OTHER entry covered was answered 200 (oracle f87c55c8,
    security/chain_resources_never_match_exclude_no_resource_denied). *)
-let link_has_never_match_pattern ~local_peer (e : Model.entity) : bool =
+(* [grants_have_never_match ~local_peer grants]: the same reading over a raw `grants` list,
+   shared with the authoring surfaces (core 0.8.4.13 §5.4: "At mint, at delegation, and at
+   chain verification ... 400 invalid_path at an authoring surface (§6.2 request /
+   delegate)"; [Peer.mint_bounded]). *)
+let grants_have_never_match ~local_peer (grants : Cbor.t list) : bool =
   let patterns_of scope =
     match scope with
     | Some (Cbor.Map _ as s) ->
@@ -1386,19 +1404,21 @@ let link_has_never_match_pattern ~local_peer (e : Model.entity) : bool =
         arr "include" @ arr "exclude"
     | _ -> []
   in
+  List.exists
+    (fun g ->
+      match g with
+      | Cbor.Map _ ->
+          List.exists
+            (function
+              | Cbor.Text p -> String.equal (canonicalize ~local_peer p) never_match
+              | _ -> false)
+            (patterns_of (Model.map_get g "handlers") @ patterns_of (Model.map_get g "resources"))
+      | _ -> false)
+    grants
+
+let link_has_never_match_pattern ~local_peer (e : Model.entity) : bool =
   match Model.field e "grants" with
-  | Some (Cbor.Array grants) ->
-      List.exists
-        (fun g ->
-          match g with
-          | Cbor.Map _ ->
-              List.exists
-                (function
-                  | Cbor.Text p -> String.equal (canonicalize ~local_peer p) never_match
-                  | _ -> false)
-                (patterns_of (Model.map_get g "handlers") @ patterns_of (Model.map_get g "resources"))
-          | _ -> false)
-        grants
+  | Some (Cbor.Array grants) -> grants_have_never_match ~local_peer grants
   | _ -> false
 
 (* collect_authority_chain (§5.5) — walk to root via parent hashes. *)
@@ -1490,6 +1510,24 @@ let multisig_structure_ok (cap : Model.entity) (mg : multi_granter) : bool =
   && Int64.compare mg.threshold 2L >= 0
   && Int64.compare mg.threshold (Int64.of_int n) <= 0
   && not (has_duplicate_signers mg.signers)
+
+(* M3 as a STRUCTURAL test of one collected link (§3.6, §5.5's first pass): its granter is a
+   multi-granter whose structure fails [multisig_structure_ok] -- not root-only, fewer than
+   two signers, a duplicate signer, or a threshold outside [2, n]. A single-signature link
+   has no M3 test.
+   core 0.8.4.13 §5.2 *The order* (-K K2): "every other link test, in §5.5's passes: 1. over
+   every link, the structural tests: the type, M3, and a path-scope pattern that
+   canonicalizes to NEVER_MATCH (403 capability_denied); 2. over every link, the format of
+   every address it carries (400 unsupported_content_hash_format); 3. the root's trust; 4.
+   link by link from the leaf ...". So M3 is asked of every link BEFORE the format pass.
+   BEFORE (until 2026-12-09): M3 was asked only inside [verify_multisig_root] (root trust,
+   pass 3) and the per-link walk (pass 4), so a root with threshold 1 above a leaf whose
+   granter is under 0x02 answered the format pass's 400 (oracle d5f4d5cb,
+   security/chain_structural_pass_precedes_format_pass). PLANT P-K2: test/m1_r13.ml. *)
+let m3_violation (e : Model.entity) : bool =
+  match multi_granter_of_entity e with
+  | Some mg -> not (multisig_structure_ok e mg)
+  | None -> false
 
 (* verify_multisig_root (§3.6 M3 / §5.5 M4·M6). ALLOW only if the quorum is
    well-formed, the LOCAL PEER is among the signers and has signed (landed M6: a
@@ -1650,6 +1688,8 @@ let chain_verdict ?root_peer ?(carried = false) ~local_peer ~store (capability :
      it ([link_has_never_match_pattern]). PLANT P-R1 (drop this arm) -> the oracle's
      security/chain_resources_never_match_exclude_no_resource_denied answers 200 again. *)
   | Ok chain when List.exists (link_has_never_match_pattern ~local_peer) chain -> Chain_denied
+  (* M3 over every link, the same structural pass (core 0.8.4.13 §5.2, [m3_violation]). *)
+  | Ok chain when List.exists m3_violation chain -> Chain_denied
   (* B C-10 (§5.2 step 3, one row in §5.2a): a presented capability that carries
      `minted_under` is refused 403 capability_denied -- at ANY link of the presented
      chain, not the leaf alone (a stored grant reached as an ancestor is presented too).
@@ -1716,8 +1756,10 @@ let chain_verdict ?root_peer ?(carried = false) ~local_peer ~store (capability :
               (* CAP-6a FIRST (§6.2, 0.8.1): a PRESENT but unrepresentable temporal
                  field is malformed -- [Model.uint_field] would read it as absent. *)
               if not (temporal_fields_representable current) then ok := false;
-              (* S-13 (rev 3): a restriction this peer cannot read denies. *)
-              if not (delegation_caveats_readable current) then ok := false;
+              (* S-13 (rev 3): a restriction this peer cannot read denies -- since core
+                 0.8.4.13 §5.7 (-K K1), the PARENT's, when this link is delegated from it,
+                 inside [check_delegation_caveats] below; a link's own caveats deny nothing
+                 of the link itself. *)
               if i < n - 1 then begin
                 let parent = List.nth chain (i + 1) in
                 match link_granter_peer ~resolve_fn ~local_peer current,
@@ -1944,6 +1986,12 @@ let verify_request ?(deadline_passed = false) ~local_peer ~store (env : Model.en
                 | `Too_deep -> Req_chain_too_deep
                 | `Unrun -> Req_unsupported_format
                 | `Unreachable -> Req_authz_deny
+                (* core 0.8.4.13 §5.2 (-K K2): "Then the `minted_under` test, over that
+                   collection; then every other link test, in §5.5's passes" -- so a link
+                   carrying `minted_under` is 403 ahead of the format pass's named 400 too.
+                   BEFORE (until 2026-12-09): asked only inside [chain_verdict], after the
+                   format pass. *)
+                | `Ok chain when List.exists carries_minted_under chain -> Req_authz_deny
                 (* AL4: -H H1 is the M3 loop's FIRST test, and §5.5 runs the M3 loop before the
                    format loop: a non-token link answers 403 capability_denied even when it also
                    carries an address under an unrun format. BEFORE: the named 400 won. *)
@@ -1952,6 +2000,9 @@ let verify_request ?(deadline_passed = false) ~local_peer ~store (env : Model.en
                    answers 403 ahead of the format loop's named 400 -- the ORDER only; the rule
                    is [chain_verdict]'s, where every other caller gets it. *)
                 | `Ok chain when List.exists (link_has_never_match_pattern ~local_peer) chain -> Req_authz_deny
+                (* core 0.8.4.13 §5.2 (-K K2): M3 is in the same structural pass, over every
+                   link, ahead of the format pass ([m3_violation]). *)
+                | `Ok chain when List.exists m3_violation chain -> Req_authz_deny
                 | `Ok chain when chain_has_unrun_address chain -> Req_unsupported_format
                 | `Ok _ -> (
                     match chain_verdict ~carried:true ~local_peer ~store capability included with

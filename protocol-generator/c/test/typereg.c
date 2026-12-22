@@ -35,6 +35,8 @@ static const struct { const char *name, *digest; } OVERRIDES[] = {
     { "system/handler", "ff85b74c69279650e303b920b324fc3828e54ac0594ec58341e60a6884641719" },
     { "system/handler/manifest", "c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9" },
     { "system/bounds", "af53b40263acc7eb6ec66237cc7bfc3a82da24ba18e11443e1a43fba836af05e" },
+    /* F354 / -C Am. 5 row 57: "fields": {} as NTS §4.9 writes it; the corpus carries 2a887a7e… (omitted). */
+    { "system/deletion-marker", "e165826008b460b1dc812e3a592621df068490aa8edf4a4cfb104e721c7e342f" },
 };
 
 static char *slurp(const char *path)

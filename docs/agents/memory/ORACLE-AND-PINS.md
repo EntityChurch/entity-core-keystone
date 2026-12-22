@@ -116,6 +116,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   peer starts in its legacy mode, the encrypted oracle reads EOF on every handshake, and the run reports
   ~37 checks with a wall of `connectivity` FAILs that look like a broken peer. Read the total before any
   row: a session-mode core run at `03e8b27` is 862.
+  **A CATCH-UP PEER IS ON THE SESSION BUT NOT IN M1, so the census default drives it plaintext
+  (2026-12-09, batch 2).** python (M2) and c (M3) under `CENSUS_PIN=227ca862 --to-status` exited
+  `rc=3 STALE JSON` in one second each (the retired pins' reference peer is session-only:
+  `refpeer: … has no plaintext mode`), and the run still printed `check-set gate … 2 / 2 conforming`
+  over the OLD reports. Run a caught-up peer with `SESSION_TIERS=M1,<its tier>`; read the per-peer
+  `rc=` lines, never the gate's summary, after a run that took seconds. *Candidate check:* the census
+  could derive `SESSION` from the peer's `run-s4.sh` speaking the session rather than from its tier.
   **Two method notes, both of which cost time here.** (a) **A `.Declare("…")` grep is the wrong
   vocabulary** — `connectivity_conn_errors.go` is 774 new lines registering checks as `const name =
   "…"`, so a Declare-only scan reported **+4** where the truth was **+15**. Our own

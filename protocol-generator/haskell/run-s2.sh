@@ -402,7 +402,16 @@ run() {
 #         root, a policy entry's root), §3.10's three types published (§9.5's conditional
 #         class), and leaf-first validity rows (green before: this peer never combined).
 #         Re-pointed: PostCSpec (KP8) 56 -> 59 bound. Six plants, each red on its named rows.
-FLOOR="${HS_TEST_FLOOR:-1295}"
+#   1331 = 2026-12-09, the M1 re-pin core 0.8.4.11 -> 0.8.4.13: + Repin0813Spec 30 (-K K1
+#         carrier admitted, -K K2 structural pass incl. M3 and link-by-link order, -J the
+#         recorded expression, -I the open-session index, §6.9a seed records, member
+#         types' presence, revoke's other zero spellings, NEVER_MATCH at mint, §7.3 one
+#         encoding at three sites, the author's deadline before every chain refusal),
+#         + LiveSpec 4 (-I through dispatch-outbound), + RestrictionFailClosedSpec 2 (K1
+#         carriers); re-pointed in place: LiveSpec R-j (2) (idle oversize now continues),
+#         RestrictionFailClosedSpec's presented-carrier row (Deny -> Allow), the system/
+#         handler floor pin, and five member-types fixtures that omitted params.
+FLOOR="${HS_TEST_FLOOR:-1331}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

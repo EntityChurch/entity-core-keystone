@@ -5,9 +5,10 @@
 // carrying a delegation_caveats field this peer does not implement is denied. The
 // constraints half is held (L-17), as in go.
 //
-// The rule is read per LINK, not per parent→child step: the landed walk consults a
-// parent's caveats only when it has a child, so an unknown caveat on the presented token
-// itself was never looked at. Malformed is unreadable too: a non-map block, or a known
+// core 0.8.4.13 §5.7 (-K K1) puts the rule back on the parent→child step: an unreadable block
+// denies every link delegated from its carrier, and the carrier itself is not denied for its own
+// caveats (BEFORE 2026-12-09 it was read per LINK, so the presented token's own unknown caveat
+// denied it; that row is an antecedent now). Malformed is unreadable too: a non-map block, or a known
 // caveat of the wrong type, used to read as "no caveat" (fail open). A known caveat that
 // is null reads as absent (§5.7's pseudocode).
 //
@@ -77,6 +78,10 @@ final class RestrictionFailClosedTests: XCTestCase {
             (kv("no_delegation", .bool(false)), nil, "no_delegation false"),
             (nil, kv("max_delegation_depth", .uint(5)), "a known caveat on the presented token"),
             (kv("max_delegation_depth", .null), nil, "a known caveat that is null reads as absent (§5.7)"),
+            // core 0.8.4.13 §5.7 (-K K1), INVERTED 2026-12-09 from the deny rows below: "The
+            // carrier itself is not denied for its own caveats" — the presented token has no child,
+            // so nothing reads its caveats. (K1MarkTests holds the carrier rows in full.)
+            (nil, kv("max_hops_by_region", .uint(1)), "an unknown caveat on the presented token (no child)"),
         ]
         for (r, l, why) in rows {
             XCTAssertEqual(try verdict(root: r, leaf: l), .allow, "ANTECEDENT: \(why)")
@@ -87,7 +92,6 @@ final class RestrictionFailClosedTests: XCTestCase {
         let unknown = kv("max_hops_by_region", .uint(1))
         let rows: [(CBORValue?, CBORValue?, String)] = [
             (unknown, nil, "an unknown caveat on a parent"),
-            (nil, unknown, "an unknown caveat on the presented token (no child to check it against)"),
             (kv("max_delegation_depth", .text("5")), nil, "a known caveat of the wrong type"),
             (kv("no_delegation", .uint(0)), nil, "no_delegation that is not a bool"),
             (.text("no_delegation"), nil, "delegation_caveats that is not a map"),

@@ -402,8 +402,8 @@ let b6 ~check =
   let c = Identity.of_seed (String.make 32 '\xb8') and d = Identity.of_seed (String.make 32 '\xb9') in
   let cd = establish p d in
   let n = now () in
-  let chain ?(cgrants = all_grants) cextra =
-    let r, rs = tok ~extra:[ u64 "created_at" (Int64.sub n 3_600_000L) ] l (h c) in
+  let chain ?(cgrants = all_grants) ?(rextra = []) cextra =
+    let r, rs = tok ~extra:([ u64 "created_at" (Int64.sub n 3_600_000L) ] @ rextra) l (h c) in
     let ch, cs = tok ~grants:cgrants ~parent:r ~extra:cextra c (h d) in
     wire p cd ~by:d ~cap_h:ch.Model.hash [ r; rs; ch; cs; l.Identity.peer_entity; c.Identity.peer_entity ]
   in
@@ -412,8 +412,12 @@ let b6 ~check =
     (chain [ u64 "created_at" (Int64.add n 120_000L); u64 "not_before" (Int64.sub n 60_000L) ]) (403, "capability_not_yet_valid");
   row ~check "B6 future-dated AND out of scope -> 403 capability_denied (scope before validity)"
     (chain ~cgrants:[ grant ~handlers:[ "system/tree" ] ~operations:[ "get" ] ~resources:[ "*" ] ] [ u64 "created_at" (Int64.add n 120_000L) ]) denied;
+  (* RE-POINTED 2026-12-09 (core 0.8.4.13 §5.7, -K K1): a link's OWN unreadable caveats no
+     longer deny it -- they deny every link delegated from it -- so the structural failure
+     is the ROOT's unreadable delegation_caveats, read when the future-dated leaf is
+     delegated from it. (It was the leaf's own.) *)
   row ~check "B6 future-dated AND a structural failure (unreadable delegation_caveats) -> 403 capability_denied (chain before validity)"
-    (chain [ u64 "created_at" (Int64.add n 120_000L); (Cbor.Text "delegation_caveats", Cbor.Uint 7L) ]) denied;
+    (chain ~rextra:[ (Cbor.Text "delegation_caveats", Cbor.Uint 7L) ] [ u64 "created_at" (Int64.add n 120_000L) ]) denied;
   (* E6 created_at first (§5.5, core 0.8.4 / 0.8.4.10 Validity: "A link whose `created_at`
      is later than `now + S` is 403 `capability_not_yet_valid`, whatever its `not_before`
      [MUST] ... and this test is decided before the interval test"). Per LINK: the future

@@ -112,10 +112,14 @@ data TypeDef = TypeDef
   , tdExtends :: Maybe Text
   , tdFields  :: [(Text, FSpec)]
   , tdLayout  :: [Text]
+  , tdWritesFields :: Bool
+    -- ^ the block writes @fields@, even when empty: a type publishes @fields@ exactly as
+    -- its block writes it (-C Am. 5 row 57; F354: deletion-marker's @"fields": {}@).
+    -- BEFORE (until 2026-12-09): an empty fields map was omitted.
   }
 
 def :: Text -> TypeDef
-def n = TypeDef n Nothing [] []
+def n = TypeDef n Nothing [] [] False
 
 -- These builders are used infix (@td \`withFields\` fields@) so the @TypeDef@ is
 -- the LEFT operand — hence @td@ comes first.
@@ -123,7 +127,7 @@ withExtends :: TypeDef -> Text -> TypeDef
 withExtends td e = td { tdExtends = Just e }
 
 withFields :: TypeDef -> [(Text, FSpec)] -> TypeDef
-withFields td fs = td { tdFields = fs }
+withFields td fs = td { tdFields = fs, tdWritesFields = True }
 
 withLayout :: TypeDef -> [Text] -> TypeDef
 withLayout td ls = td { tdLayout = ls }
@@ -136,7 +140,7 @@ typeDefData td =
     [ [ (VText "name", VText (tdName td)) ]
     , maybe [] (\e -> [(VText "extends", VText e)]) (tdExtends td)
     , [ (VText "fields", VMap [ (VText k, fspecData s) | (k, s) <- tdFields td ])
-      | not (null (tdFields td)) ]
+      | tdWritesFields td || not (null (tdFields td)) ]
     , [ (VText "layout", VArray (map VText (tdLayout td)))
       | not (null (tdLayout td)) ]
     ]
@@ -389,9 +393,12 @@ allTypes =
     -- block states it (no `extends`, `pattern` optional).
     -- BEFORE (until 2026-12-07): neither carried constraint_keys, and the manifest
     -- extended system/handler/interface with a required pattern.
+    -- core 0.8.4.13 §3.7 (-J): + `expression` (system/hash, optional), the content
+    -- hash of the expression bound at expression_path when register ran (§6.2).
   , def "system/handler" `withFields`
       [ ("interface", fref "system/tree/path")
       , ("expression_path", opt (fref "system/tree/path"))
+      , ("expression", opt spHash)
       , ("internal_scope", opt (farray spGrantEntry))
       , ("max_scope", opt (farray spGrantEntry))
       , ("constraint_keys", opt (farray (fref "primitive/string")))
@@ -496,7 +503,7 @@ allTypes =
       [ ("operation", opt (fref "primitive/string"))
       , ("uri", fref "system/tree/path")
       ]
-  , def "system/deletion-marker"
+  , def "system/deletion-marker" `withFields` []
   ]
 
 -- | The number of core types published (54, the §9.5 floor at 4.7).

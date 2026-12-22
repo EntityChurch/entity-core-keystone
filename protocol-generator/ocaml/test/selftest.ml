@@ -131,6 +131,10 @@ let () =
   in
   (* RE-POINTED 2026-12-07 (-F F17): the peer's own register is the explicit own-act state,
      [Peer.own_handler_act]; [handlers_handler] with no capability is a null, refused 403. *)
+  (* RE-POINTED 2026-12-09 (core 0.8.4.13 §6.1 step 2, -J): the body is bound BEFORE
+     register, which records its hash (it was bound after, below). *)
+  Store.bind peer.Peer.store ~path:(at (pp ^ "/expr"))
+    (Model.make ~typ:"compute/literal" (Cbor.Map [ (Cbor.Text "value", Cbor.Uint 42L) ]));
   let r = Peer.own_handler_act peer reg_exec in
   check "F1 register → 200" (r.Peer.status = 200 && String.equal r.Peer.result.Model.typ "system/handler/register-result");
   let typ_at rel = match Store.get_at peer.Peer.store ~path:(at rel) with Some e -> e.Model.typ | None -> "" in
@@ -847,6 +851,12 @@ let () =
      included, at the request path and every stored-authority walker (V1); §3.10's three types
      published (T3); validity decided from the leaf (O3) (test/m1_k08l.ml). *)
   M1_k08l.k08l ~check;
+  (* 2026-12-09: the M1 re-pin 0.8.4.11 -> 0.8.4.13 -- -K K1 (the carrier of a caveat is not
+     denied for it), -K K2 (the chain step's passes), -J (register records `expression`;
+     dispatch runs only it), -I (open_connection_only), §6.9a item 4's seed records, member
+     types' presence, revoke's other zero spellings, NEVER_MATCH at request, nine-byte
+     varints at three sites (test/m1_r13.ml). Item 11 is m1_rules R-j's rewritten rows. *)
+  M1_r13.r13 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1147,7 +1157,16 @@ let () =
   (* 3325 = 3285 + 40 (2026-12-08, K-08l-1, core 0.8.4.11: test/m1_k08l.ml -- V1a 6, V1b 17,
      T3 11, O3 6; m1_c5's published-type count re-pointed 56 -> 59, count unchanged).
      Red first: "selftest: 24 of 3325 FAILED". *)
-  let floor = 3325 in
+  (* 3416 = 3325 + 91 (2026-12-09, the M1 re-pin 0.8.4.11 -> 0.8.4.13: test/m1_r13.ml 91 --
+     K1 13, K2 4, J 14, I 19, S5 5, MT 5, RZ 6, NM 7, V9 18 (15 at three sites + 3 decoder)).
+     Rewritten, count unchanged: m1_rules R-j (2) and (3) (an established session continues
+     after an oversize frame, idle or not), m1_s13's carrier row inverted (Deny -> Allow, -K
+     K1), m1_rev11 B6's structural failure moved to the root's caveats. Re-pointed (the body
+     bound before register, -J): selftest F1, m1_rules R-d, m1_rev14 B4/B5, m1_rev15 R2/R7,
+     m1_d41 F9; m1_k07f H-3's tree-written handler carries `expression`.
+     Red first: "selftest: 39 of 3416 FAILED" (36 m1_r13 rows + R-j 2 + S13 1) and
+     type-registry 53/54 (system/handler). Plants in m1_r13's header. *)
+  let floor = 3416 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

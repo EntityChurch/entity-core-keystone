@@ -75,7 +75,7 @@ final class TypeRegistryTests: XCTestCase {
         "system/signature",
         "system/peer", "system/delivery-spec", "system/protocol/error",
         "system/handler", "system/handler/manifest",
-        "system/bounds",
+        "system/bounds", "system/deletion-marker",
     ]
 
     /// arch -27-a §3.2 (2026-11-27): the three core blocks this peer used to publish wrong, each
@@ -93,12 +93,18 @@ final class TypeRegistryTests: XCTestCase {
         // and the manifest as its block states it (no `extends`, `pattern` optional,
         // + `constraint_keys`); each equal to the oracle's render of the spec's block at go
         // 92d8350d and to the pilot's (go 7f51b4f3). Was dd2302c2…9935 (the corpus) and f52dfc24…7fd1.
-        "system/handler": "ff85b74c69279650e303b920b324fc3828e54ac0594ec58341e60a6884641719",
+        // core 0.8.4.13 -J (2026-12-09): + `expression` (system/hash, optional) — the type floor
+        // rendered from the 0.8.4.13 text (output/scratch/type-floor-0.8.4.13). Was ff85b74c…1719.
+        "system/handler": "580b25a301788f341c39355fe73bc437b75f6969aca52271f622cbc4e12c7c25",
         "system/handler/manifest": "c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9",
         // K-08r-1 (0.8.4.11, 2026-12-08): + `chain_depth` (primitive/uint, optional) between
         // `cascade_depth` and `visited`, as the block writes it; the oracle's render of the spec's
         // block at go f87c55c8 (type_system_bounds_match `local:`). Without it, cd0b0a87…422d.
         "system/bounds": "af53b40263acc7eb6ec66237cc7bfc3a82da24ba18e11443e1a43fba836af05e",
+        // F354 / -C Am. 5 row 57 (2026-12-09): `"fields": {}` as NTS §4.9 writes it, equal to the
+        // type floor rendered from the text (type-registry-core-vectors). The harvest corpus omits
+        // `fields` (2a887a7e…), which arch ruled wrong.
+        "system/deletion-marker": "e165826008b460b1dc812e3a592621df068490aa8edf4a4cfb104e721c7e342f",
     ]
 
     func testCoreBlocksAreTheSpecBlocks() throws {

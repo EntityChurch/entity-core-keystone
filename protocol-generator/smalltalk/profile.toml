@@ -181,6 +181,7 @@ file_names        = "Tonel: one .class.st per class OR a package .st; the packag
 main_program      = "a headless entry script loaded via `pharo <image> eval` / a saved image with a startup handler; the peer class EcPeer has a `startOn:` entry"
 
 [build]
+external_inputs = ["ffi-generator/c-abi/entity-core-codec-ffi-c"]   # out-of-tree sources this peer's build reads; tools/s3-gate.py hashes them with the tree and fails on an undeclared one
 # Pharo is a LIVE-IMAGE system — there is no ahead-of-time compile step producing a
 # binary. Code is loaded into a running .image (via Metacello/Tonel). "Build" = load
 # the Tonel package tree into a base image (producing a peer .image) + build the

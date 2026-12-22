@@ -32,6 +32,8 @@ module EntityCore.Capability
     -- * -H H1: a link is a capability only if its type says so
   , isCapabilityToken
   , carriesMintedUnder
+  , grantsHaveUnmatchablePathPattern
+  , chainStructurallyInvalid
     -- * §1.5 one form per key_type (0.8.3.21) — the @peers@ dimension and paths
   , isCanonicalPeerIdT
   , peersScopeReadable
@@ -124,7 +126,6 @@ module EntityCore.Capability
   , discardRecordR
   ) where
 
-import Data.Bits ((.&.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Maybe (fromMaybe, mapMaybe)
@@ -134,6 +135,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 
 import qualified EntityCore.Codec.CBOR as CBOR
+import EntityCore.Codec.Varint (varintDecode)
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (peerIdOf, signatureVerifies)
 import EntityCore.Model
@@ -168,8 +170,17 @@ data ReqVerdict
   | ReqStorageError
     -- ^ a record or marker read failed: @500 storage_error@
   | ReqUnsupportedFormat
-    -- ^ -41-B G4: an address the request path resolves is under a hash format this
-    -- peer does not run: @400 unsupported_content_hash_format@, named
+    -- ^ -41-B G4: the request's @author@ is under a hash format this peer does not
+    -- run: @400 unsupported_content_hash_format@, named, at the SIGNATURE step
+  | ReqChainUnsupportedFormat
+    -- ^ -41-B G4 at the CHAIN step: the @capability@, the leaf's @grantee@, a carried
+    -- @parent@ or an address inside the chain under a format this peer does not run —
+    -- the same @400 unsupported_content_hash_format@, emitted AFTER the author's
+    -- deadline (core 0.8.4.13 §5.2 *The order*: "the author's deadline (403
+    -- request_expired) → the chain: every refusal the capability chain makes,
+    -- whatever its status"). BEFORE (until 2026-12-09, the 0.8.4.13 re-pin): one
+    -- constructor for both, so an expired request whose capability was under an
+    -- unrun format answered 400 ahead of 403 request_expired.
   deriving (Eq, Show)
 
 -- | A pure entity resolver: included set ∪ content-store snapshot. (N8: the
@@ -1475,8 +1486,17 @@ isCapabilityToken e = entType e == "system/capability/token"
 -- its author wrote.
 linkHasUnmatchablePathPattern :: Text -> Entity -> Bool
 linkHasUnmatchablePathPattern localPeer e = case field e "grants" of
-  Just (VArray gs) -> any grantBad gs
+  Just (VArray gs) -> grantsHaveUnmatchablePathPattern localPeer gs
   _ -> False
+
+-- | §5.4's rule over a list of grant entries (the predicate both
+-- 'linkHasUnmatchablePathPattern' and the authoring surfaces read): any @handlers@ or
+-- @resources@ pattern, include or exclude, canonicalizing to 'neverMatch'. A grant or
+-- a scope that is not a map is skipped, and so is a pattern that is not text.
+-- At @request@ / @delegate@ (§5.4: "400 invalid_path at an authoring surface") it is
+-- 'EntityCore.Peer.mintUnmatchableRefusal'.
+grantsHaveUnmatchablePathPattern :: Text -> [Value] -> Bool
+grantsHaveUnmatchablePathPattern localPeer = any grantBad
   where
     grantBad g@(VMap _) = any (scopeBad . mapGet g) ["handlers", "resources"]
     grantBad _ = False
@@ -1485,13 +1505,24 @@ linkHasUnmatchablePathPattern localPeer e = case field e "grants" of
         (maybe [] textList (mapGet s "include") ++ maybe [] textList (mapGet s "exclude"))
     scopeBad _ = False
 
--- | The per-link structural refusals §5.5 runs over every collected entity before
--- root trust, the 401 carve-out, any address format test and any signature: -H H1's
--- type test and the unmatchable path-scope pattern ('linkHasUnmatchablePathPattern').
--- Each is 403 capability_denied.
+-- | §5.5's FIRST pass (core 0.8.4.13 §5.2 *The order*, the chain step's pass 1: "over
+-- every link, the structural tests: the type, M3, and a path-scope pattern that
+-- canonicalizes to NEVER_MATCH (403 capability_denied)"), run over every collected
+-- entity before the format pass, root trust, the 401 carve-out and any signature:
+-- -H H1's type test, M3's multi-granter structure ('multiSigStructureOk': root-only,
+-- at least two signers, no duplicate, @2 <= threshold <= n@) and the unmatchable
+-- path-scope pattern ('linkHasUnmatchablePathPattern'). Each is 403 capability_denied.
+-- BEFORE (until 2026-12-09, the 0.8.4.13 re-pin, -K K2): M3 was read only inside root
+-- trust ('reIssuedHere'), after the format pass, so a leaf whose granter was under an
+-- unrun format beneath a threshold-1 multi-granter root answered 400
+-- unsupported_content_hash_format, not 403.
 chainStructurallyInvalid :: Text -> [Entity] -> Bool
 chainStructurallyInvalid localPeer chain =
-  not (all isCapabilityToken chain) || any (linkHasUnmatchablePathPattern localPeer) chain
+  not (all isCapabilityToken chain)
+    || any m3Bad chain
+    || any (linkHasUnmatchablePathPattern localPeer) chain
+  where
+    m3Bad l = maybe False (not . multiSigStructureOk l) (multiGranterOfEntity l)
 
 -- | Does a link CARRY @minted_under@ (C-10, §5.2 step 3)? §1.3: a present null is
 -- equivalent to absent, so @minted_under: null@ carries nothing. Any other present
@@ -1608,12 +1639,18 @@ verifyChain ctx rootPeer resolve included capability =
               Just gh -> (resolve gh >>= peerIdOf) == Just rootPeer
               Nothing -> False
           n = length chain
-          -- Per link: (grantee unresolvable, structurally sound).
+          -- Per link, §5.5's fourth pass (core 0.8.4.13 §5.2 *The order*: "link by link
+          -- from the leaf, each link's signature, grantee, validity and delegation"):
+          -- the first failing test of THIS link, or Nothing. Validity is not here: on
+          -- the request path it is §5.2 step 4's, after scope ('firstInvalid' below).
+          step :: Int -> Entity -> Maybe ChainVerdict
           step i current
             -- §3.6 M3 multi-sig is ROOT-ONLY and fully read by 'evalMultiRoot'; its
             -- grantee must resolve, as any root's must (a Deny, not the carve-out).
             | isMultiSig current =
-                (False, i == n - 1 && maybe False (const True) (bytesField current "grantee" >>= resolve))
+                if i == n - 1 && maybe False (const True) (bytesField current "grantee" >>= resolve)
+                  then Nothing
+                  else Just ChainDenied
             | otherwise =
                 -- 0.8.3.29 F159: ANY signature over the link by its granter that
                 -- verifies suffices ('signatureVerifies'); other signatures over it
@@ -1644,12 +1681,23 @@ verifyChain ctx rootPeer resolve included capability =
                                       _ -> False
                                   )
                                     && isAttenuated localPeer childPeer parentPeer current parent
+                                    -- core 0.8.4.13 §5.7 (-K K1): the PARENT's caveats
+                                    -- are read when this link is delegated from it —
+                                    -- unreadable (an unknown key, not a map, a caveat
+                                    -- ill-typed) denies this link and so every link
+                                    -- delegated from the carrier.
+                                    && delegationCaveatsReadable parent
                                     && checkDelegationCaveats asSender (vcNow ctx) parent current i
                                 _ -> False
                       | otherwise = True
-                    -- S-13 (rev 3): a restriction this peer cannot read denies — on
-                    -- every link, including the presented one, which has no child.
-                    caveatsOk = delegationCaveatsReadable current
+                    -- core 0.8.4.13 §5.7 (-K K1): "The carrier itself is not denied
+                    -- for its own caveats. They are read when a link is delegated from
+                    -- it (check_delegation_caveats)." So a link's OWN caveats are read
+                    -- only in 'linkOk' of its child, above.
+                    -- BEFORE (until 2026-12-09, S-13 rev 3): read on every link,
+                    -- including the presented one, which has no child — the carrier of
+                    -- an unknown key was refused presented alone (oracle row
+                    -- security.restriction_caveat_carrier_admitted).
                     -- Core post-0.8.3.25 B C-10 (ruled): a presented capability that
                     -- carries @minted_under@ is refused, 403 capability_denied (§5.2
                     -- step 3). @minted_under@ marks a grant minted at a caller's
@@ -1658,8 +1706,22 @@ verifyChain ctx rootPeer resolve included capability =
                     -- reached as an ancestor is presented as much as the leaf.
                     -- K5 (§1.3): @minted_under: null@ is absent, not carried.
                     notMintedUnder = not (carriesMintedUnder current)
-                 in (granteeUnres, sigOk && caveatsOk && linkOk && notMintedUnder)
-          results = zipWith step [0 ..] chain
+                 in if not sigOk
+                      then Just ChainDenied
+                      else
+                        if granteeUnres
+                          then Just ChainUnresolvable -- §5.5 PR-3's 401 carve-out
+                          else
+                            if not (linkOk && notMintedUnder)
+                              then Just ChainDenied
+                              else Nothing
+          -- BEFORE (until 2026-12-09): every link's tests were combined and the 401
+          -- carve-out read first across the whole chain, so a leaf whose signature
+          -- failed and whose grantee did not resolve answered 401, not its signature's
+          -- 403. Now the first failing test, link by link from the leaf, decides.
+          linkVerdict = case [v | Just v <- zipWith step [0 ..] chain] of
+            (v : _) -> Just v
+            [] -> Nothing
           -- S-8: the one validity predicate on every link, leaf first. CAP-6a: a
           -- present but unrepresentable temporal field is malformed — a Deny.
           -- Core 0.8.4.11 §5.5 Validity: "every link, the root included, is decided by
@@ -1707,14 +1769,10 @@ verifyChain ctx rootPeer resolve included capability =
               Right False -> ChainNoRecord
             _ -> ChainOk
        in if not rootOk
-            then ChainDenied
-            else
-              if any fst results
-                then ChainUnresolvable -- §5.5: the 401 carve-out takes precedence
-                else
-                  if not (all snd results)
-                    then ChainDenied
-                    else case firstInvalid of
+            then ChainDenied -- pass 3, the root's trust
+            else case linkVerdict of
+              Just v -> v -- pass 4, link by link from the leaf
+              Nothing -> case firstInvalid of
                       Just Unrepresentable -> ChainDenied
                       Just Expired -> ChainExpired
                       Just NotYetValid -> ChainNotYetValid
@@ -1772,10 +1830,10 @@ data HashClass = HashZero | HashMalformed | HashUnrun | HashWrongWidth | HashOk
 classifyHash :: ByteString -> HashClass
 classifyHash h
   | h == zeroHash = HashZero
-  | otherwise = case formatVarint h of
-      Nothing -> HashMalformed
-      Just (_, digest) | BS.null digest -> HashMalformed
-      Just (code, digest) -> case lookup code runFormats of
+  | otherwise = case varintDecode h of
+      Left _ -> HashMalformed
+      Right (_, digest) | BS.null digest -> HashMalformed
+      Right (code, digest) -> case lookup code runFormats of
         Nothing -> HashUnrun
         Just width
           | BS.length digest /= width -> HashWrongWidth
@@ -1783,16 +1841,15 @@ classifyHash h
   where
     -- The formats this peer runs (§1.2's table): SHA-256 and SHA-384.
     runFormats = [(0 :: Integer, 32), (1, 48)]
-    -- An unsigned LEB128 varint, at most 9 bytes; Nothing when it is truncated.
-    formatVarint bs = go (0 :: Int) 0 bs
-      where
-        go n acc b
-          | n >= 9 = Nothing
-          | otherwise = case BS.uncons b of
-              Nothing -> Nothing
-              Just (x, rest) ->
-                let acc' = acc + toInteger (x .&. 0x7f) * (128 ^ n)
-                 in if x .&. 0x80 == 0 then Just (acc', rest) else go (n + 1) acc' rest
+    -- The format code is read by the codec's ONE varint decoder ('varintDecode'):
+    -- §7.3 *One encoding* — "a decoder refuses any other [than the minimal
+    -- encoding]. A varint of more than one byte whose final byte is 0x00, or of more
+    -- than nine bytes, is malformed". A nine-byte minimal code decodes (a format this
+    -- peer does not run); @80 00@ and a ten-byte code do not.
+    -- BEFORE (until 2026-12-09): a private reader here accepted a non-minimal code
+    -- (@80 00 ‖ digest@ read as format 0x00), so the EXECUTE's @capability@ under it
+    -- passed member types and answered 403 at the lookup (oracle row
+    -- format_agility.varint_format_code_one_encoding_at_three_sites).
 
 -- | -41-B G7: a request's chain, collected from what the request CARRIES and from
 -- nowhere else (§6.5: "a capability that is not carried and is named only by hash is
@@ -1866,21 +1923,24 @@ verifyRequest ctx env =
           Nothing -> ReqAuthnFail
           Just (aH, author)
             | not (signatureVerifies (entHash exec) aH author included) -> ReqAuthnFail
+            -- From here on every refusal is the CHAIN step's, emitted after the
+            -- author's deadline (core 0.8.4.13 §5.2 *The order*): an unrun format is
+            -- 'ReqChainUnsupportedFormat', never the signature step's constructor.
             | otherwise -> case bytesField exec "capability" of
-                Just c | classifyHash c == HashUnrun -> ReqUnsupportedFormat
+                Just c | classifyHash c == HashUnrun -> ReqChainUnsupportedFormat
                 mc -> case mc >>= carried of
                   Nothing -> ReqAuthzDeny
                   Just capability -> case fmap classifyHash (bytesField capability "grantee") of
                     Nothing -> ReqUnresolvable
                     Just HashZero -> ReqUnresolvable
                     Just HashMalformed -> ReqUnresolvable
-                    Just HashUnrun -> ReqUnsupportedFormat
+                    Just HashUnrun -> ReqChainUnsupportedFormat
                     Just HashWrongWidth -> ReqUnresolvable
                     Just HashOk
                       | bytesField capability "grantee" /= authorH -> ReqAuthzDeny
                       | otherwise -> case collectCarried carried capability of
                           CollectTooDeep -> ReqChainTooDeep
-                          CollectUnrun -> ReqUnsupportedFormat
+                          CollectUnrun -> ReqChainUnsupportedFormat
                           CollectUnreachable -> ReqAuthzDeny
                           CollectOk chain
                             -- -41-C G11: the minted_under test, over the collection,
@@ -1894,9 +1954,15 @@ verifyRequest ctx env =
                             -- K-08r-1: the same structural predicate carries §5.5's
                             -- unmatchable path-scope pattern test, so it too precedes
                             -- the address format tests (403 before 400).
-                            | chainStructurallyInvalid (vcLocal ctx) chain -> ReqAuthzDeny
+                            -- core 0.8.4.13 §5.2 *The order*: "Then the minted_under
+                            -- test, over that collection; then every other link test,
+                            -- in §5.5's passes": (1) structural over every link (the
+                            -- type, M3, NEVER_MATCH — 403), (2) the format of every
+                            -- address over every link (400), (3) root trust and (4)
+                            -- link by link ('verifyChain').
                             | any carriesMintedUnder chain -> ReqAuthzDeny
-                            | chainHasUnrunAddress chain -> ReqUnsupportedFormat
+                            | chainStructurallyInvalid (vcLocal ctx) chain -> ReqAuthzDeny
+                            | chainHasUnrunAddress chain -> ReqChainUnsupportedFormat
                             | otherwise -> case verifyChain ctx (vcLocal ctx) carried included capability of
                                 ChainUnresolvable -> ReqUnresolvable
                                 ChainDenied -> ReqAuthzDeny

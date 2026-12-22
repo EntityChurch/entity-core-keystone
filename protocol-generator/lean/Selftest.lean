@@ -1024,13 +1024,16 @@ def rdCases : IO (List (String × Bool × Bool)) := do
   -- (7b) valid grant, an expression kind this peer cannot evaluate.
   -- PLANT Rd7b: restore `501 unsupported_expression`.
   let p7b ← rdPeer
-  let _ ← registerDemo p7b "app/rd-kind" [(.text "expression_path", .text "app/rd-expr")]
+  -- -J (0.8.4.13, re-derived 2026-12-09, not counted): the expression is bound BEFORE `register`,
+  -- so `register` records it (`expression`) and dispatch runs it; bound after, it is 403.
   EntityCore.Store.bind p7b.store (localAbs p7b "app/rd-expr") (make "compute/lambda" (.map []))
+  let _ ← registerDemo p7b "app/rd-kind" [(.text "expression_path", .text "app/rd-expr")]
   let r7b ← rdSend p7b openG "app/rd-kind" "run"
   -- (A2) antecedent for the entity-native rows: a literal body runs.
   let pA2 ← rdPeer
-  let _ ← registerDemo pA2 "app/rd-lit" [(.text "expression_path", .text "app/rd-lit-expr")]
+  -- -J: bound before `register` (re-derived 2026-12-09, not counted).
   EntityCore.Store.bind pA2.store (localAbs pA2 "app/rd-lit-expr") (make "compute/literal" (.map [(.text "value", .uint 5)]))
+  let _ ← registerDemo pA2 "app/rd-lit" [(.text "expression_path", .text "app/rd-lit-expr")]
   let rA2 ← rdSend pA2 openG "app/rd-lit" "run"
   pure [
     ("R-d (A): valid grant, body, covered caller -> 200", rA.1 == 200, true),
@@ -4462,7 +4465,9 @@ def s13Cases : IO (List (String × Bool × Bool)) := do
       (none, known, "allow", "antecedent: a known caveat on the presented token"),
       (nullKnown, none, "allow", "antecedent: a known caveat that is null reads as absent (§5.7)"),
       (unknown, none, "deny", "an unknown caveat on a parent"),
-      (none, unknown, "deny", "an unknown caveat on the presented token (no child to check it against)"),
+      -- -K K1 (0.8.4.13, re-derived 2026-12-09, not counted): the carrier is not denied for its own
+      -- caveats; they are read when a link is delegated from it. Was "deny" (S-13).
+      (none, unknown, "allow", "an unknown caveat on the presented token: the carrier is admitted (-K K1)"),
       (illTyped, none, "deny", "a known caveat of the wrong type"),
       (ndIllTyped, none, "deny", "no_delegation that is not a bool"),
       (notMap, none, "deny", "delegation_caveats that is not a map") ]
@@ -12616,7 +12621,9 @@ def p41Cases : IO (List (String × Bool × Bool)) := do
   -- PLANT G4m: type both as bytes only again — the four refusal rows read false.
   let mt (k : String) (v : ByteArray) : Bool :=
     EntityCore.Wire.executeFieldsTyped (make "system/protocol/execute" (.map [(.text "request_id", .text "m"),
-      (.text "uri", .text "/x"), (.text "operation", .text "get"), (.text k, .bytes v)]))
+      (.text "uri", .text "/x"), (.text "operation", .text "get"), (.text k, .bytes v),
+      -- `params` is required (§3.2, 0.8.4.13 member types; re-derived 2026-12-09, not counted).
+      (.text "params", toCbor EntityCore.Wire.emptyParams)]))
   rows := rows ++ [
     ("-41 G4m: author h'02' does not decode -> not of its type (400 invalid_request)", mt "author" (ByteArray.mk #[0x02]), false),
     ("-41 G4m: author h'' does not decode -> not of its type", mt "author" ByteArray.empty, false),
@@ -12796,8 +12803,10 @@ def fRegister (p : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self) (cap : E
   let req := make "system/handler/register-request" (.map [(.text "manifest", .map
     [(.text "name", .text pattern), (.text "operations", .map []),
      (.text "expression_path", .text (pattern ++ "-lit"))])])
-  let a ← fSend p k cap inc "system/handler" "register" req (some (targetsV ["system/handler/" ++ pattern]))
+  -- -J (0.8.4.13, re-derived 2026-12-09): the literal is bound BEFORE `register`, which records
+  -- its hash as the handler's `expression`. (Bound after, dispatch refuses it 403.)
   EntityCore.Store.bind p.store (localAbs p (pattern ++ "-lit")) (make "compute/literal" (.map [(.text "value", .uint 7)]))
+  let a ← fSend p k cap inc "system/handler" "register" req (some (targetsV ["system/handler/" ++ pattern]))
   pure a.1
 
 def fConfigure (p : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self) (cap : Entity)
@@ -13140,8 +13149,9 @@ def fRoundCases : IO (List (String × Bool × Bool)) := do
     [(.text "grants", .array [gV ["system/validate/echo"] [] ["echo"]]), (.text "ttl_ms", .uint 60000)])
   let (r8c, _) ← fSend p clientSelf t inc "system/capability" "request" params2
   pure [
-    (s!"E2a system/handler is §3.7's block: ff85b74c… (got {hH})",
-      hH == "00ff85b74c69279650e303b920b324fc3828e54ac0594ec58341e60a6884641719", true),
+    -- -J (0.8.4.13): + `expression`. Re-pinned 2026-12-09, ff85b74c… → 580b25a3….
+    (s!"E2a system/handler is §3.7's block: 580b25a3… (got {hH})",
+      hH == "00580b25a301788f341c39355fe73bc437b75f6969aca52271f622cbc4e12c7c25", true),
     (s!"E2a system/handler/manifest is §3.7's block: c4b837b7… (got {hM})",
       hM == "00c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9", true),
     ("E2a the manifest type declares no extends",
@@ -13734,8 +13744,10 @@ def kH3Arm (typ : String) : IO (Bool × (Nat × String)) := do
     [gV ["system/tree"] ["app/h3/*"] ["get"]] (mintedUnder := some m.hash)
   EntityCore.Store.bind p.store (grantPathFor p.localPeer "app/h3") g
   EntityCore.Store.bind p.store (sigPathOf p g.hash) gs
+  -- -J (re-derived 2026-12-09): the handler records the hash of its literal, as `register` would.
   EntityCore.Store.bind p.store (localAbs p "app/h3") (make "system/handler" (.map
-    [(.text "interface", .text "system/handler/app/h3"), (.text "expression_path", .text "app/h3-lit")]))
+    [(.text "interface", .text "system/handler/app/h3"), (.text "expression_path", .text "app/h3-lit"),
+     (.text "expression", .bytes (make "compute/literal" (.map [(.text "value", .uint 7)])).hash)]))
   EntityCore.Store.bind p.store (localAbs p "app/h3-lit") (make "compute/literal" (.map [(.text "value", .uint 7)]))
   let v ← EntityCore.Peer.validateOwnGrant p (localAbs p "app/h3")
   let ok := match v with | .ok (some _) => true | _ => false
@@ -14586,6 +14598,383 @@ def k08lCases : IO (List (String × Bool × Bool)) := do
   pure ((← k08l1aCases) ++ (← k08l1bCases) ++ (← k08l2Cases) ++ (← k08l3Cases))
 
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- M1 re-pin, core 0.8.4.11 → 0.8.4.13 (2026-12-09, `m13Cases`). One block per brief item:
+--   K1 (-K, §5.7): a link's delegation_caveats deny the links delegated from it, not the carrier.
+--   K2 (-K, §5.2 *The order* / §5.5 passes): M3 is pass (1), before pass (2)'s address formats.
+--   J  (-J, §3.7 / §6.1 step 2 / §6.2): `register` records `expression`; dispatch runs only it.
+--   I  (-I, §6.8 / §6.12): `open_connection_only` — ride an established session or 503
+--      no_open_connection, nothing sent.
+--   SD (§6.9a item 4): the detached-signature seed entry is recorded; the tree-as-trust-root
+--      `default` entry has no record; a token minted from it is recorded at its mint.
+--   MT (§3.2 / §5.2): request_id, uri, operation, params absent → 400 invalid_request.
+--   RV (§1.2 / §5.2 / §6.2): revoke.token that does not decode → 400 invalid_params.
+--   NM (§1.4 / §5.4): a requested NEVER_MATCH handlers/resources pattern → 400 invalid_path.
+--   VI (§7.3 *One encoding*): a varint of more than nine bytes is malformed.
+-- Every row was red first against its plant (see the floor's comment, selftest-floor.sh).
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- A `system/capability/token` `by_ → grantee` over echo, optionally under `parent` and carrying
+`delegation_caveats`, with `by_`'s signature over it. -/
+def m13Tok (by_ : EntityCore.Identity.Self) (grantee : ByteArray) (parent : Option ByteArray)
+    (now : UInt64) (caveats : Option Value := none) : Entity × Entity :=
+  let t := make "system/capability/token" (.map
+    ([ (.text "granter", .bytes by_.identityHash), (.text "grantee", .bytes grantee),
+       (.text "grants", .array [kEchoG]), (.text "created_at", .uint now) ]
+     ++ (match parent with | some p => [(.text "parent", .bytes p)] | none => [])
+     ++ (match caveats with | some c => [(.text "delegation_caveats", c)] | none => [])))
+  (t, EntityCore.Identity.signEntity by_ t)
+
+def m13K1Cases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let now ← EntityCore.Net.nowMs ()
+  let me := p.identity
+  let pidE := (me.identityHash, me.peerEntity)
+  let unk : Value := .map [(.text "max_hops_by_region", .uint 1)]
+  let illT : Value := .map [(.text "no_delegation", .uint 1)]
+  let notMap : Value := .text "no_delegation"
+  let rootWith (c : Option Value) : IO (Entity × Entity) := do
+    let (r, rs) := m13Tok me clientSelf.identityHash none now c
+    let _ ← EntityCore.Peer.recordIssuance p r
+    pure (r, rs)
+  -- the carrier, presented alone (CAV-CARRIER-1)
+  let (r1, s1) ← rootWith (some unk)
+  let a1 ← kdEcho p r1 [(s1.hash, s1), pidE]
+  let (r2, s2) ← rootWith (some illT)
+  let a2 ← kdEcho p r2 [(s2.hash, s2), pidE]
+  let (r3, s3) ← rootWith (some notMap)
+  let a3 ← kdEcho p r3 [(s3.hash, s3), pidE]
+  -- a link delegated from the carrier (CAV-CARRIER-2)
+  let (c1, cs1) := m13Tok clientSelf clientSelf.identityHash (some r1.hash) now
+  let b1 ← kdEcho p c1 [(r1.hash, r1), (s1.hash, s1), (cs1.hash, cs1), pidE]
+  let (c2, cs2) := m13Tok clientSelf clientSelf.identityHash (some r2.hash) now
+  let b2 ← kdEcho p c2 [(r2.hash, r2), (s2.hash, s2), (cs2.hash, cs2), pidE]
+  let (c3, cs3) := m13Tok clientSelf clientSelf.identityHash (some r3.hash) now
+  let b3 ← kdEcho p c3 [(r3.hash, r3), (s3.hash, s3), (cs3.hash, cs3), pidE]
+  -- controls: no caveats anywhere
+  let (r0, s0) ← rootWith none
+  let a0 ← kdEcho p r0 [(s0.hash, s0), pidE]
+  let (c0, cs0) := m13Tok clientSelf clientSelf.identityHash (some r0.hash) now
+  let b0 ← kdEcho p c0 [(r0.hash, r0), (s0.hash, s0), (cs0.hash, cs0), pidE]
+  -- three links: the MIDDLE link carries the unknown key
+  let (m, ms) := m13Tok clientSelf clientSelf.identityHash (some r0.hash) now (some unk)
+  let am ← kdEcho p m [(r0.hash, r0), (s0.hash, s0), (ms.hash, ms), pidE]
+  let (l, ls) := m13Tok clientSelf clientSelf.identityHash (some m.hash) now
+  let bm ← kdEcho p l [(m.hash, m), (ms.hash, ms), (r0.hash, r0), (s0.hash, s0), (ls.hash, ls), pidE]
+  pure [
+    (s!"K1 the carrier of an unknown delegation_caveats key, presented alone -> admitted 200 (got {a1})", a1.1 == 200, true),
+    (s!"K1 the carrier of a caveat of the wrong type (no_delegation: 1), presented alone -> 200 (got {a2})", a2.1 == 200, true),
+    (s!"K1 the carrier of a delegation_caveats that is not a map, presented alone -> 200 (got {a3})", a3.1 == 200, true),
+    (s!"K1 a link delegated from the unknown-key carrier -> 403 capability_denied (got {b1})", r4Is b1 403 "capability_denied", true),
+    (s!"K1 a link delegated from the wrong-type carrier -> 403 capability_denied (got {b2})", r4Is b2 403 "capability_denied", true),
+    (s!"K1 a link delegated from the not-a-map carrier -> 403 capability_denied (got {b3})", r4Is b3 403 "capability_denied", true),
+    (s!"K1 control: a root with no caveats -> 200 (got {a0})", a0.1 == 200, true),
+    (s!"K1 control: a link delegated from it -> 200 (got {b0})", b0.1 == 200, true),
+    (s!"K1 three links, the MIDDLE carries an unknown key and is presented -> 200 (got {am})", am.1 == 200, true),
+    (s!"K1 three links, the leaf delegated from that middle link -> 403 capability_denied (got {bm})", r4Is bm 403 "capability_denied", true) ]
+
+def m13K2Cases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let now ← EntityCore.Net.nowMs ()
+  let me := p.identity
+  let mg (signers : List ByteArray) (thr : Value) : Value :=
+    .map [(.text "signers", .array (signers.map (.bytes ·))), (.text "threshold", thr)]
+  let two := [me.identityHash, xSelf.identityHash]
+  let tokG (g : Value) (parent : Option ByteArray := none) : Entity :=
+    make "system/capability/token" (.map
+      ([(.text "granter", g), (.text "grantee", .bytes zSelf.identityHash), (.text "grants", .array [kEchoG]),
+        (.text "created_at", .uint now)] ++ (match parent with | some ph => [(.text "parent", .bytes ph)] | none => [])))
+  let g02 := ByteArray.mk ((0x02 :: List.replicate 64 (7 : UInt8)).toArray)
+  let leaf (r : Entity) : Entity := make "system/capability/token" (.map
+    [(.text "granter", .bytes g02), (.text "grantee", .bytes clientSelf.identityHash), (.text "parent", .bytes r.hash),
+     (.text "grants", .array [kEchoG]), (.text "created_at", .uint now)])
+  let pidE := (me.identityHash, me.peerEntity)
+  let rT1 := tokG (mg two (.uint 1))
+  let aT1 ← kdEcho p (leaf rT1) [(rT1.hash, rT1), pidE]
+  let rN1 := tokG (mg [me.identityHash] (.uint 2))
+  let aN1 ← kdEcho p (leaf rN1) [(rN1.hash, rN1), pidE]
+  let rOk := tokG (mg two (.uint 2))
+  let aOk ← kdEcho p (leaf rOk) [(rOk.hash, rOk), pidE]
+  pure [
+    (s!"K2 the root's threshold 1 (M3), the leaf's granter under 0x02 -> 403 capability_denied: the structural pass precedes the format pass (got {aT1})",
+      r4Is aT1 403 "capability_denied", true),
+    (s!"K2 the root lists one signer (M3), the leaf's granter under 0x02 -> 403 capability_denied (got {aN1})",
+      r4Is aN1 403 "capability_denied", true),
+    (s!"K2 control: an M3-valid 2-of-2 root, the leaf's granter under 0x02 -> 400 unsupported_content_hash_format (got {aOk})",
+      r4Is aOk 400 "unsupported_content_hash_format", true),
+    ("K2 m3Valid: a 2-of-2 root", m3Valid (tokG (mg two (.uint 2))), true),
+    ("K2 m3Valid: threshold 1", m3Valid (tokG (mg two (.uint 1))), false),
+    ("K2 m3Valid: threshold above the signer count", m3Valid (tokG (mg two (.uint 3))), false),
+    ("K2 m3Valid: one signer", m3Valid (tokG (mg [me.identityHash] (.uint 2))), false),
+    ("K2 m3Valid: a duplicate signer", m3Valid (tokG (mg [me.identityHash, me.identityHash] (.uint 2))), false),
+    ("K2 m3Valid: a multi-granter with a parent (root-only)", m3Valid (tokG (mg two (.uint 2)) (some rOk.hash)), false),
+    ("K2 m3Valid: a threshold that is not a uint", m3Valid (tokG (mg two (.text "2"))), false),
+    ("K2 m3Valid: a single-signature granter is not M3's to judge", m3Valid (tokG (.bytes me.identityHash)), true),
+    ("K2 chainStructurallyValid refuses an M3-invalid link anywhere in the chain",
+      chainStructurallyValid p.localPeer [leaf rT1, rT1], false),
+    ("K2 chainStructurallyValid control: the M3-valid chain", chainStructurallyValid p.localPeer [leaf rOk, rOk], true) ]
+
+def m13JCases : IO (List (String × Bool × Bool)) := do
+  let p ← rdPeer
+  let openG := EntityCore.Peer.openGrantsScope
+  let lit5 := make "compute/literal" (.map [(.text "value", .uint 5)])
+  let lit6 := make "compute/literal" (.map [(.text "value", .uint 6)])
+  let handlerAt (rel : String) : IO (Option Entity) := EntityCore.Store.getAt p.store (localAbs p rel)
+  -- bound, then registered: the handler records the literal's hash and dispatch runs it
+  EntityCore.Store.bind p.store (localAbs p "app/j1-expr") lit5
+  let st1 ← registerDemo p "app/j1" [(.text "expression_path", .text "app/j1-expr")]
+  let h1 ← handlerAt "app/j1"
+  let rec1 := (h1.bind (bytesField · "expression")).any (baEq · lit5.hash)
+  let d1 ← rdSend p openG "app/j1" "run"
+  -- the binding replaced after register: refused, the evaluator not invoked
+  EntityCore.Store.bind p.store (localAbs p "app/j1-expr") lit6
+  let d2 ← rdSend p openG "app/j1" "run"
+  -- an expression kind this peer cannot evaluate, not the recorded one: 403, not 501
+  EntityCore.Store.bind p.store (localAbs p "app/j1-expr") (make "compute/lambda" (.map []))
+  let d2k ← rdSend p openG "app/j1" "run"
+  -- the recorded literal bound again: served
+  EntityCore.Store.bind p.store (localAbs p "app/j1-expr") lit5
+  let d2r ← rdSend p openG "app/j1" "run"
+  -- registered with nothing bound: no `expression`; unbound is 501; bound later is 403
+  let _ ← registerDemo p "app/j2" [(.text "expression_path", .text "app/j2-expr")]
+  let h2 ← handlerAt "app/j2"
+  let none2 := h2.isSome && (h2.bind (field · "expression")).isNone
+  let d3 ← rdSend p openG "app/j2" "run"
+  EntityCore.Store.bind p.store (localAbs p "app/j2-expr") lit5
+  let d4 ← rdSend p openG "app/j2" "run"
+  -- a compiled handler (no expression_path) carries no `expression`
+  let _ ← registerDemo p "app/j3"
+  let h3 ← handlerAt "app/j3"
+  let none3 := h3.isSome && (h3.bind (field · "expression")).isNone
+  -- the published block declares `expression` optional, typed system/hash
+  let blk := (EntityCore.TypeDefs.coreTypes.lookup "system/handler").bind (fun d => mapGet d "fields")
+  let exprSpec := blk.bind (fun f => mapGet f "expression")
+  let specOk := match exprSpec.bind (fun s => mapGet s "type_ref"), exprSpec.bind (fun s => mapGet s "optional") with
+    | some (.text "system/hash"), some (.bool true) => true
+    | _, _ => false
+  pure [
+    (s!"J register with the expression bound records its hash as `expression` (register {st1})", rec1 && st1 == 200, true),
+    (s!"J the recorded expression is run -> 200 (got {d1})", d1.1 == 200, true),
+    (s!"J a binding replaced after register -> 403 permission_denied (got {d2})", r4Is d2 403 "permission_denied", true),
+    (s!"J an unevaluable kind replaced after register -> 403 permission_denied, never 501 (got {d2k})",
+      r4Is d2k 403 "permission_denied", true),
+    (s!"J the recorded expression bound again -> 200 (got {d2r})", d2r.1 == 200, true),
+    ("J register with expression_path unbound records no `expression`", none2, true),
+    (s!"J an unbound expression_path -> 501 unsupported_operation, unchanged (got {d3})", r4Is d3 501 "unsupported_operation", true),
+    (s!"J bound after a register that recorded none -> 403 permission_denied (got {d4})", r4Is d4 403 "permission_denied", true),
+    ("J a compiled handler (no expression_path) carries no `expression`", none3, true),
+    ("J system/handler's block declares `expression: {type_ref: system/hash, optional: true}`", specOk, true) ]
+
+/-- dispatch-outbound through the REAL dispatch on an established session with `clientSelf`, its
+own grant re-minted with `peers: ["*"]` (so Dimension 4 passes for any target), the seam a stub
+answering `res`. Answers (status, code), how many frames the seam was handed, the last one. -/
+def m13Out (mark : Option Value) (target : EntityCore.Identity.Self) (res : EntityCore.Peer.OutboundResult) :
+    IO ((Nat × String) × Nat × Option Envelope) := do
+  let peer ← tCreate (openGrants := false) (conformance := true)
+  let dout := "system/validate/dispatch-outbound"
+  let g := match EntityCore.Peer.ownGrantsFor dout with
+    | [.map kvs] => .map (kvs ++ [(.text "peers", scopeV ["*"] [])])
+    | _ => .null
+  let (tk, sg) := EntityCore.Peer.mintTokenAt peer 1 peer.identity.identityHash none none [g]
+  EntityCore.Store.bind peer.store (grantPathFor peer.localPeer dout) tk
+  EntityCore.Store.bind peer.store (sigPathOf peer tk.hash) sg
+  let conn ← establishedConn
+  let calls ← IO.mkRef 0
+  let sent ← IO.mkRef (none : Option Envelope)
+  conn.outbound.set (some (fun e _ => do calls.modify (· + 1); sent.set (some e); pure res))
+  let params := make "primitive/any" (.map
+    ([ (.text "target", .text ("/" ++ target.peerId ++ "/system/validate/echo")),
+       (.text "operation", .text "echo"), (.text "value", .map [(.text "x", .uint 1)]) ]
+     ++ (match mark with | some m => [(.text "open_connection_only", m)] | none => [])))
+  let a ← rdSendParams peer EntityCore.Peer.openGrantsScope dout "dispatch" params (some conn)
+  pure (a, ← calls.get, ← sent.get)
+
+def m13ICases : IO (List (String × Bool × Bool)) := do
+  let yes : Option Value := some (.bool true)
+  let (i1, n1, _) ← m13Out yes zSelf (.reply (mkResp "x"))
+  let (i2, n2, s2) ← m13Out yes clientSelf (.reply (mkResp "x"))
+  let (i3, n3, _) ← m13Out yes clientSelf .closed
+  let (i4, _, _) ← m13Out yes clientSelf .timedOut
+  let (i5, n5, _) ← m13Out none zSelf (.reply (mkResp "x"))
+  let (i6, n6, _) ← m13Out (some (.bool false)) zSelf (.reply (mkResp "x"))
+  let (i7, n7, _) ← m13Out (some (.uint 1)) clientSelf (.reply (mkResp "x"))
+  let noMember := match s2 with
+    | some e => (field e.root "open_connection_only").isNone
+        && ((EntityCore.Peer.entityField e.root "params").bind (field · "open_connection_only")).isNone
+    | none => false
+  -- the seam itself, marked, on a session that is not established: nothing sent
+  let peer ← tCreate (openGrants := false) (conformance := false)
+  let c ← EntityCore.Peer.Conn.new
+  c.remotePeerId.set (some clientSelf.peerId)
+  let cCalls ← IO.mkRef 0
+  c.outbound.set (some (fun _ _ => do cCalls.modify (· + 1); pure (.reply (mkResp "x"))))
+  let r9 ← EntityCore.Peer.outboundDispatch peer c ("/" ++ clientSelf.peerId ++ "/system/validate/echo") "echo"
+    (make "primitive/any" (.map [])) none none [] [] (openConnectionOnly := true) (targetPeer := some clientSelf.peerId)
+  let is9 := match r9 with | some .noOpenConnection => true | _ => false
+  let n9 ← cCalls.get
+  pure [
+    (s!"I marked, no session established with the target -> 503 no_open_connection (got {i1})", r4Is i1 503 "no_open_connection", true),
+    (s!"I ... and no frame was sent (seam handed {n1})", n1 == 0, true),
+    (s!"I marked, the target is the session's peer -> carried, 200 (got {i2})", i2.1 == 200 && n2 == 1, true),
+    (s!"I marked, the send fails (transport closed) -> 503 connection_broken, never no_open_connection (got {i3})",
+      r4Is i3 503 "connection_broken" && n3 == 1, true),
+    (s!"I marked, the send times out -> 503 recv_timeout (got {i4})", r4Is i4 503 "recv_timeout", true),
+    (s!"I control: unmarked, the same target -> handed to the seam (unchanged) (got {i5}, {n5})", n5 == 1, true),
+    (s!"I control: open_connection_only false -> unmarked (got {i6}, {n6})", n6 == 1, true),
+    (s!"I open_connection_only not a boolean -> 400 invalid_params, nothing sent (got {i7}, {n7})",
+      r4Is i7 400 "invalid_params" && n7 == 0, true),
+    ("I the mark is never placed on the wire: the outbound EXECUTE carries no open_connection_only", noMember, true),
+    (s!"I the seam, marked, on a session not established -> no_open_connection, nothing sent ({n9})",
+      is9 && n9 == 0, true) ]
+
+def m13SeedCases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let policyBase := "/" ++ p.localPeer ++ "/system/capability/policy/"
+  let owner ← EntityCore.Store.getAt p.store (policyBase ++ hex p.identity.identityHash)
+  let ownerRec ← match owner with | some o => kdRecordHeld p o.hash | none => pure false
+  let dflt ← EntityCore.Store.getAt p.store (policyBase ++ "default")
+  let dfltIsEntry := (dflt.map (·.typ)) == some "system/capability/policy-entry"
+  let dfltRec ← match dflt with | some d => kdRecordHeld p d.hash | none => pure true
+  let (_, t?, _) ← kdAuth p
+  let mintedRec ← match t? with | some t => kdRecordHeld p t.hash | none => pure false
+  pure [
+    ("SD the self-owner seed entry (detached-signature shape) is written with its issuance record", ownerRec, true),
+    ("SD the `default` entry is a tree-as-trust-root policy-entry", dfltIsEntry, true),
+    ("SD ... and has no issuance record (it is not a root that is presented)", dfltRec, false),
+    ("SD a token minted from it at authenticate is recorded at its mint", mintedRec, true) ]
+
+def m13MtCases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let (r, rs) ← kRoot p
+  let send (drop : Option String) : IO (Nat × String) := do
+    let exec0 := tExec "m13-mt" (localAbs p "system/validate/echo") "echo"
+      (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some r.hash)
+    let exec := match drop, exec0.data with
+      | some k, .map kvs => make exec0.typ (.map (kvs.filter (fun kv => match kv.1 with | .text t => t != k | _ => true)))
+      | _, _ => exec0
+    let sg := EntityCore.Identity.signEntity clientSelf exec
+    let env : Envelope := { root := exec, included := [(clientSelf.identityHash, clientSelf.peerEntity), (sg.hash, sg),
+      (r.hash, r), (rs.hash, rs), (p.identity.identityHash, p.identity.peerEntity)] }
+    pure (kdAns (← EntityCore.Peer.dispatch p (← establishedConn) env))
+  let ctl ← send none
+  let mut rows : List (String × Bool × Bool) :=
+    [(s!"MT control: the request with every member -> 200 (got {ctl})", ctl.1 == 200, true)]
+  for k in ["request_id", "uri", "operation", "params"] do
+    let a ← send (some k)
+    rows := rows ++ [(s!"MT no {k} -> 400 invalid_request at member types (got {a})", r4Is a 400 "invalid_request", true)]
+  pure rows
+
+def m13RvCases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let (o, t?, _) ← kdAuth p
+  let some t := t? | return [("RV antecedent: authenticate delivers a token", false, true)]
+  let wf := k32H0 32 9
+  let rv (tok : ByteArray) : IO (Nat × String) := do
+    let params := make "system/capability/revoke-request" (.map [(.text "token", .bytes tok)])
+    pure (← kdSend p t o.included "system/capability" "revoke" params
+      (some (targetsV ["system/capability/revocations/" ++ hex wf]))).1
+  let zs (n : Nat) : ByteArray := ByteArray.mk (List.replicate n (0 : UInt8)).toArray
+  let aE ← rv ByteArray.empty
+  let a00 ← rv (zs 1)
+  let a32 ← rv (zs 32)
+  let a34 ← rv (zs 34)
+  let a33 ← rv (zs 33)
+  let aW ← rv (k32H0 31 7)
+  let a02 ← rv (ByteArray.mk #[0x02])
+  let aOk ← rv wf
+  pure [
+    (s!"RV revoke.token h'' -> 400 invalid_params (got {aE})", r4Is aE 400 "invalid_params", true),
+    (s!"RV revoke.token h'00' -> 400 invalid_params (got {a00})", r4Is a00 400 "invalid_params", true),
+    (s!"RV revoke.token 0x00 ‖ 31 zero bytes -> 400 invalid_params (got {a32})", r4Is a32 400 "invalid_params", true),
+    (s!"RV revoke.token 0x00 ‖ 33 zero bytes -> 400 invalid_params (got {a34})", r4Is a34 400 "invalid_params", true),
+    (s!"RV revoke.token a non-zero 0x00 digest of 31 bytes -> 400 invalid_params (got {aW})", r4Is aW 400 "invalid_params", true),
+    (s!"RV revoke.token h'02' (a code, no digest) -> 400 invalid_params (got {a02})", r4Is a02 400 "invalid_params", true),
+    (s!"RV ZERO_HASH itself, 400 invalid_params (-C Am. 5 row 59) (got {a33})", r4Is a33 400 "invalid_params", true),
+    (s!"RV control: a well-formed hash no token has -> 200 (got {aOk})", aOk.1 == 200, true) ]
+
+def m13NmCases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let (o, t?, _) ← kdAuth p
+  let some t := t? | return [("NM antecedent: authenticate delivers a token", false, true)]
+  let g (hI hX rI rX oI : List String) : Value :=
+    .map [(.text "handlers", scopeV hI hX), (.text "resources", scopeV rI rX), (.text "operations", scopeV oI [])]
+  let req (gv : Value) : IO (Nat × String) := do
+    let params := make "system/capability/request" (.map [(.text "grants", .array [gv])])
+    pure (← kdSend p t o.included "system/capability" "request" params).1
+  let echo := ["system/validate/echo"]
+  let aRI ← req (g echo [] ["*/x"] [] ["echo"])
+  let aRX ← req (g echo [] ["app/*"] ["*/x"] ["echo"])
+  let aHI ← req (g ["*/x"] [] ["app/*"] [] ["echo"])
+  let aHX ← req (g echo ["*/x"] ["app/*"] [] ["echo"])
+  let aCtl ← req (g echo [] ["app/*"] ["/*/x"] ["echo"])
+  let aOp ← req (g echo [] ["app/*"] [] ["*/x"])
+  let dl ← EntityCore.Peer.mintBounded p (some t) [g echo [] ["app/*"] ["*/x"] ["echo"]] none
+    clientSelf.identityHash (some t.hash)
+  let dlCode := (textField dl.result "code").getD ""
+  pure [
+    (s!"NM request: resources include */x -> 400 invalid_path (got {aRI})", r4Is aRI 400 "invalid_path", true),
+    (s!"NM request: */x in the resources exclude -> 400 invalid_path (got {aRX})", r4Is aRX 400 "invalid_path", true),
+    (s!"NM request: handlers include */x -> 400 invalid_path (got {aHI})", r4Is aHI 400 "invalid_path", true),
+    (s!"NM request: handlers exclude */x -> 400 invalid_path (got {aHX})", r4Is aHX 400 "invalid_path", true),
+    (s!"NM control: /*/x in the resources exclude -> 200 (got {aCtl})", aCtl.1 == 200, true),
+    (s!"NM operations are id-scope: operations include */x is not refused invalid_path (got {aOp})", aOp.1 == 200, true),
+    (s!"NM delegate's mint (mintBounded under a parent): */x in the exclude -> 400 invalid_path (got {dl.status} {dlCode})",
+      dl.status == 400 && dlCode == "invalid_path", true) ]
+
+def m13ViCases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let (r, rs) ← kRoot p
+  let v9 := ByteArray.mk ((List.replicate 8 (0x80 : UInt8)) ++ [0x01]).toArray
+  let v10 := ByteArray.mk ((List.replicate 9 (0x80 : UInt8)) ++ [0x01]).toArray
+  let v10b := ByteArray.mk ((List.replicate 9 (0x80 : UInt8)) ++ [0x02]).toArray
+  let nm := ByteArray.mk #[0x80, 0x00]
+  let d (n : Nat) : ByteArray := ByteArray.mk (List.replicate n (7 : UInt8)).toArray
+  let dec := EntityCore.Codec.Varint.varintDecode
+  -- the receive boundary: an included entry filed under a key with each code
+  let e := make "primitive/any" (.map [(.text "x", .uint 1)])
+  let rootV := toCbor (tExec "m13-vi" (localAbs p "system/validate/echo") "echo" e clientSelf.identityHash none)
+  let atKey (k : ByteArray) : Option EnvelopeRefusal := boundaryCause rootV [(.bytes k, toCbor e)]
+  -- the EXECUTE's capability, and a carried link's parent
+  let sendCap (cap : ByteArray) (inc : List (ByteArray × Entity)) : IO (Nat × String) := do
+    let exec := tExec "m13-vi" (localAbs p "system/validate/echo") "echo"
+      (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some cap)
+    let sg := EntityCore.Identity.signEntity clientSelf exec
+    let env : Envelope := { root := exec, included := [(clientSelf.identityHash, clientSelf.peerEntity), (sg.hash, sg),
+      (p.identity.identityHash, p.identity.peerEntity)] ++ inc }
+    pure (kdAns (← EntityCore.Peer.dispatch p (← establishedConn) env))
+  let c9 ← sendCap (v9 ++ d 32) []
+  let c10 ← sendCap (v10 ++ d 32) []
+  let cnm ← sendCap (nm ++ d 32) []
+  let now ← EntityCore.Net.nowMs ()
+  let leafUnder (ph : ByteArray) : Entity × Entity := m13Tok clientSelf clientSelf.identityHash (some ph) now
+  let (l9, l9s) := leafUnder (v9 ++ d 32)
+  let p9 ← sendCap l9.hash [(l9.hash, l9), (l9s.hash, l9s), (r.hash, r), (rs.hash, rs)]
+  let (l10, l10s) := leafUnder (v10 ++ d 32)
+  let p10 ← sendCap l10.hash [(l10.hash, l10), (l10s.hash, l10s), (r.hash, r), (rs.hash, rs)]
+  let (lnm, lnms) := leafUnder (nm ++ d 32)
+  let pnm ← sendCap lnm.hash [(lnm.hash, lnm), (lnms.hash, lnms), (r.hash, r), (rs.hash, rs)]
+  pure [
+    ("VI a nine-byte minimal varint (80×8 01) decodes", dec v9 == some (72057594037927936, 9), true),
+    ("VI a ten-byte varint (80×9 01) is malformed", (dec v10).isNone, true),
+    ("VI a non-minimal varint (80 00) is malformed", (dec nm).isNone, true),
+    ("VI classify: 80×8 01 ‖ 32 is a format this peer does not run", classifyHash (v9 ++ d 32) == .unrun, true),
+    ("VI classify: 80×9 01 ‖ 32 does not decode", classifyHash (v10 ++ d 32) == .malformed, true),
+    ("VI classify: 80×9 02 at a 33-byte total does not decode", classifyHash (v10b ++ d 23) == .malformed, true),
+    ("VI included key 80×8 01 ‖ 32 -> 400 unsupported_content_hash_format", atKey (v9 ++ d 32) == some .unsupportedHashFormat, true),
+    ("VI included key 80×9 01 ‖ 32 -> 400 invalid_request (malformed)", atKey (v10 ++ d 32) == some .malformed, true),
+    ("VI included key 80×9 02 (33 bytes) -> malformed", atKey (v10b ++ d 23) == some .malformed, true),
+    ("VI included key 80 00 ‖ 32 -> malformed", atKey (nm ++ d 32) == some .malformed, true),
+    (s!"VI capability 80×8 01 ‖ 32 -> 400 unsupported_content_hash_format (got {c9})", r4Is c9 400 "unsupported_content_hash_format", true),
+    (s!"VI capability 80×9 01 ‖ 32 -> 400 invalid_request (got {c10})", r4Is c10 400 "invalid_request", true),
+    (s!"VI capability 80 00 ‖ 32 -> 400 invalid_request (got {cnm})", r4Is cnm 400 "invalid_request", true),
+    (s!"VI a carried parent 80×8 01 ‖ 32 -> 400 unsupported_content_hash_format (got {p9})", r4Is p9 400 "unsupported_content_hash_format", true),
+    (s!"VI a carried parent 80×9 01 ‖ 32 -> 403 capability_denied (got {p10})", r4Is p10 403 "capability_denied", true),
+    (s!"VI a carried parent 80 00 ‖ 32 -> 403 capability_denied (got {pnm})", r4Is pnm 403 "capability_denied", true) ]
+
+def m13Cases : IO (List (String × Bool × Bool)) := do
+  pure ((← m13K1Cases) ++ (← m13K2Cases) ++ (← m13JCases) ++ (← m13ICases) ++ (← m13SeedCases)
+    ++ (← m13MtCases) ++ (← m13RvCases) ++ (← m13NmCases) ++ (← m13ViCases))
+
 def main : IO Unit := do
   let peer ← tCreate (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -14606,7 +14995,7 @@ def main : IO Unit := do
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
     ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← p4Cases) ++ (← d5Cases) ++ (← d6Cases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases) ++ (← x2Cases) ++ (← x12Cases) ++ (← kdCases)
-    ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases) ++ (← fCases) ++ (← gCases) ++ (← alignCases) ++ (← k7fCases) ++ (← k7iCases) ++ (← k08lCases)
+    ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases) ++ (← fCases) ++ (← gCases) ++ (← alignCases) ++ (← k7fCases) ++ (← k7iCases) ++ (← k08lCases) ++ (← m13Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

@@ -406,7 +406,9 @@ spec = describe "K-29-1 alignment and the 0.8.3.27 fold (AL-1 .. AL-6, FD-1 .. F
       fst . answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope noAuthor []) `shouldReturn` 401
 
   describe "FD-3 (§5.2 member types, F126): every declared member of an EXECUTE, and only those" $ do
-    let exec extra = makeEntity "system/protocol/execute" (VMap ([(VText "request_id", VText "d3"), (VText "uri", VText "/x"), (VText "operation", VText "get")] ++ extra))
+    -- (core 0.8.4.13 §5.2: an absent required member is mistyped, so the base carries
+    -- params unless a row sets it; before 2026-12-09 it omitted it.)
+    let exec extra = makeEntity "system/protocol/execute" (VMap ([(VText "request_id", VText "d3"), (VText "uri", VText "/x"), (VText "operation", VText "get")] ++ [p | p <- [(VText "params", entityToCbor (makeEntity "primitive/any" (VMap [])))], fst p `notElem` map fst extra] ++ extra))
     it "(D3a) deliver_to, resource, bounds or params of the wrong type -> mistyped (400 invalid_request at admission)" $
       [ admission False False (exec [(VText k, VText "not a map")]) | k <- ["deliver_to", "resource", "bounds", "params"] ]
         `shouldBe` replicate 4 (AdmitRefuse 400 "invalid_request")

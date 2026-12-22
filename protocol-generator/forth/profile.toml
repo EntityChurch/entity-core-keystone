@@ -137,6 +137,7 @@ file_names        = "hyphenated-or-lower.fs (cbor.fs, entity.fs, capability.fs);
 main_program      = "entity-core.fs umbrella: require's every module file + the libcc crypto binding"
 
 [build]
+external_inputs = ["ffi-generator/c-abi/entity-core-codec-ffi-c", "ffi-generator/c-abi/spec"]   # out-of-tree sources this peer's build reads; tools/s3-gate.py hashes them with the tree and fails on an undeclared one
 # gforth is INTERPRETED/incremental-compiled — no separate compile gate like C/Rust
 # (a word is compiled to threaded code as it is defined, but there is no build ARTIFACT
 # to link for the pure-Forth part). "Build" = the libcc crypto wrapper .so (gforth

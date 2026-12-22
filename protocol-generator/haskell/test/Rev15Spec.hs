@@ -216,7 +216,9 @@ spec = describe "0.8.3.26: mints at a caller's request, and what reads them" $ d
   -- -41-B G4: an `author` or `capability` that does not decode is member types' 400.
   describe "-41-B G4: member types judges a system/hash by whether it decodes" $
     it "(G4m) author or capability h'02' or h'' -> mistyped; 0x02 at its 65-byte width decodes" $ do
-      let ex k v = makeEntity "system/protocol/execute" (VMap [(VText "request_id", VText "m"), (VText "uri", VText "/x"), (VText "operation", VText "get"), (VText k, VBytes v)])
+      -- (core 0.8.4.13 §5.2: an absent required member is mistyped, so every fixture
+      -- carries params; before 2026-12-09 these omitted it.)
+      let ex k v = makeEntity "system/protocol/execute" (VMap [(VText "request_id", VText "m"), (VText "uri", VText "/x"), (VText "operation", VText "get"), (VText "params", entityToCbor (makeEntity "primitive/any" (VMap []))), (VText k, VBytes v)])
       [executeMistyped (ex k v) | k <- ["author", "capability"], v <- [BS.singleton 2, BS.empty, BS.cons 2 (BS.replicate 64 1)]]
         `shouldBe` [True, True, False, True, True, False]
 

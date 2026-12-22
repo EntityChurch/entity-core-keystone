@@ -147,10 +147,13 @@ public enum Capability {
     /// null, is a map whose every key is one this peer implements, each of its type —
     /// `no_delegation` a bool, `max_delegation_depth` / `max_delegation_ttl` a uint; a
     /// known caveat that is null reads as absent (§5.7's pseudocode). Any other key, an
-    /// ill-typed value, or a non-map block is unreadable and the link denies. Landed §5.7
-    /// let an unknown field go unenforced and `checkDelegationCaveats` reads a malformed
-    /// one as "no caveat": both widened a link past what its delegator wrote. Checked per
-    /// LINK by `verifyChain`, so the presented token — which has no child — is covered.
+    /// ill-typed value, or a non-map block is unreadable and denies every link delegated
+    /// from this one. Landed §5.7 let an unknown field go unenforced and
+    /// `checkDelegationCaveats` read a malformed one as "no caveat": both widened a link past
+    /// what its delegator wrote. Asked by `checkDelegationCaveats` of the PARENT (core
+    /// 0.8.4.13 §5.7, -K K1: "The carrier itself is not denied for its own caveats").
+    /// BEFORE (until 2026-12-09): asked of every link by `verifyChain`, the presented token —
+    /// which has no child — included.
     public static func delegationCaveatsReadable(_ link: Entity) -> Bool {
         guard let caveats = link.data.mapValue("delegation_caveats") else { return true }
         if case .null = caveats { return true }
@@ -1243,6 +1246,18 @@ public enum Capability {
         // BEFORE (until 2026-12-07): no link's type was read here — a `primitive/any` carrying a
         // token's fields, signed by its "granter", verified as a delegation from that granter.
         if chain.contains(where: { !isCapabilityToken($0) }) { return deny }
+        // core 0.8.4.13 §5.2 *The order* / §5.5's passes (-K K2): pass 1, over EVERY link, is the
+        // structural tests — the type (above), M3 (here), a path-scope pattern canonicalizing to
+        // `neverMatch` (below) — all `403 capability_denied`, before pass 2's format test of any
+        // address. M3 is asked of every link that carries a multi-granter: root-only (no
+        // `parent`), ≥ 2 signers, distinct, 2 ≤ threshold ≤ n (`multiSigStructure`).
+        // BEFORE (until 2026-12-09): M3 ran inside the root check (`evaluateMultiSigRoot`) and the
+        // per-link loop (off-root), both AFTER the format pass — so a leaf whose single granter is
+        // under `0x02`, beneath a threshold-1 multi-granter root, answered 400
+        // unsupported_content_hash_format where the structural pass answers 403.
+        for link in chain {
+            if let mg = multiGranter(of: link), !multiSigStructure(link, granter: mg) { return deny }
+        }
         // K-08r-1 (0.8.4.11 §5.5's M3 loop, §5.4's rule): a link any of whose `handlers` or
         // `resources` patterns, include OR exclude, canonicalizes to `neverMatch` is an INVALID
         // capability, 403 `capability_denied` — with M3's structural checks, before any address
@@ -1307,7 +1322,8 @@ public enum Capability {
             // but for S-13 and S-8 (per LINK); one anywhere but the chain root is rejected.
             if isMultiSig(current) {
                 if i == chain.count - 1 {
-                    if !delegationCaveatsReadable(current) { return deny }
+                    // (Its caveats are read when a link is delegated from it — the child's turn,
+                    // `checkDelegationCaveats` — never for its own use: core 0.8.4.13 §5.7 K1.)
                     note(current)
                     continue
                 }
@@ -1333,9 +1349,14 @@ public enum Capability {
             // CAP-6a FIRST — the range checks use `uintAt`, which cannot tell "absent"
             // from "present but not a uint"; that ambiguity is exactly the fail-open.
             if !temporalFieldsRepresentable(current) { return deny }
-            // S-13 (post-0.8.3.25 rev 3): a restriction this peer cannot read denies —
-            // checked on every link, including the presented one, which has no child.
-            if !delegationCaveatsReadable(current) { return deny }
+            // core 0.8.4.13 §5.7 (-K K1): an unknown key, or a malformed caveat, in a link's
+            // `delegation_caveats` denies EVERY LINK DELEGATED FROM IT; "the carrier itself is not
+            // denied for its own caveats. They are read when a link is delegated from it
+            // (`check_delegation_caveats`)." So readability is asked of the PARENT at the child's
+            // delegation step below (`checkDelegationCaveats`), never of a link for its own use.
+            // BEFORE (S-13, post-0.8.3.25 rev 3 → 2026-12-09): asked of every link, the presented
+            // one included, so a leaf carrying `{x: 1}` or `no_delegation: 1` was refused 403
+            // although nothing was delegated from it.
             // S-8: the one validity predicate, recorded (S-5 orders it after scope) — §5.5's four
             // tests, the `created_at` test first (`linkValidity`), at EVERY link, the root included
             // (K-08l-1, core 0.8.4.11). The verdict is only RECORDED: a chain-step refusal on the
@@ -1531,6 +1552,10 @@ public enum Capability {
     /// link whose own lifetime is under the cap was refused there although the target admits it.
     static func checkDelegationCaveats(parent: Entity, child: Entity, depth: Int,
                                        now f: UInt64, s: UInt64 = SKEW_S_MS, asSender: Bool = false) -> Bool {
+        // §5.7: "`check_delegation_caveats` says so before it reads any caveat" — an unknown key,
+        // a non-map block or an ill-typed caveat in the PARENT's caveats denies this delegation
+        // (the parent's own use is never judged by them: core 0.8.4.13, -K K1).
+        if !delegationCaveatsReadable(parent) { return false }
         guard let caveats = parent.data.mapValue("delegation_caveats") else { return true }
         if case .some(true) = caveats.mapValue("no_delegation").flatMap(boolValue) { return false }
         if let maxDepth = caveats.uintAt("max_delegation_depth"), UInt64(depth) >= maxDepth { return false }

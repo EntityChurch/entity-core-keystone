@@ -70,6 +70,8 @@ module EntityCore.Peer
   , dispatch
   , internalErrorResponse
   , outboundDispatch
+  , openSessionTo
+  , parseOpenConnectionOnly
   , OutboundResult (..)
   , responseMalformed
   , maxDeadlineMs
@@ -148,6 +150,11 @@ data Peer = Peer
     -- (core -F F1, 2026-12-07: the per-identity @peerHandshakeLive@ slot is gone with
     -- §4.2's "at most one live handshake token per remote identity", which -F withdraws;
     -- a mint revokes nothing, 'mintGrantFor'.)
+  , peerOpenSessions :: TVar [(Text, Text, Conn)]
+    -- ^ core 0.8.4.13 §6.8 @open_connection_only@ (-I): every ESTABLISHED session, in
+    -- either direction, as (remote peer_id, session id, its state) — what a marked
+    -- outbound dispatch may ride ('openSessionTo'). Kept beside the @system/connection@
+    -- record and by the same two calls ('recordConnection'); in memory only.
   }
 
 -- | §4.10 (e)–(h) (0.8.3.26): the pre-authentication bounds, each finite and
@@ -343,6 +350,27 @@ responseMalformed root =
     hasCode res = case mapGet res "data" >>= (`mapGet` "code") of
       Just (VText c) -> not (T.null c)
       _ -> False
+
+-- | core 0.8.4.13 §6.8 @open_connection_only@ (-I): the session a marked outbound
+-- dispatch to @target@ may ride — "carried by a session already established with the
+-- target, in either direction" — or 'Nothing', which is @503 no_open_connection@ with
+-- no frame sent and nothing dialed (§6.12). The serving session first when its peer
+-- is the target; otherwise any established session this peer holds with it, either
+-- direction ('peerOpenSessions'). A session counts only when it is established and
+-- its outbound seam is up. This looks; it never begins a session.
+openSessionTo :: Peer -> Conn -> Text -> IO (Maybe Conn)
+openSessionTo p serving target = do
+  others <- readTVarIO (peerOpenSessions p)
+  firstUsable (serving : [c | (rid, _, c) <- others, rid == target])
+  where
+    firstUsable [] = pure Nothing
+    firstUsable (c : cs) = do
+      est <- readIORef (connEstablished c)
+      mr <- readIORef (connRemote c)
+      seam <- readIORef (connOutbound c)
+      if est && fmap remotePeerId mr == Just target && isJust seam
+        then pure (Just c)
+        else firstUsable cs
 
 -- | What one outbound EXECUTE through the §6.11 reentry seam came to.
 data OutboundResult
@@ -1536,6 +1564,10 @@ initiatorAuthenticate p chan binding remote requestId = do
 recordConnection :: Peer -> Conn -> Text -> Text -> Bool -> IO ()
 recordConnection p conn session address active = do
   mremote <- readIORef (connRemote conn)
+  -- -I: the in-memory index of open sessions moves with the record ('openSessionTo').
+  atomically $ modifyTVar' (peerOpenSessions p) $ \ss ->
+    [e | e@(_, sid, _) <- ss, sid /= session]
+      ++ [(remotePeerId r, session, conn) | active, Just r <- [mremote]]
   case mremote of
     Nothing -> pure ()
     Just remote -> do
@@ -2206,6 +2238,22 @@ mintReadabilityRefusal grants =
         texts k = case mapGet v k of Just (VArray l) -> [t | VText t <- l]; _ -> []
         elemOk t = t == "*" || either (const False) (const True) (parsePeerId (TE.encodeUtf8 t))
 
+-- | §5.4 at an authoring surface (core 0.8.4.13: "a capability any of whose
+-- handlers or resources scope patterns canonicalizes to NEVER_MATCH MUST be refused —
+-- 400 invalid_path at an authoring surface (§6.2 request / delegate)"): a requested
+-- grant whose @handlers@ or @resources@ include or exclude carries such a pattern
+-- (@*/x@) is refused before the subset bound, nothing minted. @operations@ and
+-- @peers@ are not read (§5.4: "It does NOT reach operations or peers"). Checked after
+-- readability and the @peers@ forms, so a grant failing both answers their
+-- @invalid_request@ / @unsupported_key_type@.
+-- BEFORE (until 2026-12-09): no mint read it; @*/x@ reached the subset bound, 403
+-- scope_exceeds_authority (an include) or minted (an exclude: it carves out nothing).
+mintUnmatchableRefusal :: Peer -> [Value] -> Maybe Outcome
+mintUnmatchableRefusal p grants
+  | Cap.grantsHaveUnmatchablePathPattern (peerLocal p) grants =
+      Just (errMsg 400 "invalid_path" "a handlers or resources pattern canonicalizes to NEVER_MATCH (section 5.4)")
+  | otherwise = Nothing
+
 -- | §6.2's @{peer_pattern}@ at @configure@, classified in the post-0.8.3.24 proposal
 -- rev 1's X-7 order — the first that applies decides:
 --
@@ -2259,9 +2307,10 @@ policyPatternRefusal pp
 -- the frame @bound@'s resources are read in — its granter's ('boundFrameOf';
 -- 'Nothing', an unresolvable granter, admits nothing).
 mintBounded :: Peer -> Maybe Entity -> Maybe Text -> Maybe ([Value], Maybe Word64, Maybe Word64) -> [Value] -> Maybe Word64 -> ByteString -> Maybe ByteString -> IO Outcome
-mintBounded _ _ _ _ reqGrants _ _ _
+mintBounded p0 _ _ _ reqGrants _ _ _
   | Just o <- mintReadabilityRefusal reqGrants = pure o
   | Just o <- mintPeersRefusal reqGrants = pure o
+  | Just o <- mintUnmatchableRefusal p0 reqGrants = pure o
 mintBounded p bound boundFrame policy reqGrants reqTtlMs granteeHash parent = do
   let withinEntry = maybe True (\(eg, _, _) -> coveredBy p (map Cap.parseGrant eg) reqGrants) policy
   if not (coveredByCaller p boundFrame bound reqGrants) || not withinEntry
@@ -2459,7 +2508,21 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
     -- frame); else 403 capability_denied.
     "revoke" -> case params >>= (`bytesField` "token") of
       Nothing -> pure (errMsg 400 "unexpected_params" "revoke: missing token")
-      Just tokenH | isZeroHash tokenH -> pure (errMsg 400 "unexpected_params" "revoke: zero token")
+      -- -C Am. 5 row 59 (ruled 2026-12-09, built ahead of its fold): ZERO_HASH is never a
+      -- content hash, so it names no token: 400 invalid_params.
+      -- BEFORE (until 2026-12-09): ZERO_HASH answered 400 unexpected_params.
+      Just tokenH | tokenH == Cap.zeroHash -> pure (errMsg 400 "invalid_params" "revoke: zero token")
+      -- §1.2 ZERO_HASH ("no other byte string is the zero hash; judged as any other
+      -- system/hash at that site"), §5.2 (params.data is the handler's to judge): a
+      -- token that does not decode, or has a wrong width for its format — h'',
+      -- h'00', 0x00 followed by 31 or by 33 zero bytes among them — fails
+      -- revoke-request's input type, 400 invalid_params. A well-formed hash no token
+      -- has writes its marker, 200, as before.
+      -- BEFORE (until 2026-12-09): every all-zero byte string was read as the zero
+      -- hash, 400 unexpected_params; a non-zero malformed one wrote a marker.
+      Just tokenH
+        | Cap.classifyHash tokenH `elem` [Cap.HashMalformed, Cap.HashWrongWidth] ->
+            pure (errMsg 400 "invalid_params" "revoke: token is not a well-formed system/hash")
       Just tokenH -> do
         let markerPath = Cap.revocationMarkerPath (peerLocal p) tokenH
             coversMarker = coversWritten "revoke" ("system/capability/revocations/" <> hexOf tokenH)
@@ -2949,6 +3012,14 @@ registerHandler p resolve ownGrant included authority exec = case registerPatter
               name = case mapGet manifest "name" of Just (VText s) -> s; _ -> pattern
               operations = fromMaybe (VMap []) (mapGet manifest "operations")
               exprPath = case mapGet manifest "expression_path" of Just (VText s) -> Just s; _ -> Nothing
+          -- core 0.8.4.13 §6.2 process_registration (-J): "expression:
+          -- bound_hash(manifest.data.expression_path) ; absent when none is bound" —
+          -- the content hash of the entity bound at expression_path NOW, when register
+          -- runs. Dispatch runs only that expression ('entityNativeBody').
+          boundExpr <- case exprPath of
+            Just ep -> Store.getAt (peerStore p) (canonicalize (peerLocal p) ep)
+            Nothing -> pure Nothing
+          let exprHash = entHash <$> boundExpr
               internalScope = mapGet manifest "internal_scope"
               -- max_scope is the handler's SERVE BOUND (§6.3, 0.8.3.2): it must
               -- survive onto the handler entity or 'serveBound' cannot see it. It was
@@ -2977,6 +3048,7 @@ registerHandler p resolve ownGrant included authority exec = case registerPatter
                   ( VMap
                       ( (VText "interface", VText interfaceRel)
                           : maybe [] (\pp -> [(VText "expression_path", VText pp)]) exprPath
+                          ++ maybe [] (\eh -> [(VText "expression", VBytes eh)]) exprHash
                           ++ maybe [] (\s -> [(VText "internal_scope", s)]) internalScope
                           ++ maybe [] (\ms -> [(VText "max_scope", ms)]) maxScope
                           ++ maybe [] (\ks -> [(VText "constraint_keys", ks)]) constraintKeys
@@ -3239,7 +3311,16 @@ entityNativeBody p handlerPath = do
         mexpr <- Store.getAt (peerStore p) absP
         pure $ case mexpr of
           Nothing -> Left (errMsg 501 "unsupported_operation" ("expression_path names nothing: " <> absP))
+          -- core 0.8.4.13 §6.1 Entity-native dispatch step 2 (-J): "Run the
+          -- expression register recorded [MUST]. ... A binding with another hash, or
+          -- a binding where register recorded none, is refused 403 permission_denied
+          -- (§3.3) without invoking the evaluator." Step 1 (the grant) has already run
+          -- ('validateOwnGrant'); an unbound expression_path stays 501, above.
+          -- BEFORE (until 2026-12-09): whatever was bound at expression_path ran, so
+          -- a party with tree write there could swap the code under a valid grant.
           Just expr
+            | bytesField he "expression" /= Just (entHash expr) ->
+                Left (errMsg 403 "permission_denied" "the expression bound at expression_path is not the one register recorded")
             | entType expr == "compute/literal" -> Right expr
             | otherwise -> Left (errMsg 501 "unsupported_operation" ("unsupported expression kind: " <> entType expr))
 
@@ -3311,6 +3392,18 @@ parseDeadlineMs prm = case field prm "deadline_ms" of
     | otherwise -> Right (Just d)
   Just _ -> Left "deadline_ms must be a positive integer"
 
+-- | core 0.8.4.13 §6.8 @open_connection_only@ (-I), as the conformance scaffold
+-- carries it: @open_connection_only: true@ in dispatch-outbound's params marks the
+-- handler's OWN outbound sub-request ("added by a handler to a sub-request it
+-- dispatches"). Absent or @false@: no mark. Any other value is @400 invalid_params@,
+-- nothing sent: the field is in no authored contract yet, and reading a malformed
+-- restriction as absent would widen (keystone's choice, stated).
+parseOpenConnectionOnly :: Entity -> Either Text Bool
+parseOpenConnectionOnly prm = case field prm "open_connection_only" of
+  Nothing -> Right False
+  Just (VBool b) -> Right b
+  Just _ -> Left "open_connection_only must be a boolean"
+
 -- | dispatch-outbound — originate exactly one outbound EXECUTE via §6.11 reentry
 -- back to the caller, return the downstream response verbatim (generic relay).
 dispatchOutboundHandler ::
@@ -3374,6 +3467,7 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
             -- §7a.1b (R-h): a malformed or unhonourable deadline_ms is refused before
             -- anything leaves the peer, whatever the triple says.
             | Left why <- parseDeadlineMs prm -> pure (errMsg 400 "invalid_params" why)
+            | Left why <- parseOpenConnectionOnly prm -> pure (errMsg 400 "invalid_params" why)
             | nPresent /= 0 && nPresent /= 3 ->
                 pure (errMsg 400 "invalid_params" "dispatch-outbound reentry authority is all-or-none")
             | ancestorsPresent && isNothing mancestors ->
@@ -3460,8 +3554,25 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
                         let mdeadline = either (const Nothing) id (parseDeadlineMs prm)
                         -- The ancestors travel with the granters: outboundDispatch puts both
                         -- in the outbound @included@ (§7a.1, 0.8.3.39).
-                        res <- outboundDispatch p conn target operation inner (Just resource) mcred (ancestors ++ granterPeers) capSignatures mdeadline
-                        case res of
+                        -- core 0.8.4.13 §6.8 (-I): under open_connection_only the
+                        -- sub-request "MUST NOT begin a session (§4), or dial a
+                        -- transport": it rides a session already established with the
+                        -- target, in either direction ('openSessionTo'), or fails 503
+                        -- no_open_connection, caller-side, no frame sent (§6.12). A send
+                        -- that then fails answers as any send does, below; the mark
+                        -- adds no resend. The mark is never placed on the wire: the
+                        -- outbound EXECUTE is built exactly as an unmarked one.
+                        -- (Unmarked, this handler rides the serving session as before —
+                        -- this peer has no dialing road from a dispatch.)
+                        let markOnly = either (const False) id (parseOpenConnectionOnly prm)
+                            sendOn c = outboundDispatch p c target operation inner (Just resource) mcred (ancestors ++ granterPeers) capSignatures mdeadline
+                        mres <-
+                          if markOnly
+                            then openSessionTo p conn targetPeer >>= maybe (pure Nothing) (fmap Just . sendOn)
+                            else Just <$> sendOn conn
+                        case mres of
+                         Nothing -> pure (errMsg 503 "no_open_connection" "open_connection_only: no session established with the target")
+                         Just res -> case res of
                           -- ASCII-ONLY WIRE STRING (see the forbidden_pattern note above): the
                           -- `§6.11` this message used to carry is encoded and sent.
                           -- X-10 (post-0.8.3.24 proposal rev 1, §3.3's 503 row): a generic
@@ -3929,7 +4040,8 @@ dispatch p conn env = do
                 -- -41-B G7: the chain is verified from what the request carries;
                 -- 'verifyRequest' reads no store for it (its markers and records excepted).
                 case verifyRequest ctx env of
-                  -- -41-B G4: an address under a format this peer does not run, named.
+                  -- -41-B G4: the author under a format this peer does not run, named
+                  -- (the signature step's).
                   ReqUnsupportedFormat -> pure (errOc 400 "unsupported_content_hash_format")
                   ReqAuthnFail -> pure (errOc 401 "authentication_failed")
                   -- Spike §4 step 3: the author's deadline, after the signature
@@ -3943,6 +4055,12 @@ dispatch p conn env = do
                   -- 401 — a carve-out of the CHAIN step) and of 400
                   -- chain_depth_exceeded. Until K-29-1 both answered first.
                   _ | expired -> pure (errOc 403 "request_expired")
+                  -- core 0.8.4.13 §5.2 *The order*: the author's deadline precedes
+                  -- "the chain: every refusal the capability chain makes, whatever its
+                  -- status", 400 unsupported_content_hash_format for the capability or
+                  -- an address inside the chain included. BEFORE (until 2026-12-09):
+                  -- answered with the author's, above the deadline.
+                  ReqChainUnsupportedFormat -> pure (errOc 400 "unsupported_content_hash_format")
                   ReqUnresolvable -> pure (errOc 401 "unresolvable_grantee")
                   ReqChainTooDeep -> pure (errOc 400 "chain_depth_exceeded")
                   ReqAuthzDeny -> pure (errOc 403 "capability_denied")
@@ -4223,8 +4341,9 @@ createPeer seed seedPolicy conformance = do
   identity <- either error pure (identityOfSeed seed)
   store <- Store.newStore
   admission <- newAdmission
+  sessions <- newTVarIO []
   let localPeer = idPeerId identity
-      p = Peer identity store localPeer seedPolicy conformance admission
+      p = Peer identity store localPeer seedPolicy conformance admission sessions
   -- local identity entity in the store (root-granter resolution)
   Store.putEntity store (idPeerEntity identity)
   -- §9.5 type floor (render-from-model seam; minimal seed at S3, A-HS-009)

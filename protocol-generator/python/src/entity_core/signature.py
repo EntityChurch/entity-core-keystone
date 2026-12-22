@@ -28,7 +28,6 @@ from typing import Any
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed448 import (
     Ed448PrivateKey,
-    Ed448PublicKey,
 )
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -36,6 +35,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 from . import _cbor
+from ._edwards_strict import ed448_verify_strict, ed25519_refused
 
 #: Ed25519: 32-byte seed, 32-byte public key, 64-byte signature (RFC 8032).
 ED25519_SEED_SIZE = 32
@@ -56,7 +56,10 @@ def sign_ed25519(seed: bytes, message: bytes) -> bytes:
 
 
 def verify_ed25519(public_key: bytes, signature: bytes, message: bytes) -> bool:
-    """Verify an Ed25519 ``signature``; return True iff valid (no raise)."""
+    """Verify an Ed25519 ``signature`` under §7.3's exact strict set; True iff valid (no raise).
+    The set's first three refusals are decided here; OpenSSL decides the cofactorless equation."""
+    if ed25519_refused(bytes(public_key), bytes(signature)):
+        return False
     try:
         Ed25519PublicKey.from_public_bytes(bytes(public_key)).verify(
             bytes(signature), bytes(message)
@@ -87,14 +90,9 @@ def sign_ed448(seed: bytes, message: bytes) -> bytes:
 
 
 def verify_ed448(public_key: bytes, signature: bytes, message: bytes) -> bool:
-    """Verify an Ed448 ``signature``; return True iff valid (no raise)."""
-    try:
-        Ed448PublicKey.from_public_bytes(bytes(public_key)).verify(
-            bytes(signature), bytes(message)
-        )
-        return True
-    except InvalidSignature:
-        return False
+    """Verify an Ed448 ``signature`` under §7.3's exact strict set; True iff valid (no raise).
+    Decided whole in ``_edwards_strict``: OpenSSL's Ed448 equation is cofactored, laxer than the set."""
+    return ed448_verify_strict(bytes(public_key), bytes(signature), bytes(message))
 
 
 def ed448_public_key(seed: bytes) -> bytes:

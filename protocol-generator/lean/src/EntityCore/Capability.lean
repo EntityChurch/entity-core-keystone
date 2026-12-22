@@ -578,8 +578,43 @@ def isAttenuated (localPeer childFrame parentFrame : String) (child parent : Ent
   grantsCovered localPeer childFrame parentFrame child parent
   && expiryNotLater child parent
 
-/-- §5.7 delegation caveats: a parent's caveats constrain its direct child. -/
+/-- Post-0.8.3.25 rev 3 S-13, the `delegation_caveats` half of "a restriction a verifier
+does not understand denies" (K-29): the block, when present and not null, is a map whose
+every key is one this peer implements, each of its type — `no_delegation` a bool,
+`max_delegation_depth` / `max_delegation_ttl` a uint; a known caveat that is null reads
+as absent (§5.7's pseudocode). Any other key, an ill-typed value, or a non-map block is
+unreadable, and a link carrying it denies. Landed §5.7 let an unknown field go
+unenforced and `checkDelegationCaveats` reads a malformed one as "no caveat": both
+widened a link past what its delegator wrote. Asked of a PARENT by `checkDelegationCaveats`
+(-K K1, 0.8.4.13): a link's caveats restrict what is delegated from it, never its own use.
+BEFORE (until 2026-12-09): checked per LINK by `walk`, the presented token included. -/
+def delegationCaveatsReadable (e : Entity) : Bool :=
+  match field e "delegation_caveats" with
+  | none => true
+  | some .null => true
+  | some (.map kvs) => kvs.all (fun kv =>
+      match kv.1, kv.2 with
+      | .text "no_delegation", .null => true
+      | .text "max_delegation_depth", .null => true
+      | .text "max_delegation_ttl", .null => true
+      | .text "no_delegation", .bool _ => true
+      | .text "max_delegation_depth", .uint _ => true
+      | .text "max_delegation_ttl", .uint _ => true
+      | _, _ => false)
+  | some _ => false
+
+/-- §5.7 delegation caveats: a parent's caveats constrain its direct child.
+
+-K K1 (core 0.8.4.13 §5.7, `check_delegation_caveats`): *"an unknown key in a link's caveats
+denies every link delegated from it, 403 `capability_denied` ... The carrier itself is not
+denied for its own caveats. They are read when a link is delegated from it"*, and the same for a
+block that is present, not null and not a map, and a defined caveat of the wrong type. So the
+readability test (`delegationCaveatsReadable`) is asked HERE, of the PARENT, before any caveat is
+read — the pseudocode's order. BEFORE (S-13, 2026-10-06 → 2026-12-09): it was asked of EVERY
+link by `walk`, so the presented carrier of an unknown caveat key — a link nothing is delegated
+from — was denied for its own caveats. -/
 def checkDelegationCaveats (parent child : Entity) (depth : Nat) : Bool :=
+  if !delegationCaveatsReadable parent then false else
   match field parent "delegation_caveats" with
   | none => true
   | some caveats =>
@@ -689,30 +724,6 @@ def temporalFieldsRepresentable (e : Entity) : Bool :=
     | none => true            -- absent is legal
     | some (.uint _) => true  -- representable
     | some _ => false)        -- present but undecodable as uint64
-
-/-- Post-0.8.3.25 rev 3 S-13, the `delegation_caveats` half of "a restriction a verifier
-does not understand denies" (K-29): the block, when present and not null, is a map whose
-every key is one this peer implements, each of its type — `no_delegation` a bool,
-`max_delegation_depth` / `max_delegation_ttl` a uint; a known caveat that is null reads
-as absent (§5.7's pseudocode). Any other key, an ill-typed value, or a non-map block is
-unreadable, and a link carrying it denies. Landed §5.7 let an unknown field go
-unenforced and `checkDelegationCaveats` reads a malformed one as "no caveat": both
-widened a link past what its delegator wrote. Checked per LINK by `walk`, so the
-presented token — which has no child — is covered too. -/
-def delegationCaveatsReadable (e : Entity) : Bool :=
-  match field e "delegation_caveats" with
-  | none => true
-  | some .null => true
-  | some (.map kvs) => kvs.all (fun kv =>
-      match kv.1, kv.2 with
-      | .text "no_delegation", .null => true
-      | .text "max_delegation_depth", .null => true
-      | .text "max_delegation_ttl", .null => true
-      | .text "no_delegation", .bool _ => true
-      | .text "max_delegation_depth", .uint _ => true
-      | .text "max_delegation_ttl", .uint _ => true
-      | _, _ => false)
-  | some _ => false
 
 /-- §5.6 rule 3: convert a DURATION term to an absolute timestamp, or `none` when
 it contributes no ceiling. An overflowing conversion is treated as ABSENT exactly
@@ -842,9 +853,10 @@ def walk (localPeer : String) (now : UInt64) : Nat → List ResolvedLink → Cha
   | depth, link :: rest =>
       if !link.granteeResolvable then .unresolvableGrantee
       else
-        -- S-13: an unreadable delegation_caveats denies, on every link (next to the
-        -- CAP-6a representability check `temporalOk` runs first).
-        let here := temporalOk link.entity now && delegationCaveatsReadable link.entity
+        -- -K K1 (0.8.4.13): a link's own `delegation_caveats` are NOT read here; an unreadable
+        -- block denies the links delegated from it (`checkDelegationCaveats`, in `edgeOk`).
+        -- BEFORE (S-13, until 2026-12-09): `&& delegationCaveatsReadable link.entity`, every link.
+        let here := temporalOk link.entity now
           && (match rest with
               | []          => if link.isMultiSig then true else link.sigValid   -- root: quorum handled by rootAuthorityOk
               | parent :: _ => !link.isMultiSig && link.sigValid && edgeOk localPeer depth link parent)
@@ -867,7 +879,7 @@ def walkUntimed (localPeer : String) : Nat → List ResolvedLink → ChainVerdic
   | depth, link :: rest =>
       if !link.granteeResolvable then .unresolvableGrantee
       else
-        let here := temporalFieldsRepresentable link.entity && delegationCaveatsReadable link.entity
+        let here := temporalFieldsRepresentable link.entity
           && (match rest with
               | []          => if link.isMultiSig then true else link.sigValid
               | parent :: _ => !link.isMultiSig && link.sigValid && edgeOk localPeer depth link parent)
@@ -1275,10 +1287,48 @@ def grantsCarryUnmatchablePattern (localPeer : String) (e : Entity) : Bool :=
       | _ => false)
   | _ => false
 
+/-- §3.6 M3, structural validity of one collected entity (§5.5 `verify_capability_chain`'s
+structural pass, *"for entity in chain: ... if entity.data.granter is a multi-granter: if
+entity.data.parent is not null: return DENY; if len(multi.signers) < 2 ...; if
+has_duplicates(multi.signers) ...; if multi.threshold < 2 or multi.threshold >
+len(multi.signers): return DENY"*). `true` for a single-signature granter (anything that is not a
+map: other steps judge it). A multi-granter whose `signers` is not an array of byte strings, or
+whose `threshold` is not a `primitive/uint`, cannot satisfy M3's tests and is refused here too
+(fail closed; the text types both, §3.6). Signers are compared by their bytes.
+
+-K K2 (core 0.8.4.13 §5.2 *The order*, the chain step's pass (1)): M3 is a STRUCTURAL test, so it
+runs over every link before pass (2), the format of every address (`400
+unsupported_content_hash_format`). BEFORE (until 2026-12-09): M3 was read only at root trust
+(`rootAuthorityOk`'s `multiSigRootOk`) and off-root by `walk`, both after the format pass, so a
+root with `threshold: 1` whose leaf's granter was under an unrun format answered the format's
+`400` instead of `403 capability_denied`. -/
+def m3Valid (e : Entity) : Bool :=
+  match field e "granter" with
+  | some g@(.map _) =>
+      let parentNull := match field e "parent" with
+        | none | some .null => true
+        | some _ => false
+      let signers : Option (List ByteArray) := match mapGet g "signers" with
+        | some (.array xs) => xs.foldr (fun x acc => match x, acc with
+            | .bytes b, some r => some (b :: r)
+            | _, _ => none) (some [])
+        | _ => none
+      let threshold : Option Nat := match mapGet g "threshold" with
+        | some (.uint t) => some t.toNat
+        | _ => none
+      match signers, threshold with
+      | some ss, some t =>
+          let rec distinct : List ByteArray → Bool
+            | [] => true
+            | b :: rest => !(rest.any (baEq b ·)) && distinct rest
+          parentNull && 2 ≤ ss.length && distinct ss && 2 ≤ t && t ≤ ss.length
+      | _, _ => false
+  | _ => true
+
 /-- §5.5 `verify_capability_chain`'s structural pass over EVERY collected entity — the M3 loop
 that runs with M3's structural checks and before any signature, `403 capability_denied` on any
-failure: the link is exactly a `system/capability/token` (-H H1, `chainLinksAreTokens`), and no
-grant of it carries a `handlers`/`resources` pattern that canonicalizes to `NEVER_MATCH` (core
+failure: the link is exactly a `system/capability/token` (-H H1, `chainLinksAreTokens`), its
+multi-granter (if any) passes M3 (`m3Valid`, -K K2, 0.8.4.13), and no grant of it carries a `handlers`/`resources` pattern that canonicalizes to `NEVER_MATCH` (core
 0.8.4.11, `grantsCarryUnmatchablePattern`). The ONE function every chain-verification caller
 runs — a request's chain (`verifyRequest` and `chainOutcomeOf`), stored authority
 (`storedAuthorityVerdict`, §6.5), §1.4's presented-authority arm (`targetMintedPeersRelaxation`)
@@ -1287,7 +1337,7 @@ BEFORE (until 2026-12-08, K-08r-1): only the type test ran here; a link whose `r
 exclude was `*/secret` verified, and the exclude carved out nothing — the grant was wider than
 its author wrote. -/
 def chainStructurallyValid (localPeer : String) (chain : List Entity) : Bool :=
-  chainLinksAreTokens chain && !chain.any (grantsCarryUnmatchablePattern localPeer)
+  chainLinksAreTokens chain && chain.all m3Valid && !chain.any (grantsCarryUnmatchablePattern localPeer)
 
 /-- §5.2 `check_grant_covers` (0.8.3.42 names it at `revoke` and `configure`, §6.2 *`revoke`
 and `configure` are authorized on the path they write*; §6.14 SHOULD expose it). The target

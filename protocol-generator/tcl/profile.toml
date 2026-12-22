@@ -149,6 +149,7 @@ package_names     = "entity::core::<x>"       # `package provide entity::core::c
 file_names        = "snake_case.tcl"          # cbor.tcl, peer_id.tcl, base58.tcl (one namespace per file)
 
 [build]
+external_inputs = ["ffi-generator/c-abi/entity-core-codec-ffi-c", "ffi-generator/c-abi/spec"]   # out-of-tree sources this peer's build reads; tools/s3-gate.py hashes them with the tree and fails on an undeclared one
 # Tcl is INTERPRETED — no compile gate (like Prolog/Python/Ruby). "Build" = source
 # the packages via pkgIndex.tcl + a smoke `package require`. No cargo/dotnet-class
 # build tool; the ecosystem norm is `pkgIndex.tcl` (auto-loading index) for pure Tcl,

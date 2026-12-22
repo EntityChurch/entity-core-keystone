@@ -665,7 +665,8 @@ theorem walk_allow_cons (lp : String) (now : UInt64) (d : Nat)
     (child parent : ResolvedLink) (rest : List ResolvedLink)
     (h : walk lp now d (child :: parent :: rest) = .allow) :
     edgeOk lp d child parent = true ∧ walk lp now (d + 1) (parent :: rest) = .allow := by
-  -- A non-root edge's `here` is `temporalOk && delegationCaveatsReadable && (!isMultiSig && sigValid && edgeOk)`
+  -- A non-root edge's `here` is `temporalOk && (!isMultiSig && sigValid && edgeOk)` (-K K1, 0.8.4.13:
+  -- a link's own caveats are read in `edgeOk`'s `checkDelegationCaveats`, of the parent)
   -- (the §3.6 multi-sig form is root-only, so it is excluded off-root). `edgeOk` is
   -- the last conjunct; extract it after splitting the gate.
   simp only [walk] at h
@@ -674,8 +675,8 @@ theorem walk_allow_cons (lp : String) (now : UInt64) (d : Nat)
   · split at h
     · rename_i hhere
       simp only [Bool.and_eq_true] at hhere
-      -- left-nested: (temporalOk ∧ delegationCaveatsReadable) ∧ ((!isMultiSig ∧ sigValid) ∧ edgeOk)
-      obtain ⟨⟨_htemporal, _hcaveats⟩, ⟨_hnotms, _hsig⟩, hedge⟩ := hhere
+      -- temporalOk ∧ ((!isMultiSig ∧ sigValid) ∧ edgeOk)
+      obtain ⟨_htemporal, ⟨_hnotms, _hsig⟩, hedge⟩ := hhere
       exact ⟨hedge, h⟩
     · exact absurd h (by simp)
 
@@ -1168,30 +1169,29 @@ theorem walk_allow_head (lp : String) (now : UInt64) (d : Nat)
       · exact absurd h (by decide)
       · rename_i hgr; split at h
         · rename_i ht
-          -- S-13: the gate is `temporalOk && delegationCaveatsReadable`; take the first.
-          simp only [Bool.and_eq_true] at ht
-          exact ⟨by simpa using hgr, Or.inl hm, ht.1, rfl⟩
+          -- -K K1 (0.8.4.13): the gate is `temporalOk` alone.
+          exact ⟨by simpa using hgr, Or.inl hm, ht, rfl⟩
         · exact absurd h (by decide)
     · -- single-sig root: inner `if` is `sigValid`;
-      -- here = (temporalOk && delegationCaveatsReadable) && sigValid (S-13)
+      -- here = temporalOk && sigValid (-K K1, 0.8.4.13)
       rw [if_neg hm] at h
       split at h
       · exact absurd h (by decide)
       · rename_i hgr; split at h
         · rename_i hhere
           simp only [Bool.and_eq_true] at hhere
-          exact ⟨by simpa using hgr, Or.inr hhere.2, hhere.1.1, rfl⟩
+          exact ⟨by simpa using hgr, Or.inr hhere.2, hhere.1, rfl⟩
         · exact absurd h (by decide)
   | cons parent tl =>
-    -- non-root link: `here = temporalOk && delegationCaveatsReadable && (!isMultiSig && sigValid && edgeOk)`.
+    -- non-root link: `here = temporalOk && (!isMultiSig && sigValid && edgeOk)` (-K K1).
     simp only [walk] at h
     split at h
     · exact absurd h (by decide)
     · rename_i hgr; split at h
       · rename_i hhere
         simp only [Bool.and_eq_true] at hhere
-        -- left-nested: (temporalOk ∧ delegationCaveatsReadable) ∧ ((!isMultiSig ∧ sigValid) ∧ edgeOk)
-        obtain ⟨⟨htemporal, _hcaveats⟩, ⟨_hnotms, hsig⟩, _hedge⟩ := hhere
+        -- temporalOk ∧ ((!isMultiSig ∧ sigValid) ∧ edgeOk)
+        obtain ⟨htemporal, ⟨_hnotms, hsig⟩, _hedge⟩ := hhere
         exact ⟨by simpa using hgr, Or.inr hsig, htemporal, h⟩
       · exact absurd h (by decide)
 

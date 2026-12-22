@@ -125,6 +125,7 @@ rust_files        = "snake_case.rs"          # main.rs, host.rs, authority.rs (t
 file_names        = "snake_case"             # profile/status/reference files
 
 [build]
+external_inputs = ["ffi-generator/c-abi/entity-core-codec-ffi-c", "ffi-generator/c-abi/spec"]   # out-of-tree sources this peer's build reads; tools/s3-gate.py hashes them with the tree and fails on an undeclared one
 build_tool        = "cargo"                  # the Rust host + the embedded ascent! macro compile as one cargo crate
 build_command     = "cargo build --release"
 test_command      = "cargo test --release"   # host + rule unit tests (incl. the K-of-N accept-path test the oracle can't cover — A-DL-006)

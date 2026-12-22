@@ -842,3 +842,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   20/20 in its own test, and it passed every one of go's refusal rows, because **each row sends its `CLOSE` only after
   reading the responder's**. A row that waits for the answer before sending its next input cannot see a race on that
   input. Asked of go as K-02d-3 (ours `-02-d` §5). The rule above holds; this is its second instance in one day.
+  **Again 2026-12-09, a different shape (close vs stall):** haskell's LiveSpec R-j (2) asserted *"413, then close"* and
+  stayed green after the M1 re-pin builder removed the close (§4.11, an established session continues): the read timed
+  out and the helper reported `GotEof`. Rewritten in place as *413, body skipped, then a new request answers 200*, which
+  a stall fails. ⬜ **The helper still conflates the two**, so any other "it closed" row in LiveSpec has the same blind
+  spot until `readFrameW` returns a distinct timeout.
