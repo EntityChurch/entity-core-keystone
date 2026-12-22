@@ -1,10 +1,24 @@
 # entity-core-keystone — status
 
-_Updated: 2026-12-22 · oracle pin: the 1095-check set `80f570c5…` (the 9 peers at `0.8.5`) · spec snapshot vendored: **`v0.8.5`** · spec snapshot implemented: **`0.8.5`** on 9 (the 5 M1 peers, `python`, `c`, `rust`, `java`), **`0.8.2.31`** on the other 37. Entries below this line are dated and record the state on their own date; `CONFORMANCE-MATRIX.md` is the current per-peer state._
+_Updated: 2026-12-22 · oracle pin: the 1097-check set `a708c097…` (the 9 peers at `0.8.5`) · spec snapshot vendored: **`v0.8.5`** · spec snapshot implemented: **`0.8.5`** on 9 (the 5 M1 peers, `python`, `c`, `rust`, `java`), **`0.8.2.31`** on the other 37. Entries below this line are dated and record the state on their own date; `CONFORMANCE-MATRIX.md` is the current per-peer state._
 
 > **Two spec facts, deliberately apart.** The vendored snapshot is what peers are WRITTEN against; the ORACLE pin is what turns a row red, and it moves on its own schedule. One released text is vendored, pinned by digest, and moving the pin deletes the old copy (2026-12-03). `spec_pin` is gated per peer (`tools/spec-pin-gate.py`).
 >
 > ⚠ **A `0.8.2.31` pin means SWEPT to `.31`, not that every `.31` rule is implemented.** Six behaviour items are outstanding cohort-wide and **none of them is gated by the pinned 778-check set**, so a `0F` row is silent about all six: `resolve_peer_scope` (0 of 46 name it; not driven), §7a.1b's per-call `deadline_ms` `[MUST]` (**0 of 46** — a wire field, so the name IS the property), §4.6 step 3's binding-not-form test, §4.11's bounded close, tag policy at any nesting depth (`pa-probe` `D5`), and `501`-only-after-`check_permission` (a confidentiality property; the `go` vanguard passes the candidate oracle's check for it, cohort unknown until driven). Enumerated per item in `CONFORMANCE-MATRIX.md` footnote ¹⁴.
+
+## 2026-12-22 (later): the oracle moves to `entity-core-go`'s release build, 1095 → 1097, and none of the nine fails
+
+**Where things stand.** The nine peers built to `0.8.5` are re-measured at the oracle `entity-core-go`'s release is cut
+from, so the oracle behind these numbers is one a reader can obtain. The set grows by two checks, both on delegated
+minting: a handler registration under a chain with no delegation left is refused and writes nothing, and a mint
+request whose `ttl` is past the range is admitted. Both pass at all nine. `go` 630P/330W/0F/137S, `haskell`
+635/325/0/137, `lean` 637/323/0/137, `ocaml` and `swift` 636/324/0/137; `java` 618/328/0/133, `c` 617/329/0/133,
+`python` and `rust` 611/335/0/133 (these four execute 1079 of the 1097). No category was cut short by the time budget.
+The M1 restart measurement holds at all five, and the five pass their source-tree checks. One recorded run at `swift`
+failed `session_layer/core_preadmission_multiplex_inflight_survives`, a check that races its own in-flight witness
+under load. It passed on the other two runs at this oracle, the recorded re-run passes, and a fix to the check is
+with its author. The nine share one generation process: this is consistency across the cohort, not independent
+confirmation.
 
 ## 2026-12-22: all nine current peers are built to `0.8.5`, and none fails a check
 
@@ -61,7 +75,7 @@ declared draft. The other 37 remain at `0.8.2.31`. For M1: A capability's delega
 limits now bind every authority a peer mints because its holder asked: `request`, `configure` and `register` refuse a
 mint the presented chain forbids, a minted token carries the depth that remains and expires within the chain's least
 delegation lifetime, and a handshake under a configured policy entry is bounded by the chain that configured it. At the
-1095-check set `80f570c5…`: `go` 624P/330W/4F/137S, `haskell` 630/325/3/137, `lean` 632/323/3/137, `ocaml` and
+then-current 1095-check set `80f570c5…`: `go` 624P/330W/4F/137S, `haskell` 630/325/3/137, `lean` 632/323/3/137, `ocaml` and
 `swift` 631/324/3/137. Every failure is a check the pin declares by name, for proposals not yet in the text (three, and one
 more at `go`). The ten checks for the rule pass at all five.
 
@@ -84,7 +98,7 @@ the lifetime test passes by construction. Every implementation we read admits it
 
 ## 2026-12-21: M1 re-pinned to the 1095-check set; the delegated-mint rule folded and is built next
 
-**Where things stand.** The newest vendored text is `0.8.4.18` (vendored the same day, ahead of building it); the five M1 peers are built to `0.8.4.15`. They are measured at the pinned 1095-check
+**Where things stand.** The newest vendored text is `0.8.4.18` (vendored the same day, ahead of building it); the five M1 peers are built to `0.8.4.15`. They are measured at the then-current 1095-check
 set `80f570c5…`: every failure is a check the pin declares by name (`tools/draft-rows.toml`), thirteen at four peers
 and fourteen at `go`. Two rulings on the `0.8.4.15` text were built for it at all five: a malformed `deliver_token` is
 refused with the other declared members, and an identity naming no key type answers `401` or `403`, never

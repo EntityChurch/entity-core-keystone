@@ -60,7 +60,7 @@ PODMAN_BUILD_CAPS := --memory=$(_cap_mem) --memory-swap=$(_cap_swap) $(_cap_cgp)
 PODMAN_RUN_CAPS   := --memory=$(_cap_mem) --memory-swap=$(_cap_swap) \
                      --pids-limit=$(_cap_pids) --cpus=$(_cap_cpus) $(_cap_cgp)
 
-.PHONY: build images images-cold images-audit watermarks push cost caps test lint fmt check clean help $(TOOLCHAINS)
+.PHONY: build images images-cold images-audit watermarks oracle-delta push cost caps test lint fmt check clean help $(TOOLCHAINS)
 
 .DEFAULT_GOAL := help
 
@@ -82,6 +82,7 @@ help:
 	@echo "  images-audit  network audit: every pinned RPM still resolves, digests match,"
 	@echo "                and each pin group carries its version-locked siblings"
 	@echo "  watermarks    fetch every counterpart and list packets naming us since the tracker's tip"
+	@echo "  oracle-delta  candidate oracle at go's tip (REF=), run PEERS= against it, print what a re-pin changes"
 	@echo "  push          lint the committed tree, then push dev (refuses a dirty tree)"
 	@echo "  cost     harvest session token use into docs/status/COST-LEDGER.csv and summarise"
 	@echo "  <name>   build one toolchain image, e.g. 'make go' / 'make lean-toolchain'"
@@ -136,6 +137,10 @@ push:
 
 watermarks:
 	@python3 tools/watermark-scan.py --fetch
+
+# Before writing "the re-pin waits on X": measure what it would change (ORACLE-AND-PINS memory).
+oracle-delta:
+	@tools/oracle-delta.sh $(REF) $(PEERS)
 
 # What keeping the cohort in step costs: harvest this repo's Claude Code transcripts into
 # docs/status/COST-LEDGER.csv (one row per session x peer; `-` is cohort-wide work), then

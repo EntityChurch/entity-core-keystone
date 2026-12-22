@@ -10,9 +10,18 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
-- **"KEYSTONE WAITS FOR THE CUT" WAS A CLAIM ABOUT THE CORE, AND NOBODY MEASURED IT.** 2026-12-14. **Second occurrence, different shape,** of *"IS UPSTREAM
-  STABILIZING?" IS A MEASURABLE QUESTION* (below, 2026-09-16): there a version count, here a counterpart's milestone name,
-  stood in for the oracle. Due for ratification. It stays a candidate only because it has no gate yet. **What
+- **A RE-PIN IS NEVER PARKED BEHIND A MILESTONE — MEASURE IT: `make oracle-delta`.** Ratified 2026-12-22 on its **third
+  occurrence**; it used to read *"KEYSTONE WAITS FOR THE CUT" WAS A CLAIM ABOUT THE CORE, AND NOBODY MEASURED IT* and stayed a
+  candidate only for want of a gate. **Third (2026-12-22):** G-21q-2 (go: re-pin for its new rows 65/70 check) was held "until after the
+  cut" because its new row drives `compute/apply`, which no generated peer serves. True of the row, and beside the point: go
+  was releasing from its tip, so our published numbers sat on an oracle go's release does not carry, and the gap also held
+  two core rows we had asked go for (K-21a-1, F372). The operator asked why we would wait. Measured: +2 checks, both PASS at
+  all nine, 0 FAIL, re-pinned the same hour. **Enforcement:** `make oracle-delta [REF=<ref>] [PEERS="…"]`
+  (`tools/oracle-delta.sh`) builds the candidate beside the pin, runs the peers, and prints every check added, removed or
+  moved against each tracked report; a control at the retired pin printed both rows as removed. **Rule: no handoff, tracker
+  or packet says a re-pin "waits on" anything without an `oracle-delta` result beside it, and "the release" is never a
+  reason by itself — a release is exactly when the pin must be the oracle a reader can obtain.** Second (2026-12-14), the
+  original entry: **What
   happened:** handoff 2026-12-13 (a) parked every re-pin behind arch's "core cut", whose content was the REVISION fold, an
   extension. The operator asked what we were waiting on. A candidate oracle at go's tip (2026-12-14) gave M1 go
   **exactly** the numbers of the candidate from three days before (1093 · 614P/330W/13F/136S). The 21 names
@@ -22,8 +31,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   The question a wait has to answer is whether the oracle's core check set will move, and that can be measured.
   **Enforcement point (a habit until scripted):** before writing *"waits on X"* in a handoff, build the candidate at the
   counterpart's tip (`ORACLE_OUT=… REPIN=1 ORACLE_REF=<tip> tools/oracle-bootstrap.sh`, a few minutes) and census M1 go
-  against it. If the core numbers do not move, there is nothing to wait for. The gate this is owed: a `make` target that
-  does those two steps and prints the per-category delta.
+  against it. If the core numbers do not move, there is nothing to wait for. *(The owed `make` target is
+  `make oracle-delta`, built 2026-12-22.)*
 
 - "NO ORACLE CHECK" IS SEARCHED IN THE NAMES THE ORACLE DECLARES, NOT THE NAMES OUR REPORTS CARRY — ~700 CHECKS RUN ONLY OUTSIDE `--profile core`
 - THE PIN FILE'S `spec_snapshot` LINE ROTTED AT A RE-PIN WHILE THE ROSTER MOVED, AND THE GATE THAT READS IT ONLY CHECKED THAT THE BANNERS AGREED WITH IT

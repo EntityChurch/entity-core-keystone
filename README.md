@@ -159,7 +159,7 @@ architecture, never patched here. They are gitignored local tools, not committed
   **`--profile core` is the gating profile.**
 
 Every published number is **anchored on a content digest with its full breakdown** — the `go` peer
-reads `1095 · 14F — 614P/330W/14F/137S @ 80f570c5…`, every one of the fourteen a declared check for a proposal the text it is built to does not yet contain (its core figure, without the 135 out-of-profile skips, `960`, with the same fourteen) — never a bare percentage, and never a commit hash ([ADR-0012]
+reads `1097 · 0F — 630P/330W/0F/137S @ a708c097…` (its core figure, without the 135 out-of-profile skips, `962`) — never a bare percentage, and never a commit hash ([ADR-0012]
 Amendment 1: published commits are authored fresh at the release boundary, so a hash from our
 internal history resolves for no outside reader, while a digest of the oracle's own check set
 survives it — `CONFORMANCE-MATRIX.md` §"The pin" carries the full anchor set). A skip counts as a failure. A peer measured on a different set of
@@ -234,14 +234,14 @@ target, not a normative pin, and says so in its own changelog.
 ## Conformance state, honestly
 
 The cohort is measured at **two** pins, by the tier policy. Nine peers — tier M1's five and `java`, `python`,
-`c` and `rust` — are built to the spec snapshot `v0.8.5` and measured at the current 1095-check set `80f570c5…`,
-0-FAIL with no check declared as a draft (measured 2026-12-22; the four outside M1 execute 1077 of the 1095, the
+`c` and `rust` — are built to the spec snapshot `v0.8.5` and measured at the current 1097-check set `a708c097…`,
+0-FAIL with no check declared as a draft (measured 2026-12-22; the four outside M1 execute 1079 of the 1097, the
 signature-keep checks not applicable to them). The other 37 are measured at the retired 778-check set `7aa6f3de…`,
 against `v0.8.2.11` (2026-09-08). Every row is a fresh measurement at the pin it names, and no row is compared
 across pins; the earlier pins and what each measured are in `CONFORMANCE-MATRIX.md`:
 
 > **Two pins move independently here, and a reader outside this repo cannot tell them apart from a
-> version string alone.** The *conformance oracle* is pinned by the content digest of its check set (`80f570c5…`
+> version string alone.** The *conformance oracle* is pinned by the content digest of its check set (`a708c097…`
 > for the nine, `7aa6f3de…` for the rest); `tools/peer-tiers.tsv`'s `spec_pin` column is the revision each peer's
 > *source* has been swept to, currently `0.8.5` on nine and `0.8.2.31` on the other 37. A peer can implement a rule
 > the pinned oracle has no check for, so the source pin can run ahead of the measurement pin by design, and a
@@ -249,7 +249,7 @@ across pins; the earlier pins and what each measured are in `CONFORMANCE-MATRIX.
 
 - **46 of 46 peers pass `--profile core` 0-FAIL, at two pins.** The nine at `0.8.5` speak the encrypted
   session over one of three channel bindings (`ecs`, `tls13`, `plain`) and are measured in session mode at the
-  1095-check set: **0F on all nine**. The other 37 — M2 (5), M3 (12), probes 18/18 and exploratory 2/2 — are 0-FAIL
+  1097-check set: **0F on all nine**. The other 37 — M2 (5), M3 (12), probes 18/18 and exploratory 2/2 — are 0-FAIL
   at the retired 778-check set (2026-09-08) and still speak the pre-session protocol, so they cannot connect to a
   0.8.3.26-or-later peer (`CONFORMANCE-MATRIX.md`, the 2026-10-13 note). Every peer in the tree is measured, with no
   exclusions, and every committed per-peer report is at the same pin the matrix publishes for it. The nine share one

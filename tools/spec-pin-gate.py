@@ -759,7 +759,8 @@ def self_test():
            check_cohort_headline(read_roster(), matrix_src), False)
     _head = COHORT_LINE.search(matrix_src).group(0)
     # Plant 15 - the 2026-12-22 rot, in shape: a pin and a retired set nothing carries any more.
-    _rot = _head.replace("`0.8.5`", "`0.8.4.15`", 1).replace("`80f570c5…`", "`b35e97eb…`", 1)
+    _cur = HEAD_DIGEST.findall(_head)[0]  # the current set, whatever it is: the plant must survive a re-pin
+    _rot = _head.replace(f"`{newest({v for _, _, v in read_roster() if v})}`", "`0.8.4.15`", 1).replace(f"`{_cur}…`", "`b35e97eb…`", 1)
     assert _rot != _head, "plant 15 did not apply"
     errs = check_cohort_headline(read_roster(), matrix_src.replace(_head, _rot, 1))
     expect("plant: headline names a pin no row carries", [e for e in errs if "0.8.4.15" in e], True)
