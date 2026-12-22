@@ -1586,6 +1586,53 @@ public enum Capability {
         return true
     }
 
+    /// What core 0.8.4.18 §5.7 `mint_caveats` returns (-N, with Am. 5): whether the chain denies,
+    /// the least `max_delegation_ttl` in force (it clamps a lifetime and is never carried), and the
+    /// `max_delegation_depth` a token minted under it carries (`nil`: no link carries one).
+    public struct MintCarry: Sendable, Equatable {
+        public var denied: Bool
+        public var ttl: UInt64?
+        public var depth: UInt64?
+
+        /// The carried ttl as an expiry term at `createdAt` (request step 4's fourth term,
+        /// register's rule-4 clamp, the handshake's): `nil` with no ttl in force, and dropped
+        /// where the sum is not representable (§5.6 rule 3).
+        public func ttlTerm(_ createdAt: UInt64) -> UInt64? { Capability.addTTL(createdAt, ttl) }
+    }
+
+    /// core 0.8.4.18 §5.7 `mint_caveats` (§6.2 *Mints at a caller's request* rule 4): a mint at a
+    /// caller's request is judged as a delegation from the presented leaf. The minted authority is
+    /// read as the leaf's child — created at `createdAt`, expiring at the ttl bound alone — and link
+    /// `j` of `chain` (`[leaf, ..., root]`) is its parent at depth `j`, judged by
+    /// `checkDelegationCaveats` (readability first). A denial carries depth 0 and keeps the ttl
+    /// (Am. 5): a caller that does not refuse (a handshake; a mint whose grants are empty) takes
+    /// what it carries. Admitted, the carried depth is the least `D_j - (j + 1)`, which no admitted
+    /// link makes negative.
+    /// OURS: where `createdAt + ttl` is not representable, the child's `expires_at` saturates at
+    /// the largest uint rather than dropping out, so a huge `max_delegation_ttl` cannot deny through
+    /// "no expires_at under a ttl caveat"; the mint's own term drops out (§5.6 rule 3), as `addTTL`
+    /// does at each caller (`MintCarry.ttlTerm`).
+    /// PLANTS P-N-OFF0 (D_j - j) / P-N-OFF2 (D_j - (j + 2)) / P-N-DEN0 (a denial carries no
+    /// depth): `M1NTests`' "N U" rows red, counts in its header.
+    public static func mintCaveats(_ chain: [Entity], now f: UInt64, createdAt: UInt64) -> MintCarry {
+        func caveat(_ link: Entity, _ k: String) -> UInt64? {
+            guard let c = link.data.mapValue("delegation_caveats"), case .map = c else { return nil }
+            return c.uintAt(k)
+        }
+        let ttl = minDefined(chain.map { caveat($0, "max_delegation_ttl") })
+        var fields: [(String, CBORValue)] = [("created_at", .uint(createdAt))]
+        if let t = ttl { fields.append(("expires_at", .uint(addTTL(createdAt, t) ?? UInt64.max))) }
+        let child = Entity(type: "system/capability/token", data: .textMap(fields))
+        for (j, link) in chain.enumerated() where !checkDelegationCaveats(parent: link, child: child, depth: j, now: f) {
+            return MintCarry(denied: true, ttl: ttl, depth: 0)
+        }
+        // admitted: j + 1 <= D_j at every link carrying one, so no term is negative
+        let depth = minDefined(chain.enumerated().map { j, link in
+            caveat(link, "max_delegation_depth").map { $0 - UInt64(j + 1) }
+        })
+        return MintCarry(denied: false, ttl: ttl, depth: depth)
+    }
+
     /// S-8 (rev 5, §5.7; §5.5 *Validity*'s first test): a link — the root included — is not yet
     /// valid when its `created_at` is later than `F + S` (future-dated), whatever its `not_before`
     /// says. Read by `linkValidity` alone.

@@ -337,7 +337,14 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        params under an unrun format at member types, an included value's hash
 #        pre-admission), dispatch-outbound dialing a third peer (five), K-09c-3 expires_at
 #        on plain; each planted red.
-FLOOR="${GO_TEST_FLOOR:-504}"
+#  510 = core 0.8.4.15 → 0.8.4.18 (-N), 2026-12-21: + three in m1_n_test.go (TestNMintCaveats 12
+#        rows, TestNRequest 6, TestNRegister 5), ported from ocaml's m1_n.ml; six plants each red.
+#        Also takes up three rows 66/69 tests (2026-12-11) that ran above a floor left at 504.
+#  511 = + TestNOwnBehalfHops (rule 4's stored chain follows minted_under at every hop; decided
+#        2026-12-21), P-N-HOP red.
+#  512 = + TestNProvenanceThroughOwnBehalfHops (rule 3's provenance read follows minted_under at
+#        every hop; decided 2026-12-21), P-V-HOP red (the H2 and H3 rows, nothing else).
+FLOOR="${GO_TEST_FLOOR:-512}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

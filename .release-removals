@@ -212,3 +212,31 @@ protocol-generator/shared/spec-data/v0.8.4.10/
 # edb318f8232941539b678e6c46014c4fbb0a16750b40d3b6c1b2b82e4eb17fcc (`0.8.4.13`).
 protocol-generator/shared/spec-data/v0.8.4.11/
 protocol-generator/shared/spec-data/v0.8.4.13/
+
+# ── 2026-12-10 — the generated Java peer was rebuilt; fifteen of its classes are gone ──
+#
+# The Java peer under `protocol-generator/java/` was rebuilt from the `0.8.4.15` specification text.
+# Its codec and crypto packages are unchanged. In its peer package, these classes no longer exist:
+# `AuthenticationException`, `AuthorizationException`, `Capability`, `Cbor`, `Conn`, `CoreTypes`,
+# `EntityProtocolException`, `EntityTransportException`, `FrameTooLargeException`, `Handler`,
+# `HandlerContext`, `HashMismatchException`, `Transport`, `TruncatedFrameException` and `Wire`.
+#
+# WHERE TO LOOK INSTEAD: encoding is `org.entitycore.protocol.codec.CanonicalCbor`; the listener and
+# one session are `peer.Host` and `peer.Session`; an envelope is `peer.Envelope`; capability checks are
+# `peer.Caps`; a handler is `peer.NativeHandler`. `protocol-generator/java/README.md` shows the
+# current two-tier use.
+protocol-generator/java/src/main/java/org/entitycore/protocol/peer/AuthenticationException.java
+protocol-generator/java/src/main/java/org/entitycore/protocol/peer/AuthorizationException.java
+protocol-generator/java/src/main/java/org/entitycore/protocol/peer/Capability.java
+protocol-generator/java/src/main/java/org/entitycore/protocol/peer/Cbor.java
+protocol-generator/java/src/main/java/org/entitycore/protocol/peer/Conn.java
+protocol-generator/java/src/main/java/org/entitycore/protocol/peer/CoreTypes.java
+protocol-generator/java/src/main/java/org/entitycore/protocol/peer/EntityProtocolException.java
+protocol-generator/java/src/main/java/org/entitycore/protocol/peer/EntityTransportException.java
+protocol-generator/java/src/main/java/org/entitycore/protocol/peer/FrameTooLargeException.java
+protocol-generator/java/src/main/java/org/entitycore/protocol/peer/Handler.java
+protocol-generator/java/src/main/java/org/entitycore/protocol/peer/HandlerContext.java
+protocol-generator/java/src/main/java/org/entitycore/protocol/peer/HashMismatchException.java
+protocol-generator/java/src/main/java/org/entitycore/protocol/peer/Transport.java
+protocol-generator/java/src/main/java/org/entitycore/protocol/peer/TruncatedFrameException.java
+protocol-generator/java/src/main/java/org/entitycore/protocol/peer/Wire.java

@@ -291,13 +291,33 @@ extension Peer {
         ]
         // The entry's `ttl_ms` and, for a live entry `configure` wrote at a caller's request,
         // the entry's own `expires_at` (§4.4 0.8.3.26) — the earlier of the two.
-        if let exp = Capability.minDefined(policyLifetimeTerms(matched, createdAt: createdAt)) {
+        // core 0.8.4.18 §4.4 (-N, Am. 5): and within the least max_delegation_ttl of the chain a
+        // live matched entry was minted under, the token carrying the depth it gives.
+        let carry = await handshakeCarry(matched, createdAt: createdAt)
+        if let exp = Capability.minDefined(policyLifetimeTerms(matched, createdAt: createdAt) + [carry?.ttlTerm(createdAt)]) {
             fields.append(("expires_at", .uint(exp)))
         }
+        if let d = carry?.depth { fields.append(Peer.carriedDepthField(d)) }
         guard let token = try? Model.make(type: "system/capability/token", data: .textMap(fields)),
               let tokenSig = try? identity.signatureEntity(target: token.hash) else { return nil }
         guard await recordIssuance(token) else { throw .recordWriteFailed }
         return (token, identity.peerEntity, tokenSig)
+    }
+
+    /// core 0.8.4.18 §4.4 (-N, Am. 5): *"A handshake mint is bounded by the caveats of the chain
+    /// its live policy entry was minted under [MUST]"*, `renew` included — what
+    /// `Capability.mintCaveats` gives the chain the LIVE matched entry's `minted_under` names,
+    /// read from durable state (the chain configure persisted), with the token in the child's
+    /// place. Where it denies (reachable only for an entry whose grants are empty, which configure
+    /// does not refuse), the handshake does not refuse: depth 0. An entry with no `minted_under`
+    /// (the peer's own configuration) imposes none; a dead entry bounds nothing it no longer grants.
+    /// PLANTS P-N-HS (no carry) / P-N-HS0 (a denial carries no depth) -> the oracle's
+    /// caveat_mint_handshake_* rows red.
+    func handshakeCarry(_ m: (entry: Entity?, live: Bool)?, createdAt: UInt64) async -> Capability.MintCarry? {
+        guard let m, m.live, let e = m.entry, case .link(let mu) = Peer.mintedUnder(e),
+              let tok = await store.getByHash(mu),
+              let chain = await storedMintChain(tok) else { return nil }
+        return Capability.mintCaveats(chain, now: createdAt, createdAt: createdAt)
     }
 
     /// The policy entry a mint consults (§4.4 / §6.2 *Resolution*, the dual-form lookup):

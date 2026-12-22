@@ -880,4 +880,9 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `-10-b`, K-10b-1). **The method is the lesson: a load-dependent flake is reproduced WITH load (one capped busy-loop
   container, ours, stopped after) and settled by printing the variable the peer decides on, at the decision.** Ten quiet
   runs had shown nothing.
-
+- **NEVER EDIT A `run-s*.sh` WHILE IT RUNS — bash reads a script by offset as it goes.** 2026-12-21: haskell's
+  `run-s2.sh` had its floor raised (four comment lines inserted above `FLOOR=`) while a background run was inside
+  `cabal test`. The suite passed (1368 examples, 0 failures), then the script resumed at the old byte offset in the new
+  text and died `line 458: syntax error near unexpected token '('`, rc 2. A failed harness after a green suite reads like
+  a peer defect. Raise floors after the run finishes, or edit a copy. **Enforcement: none** (a fact of bash, recorded so
+  the symptom is recognised).

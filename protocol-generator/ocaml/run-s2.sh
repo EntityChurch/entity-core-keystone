@@ -412,7 +412,13 @@ kat() {
 #         D 17 (dispatch-outbound dials a third peer: profiles, the named peer, 503s, closed after), E 3
 #         (expires_at on plain, K-09c-3). DELETED: m1_r13 I 19 (-I left the core at 0.8.4.15, -O).
 #         Plants in m1_r15's header.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3465}"
+#  3492 = 3465 + 4 + 23 (2026-12-21): -C Am. 9 rows 66/69 (+4, unraised since 2026-12-14) and core
+#        0.8.4.18 -N (test/m1_n.ml: U 12, R 6, G 5).
+#   3496 = + m1_n.ml's four "N H" rows (rule 4's stored chain follows minted_under at every hop;
+#         decided 2026-12-21), P-N-HOP red.
+#   3503 = + m1_n.ml's seven "N V" rows (rule 3's provenance read follows minted_under at every
+#         hop; decided 2026-12-21), P-V-HOP red (the H2 and H3 rows).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3503}"
 
 core() {
   local out

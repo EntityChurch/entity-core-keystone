@@ -747,6 +747,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   **When a plant survives, first establish that the planted tree still has the defect**: drive the shape at the
   planted build before scoring the row. **Enforcement point:** the combo plant P7 + P7b in
   `tools/spike/k29/go-plants.py`. Candidate: the runner prints the planted build's answer beside the verdict.
+  **The same shape from the other side (2026-12-21, row 69, twice): the arm you ADD can be the shadowed layer.**
+  haskell's new `namesNoKeyType` arm and lean's `verifyRequest` arm each planted green: haskell's signature step
+  already refused an identity with no `key_type` (it verifies ed25519 only), and lean's dispatch admission arm answers
+  before `verifyRequest` runs. Neither row was blind. The arm was unreachable. **When a plant of new code turns nothing
+  red, find the layer that answers first.** Delete the dead arm (haskell) or plant the layer that runs first (lean's
+  P-69A is the admission arm), and say which in the source comment. **Enforcement point:** every new arm ships with
+  a named plant and the count it reddens (`m1_n.ml`'s header, the row-69 commits). A plant that reddens nothing
+  is reported as that, never as caught.
 - **A known-answer pair the right and the wrong algorithm agree on cannot catch the wrong one (2026-10-16).** go's
   key-order test pairs a 33-byte `0x00` key with a 49-byte `0x01` key; length-first and raw-bytewise sort them
   alike, so a raw sort passes. Haskell's N2 went red only once its short key started `0x02`; the Go spike's pair is

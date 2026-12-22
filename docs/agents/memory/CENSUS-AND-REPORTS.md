@@ -689,3 +689,11 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   IS A DEFECT AT THE TARGET until the cited sentence is shown absent from the target text. **Enforcement point owed:** a
   classifier over a census JSON (declared draft · cites a fold newer than the target · else defect-at-target), run
   on every catch-up peer's report; `draft-rows-gate` is the first column of it, M1-only today.
+- **A ROW WHOSE CONTROL IS A RATE MOVES WITH THROUGHPUT, NOT WITH YOUR CHANGE — diff the report ROW BY ROW before
+  attributing a moved P/W count.** `security.renew_served_by_the_dialing_end` passes only when its control fires: a
+  `429 rate_limited` within the renews one session sends in 3 s. A peer that is slower or faster than the bound's window
+  reads `WARN INCONCLUSIVE` instead. Measured 2026-12-21: lean read PASS at the e76822a4 and 97833e33 pins, WARN at the
+  morning `-N` build (1286 renews, no 429), PASS again that night (429 within 827), with only the rule-3 reader changed in
+  between; haskell reads WARN at every pin (1500 renews, no 429). The summary line said `631/324 → 632/323` and nothing
+  else; a per-check severity diff against `git show HEAD:<report>` named the row in one pass. **Enforcement: none yet**
+  (the diff is an ad-hoc script); a `--diff` mode on `check-set-gate.py` is the candidate.

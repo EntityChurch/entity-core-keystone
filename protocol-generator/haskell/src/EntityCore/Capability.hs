@@ -118,6 +118,10 @@ module EntityCore.Capability
     -- * post-0.8.3.25 rev 3 S-13: delegation_caveats fail closed
   , delegationCaveatsReadable
   , checkDelegationCaveats
+    -- * core 0.8.4.18 -N: a mint at a caller's request
+  , MintCarry (..)
+  , mintCaveats
+  , carryTtlTerm
     -- * post-0.8.3.25 S-8: one validity predicate, with skew
   , Validity (..)
   , validityAt
@@ -1466,6 +1470,58 @@ checkDelegationCaveats asSender f parent child depth =
                       Nothing -> False
                     _ -> True
                in depthOk && ttlOk
+
+-- | What core 0.8.4.18 §5.7 @mint_caveats@ returns (-N, with Am. 5): whether the chain
+-- denies, the least @max_delegation_ttl@ in force (it clamps a lifetime and is never
+-- carried), and the @max_delegation_depth@ a token minted under it carries ('Nothing':
+-- no link carries one).
+data MintCarry = MintCarry
+  { mcDenied :: !Bool
+  , mcTtl :: !(Maybe Word64)
+  , mcDepth :: !(Maybe Word64)
+  }
+  deriving (Eq, Show)
+
+-- | core 0.8.4.18 §5.7 @mint_caveats@ (§6.2 *Mints at a caller's request* rule 4): a mint
+-- at a caller's request is judged as a delegation from the presented leaf. The minted
+-- authority is read as the leaf's child — created at @createdAt@, expiring at the ttl
+-- bound alone — and link @j@ of @chain@ (@[leaf, ..., root]@) is its parent at depth @j@,
+-- judged by 'delegationCaveatsReadable' and 'checkDelegationCaveats' as the chain walk
+-- judges a delegated link. A denial carries depth 0 and keeps the ttl (Am. 5): a caller
+-- that does not refuse (a handshake; a mint whose grants are empty) takes what it
+-- carries. Admitted, the carried depth is the least @D_j - (j + 1)@, which no admitted
+-- link makes negative.
+-- OURS: where @createdAt + ttl@ is not representable, the child's @expires_at@ saturates
+-- at the largest uint rather than dropping out, so a huge @max_delegation_ttl@ cannot
+-- deny through "no expires_at under a ttl caveat"; the mint's own term drops out (§5.6
+-- rule 3), as 'addTtl' does at each caller ('carryTtlTerm').
+-- PLANTS P-N-OFF0 (D_j - j) / P-N-OFF2 (D_j - (j + 2)) / P-N-DEN0 (a denial carries no
+-- depth): test/M1N.hs's "N U" rows red, counts in its header.
+mintCaveats :: Word64 -> Word64 -> [Entity] -> MintCarry
+mintCaveats f createdAt chain
+  | not admitted = MintCarry True ttl (Just 0)
+  | otherwise = MintCarry False ttl depth
+  where
+    caveat k link = case field link "delegation_caveats" of
+      Just c@(VMap _) | Just (VUInt v) <- mapGet c k -> Just v
+      _ -> Nothing
+    ttl = minDefined (map (caveat "max_delegation_ttl") chain)
+    child =
+      makeEntity "system/capability/token" $
+        VMap
+          ( (VText "created_at", VUInt createdAt)
+              : maybe [] (\t -> [(VText "expires_at", VUInt (fromMaybe maxBound (addTtl createdAt t)))]) ttl
+          )
+    admitted =
+      and [delegationCaveatsReadable link && checkDelegationCaveats False f link child j | (j, link) <- zip [0 ..] chain]
+    -- admitted: j + 1 <= D_j at every link carrying one, so no term is negative
+    depth = minDefined [(\d -> d - fromIntegral (j + 1)) <$> caveat "max_delegation_depth" link | (j, link) <- zip [0 :: Int ..] chain]
+
+-- | The carried ttl as an expiry term at @createdAt@ (request step 4's fourth term,
+-- register's rule-4 clamp, the handshake's): 'Nothing' with no ttl in force, and dropped
+-- where the sum is not representable (§5.6 rule 3).
+carryTtlTerm :: Word64 -> MintCarry -> Maybe Word64
+carryTtlTerm createdAt c = mcTtl c >>= addTtl createdAt
 
 -- | -H H1 (core PROPOSAL-POST-0.8.4-H DRAFT 1 §4, a @[MUST]@): "Every entity a chain
 -- collects is a @system/capability/token@." The signature rule separates entities by

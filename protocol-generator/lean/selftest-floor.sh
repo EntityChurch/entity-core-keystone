@@ -692,7 +692,13 @@
 #         with no deliver_token -> 401). RE-POINTED, not counted: D-9 (400 invalid_request, both
 #         arms), F126's deliver_token row (400), KT author with no key_type (401). Plants below
 #         in the commit message. PROOF_FLOOR unchanged.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2981}"
+#   3004 = core 0.8.4.15 -> 0.8.4.18 (-N), 2026-12-21: + mnCases (12 U, 6 R, 5 G), ported from
+#         ocaml's m1_n.ml; six plants each red. PROOF_FLOOR 76 unchanged (no proof touched).
+#   3008 = + mnH (4 rows: rule 4's stored chain follows minted_under at every hop; decided
+#         2026-12-21), P-N-HOP red.
+#   3015 = + mnV (7 rows: rule 3's provenance read follows minted_under at every hop; decided
+#         2026-12-21), P-V-HOP red (the H2 and H3 rows).
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-3015}"
 # BOUNDED (2026-12-10). One run hung for 25+ minutes at ~0% CPU: a row left a listener nobody
 # connected to, and the Lean runtime waits on every dedicated task at exit. Nothing bounded it.
 # The selftest names each group on stderr as it starts (`grp` in Selftest.lean), so a run stopped

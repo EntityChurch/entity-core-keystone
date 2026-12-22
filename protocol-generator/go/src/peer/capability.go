@@ -1280,6 +1280,88 @@ func checkDelegationCaveats(parent, child Entity, depth, F uint64, asSender bool
 	return true
 }
 
+// mintCarry is what core 0.8.4.18 §5.7 `mint_caveats` returns (-N, with Am. 5): whether the
+// chain denies, the least `max_delegation_ttl` in force (it clamps a lifetime and is never
+// carried), and the `max_delegation_depth` a token minted under it carries (hasDepth false:
+// no link carries one).
+type mintCarry struct {
+	denied   bool
+	ttl      uint64
+	hasTTL   bool
+	depth    uint64
+	hasDepth bool
+}
+
+// mintCaveats is core 0.8.4.18 §5.7 `mint_caveats` (§6.2 *Mints at a caller's request*
+// rule 4): a mint at a caller's request is judged as a delegation from the presented leaf.
+// The minted authority is read as the leaf's child — created at createdAt, expiring at the
+// ttl bound alone — and link j of chain ([leaf, ..., root]) is its parent at depth j. A
+// denial carries depth 0 and keeps the ttl (Am. 5): a caller that does not refuse (a
+// handshake; a mint whose grants are empty) takes what it carries. Admitted, the carried
+// depth is the least D_j - (j + 1), which no admitted link makes negative.
+// OURS: where createdAt + ttl is not representable, the child's expires_at saturates at the
+// largest uint rather than dropping out, so a huge max_delegation_ttl cannot deny through
+// "no expires_at under a ttl caveat"; the mint's own term drops out (§5.6 rule 3), as
+// addTTL does at each caller.
+// PLANTS P-N-OFF0 (D_j - j) / P-N-OFF2 (D_j - (j + 2)) / P-N-DEN0 (a denial carries no
+// depth): m1_n_test.go's TestMintCaveats rows red, counts in its header.
+func mintCaveats(chain []Entity, f, createdAt uint64) mintCarry {
+	caveat := func(link Entity, key string) (uint64, bool) {
+		c, ok := link.Field("delegation_caveats")
+		if !ok || c.Kind != cbor.KindMap {
+			return 0, false
+		}
+		v, ok := MapField(c, key)
+		if !ok || v.Kind != cbor.KindUint {
+			return 0, false
+		}
+		return v.Uint, true
+	}
+	var out mintCarry
+	for _, link := range chain {
+		if t, ok := caveat(link, "max_delegation_ttl"); ok && (!out.hasTTL || t < out.ttl) {
+			out.ttl, out.hasTTL = t, true
+		}
+	}
+	pairs := []cbor.Pair{cbor.Entry("created_at", cbor.Uint(createdAt))}
+	if out.hasTTL {
+		e, ok := addTTL(createdAt, out.ttl)
+		if !ok {
+			e = ^uint64(0)
+		}
+		pairs = append(pairs, cbor.Entry("expires_at", cbor.Uint(e)))
+	}
+	child := mustEntity("system/capability/token", cbor.NewMap(pairs...))
+	for j, link := range chain {
+		if !checkDelegationCaveats(link, child, uint64(j), f, false) {
+			out.denied, out.depth, out.hasDepth = true, 0, true
+			return out
+		}
+	}
+	for j, link := range chain {
+		if d, ok := caveat(link, "max_delegation_depth"); ok {
+			left := d - uint64(j+1) // admitted: j + 1 <= d
+			if !out.hasDepth || left < out.depth {
+				out.depth, out.hasDepth = left, true
+			}
+		}
+	}
+	return out
+}
+
+// ttlTerm is the carried ttl as an expiry term at createdAt (request step 4's fourth term,
+// register's rule-4 clamp, the handshake's): absent with no ttl in force, and dropped where
+// the sum is not representable (§5.6 rule 3).
+func (c mintCarry) ttlTerm(createdAt uint64) struct {
+	v  uint64
+	ok bool
+} {
+	if !c.hasTTL {
+		return term(0, false)
+	}
+	return term(addTTL(createdAt, c.ttl))
+}
+
 // linkGranterPeer (§5.5a) is the per-link canonicalization frame for cap's
 // resource patterns = its granter's peer_id. A root with no granter hash falls
 // to localPeer; an unresolvable granter returns "" + false (hard-fail / deny).

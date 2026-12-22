@@ -191,6 +191,7 @@ test-suite conformance
     AlignM1Spec
     K07fSpec
     K07iSpec
+    M1NSpec
     RoundESpec
     K08lSpec
     Repin0813Spec

@@ -864,6 +864,10 @@ let () =
      decision) and K-09c-3's expires_at on plain (test/m1_r15.ml). *)
   M1_r15.r15 ~check;
 
+  (* 2026-12-21: core 0.8.4.18 folds -N -- rule 4 of *Mints at a caller's request*, §5.7
+     mint_caveats' arithmetic, and request's empty-grants exemption (test/m1_n.ml). *)
+  M1_n.n ~check;
+
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
      were dropped — the examined-zero-things class, which this repo has now hit
@@ -1175,7 +1179,10 @@ let () =
   (* 3465 = 3416 - 19 + 68 (2026-12-10, the M1 re-pin 0.8.4.13 -> 0.8.4.15: test/m1_r15.ml 68 --
      L1 13, L2 9, L3 3, L4 15, L5 5, L6 3, D 17, E 3). DELETED: m1_r13's I rows (19), -I left the
      core at 0.8.4.15 (-O); their names are in m1_r15's header. Plants in m1_r15's header. *)
-  let floor = 3465 in
+  (* 3492 = 3465 + 4 + 23 (2026-12-21): core -C Am. 9 rows 66 and 69 (+4, 2026-12-14, test/m1_amend2,
+     m1_fold, m1_r15; the floor was not raised then), and core 0.8.4.18 -N (test/m1_n.ml 23 -- U 12,
+     R 6, G 5). Plants in m1_n's header. *)
+  let floor = 3492 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

@@ -400,6 +400,14 @@ func mintNonce() []byte {
 }
 
 func (p *Peer) mintTokenLinked(createdAt uint64, granteeHash []byte, grants cbor.Value, linkKey string, link []byte, expiresAt *uint64) (token, sig Entity) {
+	return p.mintTokenCarrying(createdAt, granteeHash, grants, linkKey, link, expiresAt, nil)
+}
+
+// mintTokenCarrying is mintTokenLinked with core 0.8.4.18 rule 4's carried depth (-N): a
+// token minted at a caller's request, or at a handshake under a live entry's chain, carries
+// the `max_delegation_depth` mintCaveats gives (nil: none). Never a ttl caveat, which
+// clamps the token's own expires_at instead.
+func (p *Peer) mintTokenCarrying(createdAt uint64, granteeHash []byte, grants cbor.Value, linkKey string, link []byte, expiresAt, maxDelegationDepth *uint64) (token, sig Entity) {
 	parent := link
 	pairs := []cbor.Pair{
 		cbor.Entry("granter", cbor.Bytes(p.identity.IdentityHash())),
@@ -418,6 +426,10 @@ func (p *Peer) mintTokenLinked(createdAt uint64, granteeHash []byte, grants cbor
 	}
 	if parent != nil {
 		pairs = append(pairs, cbor.Entry(linkKey, cbor.Bytes(parent)))
+	}
+	if maxDelegationDepth != nil {
+		pairs = append(pairs, cbor.Entry("delegation_caveats",
+			cbor.NewMap(cbor.Entry("max_delegation_depth", cbor.Uint(*maxDelegationDepth)))))
 	}
 	token = mustEntity("system/capability/token", cbor.NewMap(pairs...))
 	sig = p.identity.SignEntity(token)

@@ -201,6 +201,9 @@ lint:
 	@# folded; operator 2026-12-10). Errors on an undeclared FAIL, on a declared row that stops failing, and on a
 	@# declared draft the pinned snapshot has folded. Regression suite: `python3 tools/draft-rows-gate.py --self-test`.
 	@python3 tools/draft-rows-gate.py --quiet
+	@# CONFORMANCE-SUMMARY.json is the generated tier for a renderer to read (papers, PA-1221d-2): derived from the
+	@# roster, the pin, the draft rows and the committed reports. A copy that is not what those give fails here.
+	@python3 tools/conformance-summary.py --check --quiet
 	@# Core -K's restart row cannot run in the oracle's census (a validator cannot restart a peer it
 	@# did not launch), so tools/k-probe/ measures it across two harness runs under one peer key.
 	@# Arch asked for it standing (A-17e-3): every M1 peer carries status/K-PROBE-REPORT.json taken

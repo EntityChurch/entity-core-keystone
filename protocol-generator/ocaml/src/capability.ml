@@ -1359,6 +1359,47 @@ let check_delegation_caveats ?(as_sender = false) ~(f : int64) ~(parent : Model.
         depth_ok && ttl_ok
       end
 
+(* core 0.8.4.18 §5.7 `mint_caveats` (-N, folded with Am. 1-5; §6.2 *Mints at a caller's request*
+   rule 4): a mint at a caller's request is judged as a delegation from the presented leaf, the
+   minted authority read as its child -- created at [created_at], expiring at the ttl bound alone
+   -- with each link [j] of [chain] ([leaf; ...; root]) its parent at depth [j]. Returns
+   whether the chain DENIES, the least `max_delegation_ttl` in force (clamps the lifetime, never
+   carried), and the `max_delegation_depth` the minted token carries: min over j of D_j - (j + 1),
+   [None] where no link carries one. A denial carries depth 0 and the ttl (Am. 5): a caller that
+   does not refuse (a handshake; a mint whose grants are empty) takes what it carries.
+   The ttl test passes by construction (the peer sets the lifetime); what this refuses is the
+   chain's: `no_delegation` on the leaf, a depth exhausted at any link, a caveat not understood
+   on the leaf ([check_delegation_caveats]' readability test).
+   OURS: where created_at + ttl is not representable, the child's expires_at saturates at the
+   largest uint rather than dropping out, so a huge `max_delegation_ttl` cannot deny through
+   "no expires_at under a ttl caveat"; the mint's own term drops out as §5.6 rule 3 says.
+   PLANTS P-N-OFF0 (D_j - j) / P-N-OFF2 (D_j - (j + 2), saturating) / P-N-DEN0 (a denial carries
+   no depth): test/m1_n.ml "N U" rows red, counts in its header. *)
+type mint_carry = { denied : bool; ttl : int64 option; depth : int64 option }
+
+let mint_caveats ~(f : int64) ~(created_at : int64) (chain : Model.entity list) : mint_carry =
+  let caveat link k =
+    match Model.field link "delegation_caveats" with
+    | Some (Cbor.Map _ as c) -> (match Model.map_get c k with Some (Cbor.Uint v) -> Some v | _ -> None)
+    | _ -> None
+  in
+  let ttl = min_defined (List.map (fun l -> caveat l "max_delegation_ttl") chain) in
+  let child_expiry =
+    match ttl with
+    | None -> []
+    | Some t -> [ (Cbor.Text "expires_at", Cbor.Uint (match add_ttl created_at t with Some e -> e | None -> -1L)) ]
+  in
+  let child = Model.make ~typ:"system/capability/token"
+      (Cbor.Map ((Cbor.Text "created_at", Cbor.Uint created_at) :: child_expiry)) in
+  let admitted = List.for_all Fun.id
+      (List.mapi (fun j link -> check_delegation_caveats ~f ~parent:link ~child ~depth:j ()) chain) in
+  if not admitted then { denied = true; ttl; depth = Some 0L }
+  else
+    (* admitted: j + 1 <= D_j at every link carrying one, so no term is negative *)
+    let depth = min_defined (List.mapi (fun j link ->
+        Option.map (fun d -> Int64.sub d (Int64.of_int (j + 1))) (caveat link "max_delegation_depth")) chain) in
+    { denied = false; ttl; depth }
+
 (* core -H H1: a link is a capability only if its type says so (§7.3: domain separation
    between entities is by type, which is inside the hashed bytes). The one predicate the
    chain step ([chain_verdict]) and the stored-authority reader (Peer.minted_under_live)

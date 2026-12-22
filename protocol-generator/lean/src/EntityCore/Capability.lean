@@ -747,6 +747,55 @@ def minDefined (terms : List (Option UInt64)) : Option UInt64 :=
     | x, none => x
     | some a, some b => some (if b < a then b else a)) none
 
+/-- What core 0.8.4.18 §5.7 `mint_caveats` returns (-N, with Am. 5): whether the chain denies,
+the least `max_delegation_ttl` in force (it clamps a lifetime and is never carried), and the
+`max_delegation_depth` a token minted under it carries (`none`: no link carries one). -/
+structure MintCarry where
+  denied : Bool
+  ttl : Option UInt64
+  depth : Option UInt64
+  deriving Repr, BEq, Inhabited
+
+/-- core 0.8.4.18 §5.7 `mint_caveats` (§6.2 *Mints at a caller's request* rule 4): a mint at a
+caller's request is judged as a delegation from the presented leaf. The minted authority is read
+as the leaf's child — created at `createdAt`, expiring at the ttl bound alone — and link `j` of
+`chain` (`[leaf, ..., root]`) is its parent at depth `j`, judged by `checkDelegationCaveats`
+(which asks `delegationCaveatsReadable` of the parent first). A denial carries depth 0 and keeps
+the ttl (Am. 5): a caller that does not refuse (a handshake; a mint whose grants are empty)
+takes what it carries. Admitted, the carried depth is the least `D_j - (j + 1)`, which no
+admitted link makes negative.
+OURS: where `createdAt + ttl` is not representable, the child's `expires_at` saturates at the
+largest uint rather than dropping out, so a huge `max_delegation_ttl` cannot deny through "no
+expires_at under a ttl caveat"; the mint's own term drops out (§5.6 rule 3), as `addTtl` does at
+each caller (`MintCarry.ttlTerm`).
+PLANTS P-N-OFF0 (D_j - j) / P-N-OFF2 (D_j - (j + 2)) / P-N-DEN0 (a denial carries no depth):
+`tests/M1N.lean`'s "N U" rows red, counts in its header. -/
+def mintCaveats (createdAt : UInt64) (chain : List Entity) : MintCarry :=
+  let caveat (link : Entity) (k : String) : Option UInt64 :=
+    match field link "delegation_caveats" with
+    | some c@(.map _) => match mapGet c k with | some (.uint v) => some v | _ => none
+    | _ => none
+  let ttl := minDefined (chain.map (caveat · "max_delegation_ttl"))
+  let child := make "system/capability/token" (.map
+    ([(.text "created_at", .uint createdAt)]
+     ++ (match ttl with
+         | some t => [(.text "expires_at", .uint ((addTtl createdAt t).getD (0 - 1)))]
+         | none => [])))
+  let indexed := chain.zipIdx
+  let admitted := indexed.all (fun (link, j) => checkDelegationCaveats link child j)
+  if !admitted then { denied := true, ttl, depth := some 0 }
+  else
+    -- admitted: j + 1 <= D_j at every link carrying one, so no term is negative
+    let depth := minDefined (indexed.map (fun (link, j) =>
+      (caveat link "max_delegation_depth").map (fun d => d - UInt64.ofNat (j + 1))))
+    { denied := false, ttl, depth }
+
+/-- The carried ttl as an expiry term at `createdAt` (request step 4's fourth term, register's
+rule-4 clamp, the handshake's): `none` with no ttl in force, and dropped where the sum is not
+representable (§5.6 rule 3). -/
+def MintCarry.ttlTerm (c : MintCarry) (createdAt : UInt64) : Option UInt64 :=
+  c.ttl.bind (addTtl createdAt)
+
 -- ── S-8: one validity predicate, on the verifier's clock (post-0.8.3.25 rev 5) ──
 
 /-- `S`, this peer's declared clock skew, in milliseconds (S-5/S-8: RECOMMENDED 30 s). -/

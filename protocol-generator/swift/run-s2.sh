@@ -456,7 +456,14 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-714}"
+# RAISED 714 -> 717, core 0.8.4.15 -> 0.8.4.18 (-N), 2026-12-21: + M1NTests (three cases:
+# testNUMintCaveats 12 rows, testNRRequest, testNGRegister), ported from ocaml's m1_n.ml; six
+# plants each red.
+# RAISED 717 -> 718: + testNHOwnBehalfHops (rule 4's stored chain follows minted_under at every
+# hop; decided 2026-12-21), P-N-HOP red.
+# RAISED 718 -> 719: + testNVProvenanceThroughOwnBehalfHops (rule 3's provenance read follows
+# minted_under at every hop; decided 2026-12-21), P-V-HOP red (the H2 and H3 rows).
+FLOOR="${SWIFT_TEST_FLOOR:-719}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

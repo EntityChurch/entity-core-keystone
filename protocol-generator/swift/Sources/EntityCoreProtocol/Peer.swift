@@ -1213,8 +1213,15 @@ public actor Peer {
     /// — the root's record was re-read here, so a dropped record ended every handler built under
     /// that root, while `entryIsLive` read no record: the two readers disagreed. Before
     /// 2026-12-01 only the named link's validity and the chain's markers were read.
-    func mintedUnderHolds(_ head: [UInt8], now: UInt64) async -> Bool {
-        guard let first = await store.getByHash(head) else { return false }
+    ///
+    /// OURS, decided 2026-12-21 (F370's reading, at rule 3): the read follows `minted_under` at
+    /// EVERY hop. A link of the kept chain that itself carries `minted_under` (a handler's grant,
+    /// when its handler minted on its own behalf) is read the same way, so revoking the caller's
+    /// token ends every grant built under it, however many own-behalf hops down. BEFORE (until
+    /// 2026-12-21): `parent` links only; a grant two own-behalf hops below a revoked C stayed
+    /// live. PLANT P-V-HOP (drop the `minted_under` hop) -> M1NTests "N V" H2 and H3 rows red.
+    func mintedUnderHolds(_ head: [UInt8], now: UInt64, depth: Int = 0) async -> Bool {
+        guard depth <= 64, let first = await store.getByHash(head) else { return false }
         var current = first
         for _ in 0...64 {
             // core -H H1 at stored authority (§6.5, H-3): every link of the persisted chain is a
@@ -1226,6 +1233,11 @@ public actor Peer {
             // §5.5's four tests at every link, the root included (`linkValidity` carries the
             // `created_at` test since K-08l-1, 2026-12-08; BEFORE: the interval only).
             guard Capability.linkValidity(current, now: now) == .valid else { return false }
+            switch Peer.mintedUnder(current) {
+            case .undecodable: return false
+            case .link(let mu): guard await mintedUnderHolds(mu, now: now, depth: depth + 1) else { return false }
+            case .absent: break
+            }
             guard let ph = current.data.bytesAt("parent") else {
                 return !(await isRevoked(cap: first, capHash: head, snapshot: [:]))
             }

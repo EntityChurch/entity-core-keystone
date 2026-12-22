@@ -22,6 +22,11 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
   branch only, and are removed with it.)
 - **Nine peers are built to `0.8.4.15`: tier M1's five (`go`, `haskell`, `lean`, `ocaml`, `swift`) and `python`, `c`,
   `rust` and `java`.** The other 37 remain at `0.8.2.31`, and `CONFORMANCE-MATRIX.md` says so for each.
+- **The generated Java peer's API changed when it was rebuilt from the `0.8.4.15` text.** Its codec and crypto
+  packages are unchanged. Fifteen classes of its peer package are gone, among them `Cbor`, `Transport`, `Wire`, `Conn`,
+  `Capability`, `Handler` and the peer's exception classes. Encode with `codec.CanonicalCbor`, listen with
+  `peer.Host.listen(peer, port)`, and create a peer with `Peer.create(seed, Peer.Config.defaults())`. The peer's
+  `README.md` shows the current use, and `.release-removals` lists every removed class.
 - **Tier M1's five peers answer two requests differently.** A request whose `deliver_token` is not a well-formed
   hash is refused `400 invalid_request` before its signature is read, as every other member the core declares is;
   before, it was ignored. A request whose author, or a capability whose single-signer granter, names no `key_type`
@@ -37,6 +42,18 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Added
 
+- **`CONFORMANCE-SUMMARY.json`: the per-peer conformance table, machine-readable.** For each of the 46 generated
+  peers it gives the specification text the peer is built to, the check set it was last measured on (by content
+  digest) and that measurement's pass, warn, fail and skip counts. It also names the current text and lists the texts
+  newest first. Every value is derived from the peers' committed reports, the file is recomputed and compared on every
+  lint, and `CONFORMANCE-MATRIX.md` stays the prose companion and wins on any disagreement. Its `schema` field changes
+  if its shape ever breaks.
+- **`protocol-generator/shared/spec-data/v0.8.4.18/`: the specification text with the delegated-mint rule folded.**
+  `0.8.4.18` is `0.8.4.15` with three core amendments: which grant entry authorizes an access (no change a core-only
+  peer can observe), wording on key pairs (no change), and the rule that a capability's delegation limits bind every
+  authority a peer mints because its holder asked. Only `ENTITY-CORE-PROTOCOL.md` differs from `v0.8.4.15/`; each
+  file's digest and what the text obliges a peer to change are in the snapshot's `MANIFEST.md`. `v0.8.4.15/` stays
+  while peers are still built to it.
 - **The codec C-ABI frames the `ecs` channel (DRAFT, `ENTITY-CODEC-C-ABI-V1.md` §4.8).** Fifteen `ec_ecs_*` symbols,
   declared in `entitycore_session_draft.h` and exported by both implementations, carry the channel's bytes above the
   DRAFT session of §4.7: the initiator's offer of the one suite and its `M1`, the responder's answer, retry and `0xFF`,
@@ -49,6 +66,11 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- **Revoking a caller's token now ends every handler grant built under it at the `ocaml`, `lean` and `swift` peers.**
+  When a handler registered another handler on its own behalf, the new grant names the first handler's grant as what it
+  was minted under. These three peers checked only that one link. After the caller's token was revoked, a handler two
+  or more such steps down kept running on authority its caller had lost. They now read through every grant in between,
+  as `go` and `haskell` already did, and each of the five peers has a test of exactly that case.
 - **Tier M1's five peers report an incomplete withdrawal when a stored grant cannot be read.** A capability token at
   the grants or policy home whose `data` is not a map was taken as a root the peer minted itself, so a withdrawal
   reported itself complete. It is now listed as an entry the withdrawal could not judge, as §6.2 requires.

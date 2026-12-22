@@ -343,6 +343,19 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   examined-zero-things class in a compiler: `cmake --build` prints the same `Built target` whether it
   compiled four files or none. Grep its output for the compile lines you expect (`Building C object
   .../ecf.c.o`) and treat their absence as a failed rebuild, exactly as a gate must print its count.
+  **Third occurrence, 2026-12-21, and the new shape is a PLANT RUN that leaves the tree planted.** The
+  `-N` plants at `swift` ran in place: save the file, write the plant, run the suite, move the save
+  back. The move restores the file's OLD mtime, older than the planted objects, and SwiftPM keys on
+  mtime, so every later plant measured the previous plant's object too (P-N-REQ, P-N-EMPTY and
+  P-N-REGD each turned the `mint_caveats` rows red, which none of them touched). **The worse half:
+  after the last "restore" the tree's `.build` still held planted code**, and the next step was the
+  census of record. Go, GHC, lake and dune key on content and were clean; the contamination showed
+  only because the extra red rows were rows the plant could not reach. Fixed by `touch` on every
+  restore and a clean re-run of the three; the census ran on touched sources.
+  **Enforcement: any in-tree plant runner touches what it restores** (rule (a) above, applied to
+  plants). `tools/peer-contract/plant.py` plants in a scratch copy and is not exposed; an ad hoc
+  runner is. **Read a plant's red set as well as its count — a red row the plant cannot reach is a
+  stale build, not a finding.**
 
 - **`tools/run-cohort-census.sh` reuses on-disk build artifacts by design (`NOBUILD=1` /
   build-only-if-missing) — invalid the moment source changes were verified inside an

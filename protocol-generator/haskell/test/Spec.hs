@@ -76,6 +76,7 @@ import qualified FoldGSpec
 import qualified AlignM1Spec
 import qualified K07fSpec
 import qualified K07iSpec
+import qualified M1NSpec
 import qualified RoundESpec
 import qualified K08lSpec
 import qualified Repin0813Spec
@@ -157,6 +158,7 @@ main = hspec $ do
   AlignM1Spec.spec
   K07fSpec.spec
   K07iSpec.spec
+  M1NSpec.spec
   RoundESpec.spec
   K08lSpec.spec
   Repin0813Spec.spec

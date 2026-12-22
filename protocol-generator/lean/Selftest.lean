@@ -5676,6 +5676,207 @@ def m11Cases : IO (List (String × Bool × Bool)) := do
   pure ((← m11D2) ++ (← m11D3) ++ (← m11D6) ++ (← m11D8) ++ (← m11B1) ++ (← m11B2) ++ (← m11B4) ++ (← m11B5)
     ++ (← fxF1))
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- core 0.8.4.18 folds -N (`mnCases`, 2026-12-21): "a mint at a caller's request passes on no
+-- more than the capability could". Read as text in protocol-generator/shared/spec-data/
+-- v0.8.4.18/ENTITY-CORE-PROTOCOL.md: §5.7 `mint_caveats`, §6.2 *Mints at a caller's request*
+-- rule 4, `request` steps 2a and 4, `configure`'s Order, `register`'s pseudocode, §4.4's
+-- handshake paragraph. Ported from ocaml's test/m1_n.ml, row for row.
+--   U  `Capability.mintCaveats` itself: the depth a minted token carries is the least, over
+--      the chain, of D_j - (j + 1); the ttl bound is the least max_delegation_ttl; a denial
+--      (no_delegation, a depth exhausted at any link, a caveat not understood on the leaf)
+--      carries depth 0 and keeps the ttl (Am. 5).
+--   R  `request` (step 2a), through dispatch: a denying chain is 403 capability_denied with no
+--      token, unless the ask's grants are empty, which mint and carry depth 0; an admitted
+--      chain's token carries the depth that remains. No oracle row drives the empty ask.
+--   G  `register` under a denying chain: no oracle row drives its refusal (K-21a-1).
+-- PLANTS (each one src/ edit, the selftest run, src/ restored; counts in the commit):
+--   P-N-OFF0 / P-N-OFF2 (the depth term) -> U depth rows; P-N-DEN0 (a denial carries no
+--   depth) -> U denial rows + R empty ask; P-N-REQ -> R deny + ORDER; P-N-EMPTY -> R empty
+--   ask; P-V-HOP (rule 3's read stops at the named token's chain) -> V H2 and H3 rows (no oracle row);
+--   P-N-REGD -> G deny rows (no oracle row); P-N-HOP (the stored chain follows `parent`
+--   only) -> the H deny row (no oracle row). The oracle's caveat_mint_* rows hold
+--   P-N-CFG, P-N-REG, P-N-HS and P-N-HS0.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+def mnTok (cav : List (String × Value)) : Entity :=
+  make "system/capability/token" (.map
+    ([(.text "created_at", .uint 1)]
+     ++ (if cav.isEmpty then [] else [(.text "delegation_caveats", .map (cav.map (fun kv => (.text kv.1, kv.2))))])))
+
+def mnCarry (chain : List Entity) : IO (Bool × Option UInt64 × Option UInt64) := do
+  let c := EntityCore.Capability.mintCaveats (← EntityCore.Net.nowMs ()) chain
+  pure (c.denied, c.ttl, c.depth)
+
+/-- `clientSelf` presents a root the peer minted with `grants` carrying `depth` (none: no
+caveats): (status, code, the minted token's max_delegation_depth — `none` no token, `some none`
+absent). -/
+def mnSend (peer : EntityCore.Peer.Peer) (depth : Option UInt64) (grants : List Value)
+    (rel op : String) (params : Entity) (resource : Option Value := none) :
+    IO (Nat × String × Option (Option UInt64)) := do
+  let (cap, capSig) := EntityCore.Peer.mintTokenAt peer (← EntityCore.Net.nowMs ()) clientSelf.identityHash
+    none none grants (nonce := some (← EntityCore.Peer.mintNonce)) (maxDelegationDepth := depth)
+  let exec := tExec "mn" (localAbs peer rel) op params clientSelf.identityHash (some cap.hash) resource
+  let execSig := EntityCore.Identity.signEntity clientSelf exec
+  let env : Envelope := { root := exec, included := r4Pairs [cap, capSig, peer.identity.peerEntity]
+    ++ [(clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig)] }
+  match ← tDispatch peer (← establishedConnOf env) env with
+  | none => pure (0, "SILENTLY DROPPED", none)
+  | some r =>
+    let res := (field r.root "result").bind ofCbor
+    let minted := (res.bind (fun e => bytesField e "token")).bind (fun th =>
+      (r.included.find? (fun kv => kv.1 == th)).map (·.2))
+    let carried := minted.map (fun t => match (field t "delegation_caveats").bind (mapGet · "max_delegation_depth") with
+      | some (.uint d) => some d | _ => none)
+    pure (((uintField r.root "status").getD 0).toNat, (res.bind (fun e => textField e "code")).getD "", carried)
+
+def mnU : IO (List (String × Bool × Bool)) := do
+  let d (n : Nat) : String × Value := ("max_delegation_depth", u n)
+  let t (n : Nat) : String × Value := ("max_delegation_ttl", u n)
+  let nd : String × Value := ("no_delegation", .bool true)
+  let row (name : String) (chain : List Entity) (want : Bool × Option UInt64 × Option UInt64) :
+      IO (String × Bool × Bool) := do
+    let got ← mnCarry chain
+    pure (s!"N U {name} (got {repr got})", got == want, true)
+  pure [
+    ← row "no caveats on any link -> admitted, no ttl, no depth" [mnTok [], mnTok []] (false, none, none),
+    ← row "leaf max_delegation_depth 2 -> the token carries 1" [mnTok [d 2], mnTok []] (false, none, some 1),
+    ← row "leaf max_delegation_depth 1 -> the token carries 0" [mnTok [d 1], mnTok []] (false, none, some 0),
+    ← row "leaf max_delegation_depth 0 -> denied, depth 0" [mnTok [d 0]] (true, none, some 0),
+    ← row "a link one hop above the leaf at depth 2 -> the token carries 0 (2 - 2)" [mnTok [], mnTok [d 2], mnTok []] (false, none, some 0),
+    ← row "... at depth 3 -> the token carries 1 (3 - 2, CAVEAT-MINT-5b)" [mnTok [], mnTok [d 3], mnTok []] (false, none, some 1),
+    ← row "... at depth 1 -> denied (the mint would stand two hops below it)" [mnTok [], mnTok [d 1], mnTok []] (true, none, some 0),
+    ← row "the least term over the chain: leaf 5, the link above it 2 -> 0" [mnTok [d 5], mnTok [d 2]] (false, none, some 0),
+    ← row "leaf no_delegation -> denied, depth 0" [mnTok [nd]] (true, none, some 0),
+    ← row "the ttl bound is the least max_delegation_ttl over the chain, and is not a depth" [mnTok [t 60000], mnTok [t 30000]] (false, some 30000, none),
+    ← row "a denial keeps the ttl (Am. 5): no_delegation with max_delegation_ttl 5000" [mnTok [nd, t 5000]] (true, some 5000, some 0),
+    ← row "a caveat not understood on the leaf (an unknown key) -> denied" [mnTok [("x_unknown", .bool true)]] (true, none, some 0) ]
+
+def mnR : IO (List (String × Bool × Bool)) := do
+  let pr ← tCreate (openGrants := false) (conformance := false)
+  let reqG := [gV ["system/capability"] ["*"] ["request"], gV ["system/tree"] ["*"] ["get"]]
+  let treeGet := gV ["system/tree"] ["*"] ["get"]
+  let outside := gV ["system/other"] ["*"] ["get"]   -- not within the presented root
+  let ask (depth : Option UInt64) (asks : List Value) :=
+    mnSend pr depth reqG "system/capability" "request"
+      (make "system/capability/request" (.map [(.text "grants", .array asks)]))
+  let shows (r : Nat × String × Option (Option UInt64)) : String := s!"{r.1} {r.2.1} {repr r.2.2}"
+  -- ORDER: step 2a precedes step 3.
+  let o1 ← ask none [outside]
+  let o2 ← ask (some 0) [outside]
+  -- from here no policy entry matches, so the caller's capability is the only scope bound
+  EntityCore.Store.unbind pr.store (localAbs pr "system/capability/policy/default")
+  let r1 ← ask (some 0) [treeGet]
+  let r2 ← ask (some 0) []
+  let r3 ← ask (some 2) [treeGet]
+  let r4 ← ask none [treeGet]
+  pure [
+    (s!"N R ORDER antecedent: an ask outside the capability, an admitted chain -> 403 scope_exceeds_authority (got {shows o1})",
+      (o1.1, o1.2.1) == (403, "scope_exceeds_authority"), true),
+    (s!"N R ORDER: the same ask, a denying chain -> 403 capability_denied, step 2a before step 3 (got {shows o2})",
+      (o2.1, o2.2.1) == (403, "capability_denied"), true),
+    (s!"N R a presented root carrying max_delegation_depth 0: request [tree:get] -> 403 capability_denied, no token (got {shows r1})",
+      r1 == (403, "capability_denied", none), true),
+    (s!"N R ... the same chain, an EMPTY ask -> 200, the token carries max_delegation_depth 0 (got {shows r2})",
+      r2 == (200, "", some (some 0)), true),
+    (s!"N R a presented root at max_delegation_depth 2 -> 200, the token carries 1 (got {shows r3})",
+      r3 == (200, "", some (some 1)), true),
+    (s!"N R CONTROL: a presented root with no caveats -> 200, the token carries no delegation_caveats (got {shows r4})",
+      r4 == (200, "", some none), true) ]
+
+def mnG : IO (List (String × Bool × Bool)) := do
+  let pr ← tCreate (openGrants := false) (conformance := false)
+  let regG := [gV ["system/handler"] ["*"] ["register"], gV ["system/tree"] ["*"] ["get"]]
+  let treeGet := gV ["system/tree"] ["*"] ["get"]
+  let reg (pattern : String) (scope : List Value) (depth : Option UInt64) : IO (Nat × String) := do
+    let r ← mnSend pr depth regG "system/handler" "register" (m11RegReq pattern (some scope))
+      (some (targetsV ["system/handler/" ++ pattern]))
+    pure (r.1, r.2.1)
+  let g1 ← reg "app/n/g1" [treeGet] (some 0)
+  let g1b ← m11Bound pr "app/n/g1"
+  let g2 ← reg "app/n/g2" [] (some 0)
+  let g3 ← reg "app/n/g3" [treeGet] none
+  let g3b ← m11Bound pr "app/n/g3"
+  pure [
+    (s!"N G a denying chain (max_delegation_depth 0), requested_scope [tree:get] -> 403 capability_denied (got {g1})",
+      g1 == (403, "capability_denied"), true),
+    ("N G ... nothing installed", g1b, false),
+    (s!"N G ... the same chain, an EMPTY requested_scope -> 200, an empty grant passes nothing on (got {g2})", g2 == (200, ""), true),
+    (s!"N G CONTROL: an admitted chain (no caveats), requested_scope [tree:get] -> 200 (got {g3})", g3 == (200, ""), true),
+    ("N G CONTROL: ... installed", g3b, true) ]
+
+/-- H (decided 2026-12-21, `Peer.storedMintChain`): a caller holding C with max_delegation_depth 2
+registers H1 (grant G1, minted under C). H1, on its own behalf, registers H2 (chain [G1, C]: C at
+depth 1, admitted). H2, on its own behalf, asks to register H3: read transitively the chain is
+[G2, G1, C], C at depth 2 — denied; read as the named token's §5.5 chain alone it is [G2, G1] and
+C's caveat drops out. No oracle row drives it: own-behalf has no wire road. -/
+def mnH : IO (List (String × Bool × Bool)) := do
+  let pr ← tCreate (openGrants := false) (conformance := false)
+  let regAny := gV ["system/handler"] ["system/handler/app/n/*"] ["register"]
+  let k17Exec (p : EntityCore.Peer.Peer) (pattern : String) (_ : List (Value × Value)) (requested : Option (List Value)) : Entity :=
+    tExec "mnh" (localAbs p "system/handler") "register" (m11RegReq pattern requested) p.identity.identityHash none
+      (some (targetsV ["system/handler/" ++ pattern]))
+  let r1 ← mnSend pr (some 2) [gV ["system/handler"] ["*"] ["register"]] "system/handler" "register"
+    (m11RegReq "app/n/h1" (some [regAny])) (some (targetsV ["system/handler/app/n/h1"]))
+  let a2 ← EntityCore.Peer.registerOnOwnBehalf pr "app/n/h1" (k17Exec pr "app/n/h2" [] (some [regAny]))
+  let a3 ← EntityCore.Peer.registerOnOwnBehalf pr "app/n/h2" (k17Exec pr "app/n/h3" [] (some [regAny]))
+  let a4 ← EntityCore.Peer.registerOnOwnBehalf pr "app/n/h2" (k17Exec pr "app/n/h4" [] (some []))
+  pure [
+    (s!"N H antecedent: the caller registers H1 under C (depth 2) -> 200 (got {r1.1} {r1.2.1})", r1.1 == 200, true),
+    (s!"N H H1 on its own behalf registers H2 (chain [G1, C], C at depth 1) -> 200 (got {outcomeAnswer a2})",
+      r4Is (outcomeAnswer a2) 200 "", true),
+    (s!"N H H2 on its own behalf, a non-empty grant: chain [G2, G1, C], C at depth 2 -> 403 capability_denied (got {outcomeAnswer a3})",
+      r4Is (outcomeAnswer a3) 403 "capability_denied", true),
+    (s!"N H CONTROL: an EMPTY grant scope -> 200 (got {outcomeAnswer a4})", r4Is (outcomeAnswer a4) 200 "", true) ]
+
+/-- V (decided 2026-12-21, rule 3's provenance read through every own-behalf hop,
+`Peer.storedAuthorityVerdict`): a caller holding C registers H1 (grant G1, minted under C); H1, on
+its own behalf, registers H2 (G2, minted under G1); H2 registers H3 (G3, minted under G2). C is
+revoked. Read transitively (`minted_under` followed at every hop, as rule 4's walk is, F370) G2 and
+G3 are dead: their chains reach C. Read as the named token's §5.5 chain alone, G2's chain is [G1],
+G1 is neither revoked nor expired, and H2 still runs on authority its caller has lost. No oracle
+row drives it: own-behalf has no wire road.
+PLANT P-V-HOP (the hop term dropped) -> the H2 and H3 rows red. -/
+def mnV : IO (List (String × Bool × Bool)) := do
+  let pr ← tCreate (openGrants := false) (conformance := false)
+  let regAny := gV ["system/handler"] ["system/handler/app/v/*"] ["register"]
+  let k17Exec (p : EntityCore.Peer.Peer) (pattern : String) (requested : Option (List Value)) : Entity :=
+    tExec "mnv" (localAbs p "system/handler") "register" (m11RegReq pattern requested) p.identity.identityHash none
+      (some (targetsV ["system/handler/" ++ pattern]))
+  let (cap, capSig) := EntityCore.Peer.mintTokenAt pr (← EntityCore.Net.nowMs ()) clientSelf.identityHash
+    none none [gV ["system/handler"] ["*"] ["register"]] (nonce := some (← EntityCore.Peer.mintNonce))
+  let exec := tExec "mnv" (localAbs pr "system/handler") "register" (m11RegReq "app/v/h1" (some [regAny]))
+    clientSelf.identityHash (some cap.hash) (some (targetsV ["system/handler/app/v/h1"]))
+  let execSig := EntityCore.Identity.signEntity clientSelf exec
+  let env : Envelope := { root := exec, included := r4Pairs [cap, capSig, pr.identity.peerEntity]
+    ++ [(clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig)] }
+  let r1 := match ← tDispatch pr (← establishedConnOf env) env with
+    | none => 0
+    | some r => ((uintField r.root "status").getD 0).toNat
+  let a2 ← EntityCore.Peer.registerOnOwnBehalf pr "app/v/h1" (k17Exec pr "app/v/h2" (some [regAny]))
+  let a3 ← EntityCore.Peer.registerOnOwnBehalf pr "app/v/h2" (k17Exec pr "app/v/h3" (some [regAny]))
+  let live (pat : String) : IO Bool := do
+    match ← EntityCore.Peer.validateOwnGrant pr pat with
+    | .ok (some _) => pure true
+    | _ => pure false
+  let h3Before ← live "app/v/h3"
+  let _ ← EntityCore.Store.bindIfAbsent pr.store (EntityCore.Peer.revocationMarkerPath pr.localPeer cap.hash)
+    (make "system/capability/revocation" (.map [(.text "token", .bytes cap.hash), (.text "revoked_at", .uint 1)]))
+  let h1 ← live "app/v/h1"
+  let h2 ← live "app/v/h2"
+  let h3 ← live "app/v/h3"
+  pure [
+    (s!"N V antecedent: the caller registers H1 under C -> 200 (got {r1})", r1 == 200, true),
+    (s!"N V antecedent: H1 on its own behalf registers H2 -> 200 (got {outcomeAnswer a2})", r4Is (outcomeAnswer a2) 200 "", true),
+    (s!"N V antecedent: H2 on its own behalf registers H3 -> 200 (got {outcomeAnswer a3})", r4Is (outcomeAnswer a3) 200 "", true),
+    ("N V CONTROL: before the revocation H3's grant is live", h3Before, true),
+    ("N V C revoked: H1's grant (minted under C) -> refused, 403 permission_denied", h1, false),
+    ("N V C revoked: H2's grant (minted under G1, under C) -> refused, 403 permission_denied", h2, false),
+    ("N V C revoked: H3's grant (three hops below C) -> refused, 403 permission_denied", h3, false) ]
+
+def mnCases : IO (List (String × Bool × Bool)) := do
+  pure ((← mnU) ++ (← mnR) ++ (← mnG) ++ (← mnH) ++ (← mnV))
+
 def r56Cases : IO (List (String × Bool × Bool)) := do
   pure ((← r56S) ++ (← r56V) ++ (← r56U) ++ (← r56M) ++ (← r56K)
     ++ (← r56B) ++ (← r56D))
@@ -15460,7 +15661,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← grp "outIdCases" outIdCases) ++ (← grp "rxWire" rxWire) ++ rxCodecRows ++ (← grp "ruCases" ruCases) ++ (← grp "rzCases" rzCases) ++ (← grp "rzaCases" rzaCases) ++ (← grp "r69Cases" r69Cases) ++ (← grp "caCases" caCases) ++ (← grp "rvCases" rvCases) ++ trancheA
     ++ q7CodecRows ++ (← grp "q7Wire" q7Wire) ++ (← grp "q3Cases" q3Cases) ++ (← grp "q2Cases" q2Cases) ++ (← grp "q5Cases" q5Cases) ++ (← grp "q6Wire" q6Wire) ++ q6CodecRows ++ (← grp "q8Cases" q8Cases)
-    ++ (← grp "qrCases" qrCases) ++ (← grp "qrWire" qrWire) ++ (← grp "v24Cases" v24Cases) ++ (← grp "xCases" xCases) ++ (← grp "s7Cases" s7Cases) ++ (← grp "s13Cases" s13Cases) ++ (← grp "r4Cases" r4Cases) ++ (← grp "r4fCases" r4fCases) ++ (← grp "r56Cases" r56Cases) ++ (← grp "m11Cases" m11Cases) ++ (← grp "r12Cases" r12Cases) ++ (← grp "r14Cases" r14Cases) ++ (← grp "r14TreeCases" r14TreeCases) ++ (← grp "r14ExpiryCases" r14ExpiryCases) ++ (← grp "r15Cases" r15Cases) ++ (← grp "b2Cases" b2Cases) ++ (← grp "sessCases" sessCases) ++ (← grp "k29Cases" k29Cases) ++ (← grp "chCases" chCases) ++ (← grp "pe612Cases" pe612Cases) ++ (← grp "tlsBudgetCases" tlsBudgetCases) ++ (← grp "p4Cases" p4Cases) ++ (← grp "d5Cases" d5Cases) ++ (← grp "d6Cases" d6Cases) ++ (← grp "k31Cases" k31Cases) ++ (← grp "k31F128Exp" k31F128Exp) ++ (← grp "k32Cases" k32Cases) ++ (← grp "k33Cases" k33Cases) ++ (← grp "pcCases" pcCases) ++ ptCases ++ (← grp "c5Cases" c5Cases) ++ (← grp "c67Cases" c67Cases) ++ (← grp "d2Cases" d2Cases) ++ (← grp "kc15Cases" kc15Cases) ++ (← grp "x2Cases" x2Cases) ++ (← grp "x12Cases" x12Cases) ++ (← grp "kdCases" kdCases)
+    ++ (← grp "qrCases" qrCases) ++ (← grp "qrWire" qrWire) ++ (← grp "v24Cases" v24Cases) ++ (← grp "xCases" xCases) ++ (← grp "s7Cases" s7Cases) ++ (← grp "s13Cases" s13Cases) ++ (← grp "r4Cases" r4Cases) ++ (← grp "r4fCases" r4fCases) ++ (← grp "r56Cases" r56Cases) ++ (← grp "m11Cases" m11Cases) ++ (← grp "mnCases" mnCases) ++ (← grp "r12Cases" r12Cases) ++ (← grp "r14Cases" r14Cases) ++ (← grp "r14TreeCases" r14TreeCases) ++ (← grp "r14ExpiryCases" r14ExpiryCases) ++ (← grp "r15Cases" r15Cases) ++ (← grp "b2Cases" b2Cases) ++ (← grp "sessCases" sessCases) ++ (← grp "k29Cases" k29Cases) ++ (← grp "chCases" chCases) ++ (← grp "pe612Cases" pe612Cases) ++ (← grp "tlsBudgetCases" tlsBudgetCases) ++ (← grp "p4Cases" p4Cases) ++ (← grp "d5Cases" d5Cases) ++ (← grp "d6Cases" d6Cases) ++ (← grp "k31Cases" k31Cases) ++ (← grp "k31F128Exp" k31F128Exp) ++ (← grp "k32Cases" k32Cases) ++ (← grp "k33Cases" k33Cases) ++ (← grp "pcCases" pcCases) ++ ptCases ++ (← grp "c5Cases" c5Cases) ++ (← grp "c67Cases" c67Cases) ++ (← grp "d2Cases" d2Cases) ++ (← grp "kc15Cases" kc15Cases) ++ (← grp "x2Cases" x2Cases) ++ (← grp "x12Cases" x12Cases) ++ (← grp "kdCases" kdCases)
     ++ (← grp "f38Cases" f38Cases) ++ (← grp "f39Cases" f39Cases) ++ (← grp "p41Cases" p41Cases) ++ (← grp "fCases" fCases) ++ (← grp "gCases" gCases) ++ (← grp "alignCases" alignCases) ++ (← grp "k7fCases" k7fCases) ++ (← grp "k7iCases" k7iCases) ++ (← grp "k08lCases" k08lCases) ++ (← grp "m13Cases" m13Cases) ++ (← grp "m15Cases" m15Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do

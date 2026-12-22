@@ -16,67 +16,7 @@
 # `fold_marker` is how the draft is named in a snapshot MANIFEST's **Spec version:** paragraph when it folds
 # (e.g. "core `-N`"). The gate looks for it there, in the snapshot every M1 peer's spec_pin names.
 
-decided = "operator, 2026-12-10 (four -N rows added at the go 97833e33 re-pin, 2026-12-21, where java, python, c and rust leave every `peers` list until they are measured at that pin; core 0.8.4.18 folds -N, which M1 builds once 0.8.4.18 is vendored and each pin moves): pin go e76822a4 for 0.8.4.15; its -N/-M DRAFT 1 rows are not M1's to build until they fold. The catch-up peers measured at it carry the same rule (operator, 2026-12-10: the 38 go to 0.8.4.15); java added 2026-12-10, the first"
-
-[[row]]
-check = "capability.caveat_mint_request_under_no_delegation_refused"
-draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-1"
-fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift"]
-
-[[row]]
-check = "capability.caveat_mint_configure_under_no_delegation_refused"
-draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-2"
-fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift"]
-
-[[row]]
-check = "capability.caveat_mint_request_carries_the_depth_that_remains"
-draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-3"
-fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift"]
-
-[[row]]
-check = "capability.caveat_mint_request_lifetime_within_the_ttl"
-draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-4"
-fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift"]
-
-[[row]]
-check = "capability.caveat_mint_request_depth_from_an_ancestor"
-draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-5"
-fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift"]
-
-[[row]]
-check = "capability.caveat_mint_handshake_under_a_configured_entry_carries_its_depth"
-draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-6"
-fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift"]
-
-[[row]]
-check = "capability.caveat_mint_request_depth_from_an_ancestor_above_the_floor"
-draft = "core PROPOSAL-POST-0.8.4-N Am. 4 13.1, row CAVEAT-MINT-5b (declared at the 97833e33 re-pin, 2026-12-21)"
-fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift"]
-
-[[row]]
-check = "capability.caveat_mint_handshake_under_a_denying_chain_carries_depth_zero"
-draft = "core PROPOSAL-POST-0.8.4-N Am. 1 section 10.6, row CAVEAT-MINT-7 (declared at the 97833e33 re-pin, 2026-12-21)"
-fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift"]
-
-[[row]]
-check = "capability.caveat_mint_ttl_clamp_binds_what_is_held_never_the_entry"
-draft = "core PROPOSAL-POST-0.8.4-N Am. 1 section 10.6, row CAVEAT-MINT-8 (declared at the 97833e33 re-pin, 2026-12-21)"
-fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift"]
-
-[[row]]
-check = "capability.caveat_mint_request_left_with_no_lifetime_is_capability_expired"
-draft = "core PROPOSAL-POST-0.8.4-N Am. 3, row CAVEAT-MINT-10 (declared at the 97833e33 re-pin, 2026-12-21)"
-fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift"]
+decided = "operator, 2026-12-10 (four -N rows added at the go 97833e33 re-pin, 2026-12-21, where java, python, c and rust leave every `peers` list until they are measured at that pin; core 0.8.4.18 folds -N, which M1 builds once 0.8.4.18 is vendored and each pin moves; -N built at all five M1 peers 2026-12-21 and its ten rows deleted, since each passes at every peer that carried it): pin go e76822a4 for 0.8.4.15; its -N/-M DRAFT 1 rows are not M1's to build until they fold. The catch-up peers measured at it carry the same rule (operator, 2026-12-10: the 38 go to 0.8.4.15); java added 2026-12-10, the first"
 
 [[row]]
 check = "security.response_to_another_author_carries_the_responders_identity"

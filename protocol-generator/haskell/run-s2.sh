@@ -422,7 +422,14 @@ run() {
 #   1349 = + LiveSpec 2 (the lead's addendum, 2026-12-10: D5 the dialed session stays open
 #         and serves a renew; R1 the reentry EXECUTE carries no resource; D1 re-pointed to
 #         assert no resource on the dial path).
-FLOOR="${HS_TEST_FLOOR:-1349}"
+#   1366 = core 0.8.4.15 → 0.8.4.18 (-N), 2026-12-21: + M1NSpec (12 U rows, the R and G
+#         examples), ported from ocaml's m1_n.ml; six plants each red. Also takes up three
+#         rows 66/69 examples (2026-12-11) that ran above a floor left at 1349.
+#   1367 = + M1NSpec "N H" (rule 4's stored chain follows minted_under at every hop; decided
+#         2026-12-21), P-N-HOP red.
+#   1368 = + M1NSpec "N V" (rule 3's provenance read follows minted_under at every hop;
+#         decided 2026-12-21), P-V-HOP red.
+FLOOR="${HS_TEST_FLOOR:-1368}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

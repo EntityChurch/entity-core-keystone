@@ -1,0 +1,998 @@
+{
+  "schema": 1,
+  "what": "The keystone-generated core-protocol peers: the spec text each is built to and its latest validate-peer --profile core measurement. Derived from the committed per-peer reports; CONFORMANCE-MATRIX.md is the prose companion and wins on any disagreement.",
+  "basis": "Every peer here comes from one generation process. Agreement among them is cohort-consistent, not independent convergence. A skip counts as a failure; read P/W/F/S whole, never as a percentage. A FAIL counted in failed_declared_draft is a check for a proposal the current text has not yet folded; both FAIL splits are null for a peer measured at an older check set, where CONFORMANCE-MATRIX.md states what each FAIL is.",
+  "current_text": "0.8.4.18",
+  "current_check_set": {
+    "executed_check_set_digest": "sha256:80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
+    "core_gate_fingerprint": "sha256:03bf404b8a1b4c5f5009ce4e46975ce7747c81ea83d728d130fc33519df43cf5",
+    "check_set_digest": "sha256:baf4349f0f3180ef96483f058c87a0865e39e11b62b56d8765a441f42b4e14c3"
+  },
+  "texts": [
+    {
+      "text": "0.8.4.18",
+      "current": true,
+      "peers": 5
+    },
+    {
+      "text": "0.8.4.15",
+      "current": false,
+      "peers": 4
+    },
+    {
+      "text": "0.8.2.31",
+      "current": false,
+      "peers": 37
+    }
+  ],
+  "as_of": "2026-12-21",
+  "source_digest": "sha256:6fa2c65aea3e7ac5277dc50d66894c744fb401af7f9a196bf0664478702261d0",
+  "peers": [
+    {
+      "peer": "go",
+      "tier": "M1",
+      "deployable": true,
+      "built_to_text": "0.8.4.18",
+      "at_current_text": true,
+      "measured": {
+        "date": "2026-12-21",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
+        "at_current_check_set": true,
+        "budget_exhausted": false,
+        "total": 1095,
+        "passed": 624,
+        "warned": 330,
+        "failed": 4,
+        "skipped": 137,
+        "failed_declared_draft": 4,
+        "failed_undeclared": 0
+      }
+    },
+    {
+      "peer": "haskell",
+      "tier": "M1",
+      "deployable": true,
+      "built_to_text": "0.8.4.18",
+      "at_current_text": true,
+      "measured": {
+        "date": "2026-12-21",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
+        "at_current_check_set": true,
+        "budget_exhausted": false,
+        "total": 1095,
+        "passed": 630,
+        "warned": 325,
+        "failed": 3,
+        "skipped": 137,
+        "failed_declared_draft": 3,
+        "failed_undeclared": 0
+      }
+    },
+    {
+      "peer": "lean",
+      "tier": "M1",
+      "deployable": true,
+      "built_to_text": "0.8.4.18",
+      "at_current_text": true,
+      "measured": {
+        "date": "2026-12-21",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
+        "at_current_check_set": true,
+        "budget_exhausted": false,
+        "total": 1095,
+        "passed": 632,
+        "warned": 323,
+        "failed": 3,
+        "skipped": 137,
+        "failed_declared_draft": 3,
+        "failed_undeclared": 0
+      }
+    },
+    {
+      "peer": "ocaml",
+      "tier": "M1",
+      "deployable": true,
+      "built_to_text": "0.8.4.18",
+      "at_current_text": true,
+      "measured": {
+        "date": "2026-12-21",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
+        "at_current_check_set": true,
+        "budget_exhausted": false,
+        "total": 1095,
+        "passed": 631,
+        "warned": 324,
+        "failed": 3,
+        "skipped": 137,
+        "failed_declared_draft": 3,
+        "failed_undeclared": 0
+      }
+    },
+    {
+      "peer": "swift",
+      "tier": "M1",
+      "deployable": true,
+      "built_to_text": "0.8.4.18",
+      "at_current_text": true,
+      "measured": {
+        "date": "2026-12-21",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
+        "at_current_check_set": true,
+        "budget_exhausted": false,
+        "total": 1095,
+        "passed": 631,
+        "warned": 324,
+        "failed": 3,
+        "skipped": 137,
+        "failed_declared_draft": 3,
+        "failed_undeclared": 0
+      }
+    },
+    {
+      "peer": "common-lisp",
+      "tier": "M2",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 334,
+        "warned": 337,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "csharp",
+      "tier": "M2",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 336,
+        "warned": 335,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "elixir",
+      "tier": "M2",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "java",
+      "tier": "M2",
+      "deployable": true,
+      "built_to_text": "0.8.4.15",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-12-10",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:b35e97eb27edb5fa477c3613da4abd36fa6d136399de579a873fbf570298cbfa",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 1065,
+        "passed": 600,
+        "warned": 328,
+        "failed": 7,
+        "skipped": 130,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "kotlin",
+      "tier": "M2",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "python",
+      "tier": "M2",
+      "deployable": true,
+      "built_to_text": "0.8.4.15",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-12-10",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:b35e97eb27edb5fa477c3613da4abd36fa6d136399de579a873fbf570298cbfa",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 1065,
+        "passed": 590,
+        "warned": 335,
+        "failed": 10,
+        "skipped": 130,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "rust",
+      "tier": "M2",
+      "deployable": true,
+      "built_to_text": "0.8.4.15",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-12-10",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:b35e97eb27edb5fa477c3613da4abd36fa6d136399de579a873fbf570298cbfa",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 1065,
+        "passed": 590,
+        "warned": 335,
+        "failed": 10,
+        "skipped": 130,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "typescript",
+      "tier": "M2",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "ada",
+      "tier": "M3",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 336,
+        "warned": 335,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "c",
+      "tier": "M3",
+      "deployable": true,
+      "built_to_text": "0.8.4.15",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-12-10",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:b35e97eb27edb5fa477c3613da4abd36fa6d136399de579a873fbf570298cbfa",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 1065,
+        "passed": 596,
+        "warned": 329,
+        "failed": 10,
+        "skipped": 130,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "cobol",
+      "tier": "M3",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "cpp",
+      "tier": "M3",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "crystal",
+      "tier": "M3",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "dart",
+      "tier": "M3",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 334,
+        "warned": 337,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "julia",
+      "tier": "M3",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "nim",
+      "tier": "M3",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 336,
+        "warned": 335,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "odin",
+      "tier": "M3",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "php",
+      "tier": "M3",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "prolog",
+      "tier": "M3",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 334,
+        "warned": 337,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "ruby",
+      "tier": "M3",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "zig",
+      "tier": "M3",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 336,
+        "warned": 335,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "apl",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-10-26",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 334,
+        "warned": 337,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "asm-arm64",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-10-26",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "asm-x86_64",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-10-26",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "datalog",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-10-26",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 336,
+        "warned": 335,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "forth",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-10-26",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 334,
+        "warned": 337,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "fortran",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "io",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-10-26",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 334,
+        "warned": 337,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "oz",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 328,
+        "warned": 343,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "pd",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-10-26",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 332,
+        "warned": 339,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "rexx",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 334,
+        "warned": 337,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "riscv64",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-10-26",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "rust-wasm",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "rust-wasm-wasmtime",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "smalltalk",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-10-26",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 334,
+        "warned": 337,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "sql",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "tcl",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "unison",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-10-26",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "wasm-wat",
+      "tier": "probe",
+      "deployable": true,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-10-26",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "node-red",
+      "tier": "exploratory",
+      "deployable": false,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-09-16",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    },
+    {
+      "peer": "turbowarp",
+      "tier": "exploratory",
+      "deployable": false,
+      "built_to_text": "0.8.2.31",
+      "at_current_text": false,
+      "measured": {
+        "date": "2026-10-26",
+        "profile": "core",
+        "executed_check_set_digest": "sha256:7aa6f3de0c672ff674f35694737ddcf338a677adb6972f28f95d1dc522d9f4fe",
+        "at_current_check_set": false,
+        "budget_exhausted": false,
+        "total": 778,
+        "passed": 335,
+        "warned": 336,
+        "failed": 0,
+        "skipped": 107,
+        "failed_declared_draft": null,
+        "failed_undeclared": null
+      }
+    }
+  ]
+}

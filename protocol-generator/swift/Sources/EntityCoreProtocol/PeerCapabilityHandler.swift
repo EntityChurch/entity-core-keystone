@@ -57,6 +57,33 @@ extension Peer {
             guard let presented = ctx.callerCapability ?? ctx.ownBehalfGrant else {
                 return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
             }
+            let mintAt = nowMillis()
+            // core 0.8.4.18 register (rule 4, -N): carried = mint_caveats(chain_of(presented),
+            // now()). chain_of is the request's chain for a caller's capability; for a handler
+            // registering on its own behalf, its grant followed by the chain its `minted_under`
+            // names (a hop is a holder). A presented capability never carries `minted_under` (§5.2
+            // step 3 refuses it), so the field tells the two apart. A denying chain refuses a
+            // non-empty grant scope, 403 capability_denied, before rule 1 and before the first
+            // write; the grant is clamped within the carried ttl (rules 2 and 4) and carries no
+            // depth caveat: the text's grant has none.
+            // PLANT P-N-REGD: drop the refusal -> M1NTests' "N G" deny rows red (no oracle row
+            // drives it). PLANT P-N-REG: drop the ttl term -> the oracle's
+            // caveat_mint_ttl_clamp_binds_what_is_held_never_the_entry red.
+            let carried: Capability.MintCarry
+            if case .link = Peer.mintedUnder(presented) {
+                // `storedMintChain`: the grant, then every hop, `minted_under` at each. A chain
+                // that cannot be read bounds as a denial.
+                if let chain = await storedMintChain(presented) {
+                    carried = Capability.mintCaveats(chain, now: mintAt, createdAt: mintAt)
+                } else {
+                    carried = Capability.MintCarry(denied: true, ttl: nil, depth: 0)
+                }
+            } else {
+                carried = await presentedCarry(presented, view: ctx.included, createdAt: mintAt)
+            }
+            if carried.denied && !callerRegisteredGrantScope(params(ctx.execute)).isEmpty {
+                return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
+            }
             // S-15 (B1): a handler a CALLER registers gets a grant ⊆ the caller's presented
             // capability, by `request`'s subset test — beyond it, 403
             // scope_exceeds_authority, before anything is written. F17: the same bound for a
@@ -73,8 +100,9 @@ extension Peer {
             // is the presented capability's and its `created_at` is the mint time; one that
             // would not be later is refused, 403 capability_expired — a peer never stores a
             // grant that is already empty. Nothing is written.
-            let mintAt = nowMillis()
-            if mintWouldBeEmpty(presented: presented, createdAt: mintAt) {
+            // core 0.8.4.18: MIN_DEFINED(presented.expires_at, now + carried.ttl) (rules 2 and 4).
+            let carryExpiry = carried.ttlTerm(mintAt)
+            if let e = Capability.minDefined([presented.data.uintAt("expires_at"), carryExpiry]), e <= mintAt {
                 return try errorResponse(requestID: requestID, status: 403, code: "capability_expired")
             }
             // B1 (rev-14 M1 round): every write register makes is a `system/tree:put` under
@@ -90,7 +118,7 @@ extension Peer {
             // under `presented`), and so performs all five writes, an empty grant scope included.
             guard let grant = try await registerHandler(pattern: pattern, request: params(ctx.execute),
                                                         authority: .presented(presented), view: ctx.included,
-                                                        createdAt: mintAt) else {
+                                                        createdAt: mintAt, carryExpiry: carryExpiry) else {
                 return try errorResponse(requestID: requestID, status: 500, code: "internal_error")
             }
             // register-result (§3.12): `{pattern, grant}`, the grant the handler now holds,
@@ -173,7 +201,8 @@ extension Peer {
     /// BEFORE (until 2026-12-07): the peer's own register wrote an EMPTY grant (and its record).
     @discardableResult
     func registerHandler(pattern: String, request: CBORValue? = nil, authority: RegisterAuthority,
-                         view: [HashKey: Entity] = [:], createdAt: UInt64? = nil) async throws -> BuiltEntity? {
+                         view: [HashKey: Entity] = [:], createdAt: UInt64? = nil,
+                         carryExpiry: UInt64? = nil) async throws -> BuiltEntity? {
         // F17: `own_act` / `presented`, read once from the explicit authority.
         let presented: Entity?
         switch authority {
@@ -228,7 +257,11 @@ extension Peer {
                 ("nonce", Peer.mintNonce()),  // 0.8.3.34 §3.6
             ]
             if let cap = presented {
-                if let e = cap.data.uintAt("expires_at") { grantFields.append(("expires_at", .uint(e))) }
+                // core 0.8.4.18 rules 2 and 4: no later than the presented authority's, nor than
+                // the mint time plus the carried max_delegation_ttl (`carryExpiry`).
+                if let e = Capability.minDefined([cap.data.uintAt("expires_at"), carryExpiry]) {
+                    grantFields.append(("expires_at", .uint(e)))
+                }
                 // B C-10: S-15 rule 3's link is `minted_under`, never §5.5's `parent`.
                 if let h = cap.contentHash { grantFields.append(("minted_under", .bytes(h))) }
             }
@@ -353,6 +386,71 @@ extension Peer {
     /// yet bound is not held, so the signatures are kept only once the owner is bound.
     /// BEFORE (until 2026-11-03): one pass retained with no owner and kept as it walked, and the
     /// caller bound its grant or entry afterwards.
+    /// core 0.8.4.18 §6.2 *Mints at a caller's request* rule 4 (-N): what the PRESENTED
+    /// capability's chain carries to a mint made at `createdAt` (`Capability.mintCaveats`, the
+    /// minted authority in the leaf's child's place). The chain resolves through the request's view
+    /// (`included`, then the store); it was verified there, so a link that does not resolve cannot
+    /// occur, and reads as a denial.
+    func presentedCarry(_ cap: Entity, view: [HashKey: Entity], createdAt: UInt64) async -> Capability.MintCarry {
+        guard let chain = await collectChainThrough(cap, view: view) else {
+            return Capability.MintCarry(denied: true, ttl: nil, depth: 0)
+        }
+        return Capability.mintCaveats(chain, now: createdAt, createdAt: createdAt)
+    }
+
+    /// §5.5's collection (`Capability.collectChain`) through `view`, then the store, which is
+    /// async here. `nil` on a link that does not resolve or past the depth bound.
+    func collectChainThrough(_ cap: Entity, view: [HashKey: Entity]) async -> [Entity]? {
+        var chain: [Entity] = []
+        var current = cap
+        for _ in 0...64 {
+            chain.append(current)
+            guard let ph = current.data.bytesAt("parent") else { return chain }
+            if let e = view[HashKey(ph)] { current = e } else if let e = await store.getByHash(ph) { current = e } else { return nil }
+        }
+        return nil
+    }
+
+    /// The chain rule 4 reads for STORED authority (core 0.8.4.18 §6.2 *Mints at a caller's
+    /// request* rule 4, "a hop is a holder"): `head`, then each hop — `minted_under` where the
+    /// link carries it, else §5.5's `parent` — resolved from durable state (rule 3 persisted it),
+    /// to the link with neither. For a policy entry, `head` is the token its `minted_under` names;
+    /// for a handler's own-behalf mint, the handler's grant. `nil` where a hop does not decode or
+    /// resolve, or past the depth bound.
+    /// OURS, decided 2026-12-21 (routed to arch): the walk follows `minted_under` at EVERY hop.
+    /// The text: "the chain this rule reads is the grant followed by the chain its minted_under
+    /// names", and "every mint a handler makes on its own behalf, is bounded by the caveats of the
+    /// caller whose request created that authority"; a grant "carries no delegation_caveats of its
+    /// own: a later mint by the handler reads them through its minted_under". Read as §5.5's chain
+    /// of the named token alone, a handler two own-behalf hops down reads [G2, G1] and the
+    /// caller's caveats drop out. BEFORE (2026-12-21, first build): `collectChainThrough` over the
+    /// named token (parent links only).
+    /// PLANT P-N-HOP (follow `parent` only) -> M1NTests' testNHOwnBehalfHops deny row red.
+    func storedMintChain(_ head: Entity) async -> [Entity]? {
+        var chain: [Entity] = []
+        var current = head
+        for _ in 0...64 {
+            chain.append(current)
+            let hop: [UInt8]
+            switch Peer.mintedUnder(current) {
+            case .undecodable: return nil
+            case .link(let h): hop = h
+            case .absent:
+                guard let ph = current.data.bytesAt("parent") else { return chain }
+                hop = ph
+            }
+            guard let next = await store.getByHash(hop) else { return nil }
+            current = next
+        }
+        return nil
+    }
+
+    /// The `delegation_caveats` a token minted under rule 4 carries (core 0.8.4.18, -N): the
+    /// depth `mintCaveats` gives, and nothing else.
+    nonisolated static func carriedDepthField(_ d: UInt64) -> (String, CBORValue) {
+        ("delegation_caveats", CBORValue.textMap([("max_delegation_depth", .uint(d))]))
+    }
+
     func persistAuthority(_ cap: Entity, view: [HashKey: Entity], owner: Entity, at ownerPath: String) async {
         func resolve(_ h: [UInt8]) async -> Entity? {
             if let e = await store.getByHash(h) { return e }
@@ -573,6 +671,20 @@ extension Peer {
         guard let callerCap = ctx.callerCapability else {
             return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
         }
+        let createdAt = nowMillis()
+        // core 0.8.4.18 §6.2 request step 2a, *Mints at a caller's request* rule 4 (-N): `request`
+        // is judged as a delegation from the presented capability (`Capability.mintCaveats` over
+        // its chain, the token in the child's place). A denial is 403 capability_denied BEFORE step
+        // 3's scope bound — unless the ask's grants are empty, which pass nothing on (the token then
+        // carries depth 0). `delegate` is §5.5's link, bounded by its parent, and not a mint under
+        // this rule. BEFORE (until 2026-12-21): the caveats bound only a delegation link, so a
+        // holder under no_delegation minted a fresh root through `request`.
+        // PLANT P-N-REQ: drop the refusal -> M1NTests' "N R" deny + ORDER rows red, and the
+        // oracle's caveat_mint_request_under_no_delegation_refused.
+        let carry = await presentedCarry(callerCap, view: ctx.included, createdAt: createdAt)
+        if carry.denied && !requested.isEmpty {
+            return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
+        }
         // Validate each requested grant is a subset of the caller's authenticated cap.
         let callerGrants = Capability.grants(of: callerCap)
         // §6.2 MINT-TIME subset check — the capability-handler surface, NOT the §5.5 dispatch
@@ -624,10 +736,10 @@ extension Peer {
         // The previous line had no ceiling at all AND would TRAP on overflow --
         // Swift's `+` on UInt64 is checked, so an over-2^64 ttl_ms crashed the peer
         // instead of dropping the term as §5.6 rule 3 requires.
-        let createdAt = nowMillis()
         let expiresAt = Capability.minDefined([
             callerCap.data.uintAt("expires_at"),               // absolute
             Capability.addTTL(createdAt, p.uintAt("ttl_ms")),  // duration -> absolute
+            carry.ttlTerm(createdAt),                          // core 0.8.4.18 step 4's fourth term
         ] + policyLifetimeTerms(matched, createdAt: createdAt))  // the entry's ttl_ms and own expires_at
         var tokenFields: [(String, CBORValue)] = [
             ("grants", .array(requested)),
@@ -646,6 +758,8 @@ extension Peer {
             return try errorResponse(requestID: requestID, status: 403, code: "capability_expired")
         }
         if let e = expiresAt { tokenFields.append(("expires_at", .uint(e))) }
+        // core 0.8.4.18 rule 4: the token carries the depth that remains; never a ttl caveat.
+        if let d = carry.depth { tokenFields.append(Peer.carriedDepthField(d)) }
         let token = try Model.make(type: "system/capability/token", data: .textMap(tokenFields))
         let tokenSig = try identity.signatureEntity(target: token.hash)
         // -K K3 (§6.2 `request` step 4 as amended): "The handler writes the token's issuance
@@ -874,6 +988,17 @@ extension Peer {
             handlerPath: "system/capability", operation: "configure",
             resourceTarget: Capability.ResourceTarget(targets: ["system/capability/policy/" + peerPattern], exclude: []),
             capability: ctx.callerCapability, ctx: ctx) else {
+            return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
+        }
+        // core 0.8.4.18 §6.2 configure *Order* and rule 4 (-N): after the path check, before
+        // scope_exceeds_authority, a configure whose presented chain denies the mint is 403
+        // capability_denied, nothing written — unless its grants are empty (the withdrawal form
+        // passes nothing on). The entry is NOT clamped: it is held by no one; each token minted
+        // from it is, at the handshake (`handshakeCarry`).
+        // PLANT P-N-CFG: drop this arm -> the oracle's
+        // caveat_mint_configure_under_no_delegation_refused red.
+        if let cap = ctx.callerCapability, !g.isEmpty,
+           await presentedCarry(cap, view: ctx.included, createdAt: nowMillis()).denied {
             return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
         }
         let callerGrants = ctx.callerCapability.map(Capability.grants(of:)) ?? []

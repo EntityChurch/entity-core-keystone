@@ -536,7 +536,7 @@ signs with a peer's key may pass none. -/
 def mintTokenAt (peer : Peer) (createdAt : UInt64) (granteeHash : ByteArray)
     (parent : Option ByteArray) (expiresAt : Option UInt64)
     (grants : List Value) (mintedUnder : Option ByteArray := none)
-    (nonce : Option ByteArray := none) : Entity × Entity :=
+    (nonce : Option ByteArray := none) (maxDelegationDepth : Option UInt64 := none) : Entity × Entity :=
   let data := [(.text "granter", .bytes peer.identity.identityHash),
                (.text "grantee", .bytes granteeHash),
                (.text "grants", .array grants),
@@ -545,6 +545,11 @@ def mintTokenAt (peer : Peer) (createdAt : UInt64) (granteeHash : ByteArray)
               ++ (match parent with | some p => [(.text "parent", .bytes p)] | none => [])
               ++ (match mintedUnder with | some m => [(.text "minted_under", .bytes m)] | none => [])
               ++ (match nonce with | some n => [(.text "nonce", .bytes n)] | none => [])
+              -- core 0.8.4.18 rule 4 (-N): what a mint at a caller's request (or a handshake
+              -- under a live entry's chain) carries of the chain's depth; never a ttl caveat.
+              ++ (match maxDelegationDepth with
+                  | some d => [(.text "delegation_caveats", .map [(.text "max_delegation_depth", .uint d)])]
+                  | none => [])
   let token := make "system/capability/token" (.map data)
   (token, EntityCore.Identity.signEntity peer.identity token)
 
@@ -696,6 +701,16 @@ partial def collectChain (peer : Peer) (env : Envelope) (cap : Entity) (carried 
                  | none => pure (.error .unreachable)
         | _ => pure (.error .unreachable)
   go cap 0 []
+
+/-- core 0.8.4.18 §6.2 *Mints at a caller's request* rule 4 (-N): what the PRESENTED
+capability's chain carries to a mint made at `createdAt` (`Capability.mintCaveats`, the minted
+authority in the leaf's child's place). The chain resolves through the request's view; it was
+verified there, so a link that does not resolve cannot occur, and reads as a denial. -/
+def presentedCarry (peer : Peer) (env : Envelope) (cap : Entity) (createdAt : UInt64) :
+    IO EntityCore.Capability.MintCarry := do
+  match ← collectChain peer env cap with
+  | .ok chain => pure (EntityCore.Capability.mintCaveats createdAt chain)
+  | .error _ => pure { denied := true, ttl := none, depth := some 0 }
 
 /-- §5.5a per-link granter frame: no granter field → local (multisig M3 root);
 single-sig granter resolves to its identity's peer_id; unresolvable / no pubkey
@@ -951,6 +966,37 @@ def mintedUnderOf (e : Entity) : MintedUnder :=
   | some (.bytes b) => .hash b
   | some _ => .malformed
 
+/-- The chain rule 4 reads for STORED authority (core 0.8.4.18 §6.2 *Mints at a caller's request*
+rule 4, "a hop is a holder"): `head`, then each hop — `minted_under` where the link carries it,
+else §5.5's `parent` — resolved from durable state (rule 3 persisted it), to the link with
+neither. For a policy entry, `head` is the token its `minted_under` names; for a handler's
+own-behalf mint, the handler's grant. `none` where a hop does not decode or resolve, or past the
+depth bound.
+OURS, decided 2026-12-21 (routed to arch): the walk follows `minted_under` at EVERY hop. The text:
+*"the chain this rule reads is the grant followed by the chain its minted_under names"*, and
+*"every mint a handler makes on its own behalf, is bounded by the caveats of the caller whose
+request created that authority"*; a grant *"carries no delegation_caveats of its own: a later
+mint by the handler reads them through its minted_under"*. Read as §5.5's chain of the named
+token alone, a handler two own-behalf hops down reads [G2, G1] and the caller's caveats drop out.
+BEFORE (2026-12-21, first build): `collectChain` over the named token (parent links only).
+PLANT P-N-HOP (follow `parent` only) -> Selftest's "N H" deny row red. -/
+def storedMintChain (peer : Peer) (head : Entity) : IO (Option (List Entity)) := do
+  let mut acc : List Entity := []
+  let mut cur := head
+  for _ in [0:65] do
+    acc := cur :: acc
+    let hop : Option ByteArray ← match mintedUnderOf cur with
+      | .malformed => return none
+      | .hash h => pure (some h)
+      | .absent => pure (bytesField cur "parent")
+    match hop with
+    | none => return some acc.reverse
+    | some h =>
+      match ← EntityCore.Store.getByHash peer.store h with
+      | some nx => cur := nx
+      | none => return none
+  pure none
+
 /-- The ONE stored-authority predicate: what every reader of a stored entry carrying
 `minted_under` asks (§6.2 0.8.3.26 *Mints at a caller's request* rule 3) — a handler grant at
 dispatch (`validateOwnGrantAt`) and a policy entry wherever it is resolved (`policyEntryLive`:
@@ -961,7 +1007,8 @@ both readers refuse).
 
 `ph` (the entry's `minted_under`: the presented capability's content hash, recorded by
 `register` or `configure`) is resolved through DURABLE state, then the chain the minting peer
-KEPT (`retainAuthority`) is walked by `parent` to its root. What is re-read after the mint: that
+KEPT (`retainAuthority`) is walked by `parent` to its root, and every link of it that carries its
+own `minted_under` is read the same way (2026-12-21, below). What is re-read after the mint: that
 the chain is still held (a link no longer held → `refused`), every link's validity interval, and
 every link's revocation (`isRevokedE`). Signatures and linkage were verified when the chain was
 persisted and cannot change. `parent` here is not a §5.5 chain link: no linkage is checked across
@@ -983,7 +1030,9 @@ inductive StoredAuthority
   | refused
   | readError (why : String)
 
-def storedAuthorityVerdict (peer : Peer) (ph : ByteArray) (now : UInt64) : IO StoredAuthority := do
+def storedAuthorityVerdictF : Nat → Peer → ByteArray → UInt64 → IO StoredAuthority
+  | 0, _, _, _ => pure .refused
+  | fuel + 1, peer, ph, now => do
   match ← EntityCore.Store.getByHash peer.store ph with
   | none => pure .refused
   | some p =>
@@ -1002,7 +1051,26 @@ def storedAuthorityVerdict (peer : Peer) (ph : ByteArray) (now : UInt64) : IO St
       match ← isRevokedE peer durableEnv p with
       | .error c => pure (.readError c)
       | .ok true => pure .refused
-      | .ok false => pure (.live chain)
+      | .ok false =>
+        -- OURS, decided 2026-12-21 (F370's reading, at rule 3): the read follows `minted_under`
+        -- at EVERY hop. A link of the kept chain that itself carries `minted_under` (a handler's
+        -- grant, when its handler minted on its own behalf) is read the same way, so revoking
+        -- the caller's token ends every grant built under it, however many own-behalf hops down.
+        -- BEFORE (until 2026-12-21): `parent` links only; a grant two own-behalf hops below a
+        -- revoked C stayed live. PLANT P-V-HOP (drop this loop) -> mnV's H2 and H3 rows red.
+        for l in chain do
+          match mintedUnderOf l with
+          | .malformed => return .refused
+          | .absent => pure ()
+          | .hash h =>
+            match ← storedAuthorityVerdictF fuel peer h now with
+            | .live _ => pure ()
+            | other => return other
+        pure (.live chain)
+
+/-- `storedAuthorityVerdictF` with the walk's depth bound (fail closed past it). -/
+def storedAuthorityVerdict (peer : Peer) (ph : ByteArray) (now : UInt64) : IO StoredAuthority :=
+  storedAuthorityVerdictF 65 peer ph now
 
 /-- `storedAuthorityVerdict` as a reader that only decides whether to refuse asks it: `true` =
 the link is valid and unrevoked. A failed read is `false` (fail closed). The reader decides what
@@ -1959,23 +2027,52 @@ nothing, so the one way to hand back a dead token is a mint byte-identical to a 
 (same grantee, grants and millisecond); `created_at` then steps BACK one millisecond, past
 the collision. (A `ttl_ms 0` entry's token is never valid; that is what the entry says.) -/
 def handshakeMintAt (peer : Peer) (now : UInt64) (granteeHash : ByteArray) (grants : List Value)
-    (ttl : Option UInt64) (entryExpiry : Option UInt64 := none) : IO (Entity × Entity) := do
+    (ttl : Option UInt64) (entryExpiry : Option UInt64 := none)
+    (carry : Option EntityCore.Capability.MintCarry := none) : IO (Entity × Entity) := do
   -- rev 14 S-15: `expires_at` = MIN_DEFINED(created_at + ttl_ms, the entry's expires_at).
+  -- core 0.8.4.18 §4.4 (-N, Am. 5): and within the chain's least max_delegation_ttl (`carry`,
+  -- `handshakeCarry`), the token carrying the depth it gives.
   let expOf (c : UInt64) : Option UInt64 :=
-    EntityCore.Capability.minDefined [ttl.bind (fun t => EntityCore.Capability.addTtl c t), entryExpiry]
+    EntityCore.Capability.minDefined [ttl.bind (fun t => EntityCore.Capability.addTtl c t), entryExpiry,
+      carry.bind (·.ttlTerm c)]
+  let depth := carry.bind (·.depth)
   -- Since 0.8.3.34 every runtime mint carries a fresh `nonce` (`mintNonce`), so the step-back
   -- below can no longer find a byte-identical revoked mint; it is kept as a no-op guard.
   let nonce ← mintNonce
   let mut createdAt := now
   for _ in [0:64] do
     let (token, sgn) := mintTokenAt peer createdAt granteeHash none (expOf createdAt) grants (nonce := some nonce)
+                          (maxDelegationDepth := depth)
     if !(← revocationMarkerExists peer token.hash) then return (token, sgn)
     createdAt := createdAt - 1
-  pure (mintTokenAt peer createdAt granteeHash none (expOf createdAt) grants (nonce := some nonce))
+  pure (mintTokenAt peer createdAt granteeHash none (expOf createdAt) grants (nonce := some nonce)
+          (maxDelegationDepth := depth))
 
 def handshakeMint (peer : Peer) (granteeHash : ByteArray) (grants : List Value)
-    (ttl : Option UInt64) (entryExpiry : Option UInt64 := none) : IO (Entity × Entity) := do
-  handshakeMintAt peer (← EntityCore.Net.nowMs ()) granteeHash grants ttl entryExpiry
+    (ttl : Option UInt64) (entryExpiry : Option UInt64 := none)
+    (carry : Option EntityCore.Capability.MintCarry := none) : IO (Entity × Entity) := do
+  handshakeMintAt peer (← EntityCore.Net.nowMs ()) granteeHash grants ttl entryExpiry carry
+
+/-- core 0.8.4.18 §4.4 (-N, Am. 5): *"A handshake mint is bounded by the caveats of the chain its
+live policy entry was minted under [MUST]"*, `renew` included — what `Capability.mintCaveats`
+gives the chain the LIVE matched entry's `minted_under` names, read from durable state (the chain
+configure persisted), with the token in the child's place. Where it denies (reachable only for an
+entry whose grants are empty, which configure does not refuse), the handshake does not refuse:
+depth 0. An entry with no `minted_under` (the peer's own configuration) imposes none; a dead
+entry (answered as `deadEntryView`, which carries none) bounds nothing it no longer grants.
+PLANTS P-N-HS (no carry) / P-N-HS0 (a denial carries no depth) -> the oracle's
+caveat_mint_handshake_* rows red. -/
+def handshakeCarry (peer : Peer) (remotePeer : Entity) (remotePeerId : String) (now : UInt64) :
+    IO (Option EntityCore.Capability.MintCarry) := do
+  match ← matchedPolicyEntry peer remotePeer remotePeerId with
+  | some e => match mintedUnderOf e with
+    | .hash mu => match ← EntityCore.Store.getByHash peer.store mu with
+      | some tok => match ← storedMintChain peer tok with
+        | some chain => pure (some (EntityCore.Capability.mintCaveats now chain))
+        | none => pure none
+      | none => pure none
+    | _ => pure none
+  | none => pure none
 
 /-- The grant the granter delivers to `remotePeer` now (§4.2, §4.4): floor ∪ the matched
 policy entry, minted with that entry's lifetime — one function for `authenticate`, `renew`
@@ -1998,7 +2095,9 @@ def currentGrant (peer : Peer) (remotePeer : Entity) (remotePeerId : String) : I
   -- so this is where expired ones are dropped. It drops only records past their root's end —
   -- the peer's own bound, never a drop *because this mint happened* (F1).
   let _ ← sweepIssuanceRecords peer (← EntityCore.Net.nowMs ())
-  let (token, sgn) ← handshakeMint peer remotePeer.hash grants ttl entryExp
+  let now ← EntityCore.Net.nowMs ()
+  let carry ← handshakeCarry peer remotePeer remotePeerId now
+  let (token, sgn) ← handshakeMintAt peer now remotePeer.hash grants ttl entryExp carry
   -- -K K3 (§4.2): *"The token it mints, at `authenticate` or `renew`, is recorded before the
   -- response is sent."* A failed record write fails the mint: `500 storage_error` / `507`, no
   -- token delivered. This peer reuses no token (`handshakeMintAt` mints fresh every time), so
@@ -2879,15 +2978,28 @@ def mintBounded (peer : Peer) (callerCap : Option Entity) (reqGrants : List Valu
   let boundFrame ← match callerCap with
     | none => pure none
     | some c => linkGranterPeer peer (env.getD { root := c, included := [] }) c
+  -- §5.6 MIN_DEFINED temporal ceiling (CAP-5 / CAP-6). Sample created_at ONCE and convert the
+  -- duration terms against that same instant.
+  let createdAt ← EntityCore.Net.nowMs ()
+  -- core 0.8.4.18 §6.2 request step 2a, *Mints at a caller's request* rule 4 (-N): `request` is
+  -- judged as a delegation from the presented capability (`Capability.mintCaveats` over its
+  -- chain, the token in the child's place). A denial is 403 capability_denied BEFORE step 3's
+  -- scope bound — unless the ask's grants are empty, which pass nothing on (the token then
+  -- carries depth 0). `delegate` (`parent` set) is §5.5's link, bounded by its parent, and not a
+  -- mint under this rule. BEFORE (until 2026-12-21): the caveats bound only a delegation link,
+  -- so a holder under no_delegation minted a fresh root through `request`.
+  -- PLANT P-N-REQ: drop the refusal -> tests/M1N.lean "N R" deny + ORDER rows red, and the
+  -- oracle's caveat_mint_request_under_no_delegation_refused.
+  let carry ← match parent, callerCap with
+    | none, some c => pure (some (← presentedCarry peer (env.getD { root := c, included := [] }) c createdAt))
+    | _, _ => pure none
+  if (carry.map (·.denied)).getD false && !reqGrants.isEmpty then
+    return err 403 "capability_denied" (some "request: a delegation caveat of the presented chain forbids the mint (section 6.2 rule 4)")
   let bounded := withinCaller peer callerCap boundFrame reqGrants && withinEntry
   if !bounded then pure (err 403 "scope_exceeds_authority")
   else do
-    -- §5.6 MIN_DEFINED temporal ceiling (CAP-5 / CAP-6). Sample created_at ONCE
-    -- and convert the duration terms against that same instant.
-    --
     -- Not an authorization decision: an over-long ttl_ms from a bounded caller
     -- MINTS a clamped token at 200 -- "rejecting it is non-conformant" (§5.6).
-    let createdAt ← EntityCore.Net.nowMs ()
     let parentExpiry ← (match parent with
       | none => pure none
       | some ph => do
@@ -2907,7 +3019,9 @@ def mintBounded (peer : Peer) (callerCap : Option Entity) (reqGrants : List Valu
     -- rev 14 S-15: a mint under a policy entry is no later than the entry's `expires_at`
     -- (set by `configure` from its caller's token; absent on an entry the peer wrote).
     let entryEnd := policy.bind (fun e => uintField e "expires_at")
-    let expiresAt := EntityCore.Capability.minDefined [parentExpiry, callerExpiry, reqExpiry, entryExpiry, entryEnd]
+    -- core 0.8.4.18 request step 4's fourth term: created_at + rule 4's ttl.
+    let caveatExpiry := carry.bind (·.ttlTerm createdAt)
+    let expiresAt := EntityCore.Capability.minDefined [parentExpiry, callerExpiry, reqExpiry, entryExpiry, entryEnd, caveatExpiry]
     -- -A R8 (§6.2 *Mints at a caller's request* rule 2, which binds `request` too): a root
     -- whose expires_at would not be later than its created_at — ttl_ms: 0, or a presented
     -- capability already past — is refused 403 capability_expired, and nothing is stored;
@@ -2919,7 +3033,7 @@ def mintBounded (peer : Peer) (callerCap : Option Entity) (reqGrants : List Valu
         if x ≤ createdAt then
           return err 403 "capability_expired" (some "request: the minted interval is empty")
     let (token, sgn) := mintTokenAt peer createdAt granteeHash parent expiresAt reqGrants
-                          (nonce := some (← mintNonce))
+                          (nonce := some (← mintNonce)) (maxDelegationDepth := carry.bind (·.depth))
     -- -K K3 (§6.2 `request` step 4): a ROOT (`parent` none — `request`) is recorded before it
     -- is returned; a failed write is `500`/`507` and no token. A CHILD (`delegate`, `parent`
     -- set) is not recorded: its chain's root carries the record.
@@ -3113,6 +3227,17 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
                 if !(← authorizedOnWrittenPath peer exec included callerCap granterPeer "configure"
                         ("system/capability/policy/" ++ pp)) then
                   return err 403 "capability_denied" (some "configure: the capability does not cover the policy entry it writes")
+                -- core 0.8.4.18 §6.2 configure *Order* and rule 4 (-N): after the path check,
+                -- before scope_exceeds_authority, a configure whose presented chain denies the
+                -- mint is 403 capability_denied, nothing written — unless its grants are empty
+                -- (the withdrawal form passes nothing on). The entry is NOT clamped: it is held
+                -- by no one; each token minted from it is, at the handshake (`handshakeCarry`).
+                -- PLANT P-N-CFG: drop this arm -> the oracle's
+                -- caveat_mint_configure_under_no_delegation_refused red.
+                if let some cap := callerCap then
+                  if !(reqGrantsOf params).isEmpty
+                      && (← presentedCarry peer { root := exec, included } cap (← EntityCore.Net.nowMs ())).denied then
+                    return err 403 "capability_denied" (some "configure: a delegation caveat of the presented chain forbids the mint (section 6.2 rule 4)")
                 if callerCap.isSome
                     && !withinCaller peer callerCap (← presentedFrame peer exec included callerCap) (reqGrantsOf params) then
                   return err 403 "scope_exceeds_authority" (some "configure: grants exceed the caller's capability")
@@ -3289,15 +3414,43 @@ def register (peer : Peer) (exec : Entity) (auth : RegisterAuthority)
         -- §5.5a surface 4 (0.8.3.32, X-12): the handler grant in this peer's frame, the
         -- presented capability in its granter's (`withinCaller`).
         -- F17: keyed on `not own_act` (BEFORE until 2026-12-07: `callerCap.isSome`).
+        let now ← EntityCore.Net.nowMs ()
+        -- core 0.8.4.18 register (rule 4, -N): carried = mint_caveats(chain_of(presented), now()).
+        -- chain_of is the request's chain for a caller's capability; for a handler registering on
+        -- its own behalf, its grant followed by the chain its `minted_under` names (a hop is a
+        -- holder). A presented capability never carries `minted_under` (§5.2 step 3 refuses it),
+        -- so the field tells the two apart. The grant is clamped within the carried ttl (rules 2
+        -- and 4) and carries no depth caveat: the text's grant has none.
+        -- PLANT P-N-REG: drop the ttl term -> the oracle's
+        -- caveat_mint_ttl_clamp_binds_what_is_held_never_the_entry red.
+        let carried : Option EntityCore.Capability.MintCarry ← if ownAct then pure none else
+          match callerCap with
+          | none => pure none
+          | some a => match mintedUnderOf a with
+            | .hash _ => do
+                -- `storedMintChain`: the grant, then every hop, `minted_under` at each. A chain
+                -- that cannot be read bounds as a denial.
+                match ← storedMintChain peer a with
+                | some chain => pure (some (EntityCore.Capability.mintCaveats now chain))
+                | none => pure (some { denied := true, ttl := none, depth := some 0 })
+            | _ => pure (some (← presentedCarry peer { root := exec, included } a now))
+        -- core 0.8.4.18 rule 4 (-N): a denying chain refuses the grant unless its scope is empty,
+        -- 403 capability_denied, before rule 1 and before the first write.
+        -- PLANT P-N-REGD: drop this arm -> tests/M1N.lean "N G" deny rows red (no oracle row
+        -- drives it).
+        if (carried.map (·.denied)).getD false && !grantScope.isEmpty then
+          return err 403 "capability_denied" (some "register: a delegation caveat of the presented chain forbids the grant (section 6.2 rule 4)")
         if !ownAct && !withinCaller peer callerCap (← presentedFrame peer exec included callerCap) grantScope then
           return err 403 "scope_exceeds_authority" (some "register: the handler's grant exceeds the caller's capability")
-        let now ← EntityCore.Net.nowMs ()
-        -- §6.2 0.8.3.26 rule 2: the grant's `expires_at` (the presented capability's) must be
-        -- later than its `created_at` (now); else 403 capability_expired and nothing is
-        -- written — a peer never stores a grant that is already empty.
-        if let some x := callerCap.bind (fun c => uintField c "expires_at") then
+        -- core 0.8.4.18: MIN_DEFINED(presented.expires_at, now + carried.ttl) (rules 2 and 4).
+        let clamp := EntityCore.Capability.minDefined
+          [callerCap.bind (fun c => uintField c "expires_at"), carried.bind (·.ttlTerm now)]
+        -- §6.2 0.8.3.26 rule 2: the grant's `expires_at` must be later than its `created_at`
+        -- (now); else 403 capability_expired and nothing is written — a peer never stores a
+        -- grant that is already empty.
+        if let some x := clamp then
           if x ≤ now then
-            return err 403 "capability_expired" (some "register: the presented capability's expires_at is not later than now")
+            return err 403 "capability_expired" (some "register: the grant would be empty (expires_at not after created_at)")
         let interfaceRel := "system/handler/" ++ pattern
         let abs (rel : String) : String := "/" ++ peer.localPeer ++ "/" ++ rel
         -- -J (core 0.8.4.13 §3.7, §6.2 `process_registration`): `expression` is the hash of the
@@ -3344,7 +3497,7 @@ def register (peer : Peer) (exec : Entity) (auth : RegisterAuthority)
           && emptyScope (field req "requested_scope") && emptyScope internalScope
         let minted : Option (Entity × Entity) ← if noGrant then pure none else do
           let m ← mintDistinctRootAt peer now peer.identity.identityHash
-            (callerCap.bind (fun c => uintField c "expires_at")) grantScope (callerCap.map (·.hash))
+            (if ownAct then none else clamp) grantScope (callerCap.map (·.hash))
           pure (some m)
         let typeRels : List String := match field req "types" with
           | some (.map kvs) => kvs.filterMap (fun kv => match kv.1 with | .text tn => some ("system/type/" ++ tn) | _ => none)

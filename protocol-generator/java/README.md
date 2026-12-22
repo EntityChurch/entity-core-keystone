@@ -107,14 +107,18 @@ import org.entitycore.protocol.crypto.*;  // Tier 1 — identity + signatures
 import org.entitycore.protocol.peer.*;    // Tier 2 — full peer + transport
 
 // Tier 1 — encode/verify ECF (no peer)
-Entity e = Entity.make("system/peer", dataMap);     // dataMap: EcfValue.Map
-byte[] bytes = Cbor.encode(e.toCbor());             // canonical ECF bytes
-Identity id = Identity.ofSeed(seed);                // Ed25519 identity + §1.5 peer_id
+Entity e = Entity.make("system/peer", dataMap);         // dataMap: EcfValue.Map
+byte[] bytes = CanonicalCbor.encode(e.toCbor());        // canonical ECF bytes
+Identity id = Identity.ofSeed(seed);                    // Ed25519 identity + §1.5 peer_id
 
 // Tier 2 — full peer
-Peer peer = Peer.create(seed, /*openGrants=*/ false);
-new Transport(peer).acceptLoop(7777);              // virtual-thread per connection
+Peer peer = Peer.create(seed, Peer.Config.defaults());
+Host.Listener l = Host.listen(peer, 7777);             // ecs over TCP, a virtual thread per connection
 ```
+
+**Rebuilt from the `0.8.4.15` text on 2026-12-10.** The earlier peer's `Cbor`, `Transport`, `Conn`, `Wire`,
+`Capability`, `Handler`/`HandlerContext` and its exception classes are gone. Their roles are `CanonicalCbor`
+(codec), `Host` and `Session` (the listener and one session), `Envelope`, `Caps`, and `NativeHandler`.
 
 Internal units (varint, base58, wire framing, the type-registry render table) are implementation
 detail and may churn without a semver bump. An explicit module-info / public-surface freeze is a
