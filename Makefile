@@ -60,7 +60,7 @@ PODMAN_BUILD_CAPS := --memory=$(_cap_mem) --memory-swap=$(_cap_swap) $(_cap_cgp)
 PODMAN_RUN_CAPS   := --memory=$(_cap_mem) --memory-swap=$(_cap_swap) \
                      --pids-limit=$(_cap_pids) --cpus=$(_cap_cpus) $(_cap_cgp)
 
-.PHONY: build images images-cold images-audit watermarks cost caps test lint fmt check clean help $(TOOLCHAINS)
+.PHONY: build images images-cold images-audit watermarks push cost caps test lint fmt check clean help $(TOOLCHAINS)
 
 .DEFAULT_GOAL := help
 
@@ -82,6 +82,7 @@ help:
 	@echo "  images-audit  network audit: every pinned RPM still resolves, digests match,"
 	@echo "                and each pin group carries its version-locked siblings"
 	@echo "  watermarks    fetch every counterpart and list packets naming us since the tracker's tip"
+	@echo "  push          lint the committed tree, then push dev (refuses a dirty tree)"
 	@echo "  cost     harvest session token use into docs/status/COST-LEDGER.csv and summarise"
 	@echo "  <name>   build one toolchain image, e.g. 'make go' / 'make lean-toolchain'"
 	@echo "  test     substrate smoke (base image builds); per-language conformance"
@@ -125,6 +126,14 @@ images-audit:
 # 2026-10-26). Not in `lint` as a whole — a sibling's packet must not block an ordinary
 # commit — but `--sending` is: it blocks only a commit that SENDS while a packet naming us
 # is unrowed. Run this at every session start and before moving a watermark line.
+# Push `dev` only when lint passes ON WHAT IS COMMITTED. A clean tree first, because lint reads the working
+# tree: a gate over tracked files passed while its own new file was still untracked, and that commit went out red
+# (2026-12-22, ef3ffc2d); a `make lint; git push` chained with `;` had pushed red the day before (6c7a2899).
+push:
+	@test -z "$$(git status --porcelain)" || { echo "push: the tree is not clean; commit or stash first, so lint reads what is pushed" >&2; git status --short >&2; exit 1; }
+	@$(MAKE) --no-print-directory lint
+	@git push origin dev
+
 watermarks:
 	@python3 tools/watermark-scan.py --fetch
 

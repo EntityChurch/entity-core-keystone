@@ -374,3 +374,17 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   hit in the newest dated block** (blocks run newest-first, so that is usually the top-most hit, not the bottom-most). Do not edit a
   filing row; add the closure where the receipt is recorded. **Enforcement point, not yet built:** a reconciler that
   folds each id's rows by block date and prints only the newest state would remove the trap.
+
+- **A PACKET CAN BE READ, ROWED AND CORRECTLY ACTED ON, AND ITS CORRECTION STILL MISS OUR NEXT PACKET.** First
+  occurrence, 2026-12-22, candidate. Our `-21-j` §0 said *"Rows 63, 64, 65 and 70 have no oracle check"*. go's `-21-q`
+  answered that sentence by name, quoting it in its `Re:` line, with a wire row for 65 and 70. We rowed it the same
+  night and held the re-pin for a sound reason. Ten hours later `-22-a` §0 carried the sentence again, word for word,
+  and so did the published matrix (its 2026-12-22 note and footnote ¹⁷). The operator caught it from our summary.
+  **Mechanism:** the row recorded what we would DO about `-21-q`; nothing recorded what it made FALSE in our own
+  prose. A limitation sentence gets copied from packet to packet as boilerplate, and nobody re-derives boilerplate.
+  **Rule: before sending, take every sentence a counterpart quoted back to us since our last packet (`Re:` lines
+  quote in `*"…"*`) and re-derive it, or drop it.** The precise form here was *"no check in the core profile"*. That
+  qualifier was the whole fact: the checks exist, sit in the extension-only `entity_native` category, and answer
+  `501` at all nine (compute expressions not evaluated, measured at go `559a94e`). **Enforcement point, not yet
+  built:** `watermark-scan --sending` could collect the `*"…"*` quotations from every received `Re:` that names one
+  of our stems and fail when a new packet of ours contains one verbatim.

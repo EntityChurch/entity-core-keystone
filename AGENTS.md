@@ -3,7 +3,7 @@
 Read **AGENTS-STANDARD.md** first. This file adds entity-core-keystone specifics.
 
 **Commit and push without asking — this is a standing authorization, not a per-session one.**
-When a unit of work is done and `make lint` passes, commit it (`-s`) and push `dev`. Do not ask
+When a unit of work is done, commit it (`-s`) and `make push` (lint, then push `dev`). Do not ask
 first and do not end a session with "want me to push?". The one limit is the golden rule: never
 rewrite or delete history on the remote (no force-push, no history-destroying rebase/reset).
 

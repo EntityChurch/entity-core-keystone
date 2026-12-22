@@ -64,6 +64,16 @@ WHAT IT CHECKS
      five M1 banners and checks only that they AGREE with it, so five published reports said
      `v0.8.4.11` and every gate was green. Third rot of a pin sentence while the numbers held.
 
+  6. THE MATRIX'S **Cohort:** HEADLINE, AGAINST THE ROSTER AND THE §1 ROWS. Every spec version the
+     headline names in backticks must be a `spec_pin` some roster row carries, the newest pin
+     the roster carries must be among them, and every check-set digest it names (`<8 hex>…`) must
+     be one a §1 row carries in its Oracle-pin column. ERROR otherwise, or if the headline is gone.
+     WHY: on 2026-12-22 the headline still said M1 was built to `0.8.4.15` and "0-FAIL outside
+     thirteen declared draft-proposal checks", with java, python, rust and c "at the retired
+     1083-check set `b35e97eb…`" — a day after every one of those had moved, while every §1 row
+     under it was right and `coherence-gate` (which reads the rows) was green. Fourth rot of a pin
+     sentence while the numbers held; the first in the document a public reader opens first.
+
   `--since <ref>`  THE SWEEP RECONCILIATION, and it is the check that would have caught the
      two unswept peers. It is a SET DIFFERENCE, not a measurement:
        (a) peer's source changed in the range, `spec_pin` row did NOT  -> the sweep moved the
@@ -515,12 +525,52 @@ def check_snapshot_line(roster_text=None, pin_text=None):
     return []
 
 
+COHORT_LINE = re.compile(r"^\*\*Cohort:\*\*.*$", re.M)
+HEAD_VERSION = re.compile(r"`(\d+\.\d+\.\d+(?:\.\d+)?)`")
+HEAD_DIGEST = re.compile(r"`([0-9a-f]{8})…`")
+
+
+def row_digests(matrix_text):
+    """The 8-hex prefixes §1 rows carry in their Oracle-pin column (column 4)."""
+    out = set()
+    for line in matrix_text.splitlines():
+        if not line.startswith("| **") or not PWFS.search(line):
+            continue
+        cells = [c.strip() for c in line.split("|")]
+        if len(cells) > 4:
+            out.update(HEAD_DIGEST.findall(cells[4]))
+    return out
+
+
+def check_cohort_headline(roster, matrix_text=None):
+    """6. The **Cohort:** headline names only pins the roster carries and digests a row carries."""
+    text = matrix_text if matrix_text is not None else MATRIX.read_text(encoding="utf-8")
+    m = COHORT_LINE.search(text)
+    if not m:
+        return ["CONFORMANCE-MATRIX.md: the **Cohort:** headline is GONE or reworded past check 6. "
+                "Change the regex in the same commit as the wording."]
+    head = m.group(0)
+    pins = {canonical(v) for _, _, v in roster if v}
+    named = HEAD_VERSION.findall(head)
+    errs = [f"CONFORMANCE-MATRIX.md headline: names `{v}`, which no roster row is pinned to. "
+            "The prose has rotted while the rows held." for v in named if canonical(v) not in pins]
+    top = newest({v for _, _, v in roster if v})
+    if top and canonical(top) not in {canonical(v) for v in named}:
+        errs.append(f"CONFORMANCE-MATRIX.md headline: does not name `{top}`, the newest pin the "
+                    "roster carries.")
+    have = row_digests(text)
+    errs += [f"CONFORMANCE-MATRIX.md headline: names check set `{d}…`, which no §1 row carries."
+             for d in HEAD_DIGEST.findall(head) if d not in have]
+    return errs
+
+
 def run(quiet=False):
     roster = read_roster()
     specs = matrix_specs()
     errors, reports, n = check(roster, specs)
     v_errors, _, n_snaps = check_vendored()
     errors = errors + v_errors + check_implemented(roster) + check_retained() + check_snapshot_line()
+    errors += check_cohort_headline(roster)
 
     if errors:
         print("spec-pin-gate: FAIL")
@@ -703,6 +753,21 @@ def self_test():
            check_snapshot_line(_r, "spec_snapshot = v0.8.4.11  (x)\n#   (was) spec_snapshot = v0.8.4.13\n"), True)
     expect("plant: no live spec_snapshot line", check_snapshot_line(_r, "#   (was) spec_snapshot = v0.8.4.13\n"), True)
     expect("plant: no M1 rows", check_snapshot_line(_r.replace("M1", "M2"), "spec_snapshot = v0.8.4.13\n"), True)
+
+    # --- check 6: the matrix's **Cohort:** headline vs the roster and the rows ----------
+    expect("clean tree: the matrix headline names current pins and row digests",
+           check_cohort_headline(read_roster(), matrix_src), False)
+    _head = COHORT_LINE.search(matrix_src).group(0)
+    # Plant 15 - the 2026-12-22 rot, in shape: a pin and a retired set nothing carries any more.
+    _rot = _head.replace("`0.8.5`", "`0.8.4.15`", 1).replace("`80f570c5…`", "`b35e97eb…`", 1)
+    assert _rot != _head, "plant 15 did not apply"
+    errs = check_cohort_headline(read_roster(), matrix_src.replace(_head, _rot, 1))
+    expect("plant: headline names a pin no row carries", [e for e in errs if "0.8.4.15" in e], True)
+    expect("plant: headline omits the newest roster pin", [e for e in errs if "newest pin" in e], True)
+    expect("plant: headline names a check set no row carries", [e for e in errs if "b35e97eb" in e], True)
+    # Plant 16 - reworded past the regex.
+    expect("plant: the headline is reworded past check 6",
+           check_cohort_headline(read_roster(), matrix_src.replace("**Cohort:**", "**Cohort**", 1)), True)
 
     # --- the --since set difference, driven directly ------------------------------------
     # Three peers: `a` swept and recorded, `b` swept and NOT recorded, `c` recorded with no

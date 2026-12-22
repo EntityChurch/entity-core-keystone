@@ -61,7 +61,7 @@ def self_test():
         old = "ROUTING-2026-12-01-a-entity-core-go-an-old-packet"
         for s in (new, old):
             (r / "docs/outbox" / f"{s}.md").write_text("x")
-        t = r / "docs/status/TRACKER-entity-core-go.md"
+        t = r / "docs" / "status" / ("TRACKER-" + "plant.md")  # a scratch tracker, built in a temp dir
         t.write_text("")
         e, b = check(r)
         expect("plant: a new packet with no row is an error", len(e), 1)
