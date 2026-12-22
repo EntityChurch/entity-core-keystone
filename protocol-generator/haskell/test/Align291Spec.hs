@@ -25,8 +25,7 @@
 --   FD-2 §3.2, §4.2b item 1: `once: false` is the same request as no `once`; `once:
 --        true` with no `author` is 400 invalid_request, before the signature step.
 --   FD-3 §5.2's member types (F126): `deliver_to`, `resource`, `bounds` and `params`
---        are judged with the rest; `deliver_token` is not an EXECUTE member, never
---        judged.
+--        are judged with the rest, and so is `deliver_token` (core -C Am. 9 row 66).
 --   FD-4 §1.8 item 1 (mechanism (b) withdrawn): an UNREFERENCED mis-keyed `included`
 --        entry is 400 hash_mismatch with no `request`, ending nothing at the caller.
 --   FD-5 ECF 1.15 §4.5: a varint of more than nine bytes is malformed.
@@ -46,7 +45,7 @@
 --   FD-1 the `once` step back ahead of 'operationRefusal'          → (D1a)
 --   FD-2 read `once: false` as `once`                             → (D2a)
 --   FD-3 drop the struct members from 'executeMistyped'           → (D3a)
---   FD-3 judge `deliver_token` as bytes again                     → (D3b)
+--   FD-3 leave `deliver_token` untyped again                      → (D3b)
 --   FD-4 skip the key binding for an entry the request does not reference → (D4a)
 --   FD-5 drop the nine-byte bound in 'varintDecode'               → (D5a)
 --   FD-7 stop counting in 'tlsServerCounted''s backend             → (D7a)
@@ -412,9 +411,12 @@ spec = describe "K-29-1 alignment and the 0.8.3.27 fold (AL-1 .. AL-6, FD-1 .. F
     it "(D3a) deliver_to, resource, bounds or params of the wrong type -> mistyped (400 invalid_request at admission)" $
       [ admission False False (exec [(VText k, VText "not a map")]) | k <- ["deliver_to", "resource", "bounds", "params"] ]
         `shouldBe` replicate 4 (AdmitRefuse 400 "invalid_request")
-    it "(D3b) deliver_token is not an EXECUTE member (it is SUBSCRIPTION's): any value is ignored, admitted" $
-      [executeMistyped (exec [(VText "deliver_token", VText "text")]), executeMistyped (exec [(VText "deliver_to", VMap [(VText "uri", VText "/x")])])]
-        `shouldBe` [False, False]
+    -- core -C Am. 9 row 66: deliver_token is declared (system/hash, since 0.8.4.11 -E),
+    -- so text is mistyped; an undeclared member stays open. BEFORE (until 2026-12-21):
+    -- "deliver_token is not an EXECUTE member", any value admitted (F126's note).
+    it "(D3b) deliver_token is declared: text is mistyped (row 66); an undeclared member is open, admitted" $
+      [executeMistyped (exec [(VText "deliver_token", VText "text")]), executeMistyped (exec [(VText "x_extension_member", VText "text")]), executeMistyped (exec [(VText "deliver_to", VMap [(VText "uri", VText "/x")])])]
+        `shouldBe` [True, False, False]
 
   describe "FD-4 (§1.8 item 1, §3.3): every included key is bound, referenced or not" $ do
     it "(D4a) a renew carrying one UNREFERENCED mis-keyed entry -> refused at the boundary with no request: the wait is not ended (timed out), a discard is counted" $ within $ do

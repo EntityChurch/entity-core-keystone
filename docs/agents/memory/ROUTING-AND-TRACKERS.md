@@ -23,6 +23,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
 - READ A PACKET'S HEADER BLOCK WHOLE — a scan that takes the first N `To:`/`cc:` matches misses the `cc:` behind three `To:` lines
 - "NOTHING DIFFERS FROM WHAT YOU BUILT" IS AN EXCULPATION ABOUT YOUR CODE — check it rule by rule against the source, and check your own "built" the same way
 - A DEADLINE WRITTEN INTO A TRACKER IS NOT WATCHED BY ANYTHING — K-10's "by the next re-pin" lapsed across three re-pins unnoticed
+- A TRACKER ROW IS THE STATE WHEN IT WAS FILED; THE ID'S LAST BLOCK IS THE STATE NOW
 
 ---
 
@@ -362,3 +363,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   `python` against `entity-core-rust` and `entity-core-py`. **Enforcement point, not yet built:** `watermark-scan
   --sending` could flag a bare `| go |` / `| rust |` / `| python |` table cell in a new packet. First occurrence:
   anti-pattern, candidate for that check.
+
+- **A TRACKER ROW IS THE STATE WHEN IT WAS FILED; THE ID'S LAST BLOCK IS THE STATE NOW.** First occurrence, 2026-12-20, candidate. Our trackers are append-only by block. The row that files an ask
+  keeps its *"Filed, not established"* forever, and its closure lands as a NEW row or a prose line in a later block.
+  Reconciling go's and arch's open asks, I read the filing rows of K-07b-1, K-02c-4 and K-02c-1…6 as current. I
+  "corrected" two of them in place and drafted a packet line telling go our tracker had gone stale. All were closed
+  in later blocks of the same file (go tracker: K-02c-4's closure row, and K-07b-1 "done" in the `-07-c` receipt; arch:
+  `K-02c-1…4, 6 ruled`). Caught before sending, by reading the counterpart's tracker of us, and reverted.
+  **Rule: an id's state is its LAST mention, never its first. `grep -n '<id>' docs/status/TRACKER-<cp>.md` and read the
+  hit in the newest dated block** (blocks run newest-first, so that is usually the top-most hit, not the bottom-most). Do not edit a
+  filing row; add the closure where the receipt is recorded. **Enforcement point, not yet built:** a reconciler that
+  folds each id's rows by block date and prints only the newest state would remove the trap.

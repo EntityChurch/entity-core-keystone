@@ -1516,7 +1516,9 @@ def chainKeyTypeRefused (peer : Peer) (env : Envelope) (chain : List Entity) (ca
   let unverified ← chain.mapM (fun l => do
     match bytesField l "granter" with
     | some gh => match ← resolveHash peer env gh carried with
-      | some g => pure (!EntityCore.Identity.verifiesKeyType g)
+      -- core -C Am. 9 row 69: a granter naming no key_type string is not refused for its key
+      -- type; its signature verifies nothing (403). PLANT P-69G: drop `namesKeyType g &&`.
+      | some g => pure (EntityCore.Identity.namesKeyType g && !EntityCore.Identity.verifiesKeyType g)
       | none => pure false
     | none => pure false)
   if !unverified.any id then return false
@@ -1618,7 +1620,13 @@ def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
     -- core -L (0.8.4.14, `verify_request` step 2): an author that resolves under a `key_type`
     -- this peer does not verify is `400 unsupported_key_type`, before the signature test.
     if let some author := includedGet env a then
-      if !EntityCore.Identity.verifiesKeyType author then return .unsupportedKeyType
+      -- core -C Am. 9 row 69: an author naming no key_type string is not the named 400; its
+      -- signature verifies nothing (401, below). On the dispatch road the admission arm (the
+      -- `err 400 "unsupported_key_type"` below `verifyRequest`'s caller) answers first, so this
+      -- arm is shadowed there and kept identical to it; P-69A plants THAT arm (measured
+      -- 2026-12-21: dropping this conjunct alone turned nothing red).
+      if EntityCore.Identity.namesKeyType author && !EntityCore.Identity.verifiesKeyType author then
+        return .unsupportedKeyType
   match authenticateExec env with
   | none => pure .authnFail
   | some a =>
@@ -2378,7 +2386,7 @@ def buildListing (peer : Peer) (ctx : DispatchCtx) (path : String) : IO Outcome 
   let dir := if path.endsWith "/" then path else path ++ "/"
   let mut entries1 : List (String × Option ByteArray × Bool) := []
   for ent in entries0 do
-    let (seg, hash, hasChildren) := ent
+    let (seg, hash, _) := ent
     match hash with
     | some h =>
       match ← EntityCore.Store.tryEntryAt peer.store (dir ++ seg) h with
@@ -4183,7 +4191,10 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
         -- this peer does not verify is `400 unsupported_key_type` at the signature step, never
         -- `401` (BEFORE (until 2026-12-10): `verifiesOver` verified nothing and it was `401`).
         else if (match authorH.bind (includedGet env) with
-                 | some author => !EntityCore.Identity.verifiesKeyType author
+                 -- core -C Am. 9 row 69: only an author NAMING a key_type string (`verifyRequest`).
+                 -- PLANT P-69A: drop `namesKeyType author &&` -> r69Cases author rows, KT row 69 red (3).
+                 | some author => EntityCore.Identity.namesKeyType author
+                                  && !EntityCore.Identity.verifiesKeyType author
                  | none => false) then
           pure (err 400 "unsupported_key_type" (some "author: a key_type this peer does not verify"))
         else if (authenticateExec env).isNone then pure (err 401 "authentication_failed")

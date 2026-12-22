@@ -383,7 +383,12 @@ public enum Wire {
         // under a format this peer does not run passes here, and is the signature or chain
         // step's named 400 (G4). BEFORE (until 2026-12-01): bytes only, so `author: h'02'` was a
         // lookup miss, 401.
-        for k in ["author", "capability"] {
+        // core -C Am. 9 row 66: `deliver_token` is a member §3.2 DECLARES (system/hash, its meaning
+        // an extension's; since 0.8.4.11, -E), so it is typed here like `author`: a mistyped one is
+        // 400 invalid_request, ahead of the signature. §5.2's "MUST NOT refuse an extension's
+        // member" is about members §3.2 does NOT declare. BEFORE (until 2026-12-21): untyped (D-9).
+        // PLANT P-D9: drop "deliver_token" -> the D-9 / F126 deliver_token rows red.
+        for k in ["author", "capability", "deliver_token"] {
             if let v = d.mapValue(k) {
                 guard let h = v.bytesValue, Capability.hashRead(h) != .malformed else { return true }
             }

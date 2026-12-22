@@ -137,7 +137,7 @@ import Data.Word (Word64)
 import qualified EntityCore.Codec.CBOR as CBOR
 import EntityCore.Codec.Varint (varintDecode)
 import EntityCore.Codec.Value (Value (..))
-import EntityCore.Identity (peerIdOf, signatureVerifies, verifiesKeyType)
+import EntityCore.Identity (namesKeyType, peerIdOf, signatureVerifies, verifiesKeyType)
 import EntityCore.Model
 import qualified EntityCore.PeerId as PeerId
 
@@ -1684,8 +1684,14 @@ verifyChain ctx rootPeer resolve included capability =
                     -- not verifies_key_type(granter.data.key_type): return DENY ; 400
                     -- unsupported_key_type, named (§1.5)" — before the link's signature.
                     -- A root cannot reach here so: root trust ('rootOk') denied it first.
+                    -- core -C Am. 9 row 69: a granter naming no key_type STRING is not
+                    -- refused for its key type; it verifies nothing, so 'sigOk' (which
+                    -- verifies ed25519 only) denies it below, 403 capability_denied, never
+                    -- the named 400. BEFORE (until 2026-12-21): no 'namesKeyType' conjunct,
+                    -- so an absent key_type was the named 400 (A-HS-0815-1).
+                    -- PLANT P-69G: drop the 'namesKeyType' conjunct -> Repin0815Spec "(KG4)" red.
                     keyTypeUnverified = case bytesField current "granter" >>= resolve of
-                      Just granter -> not (verifiesKeyType granter)
+                      Just granter -> namesKeyType granter && not (verifiesKeyType granter)
                       Nothing -> False
                     -- §5.5 PR-3's 401 carve-out is the LEAF's (B5 of the M1 round:
                     -- "only for an absent, zero or malformed grantee, or the
@@ -1952,6 +1958,10 @@ verifyRequest ctx env =
             -- core 0.8.4.14 -L, §5.2 step 2: "if not verifies_key_type(author.data.key_type):
             -- return INVALID(unsupported_key_type)", after the author resolves and before
             -- its signature is judged.
+            -- core -C Am. 9 row 69: an author naming no key_type string verifies
+            -- nothing, so the request has no verified signer: 401, never the named 400.
+            -- PLANT P-69A: drop this arm -> Repin0815Spec "(KA4)" red.
+            | not (namesKeyType author) -> ReqAuthnFail
             | not (verifiesKeyType author) -> ReqUnsupportedKeyType
             | not (signatureVerifies (entHash exec) aH author included) -> ReqAuthnFail
             -- From here on every refusal is the CHAIN step's, emitted after the

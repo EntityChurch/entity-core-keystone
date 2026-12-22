@@ -98,6 +98,14 @@ executeMistyped e =
            || not (present isResourceTarget "resource")
            || not (present isBounds "bounds")
            || not (present isDeliverySpec "deliver_to")
+           -- core -C Am. 9 row 66: `deliver_token` is a member §3.2 DECLARES
+           -- (system/hash, its meaning an extension's; since 0.8.4.11, -E), so member
+           -- types types it like `deliver_to`: a mistyped one is 400 invalid_request
+           -- here, ahead of the signature. §5.2's "MUST NOT refuse an extension's
+           -- member" is about members §3.2 does NOT declare. BEFORE (until
+           -- 2026-12-21): left untyped, the reading D-9's oracle row asserted before
+           -- it joined §3.2. PLANT P-D9: drop this line -> Amend2Spec "D9" red.
+           || not (present isDecodingHash "deliver_token")
            || not (present isUInt "expires_at")
            -- (`once`, typed primitive/bool here until 0.8.3.40, is no longer a member:
            -- `once: 5` is an unknown member and is ignored.)

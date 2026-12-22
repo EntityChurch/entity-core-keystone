@@ -1348,7 +1348,10 @@ public enum Capability {
             // unsupported_key_type`, named at that link, before its signature is asked. (A chain
             // ROOT never reaches here with one: root trust denied it first, `peer_id_of` null.)
             // BEFORE (until 2026-12-10): the signature did not verify, `403 capability_denied`.
-            guard verifiesKeyType(granter.data.textAt("key_type")) else {
+            // core -C Am. 9 row 69: a granter naming no `key_type` STRING verifies nothing — its
+            // signature fails below, 403 capability_denied, never the named 400. PLANT P-69G: drop
+            // `namesKeyType(granter) &&` -> KeyTypeTests row-69 granter rows red.
+            if namesKeyType(granter), !verifiesKeyType(granter.data.textAt("key_type")) {
                 return ChainOutcome(verdict: .unsupportedKeyType, validity: .valid)
             }
             // 0.8.3.29 §5.5: `signature_verifies(current.content_hash, current.granter, granter,
@@ -1657,6 +1660,12 @@ public enum Capability {
     /// §1.5's table lists, not Reserved, with a verifier here. Ed25519 only; an absent, unlisted
     /// or Reserved string, and every other allocated one, is not verified.
     static func verifiesKeyType(_ keyType: String?) -> Bool { keyTypeCode(keyType) != nil }
+
+    /// core -C Am. 9 row 69 (§1.5 *Where this binds*, §5.2 step 2, §5.5's single-sig signature):
+    /// "An identity entity that names no `key_type` string is not refused for its key type. It
+    /// verifies nothing: `401` as an `author`, `403 capability_denied` as a granter." The named
+    /// `400 unsupported_key_type` is asked only of an identity naming a `key_type` STRING.
+    static func namesKeyType(_ peer: Entity) -> Bool { peer.data.textAt("key_type") != nil }
 
     /// §1.5's `key_type` string → code table, restricted to what this peer VERIFIES.
     static func keyTypeCode(_ keyType: String?) -> UInt64? {

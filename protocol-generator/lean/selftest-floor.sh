@@ -686,7 +686,13 @@
 #         403), B7 resource on the dial road (inner 403), B8 the session not kept.
 #         PROOF_FLOOR unchanged (`walk` untouched; the -L chain test is a wrapper beside
 #         `walkUntimed`): 76 graded, standard axioms only.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2972}"
+#   2981 = + 9, core -C Am. 9 rows 66 and 69 (2026-12-21, ocaml's three edits): r69Cases 8
+#         (an author / a delegating granter whose key_type is absent or an integer -> 401 / 403,
+#         rot13 still the named 400, ed25519 served) · D-9's control 1 (the same failing request
+#         with no deliver_token -> 401). RE-POINTED, not counted: D-9 (400 invalid_request, both
+#         arms), F126's deliver_token row (400), KT author with no key_type (401). Plants below
+#         in the commit message. PROOF_FLOOR unchanged.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2981}"
 # BOUNDED (2026-12-10). One run hung for 25+ minutes at ~0% CPU: a row left a listener nobody
 # connected to, and the Lean runtime waits on every dedicated task at exit. Nothing bounded it.
 # The selftest names each group on stderr as it starts (`grp` in Selftest.lean), so a run stopped

@@ -241,7 +241,6 @@ def executeFieldsTyped (exec : Entity) : Bool :=
     match field exec k with | none => true | some v => ok v
   let isText (v : Value) : Bool := match v with | .text _ => true | _ => false
   let isNonEmptyText (v : Value) : Bool := match v with | .text t => !t.isEmpty | _ => false
-  let isBytes (v : Value) : Bool := match v with | .bytes _ => true | _ => false
   let isUInt (v : Value) : Bool := match v with | .uint _ => true | _ => false
   let isTextArray (v : Value) : Bool := match v with | .array xs => xs.all isText | _ => false
   let member (m : Value) (k : String) (ok : Value → Bool) : Bool :=
@@ -284,7 +283,12 @@ def executeFieldsTyped (exec : Entity) : Bool :=
     -- types by whether they DECODE (§4.11's row: a truncated varint, an empty digest). An
     -- unrun format decodes and is G4's named 400 later. BEFORE (until 2026-12-01):
     -- bytes-ness only, so `h'02'` reached the lookup (401 / 403).
-    && ["author", "capability"].all (is · fun v => match v with
+    -- core -C Am. 9 row 66: `deliver_token` is a member §3.2 DECLARES (system/hash, its meaning
+    -- an extension's; since 0.8.4.11, -E), so it is typed like `author`: a mistyped one is 400
+    -- invalid_request here, ahead of the signature. §5.2's "MUST NOT refuse an extension's
+    -- member" is about members §3.2 does NOT declare. BEFORE (until 2026-12-21): untyped (D-9,
+    -- F126's note), the reading from before it joined §3.2. PLANT P-D9: drop "deliver_token".
+    && ["author", "capability", "deliver_token"].all (is · fun v => match v with
          | .bytes b => classifyHash b != .malformed
          | _ => false)
     && is "expires_at" isUInt

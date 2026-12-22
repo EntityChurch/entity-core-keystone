@@ -15,8 +15,8 @@
 //      unprotected — no `expires_at` → 400 invalid_request; on `ecs` the own request needs none.
 //   F4 §1.8 item 1 / §5.2a / §9.1: every `included` key is bound at the boundary, referenced or
 //      not — an UNREFERENCED mis-keyed entry → `400 hash_mismatch`, signed, no `request`.
-//   F5 §5.2's member types (F126): `deliver_to` is typed; `deliver_token` is not an EXECUTE
-//      member and is never typed.
+//   F5 §5.2's member types (F126): `deliver_to` is typed, and so is `deliver_token` (core -C
+//      Am. 9 row 66); a member §3.2 does not declare is never typed.
 //   F6 §3.13: `parameters.channel` is written on every session record, `ecs` included, and
 //      `suite` is the binding's own (absent for `plain`).
 //   F7 §4.0 *Close* (3), §4.0's second place: a CLOSE received over `plain` proves nothing —
@@ -182,7 +182,7 @@ final class AlignK30Tests: XCTestCase {
         await conn.abort()
     }
 
-    func testF5MemberTypesTypeDeliverToAndNotDeliverToken() async throws {
+    func testF5MemberTypesTypeDeliverToAndDeliverToken() async throws {
         let (conn, s) = try await wire(1302)
         defer { s.close() }
         func exec(_ rid: String, _ extra: (String, CBORValue)) throws -> [UInt8] {
@@ -195,8 +195,15 @@ final class AlignK30Tests: XCTestCase {
         XCTAssertEqual(a?.root.data.uintAt("status"), 400)
         XCTAssertEqual(a?.root.data.mapValue("result")?.mapValue("data")?.textAt("code"), "invalid_request")
         XCTAssertEqual(a?.root.data.bytesAt("request"), try Wire.decodeEnvelope(bad).name, "member types name the envelope")
-        let open = try exec("k30-f5b", ("deliver_token", .text("open content")))
-        let b = try await ask(s, open, "deliver_token is not an EXECUTE member")
+        // core -C Am. 9 row 66: `deliver_token` is declared (system/hash), so text is member types'
+        // 400; the open-member arm uses a member §3.2 does not declare. BEFORE (until 2026-12-21)
+        // this arm sent deliver_token and wanted 401 (F126's note).
+        let tok = try exec("k30-f5c", ("deliver_token", .text("open content")))
+        let c = try await ask(s, tok, "deliver_token mistyped (row 66)")
+        XCTAssertEqual(c?.root.data.uintAt("status"), 400, "row 66: deliver_token is typed")
+        XCTAssertEqual(c?.root.data.mapValue("result")?.mapValue("data")?.textAt("code"), "invalid_request")
+        let open = try exec("k30-f5b", ("x_extension_member", .text("open content")))
+        let b = try await ask(s, open, "an undeclared member is open")
         XCTAssertEqual(b?.root.data.uintAt("status"), 401, "reaches the signature step (no author), not member types")
         XCTAssertEqual(b?.root.data.mapValue("result")?.mapValue("data")?.textAt("code"), "authentication_failed")
         await conn.abort()

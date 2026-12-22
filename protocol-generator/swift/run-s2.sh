@@ -28,6 +28,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 713 -> 714 (2026-12-21, core -C Am. 9 rows 66 and 69): Core08415Tests.testRow69…, an author / a
+# delegating granter naming no key_type string (absent, an integer) -> 401 / 403, rot13 the named 400 (in process
+# and on dispatch). Changed in place: AmendDraft2Tests.testD9… and AlignK30Tests F5 (deliver_token is declared,
+# row 66: 400 invalid_request; the open-member arms use x_extension_member).
 # RAISED 706 -> 713 (2026-12-10, the M1 re-pin core 0.8.4.13 -> 0.8.4.15): Core08415Tests, 10 cases — -L
 # (author key_type not verified 400 unsupported_key_type x3 arms + 401 control; single-sig granter 400, root 403,
 # on dispatch; a multi-granter's unverifiable signer not counted; params under an unrun format 400
@@ -452,7 +456,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-713}"
+FLOOR="${SWIFT_TEST_FLOOR:-714}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

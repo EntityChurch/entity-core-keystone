@@ -22,6 +22,13 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
   branch only, and are removed with it.)
 - **Nine peers are built to `0.8.4.15`: tier M1's five (`go`, `haskell`, `lean`, `ocaml`, `swift`) and `python`, `c`,
   `rust` and `java`.** The other 37 remain at `0.8.2.31`, and `CONFORMANCE-MATRIX.md` says so for each.
+- **Tier M1's five peers answer two requests differently.** A request whose `deliver_token` is not a well-formed
+  hash is refused `400 invalid_request` before its signature is read, as every other member the core declares is;
+  before, it was ignored. A request whose author, or a capability whose single-signer granter, names no `key_type`
+  string answers `401 authentication_failed` or `403 capability_denied`; before, it answered
+  `400 unsupported_key_type`, which is kept for a `key_type` string naming an algorithm the peer does not verify.
+  Both are rulings on the `0.8.4.15` text. `python`, `c`, `rust` and `java` follow when they are brought to the
+  current check set.
 - **A seed-policy file's `constraints` and `allowances` now have a value shape**
   (`protocol-generator/shared/seed-policy/`). Each value is a string, an array of strings, or a boolean, and maps one
   to one onto the CBOR map a grant entry carries. A file with any other value (`null`, a number, a nested object) is

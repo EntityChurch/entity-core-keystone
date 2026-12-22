@@ -1,6 +1,6 @@
 {
   "peer": "swift",
-  "oracle_commit": "e76822a4cbea13d19e7053805002084b131dbe1f",
+  "oracle_commit": "97833e33746c99320ecc70fa96667b4ff09697d4",
   "written_by": "tools/k-probe/run.sh --to-status",
   "phases": {
     "A": {
@@ -151,7 +151,7 @@
       ],
       "controls_hold": true,
       "verdict": "HOLDS: 7 of 7 measured arms as -K DRAFT 2 requires",
-      "started_at": "2026-12-10T17:41:57Z"
+      "started_at": "2026-12-21T14:43:04Z"
     },
     "B": {
       "peer": "swift",
@@ -180,7 +180,7 @@
           "status": 403,
           "code": "capability_denied",
           "ok": true,
-          "note": " token 0082e596db4e912d"
+          "note": " token 00d69720a21b705f"
         },
         {
           "name": "K_restart_revoked_request_root_is_denied",
@@ -189,7 +189,7 @@
           "status": 403,
           "code": "capability_denied",
           "ok": true,
-          "note": " token 00266da48e7284b9"
+          "note": " token 00a66d7d1c6e0eef"
         },
         {
           "name": "K_restart_old_handshake_token_is_denied",
@@ -198,12 +198,12 @@
           "status": 403,
           "code": "capability_denied",
           "ok": true,
-          "note": " token 00ff21a4ad717074"
+          "note": " token 00ac5343d8ba044a"
         }
       ],
       "controls_hold": true,
       "verdict": "HOLDS: 3 of 3 measured arms as -K DRAFT 2 requires",
-      "started_at": "2026-12-10T17:42:00Z"
+      "started_at": "2026-12-21T14:43:09Z"
     }
   }
 }

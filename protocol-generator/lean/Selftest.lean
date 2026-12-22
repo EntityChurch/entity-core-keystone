@@ -2615,6 +2615,77 @@ def rzaSend (peer : EntityCore.Peer.Peer) (parentG childG : Value) (rel op : Str
   | some r => pure (((uintField r.root "status").getD 0).toNat,
                     ((field r.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "")
 
+/-- `e` with member `k` set to `v` (`pcWith`'s shape; that one is defined further down). -/
+def r69With (e : Entity) (k : String) (v : Value) : Entity :=
+  match e.data with
+  | .map kvs => make e.typ (.map ((kvs.filter (fun kv => match kv.1 with | .text t => t != k | _ => true)) ++ [(.text k, v)]))
+  | _ => e
+
+/-- `clientSelf`'s Ed25519 key under a `key_type` member `kt` (`none` = absent): the key
+material verifies, so a row that answers the named 400 says the label was read as a key type. -/
+def r69Id (kt : Option Value) : Entity :=
+  make "system/peer" (.map ([(.text "public_key", .bytes clientSelf.publicKey)]
+    ++ (match kt with | some v => [(.text "key_type", v)] | none => [])))
+
+def r69Dispatch (peer : EntityCore.Peer.Peer) (env : Envelope) : IO (Nat × String) := do
+  match ← tDispatch peer (← establishedConnOf env) env with
+  | none => pure (0, "SILENTLY DROPPED")
+  | some r => pure (((uintField r.root "status").getD 0).toNat,
+                    ((field r.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "")
+
+/-- An echo EXECUTE authored by `r69Id kt`, signed by its key, under a root token the peer
+grants it. -/
+def r69Author (peer : EntityCore.Peer.Peer) (kt : Option Value) : IO (Nat × String) := do
+  let a := r69Id kt
+  let (cap, capSig) ← EntityCore.Peer.mintToken peer a.hash none EntityCore.Peer.openGrantsScope
+  let exec := tExec "r69-a" (localAbs peer "system/validate/echo") "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) a.hash (some cap.hash)
+  let sg := r69With (EntityCore.Identity.signEntity clientSelf exec) "signer" (.bytes a.hash)
+  r69Dispatch peer { root := exec, included := [ (a.hash, a), (sg.hash, sg), (cap.hash, cap),
+    (capSig.hash, capSig), (peer.identity.identityHash, peer.identity.peerEntity) ] }
+
+/-- A two-link chain: the peer grants `r69Id kt`, which delegates to `zSelf` (signed by its key),
+and `zSelf` presents the leaf. -/
+def r69Granter (peer : EntityCore.Peer.Peer) (kt : Option Value) : IO (Nat × String) := do
+  let g := r69Id kt
+  let (root, rootSig) ← EntityCore.Peer.mintToken peer g.hash none EntityCore.Peer.openGrantsScope
+  let leaf := make "system/capability/token" (.map
+    [ (.text "granter", .bytes g.hash), (.text "grantee", .bytes zSelf.identityHash),
+      (.text "grants", .array EntityCore.Peer.openGrantsScope), (.text "created_at", .uint 1),
+      (.text "parent", .bytes root.hash) ])
+  let leafSig := r69With (EntityCore.Identity.signEntity clientSelf leaf) "signer" (.bytes g.hash)
+  let exec := tExec "r69-g" (localAbs peer "system/validate/echo") "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) zSelf.identityHash (some leaf.hash)
+  let execSig := EntityCore.Identity.signEntity zSelf exec
+  r69Dispatch peer { root := exec, included :=
+    [ (zSelf.identityHash, zSelf.peerEntity), (execSig.hash, execSig), (g.hash, g),
+      (leaf.hash, leaf), (leafSig.hash, leafSig), (root.hash, root), (rootSig.hash, rootSig),
+      (peer.identity.identityHash, peer.identity.peerEntity) ] }
+
+/-- Core -C Am. 9 row 69: an identity that names no `key_type` STRING verifies nothing — `401`
+as an author, `403 capability_denied` as a single-sig granter, never `400 unsupported_key_type`.
+The control is the ruling's own: a string naming no algorithm (`rot13`) stays the named 400, and
+`ed25519` is served. PLANTS P-69A / P-69G: see `verifyRequest` / `chainKeyTypeRefused`. -/
+def r69Cases : IO (List (String × Bool × Bool)) := do
+  let peer ← tCreate (openGrants := false) (conformance := true)
+  let aAbs ← r69Author peer none
+  let aInt ← r69Author peer (some (.uint 1))
+  let aRot ← r69Author peer (some (.text "rot13"))
+  let aOk ← r69Author peer (some (.text "ed25519"))
+  let gAbs ← r69Granter peer none
+  let gInt ← r69Granter peer (some (.uint 1))
+  let gRot ← r69Granter peer (some (.text "rot13"))
+  let gOk ← r69Granter peer (some (.text "ed25519"))
+  pure [
+    (s!"row 69 an author whose key_type is absent -> 401 authentication_failed (got {aAbs})", aAbs == (401, "authentication_failed"), true),
+    (s!"row 69 an author whose key_type is an integer -> 401 authentication_failed (got {aInt})", aInt == (401, "authentication_failed"), true),
+    (s!"row 69 CONTROL an author whose key_type is rot13 -> 400 unsupported_key_type (got {aRot})", aRot == (400, "unsupported_key_type"), true),
+    (s!"row 69 CONTROL an ed25519 author -> 200 (got {aOk})", aOk.1 == 200, true),
+    (s!"row 69 a delegating granter whose key_type is absent -> 403 capability_denied (got {gAbs})", gAbs == (403, "capability_denied"), true),
+    (s!"row 69 a delegating granter whose key_type is an integer -> 403 capability_denied (got {gInt})", gInt == (403, "capability_denied"), true),
+    (s!"row 69 CONTROL a delegating granter whose key_type is rot13 -> 400 unsupported_key_type (got {gRot})", gRot == (400, "unsupported_key_type"), true),
+    (s!"row 69 CONTROL an ed25519 delegating granter -> 200 (got {gOk})", gOk.1 == 200, true) ]
+
 def rzaCases : IO (List (String × Bool × Bool)) := do
   let allow (v : ChainVerdict) : Bool := v == .allow
   let openG := rzGrant "none" .null
@@ -8212,9 +8283,10 @@ def foldCases : IO (List (String × Bool × Bool)) := do
       (.text "uri", .text (localAbs peer "system/validate/echo")), (.text "operation", .text "echo"),
       (.text "once", .bool true), (.text "expires_at", fut), (.text "params", toCbor (make "primitive/any" (.map [])))]), included := [] }
   let naTrueAns ← send clientSelf naTrue
-  -- ── F126 member types: `deliver_to` is typed, `deliver_token` is not an EXECUTE member.
-  -- PLANT FOLD-5: restore `deliver_token` to executeFieldsTyped (the K-29-1 carry's AL-6) —
-  -- the deliver_token row goes red; drop `deliver_to` from it — the deliver_to rows go red.
+  -- ── F126 member types: `deliver_to` is typed, and so (core -C Am. 9 row 66) is `deliver_token`.
+  -- PLANT P-D9: drop `deliver_token` from executeFieldsTyped — the deliver_token rows go red;
+  -- drop `deliver_to` from it — the deliver_to rows go red. BEFORE (until 2026-12-21): the
+  -- deliver_token row wanted 200 ("not an EXECUTE member", F126's note; PLANT FOLD-5).
   let dTo ← send clientSelf (k29Req peer clientSelf [("deliver_to", .text "/x/inbox")] (rid := "f-dto"))
   let dToNoUri ← send clientSelf (k29Req peer clientSelf [("deliver_to", .map [(.text "operation", .text "x")])] (rid := "f-dtonu"))
   let dToOk ← send clientSelf (k29Req peer clientSelf
@@ -8281,7 +8353,7 @@ def foldCases : IO (List (String × Bool × Bool)) := do
     (s!"FOLD F126: deliver_to that is not a system/delivery-spec (text) -> 400 invalid_request (got {dTo})", dTo == ir, true),
     (s!"FOLD F126: deliver_to with no uri -> 400 invalid_request (got {dToNoUri})", dToNoUri == ir, true),
     (s!"FOLD F126 antecedent: a well-formed deliver_to -> 200 (a peer without inbox delivery ignores it) (got {dToOk})", dToOk.1 == 200, true),
-    (s!"FOLD F126: deliver_token is not an EXECUTE member -> not typed, 200 (got {dTok})", dTok.1 == 200, true),
+    (s!"FOLD F126 / row 66: deliver_token is declared (system/hash): text -> 400 invalid_request (got {dTok})", dTok == ir, true),
     (s!"FOLD member types: params not an entity -> 400 invalid_request (got {pBad})", pBad == ir, true),
     (s!"FOLD member types: resource not a resource-target -> 400 invalid_request (got {rBad})", rBad == ir, true),
     (s!"FOLD SA-PY-95: an UNREFERENCED mis-keyed included entry -> 400 hash_mismatch, signed, NO request (got {mk.1} {mk.2.1})",
@@ -9395,8 +9467,11 @@ def k31Cases : IO (List (String × Bool × Bool)) := do
   let fresh ← EntityCore.Peer.freshRequestId
   cClose ec; cClose es
   -- ══ D-9 (F149): only §3.2's members are typed; a mistyped extension member is not a core 400.
-  -- PLANT K31-D9: type `deliver_token` as a system/hash in executeFieldsTyped.
+  -- core -C Am. 9 row 66: `deliver_token` IS one of §3.2's members, so a mistyped one is 400 at
+  -- member types, ahead of the signature; the control is the same failing request without it
+  -- (401). BEFORE (until 2026-12-21) these rows wanted 401 and 200. PLANT P-D9 (see F126).
   let d9BadSig ← send clientSelf (k29Req peer clientSelf [("deliver_token", .uint 5)] (signer := xSelf) (rid := "k31-d9"))
+  let d9BadSigCtl ← send clientSelf (k29Req peer clientSelf [] (signer := xSelf) (rid := "k31-d9c"))
   let d9Ok ← send clientSelf (k29Req peer clientSelf [("deliver_token", .uint 5)] (rid := "k31-d9ok"))
   let d9Other ← send clientSelf (k29Req peer clientSelf [("x_extension_member", .map [(.text "n", .text "x")])] (rid := "k31-d9x"))
   -- ══ F135: a zero-hash leaf grantee is not a well-formed grantee (§3.9) → 401.
@@ -9536,9 +9611,11 @@ def k31Cases : IO (List (String × Bool × Bool)) := do
       !sEmpty && !sNumRid && sRespEmpty, true),
     (s!"K31 D-8 sender at the wire: writeFramed refuses the empty request_id ({wEmpty}); freshRequestId is never empty ({fresh.length})",
       !wEmpty && fresh.length == 32, true),
-    (s!"K31 D-9 a mistyped deliver_token on a request whose signature fails -> 401, not a core 400 (got {d9BadSig})",
-      d9BadSig == (401, "authentication_failed"), true),
-    (s!"K31 D-9 antecedent: the same, well-signed -> 200 (got {d9Ok})", d9Ok.1 == 200, true),
+    (s!"K31 D-9 / row 66: a mistyped deliver_token on a request whose signature fails -> 400 invalid_request (got {d9BadSig})",
+      d9BadSig == (400, "invalid_request"), true),
+    (s!"K31 D-9 / row 66 CONTROL: the same failing request with no deliver_token -> 401 (got {d9BadSigCtl})",
+      d9BadSigCtl == (401, "authentication_failed"), true),
+    (s!"K31 D-9 / row 66: the same, well-signed -> still 400 invalid_request (got {d9Ok})", d9Ok == (400, "invalid_request"), true),
     (s!"K31 D-9 a member nothing in §3.2 declares -> not typed, 200 (got {d9Other})", d9Other.1 == 200, true),
     (s!"K31 F135 a zero-hash leaf grantee -> 401 (got {f135})", f135.1 == 401, true),
     (s!"K31 F128 a ../ target under a NARROW cap -> 400 invalid_path, not 403 (got {fNarrow})", fNarrow == (400, "invalid_path"), true),
@@ -15017,7 +15094,9 @@ def m15KtCases : IO (List (String × Bool × Bool)) := do
     (s!"KT author key_type ed448 -> 400 unsupported_key_type, never 401 (got {a1})", r4Is a1 400 "unsupported_key_type", true),
     (s!"KT author key_type a string the table does not list -> 400 unsupported_key_type (got {a2})", r4Is a2 400 "unsupported_key_type", true),
     (s!"KT author key_type a Reserved-code name -> 400 unsupported_key_type (got {a3})", r4Is a3 400 "unsupported_key_type", true),
-    (s!"KT author with no key_type -> 400 unsupported_key_type (key_type_code null) (got {a4})", r4Is a4 400 "unsupported_key_type", true),
+    -- core -C Am. 9 row 69: an author naming no key_type string verifies nothing -> 401. BEFORE
+    -- (until 2026-12-21): 400 unsupported_key_type (key_type_code null). See also r69Cases.
+    (s!"KT / row 69 author with no key_type -> 401 authentication_failed, never the named 400 (got {a4})", r4Is a4 401 "authentication_failed", true),
     (s!"KT control: an ed25519 author whose signature does not verify -> 401 authentication_failed (got {a5})", r4Is a5 401 "authentication_failed", true),
     (s!"KT control: an ed25519 author that verifies -> 200 (got {a6})", a6.1 == 200, true),
     (s!"KT a single-sig granter (the leaf's) of key_type ed448 -> 400 unsupported_key_type (got {g1})", r4Is g1 400 "unsupported_key_type", true),
@@ -15379,7 +15458,7 @@ def main : IO Unit := do
   let rm ← grp "rmCases" rmCases
   let rn ← grp "rnCases" rnCases
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
-    ++ rm ++ rn ++ (← grp "outIdCases" outIdCases) ++ (← grp "rxWire" rxWire) ++ rxCodecRows ++ (← grp "ruCases" ruCases) ++ (← grp "rzCases" rzCases) ++ (← grp "rzaCases" rzaCases) ++ (← grp "caCases" caCases) ++ (← grp "rvCases" rvCases) ++ trancheA
+    ++ rm ++ rn ++ (← grp "outIdCases" outIdCases) ++ (← grp "rxWire" rxWire) ++ rxCodecRows ++ (← grp "ruCases" ruCases) ++ (← grp "rzCases" rzCases) ++ (← grp "rzaCases" rzaCases) ++ (← grp "r69Cases" r69Cases) ++ (← grp "caCases" caCases) ++ (← grp "rvCases" rvCases) ++ trancheA
     ++ q7CodecRows ++ (← grp "q7Wire" q7Wire) ++ (← grp "q3Cases" q3Cases) ++ (← grp "q2Cases" q2Cases) ++ (← grp "q5Cases" q5Cases) ++ (← grp "q6Wire" q6Wire) ++ q6CodecRows ++ (← grp "q8Cases" q8Cases)
     ++ (← grp "qrCases" qrCases) ++ (← grp "qrWire" qrWire) ++ (← grp "v24Cases" v24Cases) ++ (← grp "xCases" xCases) ++ (← grp "s7Cases" s7Cases) ++ (← grp "s13Cases" s13Cases) ++ (← grp "r4Cases" r4Cases) ++ (← grp "r4fCases" r4fCases) ++ (← grp "r56Cases" r56Cases) ++ (← grp "m11Cases" m11Cases) ++ (← grp "r12Cases" r12Cases) ++ (← grp "r14Cases" r14Cases) ++ (← grp "r14TreeCases" r14TreeCases) ++ (← grp "r14ExpiryCases" r14ExpiryCases) ++ (← grp "r15Cases" r15Cases) ++ (← grp "b2Cases" b2Cases) ++ (← grp "sessCases" sessCases) ++ (← grp "k29Cases" k29Cases) ++ (← grp "chCases" chCases) ++ (← grp "pe612Cases" pe612Cases) ++ (← grp "tlsBudgetCases" tlsBudgetCases) ++ (← grp "p4Cases" p4Cases) ++ (← grp "d5Cases" d5Cases) ++ (← grp "d6Cases" d6Cases) ++ (← grp "k31Cases" k31Cases) ++ (← grp "k31F128Exp" k31F128Exp) ++ (← grp "k32Cases" k32Cases) ++ (← grp "k33Cases" k33Cases) ++ (← grp "pcCases" pcCases) ++ ptCases ++ (← grp "c5Cases" c5Cases) ++ (← grp "c67Cases" c67Cases) ++ (← grp "d2Cases" d2Cases) ++ (← grp "kc15Cases" kc15Cases) ++ (← grp "x2Cases" x2Cases) ++ (← grp "x12Cases" x12Cases) ++ (← grp "kdCases" kdCases)
     ++ (← grp "f38Cases" f38Cases) ++ (← grp "f39Cases" f39Cases) ++ (← grp "p41Cases" p41Cases) ++ (← grp "fCases" fCases) ++ (← grp "gCases" gCases) ++ (← grp "alignCases" alignCases) ++ (← grp "k7fCases" k7fCases) ++ (← grp "k7iCases" k7iCases) ++ (← grp "k08lCases" k08lCases) ++ (← grp "m13Cases" m13Cases) ++ (← grp "m15Cases" m15Cases)

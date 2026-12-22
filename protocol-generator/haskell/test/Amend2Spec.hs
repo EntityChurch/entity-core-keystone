@@ -31,7 +31,7 @@
 --   D-6  drop 'outboundDispatch''s connect branch                      → (D6c)
 --   D-7  the once/no-author check back ahead of 'connectHandler'       → (D7a)
 --   D-8  drop the empty-request_id arm of 'senderRefusal'              → (D8b)
---   D-9  judge deliver_token as bytes in 'executeMistyped'             → (D9a)
+--   D-9  leave deliver_token untyped in 'executeMistyped' (P-D9)       → (D9a) (D9b)
 --   F135 a zero grantee read as a well-formed non-author (403)         → (F135)
 --   B    the truthiness reading of the grant scope                     → (Ba)
 module Amend2Spec (spec) where
@@ -375,14 +375,23 @@ spec = describe "K-31-1: amendment DRAFT 2 (the fold corrected where it contradi
 
   -- ── D-9 ──────────────────────────────────────────────────────────────────
   describe "D-9: core member types judges only §3.2's members" $ do
-    it "(D9a) a mistyped deliver_token on a request whose signature is absent -> 401 authentication_failed, never a core 400" $ within $ do
+    -- core -C Am. 9 row 66: deliver_token is a member §3.2 declares (system/hash), so a
+    -- mistyped one is 400 invalid_request at member types, ahead of the signature.
+    -- BEFORE (until 2026-12-21) (D9a) wanted 401 and (D9b) 200: D-9's reading from before
+    -- deliver_token joined §3.2. The control is the spec's: the same failing request with
+    -- no deliver_token (an undeclared member only) is 401.
+    it "(D9a) a mistyped deliver_token on a request whose signature is absent -> 400 invalid_request (row 66)" $ within $ do
       let res = Just (VMap [(VText "targets", VArray [VText "system/type/primitive/any"])])
       a <- onWire (authored False [wide] "d9a" (ownerUri "system/tree") "get" res [(VText "deliver_token", VUInt 5), (VText "x_extension_member", VArray [])] [])
+      code a `shouldBe` (400, "invalid_request")
+    it "(D9a-c) CONTROL: the same failing request with no deliver_token -> 401 authentication_failed" $ within $ do
+      let res = Just (VMap [(VText "targets", VArray [VText "system/type/primitive/any"])])
+      a <- onWire (authored False [wide] "d9ac" (ownerUri "system/tree") "get" res [(VText "x_extension_member", VArray [])] [])
       code a `shouldBe` (401, "authentication_failed")
-    it "(D9b) and with the author's signature it runs: 200" $ within $ do
+    it "(D9b) with the author's signature, a mistyped deliver_token is still 400 invalid_request (row 66)" $ within $ do
       let res = Just (VMap [(VText "targets", VArray [VText "system/type/primitive/any"])])
       a <- onWire (authored True [wide] "d9b" (ownerUri "system/tree") "get" res [(VText "deliver_token", VUInt 5)] [])
-      code a `shouldBe` (200, "")
+      code a `shouldBe` (400, "invalid_request")
 
   -- ── F135 ─────────────────────────────────────────────────────────────────
   describe "F135: a zero-hash leaf grantee is not a well-formed grantee (§3.9): 401" $

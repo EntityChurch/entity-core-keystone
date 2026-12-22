@@ -1,6 +1,6 @@
-<!-- current-pin-banner:b35e97eb27ed -->
-> **CURRENT (2026-12-10) — spec snapshot `v0.8.4.15`, executed check set `b35e97eb27ed…`.**
-> `validate-peer --profile core` → **0 FAIL outside the declared draft rows; 9 FAIL, all declared** · **1083 total · 616 pass · 324 warn · 9 FAIL · 134 skip** (elapsed 16739 ms).
+<!-- current-pin-banner:80f570c5ecee -->
+> **CURRENT (2026-12-21) — spec snapshot `v0.8.4.15`, executed check set `80f570c5ecee…`.**
+> `validate-peer --profile core` → **0 FAIL outside the declared draft rows; 13 FAIL, all declared** · **1095 total · 621 pass · 324 warn · 13 FAIL · 137 skip** (elapsed 18199 ms).
 >
 > That digest is the pinned `core_executed_check_set_digest`, so this number is
 > comparable to every other row in `CONFORMANCE-MATRIX.md` §1 — and it is a CONTENT
@@ -9,7 +9,7 @@
 > artifact; `tools/check-set-gate.py --tracked` gates it, and this banner is generated
 > from it by `tools/status-banner.py` rather than typed.
 >
-> **The 9 FAILs are rows for DRAFT proposals the pinned spec text does not yet
+> **The 13 FAILs are rows for DRAFT proposals the pinned spec text does not yet
 > contain.** The oracle carries them ahead of the fold; this peer is written against the
 > pinned text, so it does not implement them yet. Each is declared by name in
 > `tools/draft-rows.toml`, and `tools/draft-rows-gate.py` fails if any other row FAILs, if a

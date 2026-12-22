@@ -14,7 +14,8 @@
 //   D-7   `once: true` on a connect operation at §4.7 step 4: 501 / 409 / 400. RE-DERIVED at
 //         0.8.3.40 (`once` leaves the core, §2.10): 501 / 409 / 200, and `once: 5` is 501.
 //   D-8   a refusal that read no `request_id` carries ""; the sender never writes "".
-//   D-9   core member types judges only §3.2's members (`deliver_token` → 401 on a bad signature).
+//   D-9   core member types judges only §3.2's members (an undeclared one → 401 on a bad signature;
+//         `deliver_token` is declared, core -C Am. 9 row 66 → 400 invalid_request).
 //   F135  zero-hash leaf grantee → 401 unresolvable_grantee.
 //   Part B  the grant-scope condition without truthiness; absent / present-invalid grant → 403.
 //   §3.9  a zero `authenticate` `grant.token` → 400 invalid_request. RE-DERIVED at -41-A DRAFT 6
@@ -477,16 +478,21 @@ final class AmendDraft2Tests: XCTestCase {
 
     // MARK: - D-9
 
-    /// D-9: core member types judges only §3.2's members; a mistyped `deliver_token` on a request
-    /// whose signature fails is 401, not a core 400.
+    /// D-9: core member types judges only §3.2's members; a mistyped member §3.2 does not declare
+    /// on a request whose signature fails is 401, not a core 400. core -C Am. 9 row 66:
+    /// `deliver_token` IS declared (system/hash), so a mistyped one is 400 invalid_request at
+    /// member types, ahead of the signature. BEFORE (until 2026-12-21) it was in the 401 list.
     func testD9OnlyTheDeclaredMembersAreTyped() async throws {
         let p = try await Peer(seed: localSeed)
         try await established(p, 1, as: client)
         let (cap, ci) = try token(to: client)
-        for (k, v) in [("deliver_token", CBORValue.text("not a hash")), ("x_extension_member", .uint(5))] {
-            let env = try raw(try authoredFields("d9-\(k)", cap: cap, author: client, extra: [(k, v)]), author: client, sign: false, inc: [cap] + ci)
-            XCTAssertFalse(Wire.executeMistyped(env.root), "\(k) is not a §3.2 member")
-            assertAnswer(st(await p.dispatchRecorded(env, connID: 1, outbound: nil)), 401, "authentication_failed", "\(k), bad signature")
+        let undeclared = try raw(try authoredFields("d9-x", cap: cap, author: client, extra: [("x_extension_member", .uint(5))]), author: client, sign: false, inc: [cap] + ci)
+        XCTAssertFalse(Wire.executeMistyped(undeclared.root), "x_extension_member is not a §3.2 member")
+        assertAnswer(st(await p.dispatchRecorded(undeclared, connID: 1, outbound: nil)), 401, "authentication_failed", "undeclared, bad signature")
+        for (rid, signed) in [("d9-tok", false), ("d9-tok-signed", true)] {
+            let env = try raw(try authoredFields(rid, cap: cap, author: client, extra: [("deliver_token", .text("not a hash"))]), author: client, sign: signed, inc: [cap] + ci)
+            XCTAssertTrue(Wire.executeMistyped(env.root), "row 66: deliver_token is a §3.2 member")
+            assertAnswer(st(await p.dispatchRecorded(env, connID: 1, outbound: nil)), 400, "invalid_request", "row 66: deliver_token mistyped, signed \(signed)")
         }
     }
 

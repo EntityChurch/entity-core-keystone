@@ -50,6 +50,12 @@ relabelled kt =
     (VText "public_key", VBytes (fromMaybe "" (bytesField (idPeerEntity y) "public_key")))
       : [(VText "key_type", VText k) | Just k <- [kt]]
 
+-- | @y@'s Ed25519 public key under a @key_type@ that is not a string (row 69).
+relabelledV :: Value -> Entity
+relabelledV v =
+  makeEntity "system/peer" . VMap $
+    [(VText "public_key", VBytes (fromMaybe "" (bytesField (idPeerEntity y) "public_key"))), (VText "key_type", v)]
+
 -- | A @system/signature@ over @target@ by @y@'s key, its @signer@ the entity @who@.
 signAs :: Entity -> Entity -> Entity
 signAs who target =
@@ -99,9 +105,20 @@ spec = describe "M1 re-pin core 0.8.4.13 -> 0.8.4.15 (-L)" $ do
     it "(KA3) ed448 (allocated, not implemented here) -> 400 unsupported_key_type" $ do
       h <- newH True
       run h (Just "ed448") Nothing `shouldReturn` (400, Just "unsupported_key_type")
-    it "(KA4) key_type absent (keystone's reading of verifies_key_type(null), A-HS-0815-1) -> 400 unsupported_key_type" $ do
+    -- core -C Am. 9 row 69: an author naming no key_type STRING verifies nothing -> 401,
+    -- never the named 400. BEFORE (until 2026-12-21) (KA4) wanted 400 (keystone's reading
+    -- A-HS-0815-1, ruled the other way). The control is the ruling's own: a key_type
+    -- string naming no algorithm stays 400 ((KA2), rot13).
+    -- PLANT P-69A: drop 'verifyRequest''s 'namesKeyType' arm -> (KA4) (KA4b) red (400).
+    it "(KA4) key_type absent (row 69) -> 401 authentication_failed, never the named 400" $ do
       h <- newH True
-      run h Nothing Nothing `shouldReturn` (400, Just "unsupported_key_type")
+      run h Nothing Nothing `shouldReturn` (401, Just "authentication_failed")
+    it "(KA4b) key_type an integer, not a string (row 69) -> 401 authentication_failed" $ do
+      h <- newH True
+      let a = relabelledV (VUInt 1)
+          c = capTo h a
+      authoredBy h a (signAs a) c [signEntity (hOwner h) c, idPeerEntity (hOwner h)] Nothing
+        `shouldReturn` (401, Just "authentication_failed")
     it "(KA5) the signature step precedes the author's deadline: expired AND ml-dsa-65 -> 400 unsupported_key_type" $ do
       h <- newH True
       now <- nowMsIO
@@ -146,6 +163,14 @@ spec = describe "M1 re-pin core 0.8.4.13 -> 0.8.4.15 (-L)" $ do
       h <- newH True
       now <- nowMsIO
       present h (twoLink h (relabelled (Just "ml-dsa-65")) True) (Just (now - 600000)) `shouldReturn` (403, Just "request_expired")
+    -- core -C Am. 9 row 69: a single-sig granter naming no key_type string verifies
+    -- nothing -> 403 capability_denied, never the named 400.
+    -- PLANT P-69G: drop the 'namesKeyType' conjunct of 'keyTypeUnverified' -> (KG4) red (400).
+    it "(KG4) the delegating link's granter names no key_type, absent or an integer (row 69) -> 403 capability_denied" $ do
+      h <- newH True
+      a <- present h (twoLink h (relabelled Nothing) True) Nothing
+      b <- present h (twoLink h (relabelledV (VUInt 1)) True) Nothing
+      (a, b) `shouldBe` ((403, Just "capability_denied"), (403, Just "capability_denied"))
     it "(KG-c) controls: the same chain under ed25519 -> 200; its delegating link's signature absent -> 403 capability_denied" $ do
       h <- newH True
       let g = relabelled (Just "ed25519")

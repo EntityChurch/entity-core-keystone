@@ -1,14 +1,28 @@
 # entity-core-keystone — status
 
-_Updated: 2026-12-13 · oracle pin: the 1083-check set `b35e97eb…` · spec snapshot vendored: **`v0.8.4.15`** · spec snapshot implemented: **`0.8.4.15`** on 9 rows (the 5 M1 peers, `python`, `c`, `rust`, `java`), **`0.8.2.31`** on the other 37. Entries below this line are dated and record the state on their own date; `CONFORMANCE-MATRIX.md` is the current per-peer state._
+_Updated: 2026-12-21 · oracle pin: the 1095-check set `80f570c5…` (tier M1; `java`, `python`, `rust`, `c` at the retired 1083-check set `b35e97eb…`) · spec snapshot vendored: **`v0.8.4.15`** · spec snapshot implemented: **`0.8.4.15`** on 9 rows (the 5 M1 peers, `python`, `c`, `rust`, `java`), **`0.8.2.31`** on the other 37. Entries below this line are dated and record the state on their own date; `CONFORMANCE-MATRIX.md` is the current per-peer state._
 
 > **Two spec facts, deliberately apart.** The vendored snapshot is what peers are WRITTEN against; the ORACLE pin is what turns a row red, and it moves on its own schedule. One released text is vendored, pinned by digest, and moving the pin deletes the old copy (2026-12-03). `spec_pin` is gated per peer (`tools/spec-pin-gate.py`).
 >
 > ⚠ **A `0.8.2.31` pin means SWEPT to `.31`, not that every `.31` rule is implemented.** Six behaviour items are outstanding cohort-wide and **none of them is gated by the pinned 778-check set**, so a `0F` row is silent about all six: `resolve_peer_scope` (0 of 46 name it; not driven), §7a.1b's per-call `deadline_ms` `[MUST]` (**0 of 46** — a wire field, so the name IS the property), §4.6 step 3's binding-not-form test, §4.11's bounded close, tag policy at any nesting depth (`pa-probe` `D5`), and `501`-only-after-`check_permission` (a confidentiality property; the `go` vanguard passes the candidate oracle's check for it, cohort unknown until driven). Enumerated per item in `CONFORMANCE-MATRIX.md` footnote ¹⁴.
 
+## 2026-12-21: M1 re-pinned to the 1095-check set; the delegated-mint rule folded and is built next
+
+**Where things stand.** The vendored text is still `0.8.4.15`. The five M1 peers are measured at the pinned 1095-check
+set `80f570c5…`: every failure is a check the pin declares by name (`tools/draft-rows.toml`), thirteen at four peers
+and fourteen at `go`. Two rulings on the `0.8.4.15` text were built for it at all five: a malformed `deliver_token` is
+refused with the other declared members, and an identity naming no key type answers `401` or `403`, never
+`400 unsupported_key_type`. `java`, `python`, `rust` and `c` stay measured at the retired 1083-check set until they are
+brought to the new one.
+
+**What moved upstream.** The specification folded the delegated-mint proposal at `0.8.4.18`: the delegation limits of
+a presented capability now bind every authority a peer mints because its holder asked, and a minted token carries the
+depth and lifetime that remain. Ten of the declared checks are that rule. It is built next, after `0.8.4.18` is
+vendored, peer by peer.
+
 ## 2026-12-13: a stable hold — nine peers current, 37 disclosed as behind, one re-pin left
 
-**Where things stand.** The vendored text is `0.8.4.15`. Nine peers are built to it and measured at the pinned
+**Where things stand.** The vendored text is `0.8.4.15`. Nine peers are built to it and measured at the then-current
 1083-check set: every failure on those nine is a check the pin declares as testing a draft proposal
 (`tools/draft-rows.toml`). The other 37 are written against `0.8.2.31`, and `CONFORMANCE-MATRIX.md` says so row by
 row. **They will not be caught up in this release.** Keeping 46 implementations current with a moving specification

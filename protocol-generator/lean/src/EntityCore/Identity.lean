@@ -54,6 +54,16 @@ null). Widen with `peerIdOf` and `verifiesOver`, never alone. -/
 def verifiesKeyType (peer : Entity) : Bool :=
   textField peer "key_type" == some "ed25519"
 
+/-- Core -C Am. 9 row 69 (§1.5 *Where this binds*, §5.2 step 2, §5.5's single-sig signature):
+"An identity entity that names no `key_type` string is not refused for its key type. It
+verifies nothing: `401` as an `author`, `403 capability_denied` as a granter." So the named
+`400 unsupported_key_type` is asked only of an identity that NAMES a `key_type` string this
+peer does not verify (`namesKeyType && !verifiesKeyType`); one naming none falls to the
+signature, which `verifiesOver` cannot verify. BEFORE (until 2026-12-21): an absent or
+non-text `key_type` was the named 400. -/
+def namesKeyType (peer : Entity) : Bool :=
+  (textField peer "key_type").isSome
+
 /-- The `key_type` of a Base58 peer_id (its leading LEB128 varint), for the §4.6
 unsupported-key-type gate (AGILITY-UNKNOWN-1: a peer_id carrying key_type 0xFD is
 rejected at authenticate even though the field still says "ed25519"). `none` if

@@ -213,6 +213,55 @@ final class Core08415Tests: XCTestCase {
         ]), 400, "unsupported_key_type", "LG on dispatch")
     }
 
+    // MARK: - row 69 (core -C Am. 9; oracle rows security.keytype_author_names_no_key_type_401,
+    // security.keytype_granter_names_no_key_type_403_capability_denied)
+
+    /// An identity whose `key_type` is absent (`nil`) or not a string.
+    func unnamedPeer(_ keyType: CBORValue?, _ fill: UInt8) throws -> BuiltEntity {
+        var f: [(String, CBORValue)] = [("public_key", .bytes([UInt8](repeating: fill, count: 32)))]
+        if let kt = keyType { f.append(("key_type", kt)) }
+        return try Model.make(type: "system/peer", fields: f)
+    }
+
+    /// Row 69: an identity that names no `key_type` string verifies nothing — 401 as an author,
+    /// 403 capability_denied as a single-sig granter, never 400 unsupported_key_type. CONTROL: the
+    /// same requests under `rot13` (a string naming no algorithm) stay the named 400.
+    /// PLANTS P-69A / P-69G: see `Peer.verifyRequest` / `Capability.verifyChainDetailed`.
+    func testRow69AnIdentityNamingNoKeyTypeVerifiesNothing() async throws {
+        let p = try await peer()
+        let cases: [(String, CBORValue?, UInt64, String)] = [
+            ("absent", nil, 401, "authentication_failed"), ("an integer", .uint(1), 401, "authentication_failed"),
+            ("rot13 (CONTROL)", .text("rot13"), 400, "unsupported_key_type"),
+        ]
+        for (i, (name, kt, st, code)) in cases.enumerated() {
+            let author = try unnamedPeer(kt, 0x50 + UInt8(i))
+            let c = try cap(["system/tree"], ["get"], grantee: author.hash)
+            let exec = try treeGet("r69a-\(i)", c, author: author.hash, expiresAt: now() + 60_000)
+            let chain = [c, try local.signatureEntity(target: c.hash), local.peerEntity]
+            expect(try await dispatch(p, exec, included: [author, try fakeSignature(author, over: exec.hash)] + chain),
+                   st, code, "row 69 author key_type \(name)")
+        }
+        let gcases: [(String, CBORValue?, Verdict, UInt64, String)] = [
+            ("absent", nil, .authzDeny(code: "capability_denied"), 403, "capability_denied"),
+            ("an integer", .uint(1), .authzDeny(code: "capability_denied"), 403, "capability_denied"),
+            ("rot13 (CONTROL)", .text("rot13"), .unsupportedKeyType, 400, "unsupported_key_type"),
+        ]
+        for (i, (name, kt, verdict, st, code)) in gcases.enumerated() {
+            let g = try unnamedPeer(kt, 0x60 + UInt8(i))
+            let root = try link(granter: .bytes(local.identityHash), grantee: g.hash, parent: nil)
+            let leaf = try link(granter: .bytes(g.hash), grantee: y.identityHash, parent: root.hash)
+            XCTAssertEqual(outcome(leaf, [root, leaf, g, try local.signatureEntity(target: root.hash),
+                                          try fakeSignature(g, over: leaf.hash)]).verdict, verdict, "row 69 granter key_type \(name)")
+            let dRoot = try link(granter: .bytes(local.identityHash), grantee: g.hash, parent: nil)
+            let dLeaf = try link(granter: .bytes(g.hash), grantee: client.identityHash, parent: dRoot.hash)
+            let exec = try treeGet("r69g-\(i)", dLeaf)
+            expect(try await dispatch(p, exec, included: [
+                try client.signatureEntity(target: exec.hash), client.peerEntity, dLeaf, dRoot, g,
+                try local.signatureEntity(target: dRoot.hash), local.peerEntity, try fakeSignature(g, over: dLeaf.hash),
+            ]), st, code, "row 69 granter key_type \(name), on dispatch")
+        }
+    }
+
     // MARK: - LM (§1.5, §5.5 multi-granter)
 
     /// A K-of-N root listing `local`, `x` and an `ml-dsa-65` signer, signed by all three: at

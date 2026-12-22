@@ -1534,7 +1534,13 @@ public actor Peer {
         // this peer does not verify (§7.3) — Reserved and unlisted strings included — is `400
         // unsupported_key_type`, at the signature step, never `401`. BEFORE (until 2026-12-10): no
         // signature verified under it, `401 authentication_failed`.
-        guard Capability.verifiesKeyType(authorEntity.data.textAt("key_type")) else { return .unsupportedKeyType }
+        // core -C Am. 9 row 69: an author naming no `key_type` STRING is not refused for its key
+        // type; it verifies nothing, so its signature fails below (401), never the named 400.
+        // BEFORE (until 2026-12-21): an absent key_type was the named 400. PLANT P-69A: drop
+        // `Capability.namesKeyType(authorEntity) &&` -> KeyTypeTests row-69 author rows red.
+        if Capability.namesKeyType(authorEntity), !Capability.verifiesKeyType(authorEntity.data.textAt("key_type")) {
+            return .unsupportedKeyType
+        }
         // D-5 (amendment DRAFT 2): ANY signature over the root by `author` that verifies
         // suffices; every other signature over the root is ignored. BEFORE: the FIRST signature
         // over the root in `included`'s (hash-table) order was taken and then required to be the

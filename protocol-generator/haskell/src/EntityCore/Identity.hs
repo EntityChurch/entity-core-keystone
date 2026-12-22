@@ -34,6 +34,7 @@ module EntityCore.Identity
   , signatureAtPointer
   , signatureVerifies
   , verifiesKeyType
+  , namesKeyType
   , signatureIn
   , ed25519VerifyRaw
   ) where
@@ -224,13 +225,22 @@ signatureVerifies target signerId signer included = isJust (signatureIn target s
 -- @ed25519@ only. "A @key_type@ string whose code in this section's table is Reserved,
 -- or that the table does not list ... is one the peer does not verify", and so is an
 -- allocated one it does not implement (@ed448@, @ml-dsa-65@). An absent or non-text
--- @key_type@ is not one the peer verifies either: the pseudocode tests
--- @author.data.key_type@ as it stands (keystone's reading, SPEC-AMBIGUITY-LOG
--- A-HS-0815-1). Read where a verdict rests on verifying that identity alone — the
--- request's @author@ (§5.2 step 2), a single-sig @granter@ (§5.5), @keep@'s
--- @signer@ (§6.2) — and, as "not counted", over a multi-granter's signers.
+-- @key_type@ is 'namesKeyType''s (core -C Am. 9 row 69), asked first. Read where a
+-- verdict rests on verifying that identity alone — the request's @author@ (§5.2 step
+-- 2), a single-sig @granter@ (§5.5), @keep@'s @signer@ (§6.2) — and, as "not
+-- counted", over a multi-granter's signers.
 verifiesKeyType :: Entity -> Bool
 verifiesKeyType e = textField e "key_type" == Just "ed25519"
+
+-- | core -C Am. 9 row 69 (§1.5 *Where this binds*, §5.2 step 2, §5.5's single-sig
+-- signature): "An identity entity that names no @key_type@ string is not refused for
+-- its key type. It verifies nothing: @401@ as an @author@, @403 capability_denied@ as
+-- a granter." The @400 unsupported_key_type@ is for a string naming an algorithm this
+-- peer does not verify. Asked BEFORE 'verifiesKeyType' at those two sites. BEFORE
+-- (until 2026-12-21): an absent key_type was one this peer does not verify, 400
+-- (keystone's reading A-HS-0815-1, which row 69 rules the other way).
+namesKeyType :: Entity -> Bool
+namesKeyType e = isJust (textField e "key_type")
 
 -- | The first candidate in @included@ that 'signatureVerifies' accepts: located by
 -- @target == target@ and @signer == signerId@ (C DRAFT 5 §2 item 2: "in
