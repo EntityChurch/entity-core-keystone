@@ -903,3 +903,23 @@ let dial ?(binding = Session.Ecs) (peer : Peer.t) ~(port : int) ?(host = Unix.in
           Error ("authenticate refused: " ^ code)
       | `Timeout -> (try Session.close_transport s with _ -> ()); Error "dial: the establishment bound (4.10(i)) passed"
       | `Closed | `Not_admitted -> Error "authenticate: the session ended")
+
+(* The third-peer dial dispatch-outbound makes (Peer.outbound_dispatch; keystone decision
+   2026-12-10): THIS dialer, naming the peer (`expect`, §4.7), over the binding the profile
+   names and no other. The dialed session carries one EXECUTE; [d_close] begins its close
+   (§4.0's CLOSE, bounded by the drain), and it is never pooled. *)
+let () =
+  Peer.third_peer_dial :=
+    fun peer ~expect ~binding ~host ~port ->
+      match dial ~binding peer ~port ~name:host ~expect () with
+      | Error e -> Error e
+      | Ok link ->
+          Ok
+            { Peer.d_send =
+                (fun deadline req ->
+                  match request ?deadline_s:deadline link.io req with
+                  | `Reply e -> `Reply e
+                  | `Closed | `Not_admitted -> `Closed
+                  | `Timeout -> `Timeout);
+              d_secure = link.conn.Peer.secure;
+              d_close = (fun () -> begin_close link.io) }

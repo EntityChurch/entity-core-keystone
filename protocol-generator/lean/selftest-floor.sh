@@ -648,7 +648,7 @@
 #         carrier is admitted for its own caveats, a link delegated from it is 403) · K2 13 (-K §5.2/§5.5:
 #         M3 in the structural pass, before the address-format pass; `m3Valid`) · J 10 (-J: `register`
 #         records `expression`; dispatch refuses another binding 403 permission_denied, unbound stays 501;
-#         the published block) · I 10 (-I `open_connection_only` through dispatch-outbound) · SD 4 (§6.9a
+#         the published block) · I 10 (-I's mark through dispatch-outbound; DELETED at 2972) · SD 4 (§6.9a
 #         item 4) · MT 5 (absent request_id/uri/operation/params -> 400 invalid_request) · RV 8 (revoke.token
 #         that does not decode -> 400 invalid_params; ZERO_HASH unchanged) · NM 7 (*/x at mint -> 400
 #         invalid_path) · VI 16 (a varint over nine bytes is malformed, three sites). RE-DERIVED, not counted:
@@ -662,9 +662,51 @@
 #         (3 J + R-d 7b/A2 + F-7/F-8/F-9 x4), SD owner record dropped (SD + KD-K7). PROOF_FLOOR unchanged:
 #         `walk_allow_cons`/`walk_allow_head` re-derived for the gate without `delegationCaveatsReadable`,
 #         76 graded, standard axioms only.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2930}"
+#   2972 = 2026-12-10, M1 re-pin core 0.8.4.13 -> 0.8.4.15 (`m15Cases`, + 52; - 10): DELETED the
+#         10 I rows (`m13ICases`, -I's mark through dispatch-outbound) with the rule — core -O
+#         removed it from the text at 0.8.4.15. ADDED KT 14 (-L: an author / a single-sig granter
+#         whose key_type this peer does not verify -> 400 unsupported_key_type; a chain root and a
+#         multi-granter's signer are not refused for it) · PF 13 (-L: params under an unrun format
+#         -> 400 unsupported_content_hash_format at member types, malformed wins, on renew and on a
+#         pre-establishment authenticate) · PA 5 (-L §4.11: the root's and every included value's
+#         content_hash and every key, nothing nested) · DO 11 (dispatch-outbound to a peer that is
+#         not the caller dials its tcp profile naming it; impostor reads 0 frames; no profile 503)
+#         · EX 4 (K-09c-3: expires_at over plain). (DO is 16: + D5's rejection, the ambient arm, the kept session and no
+#         resource on either road — the lead's addendum.) RE-POINTED, not counted: kdOut / f39Call's stub
+#         session now names the target as its peer (KD-I x8, F39-C1/C2), since a third-peer
+#         target is dialed. PLANTED red in place, restored from a saved green copy: batch A (34
+#         red) — A1 author key-type test off (KT author x4: 401), A2 the params unrun test off (PF
+#         x6), A3 pre-admission reads keys only (PA x3, plus K29 width x12 and K32 D-12), A4 the
+#         third-peer arm off (DO seam/impostor/no-profile/D5/kept x5), A5 no expires_at over plain
+#         (EX x2; and over the wire the b65b3431 core origination probe under -channel plain:
+#         12 dispatch_outbound_* rows red, 17/17 once restored), A7 resource on the reentry road
+#         (DO x1); batch B (11 red) — B1 granter key-type test off (KT granter x2: 403), B2 a
+#         discovery dial (impostor read 1), B3 D5 accepted (DO x3), B4 no fallback, B5 the unrun
+#         test before member types (PF malformed-wins), B6 the ambient grant not presented (inner
+#         403), B7 resource on the dial road (inner 403), B8 the session not kept.
+#         PROOF_FLOOR unchanged (`walk` untouched; the -L chain test is a wrapper beside
+#         `walkUntimed`): 76 graded, standard axioms only.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2972}"
+# BOUNDED (2026-12-10). One run hung for 25+ minutes at ~0% CPU: a row left a listener nobody
+# connected to, and the Lean runtime waits on every dedicated task at exit. Nothing bounded it.
+# The selftest names each group on stderr as it starts (`grp` in Selftest.lean), so a run stopped
+# here says where it stopped. The bound is several times a normal run; raise it deliberately.
+SELFTEST_TIMEOUT_S="${SELFTEST_TIMEOUT_S:-600}"
 st_rc=0
-st_out=$("$@" 2>&1) || st_rc=$?
+st_t0=$(date +%s)
+st_out=$(timeout -k 10 "$SELFTEST_TIMEOUT_S" "$@" 2>&1) || st_rc=$?
+echo "selftest-floor: the selftest ran $(( $(date +%s) - st_t0 )) s (bound ${SELFTEST_TIMEOUT_S} s)"
+if [ "$st_rc" -eq 124 ] || [ "$st_rc" -eq 137 ]; then
+  last=$(printf '%s\n' "$st_out" | grep -E '^selftest group: ' | tail -n 1)
+  if printf '%s\n' "$st_out" | grep -qE '^verdict-core selftest:'; then
+    echo "selftest-floor: ERROR every row reported, then the selftest did not EXIT within ${SELFTEST_TIMEOUT_S} s:" >&2
+    echo "  a dedicated task is still running (an open listener or a thread nobody joins)." >&2
+  else
+    echo "selftest-floor: ERROR the selftest did not finish within ${SELFTEST_TIMEOUT_S} s; last group started:" >&2
+    echo "  ${last:-<none: it hung before the first group>}" >&2
+  fi
+  exit 1
+fi
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,
 # and one that lands mid-line after a `P6 |` row does not start a line. This display was
 # `^FAIL` and the unanchored print below ran only when the selftest exited 0 — which it never

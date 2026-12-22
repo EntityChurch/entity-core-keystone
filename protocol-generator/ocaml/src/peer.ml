@@ -876,36 +876,150 @@ let mint_token (t : t) ~grantee_hash ?parent ?minted_under ?created_at ?expires_
    Answers [`Reply env], [`No_seam] (no reentrant connection: 503 service_unavailable),
    [`Closed] (it closed before the response: 503 connection_broken, §6.12) or
    [`Timeout] (the deadline expired; the caller surfaces 503 recv_timeout). *)
-(* core 0.8.4.12 §6.8 `open_connection_only` / §6.12 `no_open_connection` (-I), the
-   [?open_connection_only] mark of the execution context this send is made under: "an
-   outbound dispatch made under the context MUST NOT begin a session (§4), or dial a
-   transport, to reach its target: it is carried by a session already established with the
-   target, in either direction, or it fails 503 no_open_connection (§6.12)" -- caller-side,
-   [`No_open_connection], and no frame is sent. This peer's ONLY outbound route is the
-   session the dispatching request arrived on ([conn.outbound], the §6.11 reentry seam): it
-   never dials from a dispatch, and it keeps no table of other live sessions it could send
-   on. So under the mark a send rides [conn] when that session is established and its other
-   end IS the target (the [audience] below), and is [`No_open_connection] otherwise -- a
-   target that is not the session's peer, or no session at all. A send over the session that
-   then fails answers as any send does ([`Closed] / [`Timeout]), never
-   [`No_open_connection], and the mark adds no resend (there is none). The mark is never
-   placed on the wire: nothing below writes it into the EXECUTE.
-   Unmarked, nothing changes: a target that is not the session's peer is still sent on the
-   session, as before. *)
-let outbound_dispatch (t : t) (conn : conn) ?(open_connection_only = false) ~(uri : string) ~(operation : string)
+(* BEFORE (2026-12-09 -> 12-10): core 0.8.4.12's -I, an open-connection-only mark on the
+   execution context this send was made under, with its own 503 code when the target was
+   not the session's peer. Core -O (folded at 0.8.4.15) removed the mode, the code and
+   dispatch-outbound's field from the core; this peer removed all three. KEPT, as
+   general plumbing every path uses: the audience derivation below (the peer the uri names;
+   a peer-relative uri names the session's other end) and the transport's table of live
+   sessions in either direction ([Transport.sessions_with], from §4.1, not from -I). *)
+
+(* ── the third-peer dial (keystone decision 2026-12-10; GUIDE-CONFORMANCE §7a.1 extended) ──
+
+   §7a.1 sends dispatch-outbound's EXECUTE back to the caller over the session it arrived
+   on. Core §4.7's row "a dial that names a peer refuses a listener answering as another"
+   needs the target to reach a peer P that is NOT the caller, by dialing P. The contract:
+   P's transport profiles are read from THIS peer's tree under
+   system/peer/transport/{h}/ (core §4.0a; {h} the lowercase hex of P's system/peer
+   identity entity's content hash), each a `system/peer/transport/tcp` profile
+   (EXTENSION-NETWORK §6.5.1 / §6.5.1a / §6.5.2a), tried in (priority asc, profile-id lex)
+   order until one connects; the dial names P (§4.7: the responder's first frame is its
+   hello and its proof's peer_id is P, or the session ends with no frame); the one EXECUTE
+   is sent as the reentry path sends it; the dialed session stays open after the response
+   (one held per named peer, a newer dial closing the older) and is never reused. The dialer is the transport's own ([Transport.dial]), installed into
+   [third_peer_dial] by transport.ml, which depends on this module. *)
+type dialed = {
+  d_send : float option -> Model.envelope -> [ `Reply of Model.envelope | `Closed | `Timeout ];
+  d_secure : bool;          (* whether the dialed session's binding is secure (§4.2a) *)
+  d_close : unit -> unit;   (* close the dialed session (when a newer dial replaces it) *)
+}
+
+(* Third-peer sessions held open after their response, keyed by (this peer, the peer named). *)
+let dialed_held : (string * string, dialed) Hashtbl.t = Hashtbl.create 4
+
+(* How long this peer's own unprotected request stays valid (K-09c-3, below): 60 s, or the
+   invocation's deadline_ms when that is longer, so the deadline never outlives the request. *)
+let outbound_expiry_ms = 60_000L
+
+let third_peer_dial :
+    (t -> expect:string -> binding:Session.binding -> host:string -> port:int -> (dialed, string) result) ref =
+  ref (fun _ ~expect:_ ~binding:_ ~host:_ ~port:_ -> Error "this process has no dialer")
+
+(* P's system/peer identity entity, recovered from its peer_id: only an identity-form id
+   carries its key (§1.5, §3.5); for this peer that is Ed25519 (key_type 0x01, hash_type
+   0x00, the digest IS the public key). Any other id recovers nothing here, so it has no
+   profile path and is answered as having no profile. *)
+let peer_entity_of_peer_id (pid : string) : Model.entity option =
+  match Peer_id.parse pid with
+  | exception _ -> None
+  | { Peer_id.key_type = 0x01; hash_type = 0x00; digest } when String.length digest = 32 ->
+      Some (Identity.peer_entity_of_pubkey digest)
+  | _ -> None
+
+(* "tcp://host:port" -> (host, port); anything else is not a tcp endpoint. *)
+let parse_tcp_url (url : string) : (string * int) option =
+  let pre = "tcp://" in
+  let n = String.length pre in
+  if String.length url <= n || String.sub url 0 n <> pre then None
+  else
+    let rest = String.sub url n (String.length url - n) in
+    match String.rindex_opt rest ':' with
+    | None -> None
+    | Some i -> (
+        let host = String.sub rest 0 i and port = String.sub rest (i + 1) (String.length rest - i - 1) in
+        let host =
+          if String.length host >= 2 && host.[0] = '[' && host.[String.length host - 1] = ']' then
+            String.sub host 1 (String.length host - 2)
+          else host
+        in
+        match int_of_string_opt port with
+        | Some p when p > 0 && p < 65536 && host <> "" && String.for_all (fun c -> c >= '0' && c <= '9') port ->
+            Some (host, p)
+        | _ -> None)
+
+(* One profile read as EXTENSION-NETWORK §6.5.1 states it, fail closed: the entity type is
+   `system/peer/transport/tcp` (the one family this peer dials); every required field is
+   present with its type (peer_id, transport_type, endpoint, supported_ops, freshness,
+   nonce_required, cap_flow); `transport_type` equals the type suffix (§6.5.1a D5: "Decoders
+   MUST reject a mismatch"); `endpoint` is {url: "tcp://host:port"} (D4); the optional
+   `channel` names a binding this peer speaks, absent = ecs (§6.5.1: "A dialer speaks only
+   the binding a profile names, and never falls back"); the optional `priority` is a uint,
+   unset = 100, and 0 for the reserved id `primary` (§6.5.1a D1). The inner `peer_id` is
+   self-description, never evidence (§6.5.1a D7): it is typed and not compared -- the dial
+   names P and the session proof decides. Answers (priority, profile-id, host, port, binding). *)
+let read_tcp_profile ~(profile_id : string) (e : Model.entity) : (int64 * string * string * int * Session.binding) option =
+  let suffix = "system/peer/transport/" in
+  let n = String.length suffix in
+  let typ_suffix =
+    if String.length e.Model.typ > n && String.sub e.Model.typ 0 n = suffix then
+      Some (String.sub e.Model.typ n (String.length e.Model.typ - n))
+    else None
+  in
+  let text k = match Model.field e k with Some (Cbor.Text s) -> Some s | _ -> None in
+  let texts k = match Model.field e k with
+    | Some (Cbor.Array l) -> List.for_all (function Cbor.Text _ -> true | _ -> false) l
+    | _ -> false
+  in
+  let url =
+    match Model.field e "endpoint" with
+    | Some (Cbor.Map _ as ep) -> (match Model.map_get ep "url" with Some (Cbor.Text u) -> Some u | _ -> None)
+    | _ -> None
+  in
+  let binding =
+    match Model.field e "channel" with
+    | None -> Some Session.Ecs
+    | Some (Cbor.Text c) -> Session.binding_of_name c
+    | Some _ -> None
+  in
+  let priority =
+    match Model.field e "priority" with
+    | None -> Some (if String.equal profile_id "primary" then 0L else 100L)
+    | Some (Cbor.Uint p) -> Some p
+    | Some _ -> None
+  in
+  match typ_suffix, text "transport_type" with
+  | Some "tcp", Some "tcp"
+    when text "peer_id" <> None && texts "supported_ops" && text "freshness" <> None
+         && (match Model.field e "nonce_required" with Some (Cbor.Bool _) -> true | _ -> false)
+         && text "cap_flow" <> None -> (
+      match Option.bind url parse_tcp_url, binding, priority with
+      | Some (host, port), Some b, Some p -> Some (p, profile_id, host, port, b)
+      | _ -> None)
+  | _ -> None
+
+(* P's usable profiles in the order §6.5.1a D1 tries them. *)
+let tcp_profiles_of (t : t) (pid : string) : (int64 * string * string * int * Session.binding) list =
+  match peer_entity_of_peer_id pid with
+  | None -> []
+  | Some pe ->
+      let prefix = "/" ^ t.local_peer ^ "/system/peer/transport/" ^ Model.hex pe.Model.hash ^ "/" in
+      Store.listing t.store ~prefix
+      |> List.filter_map (fun (seg, h, _) ->
+             match h with
+             | None -> None
+             | Some _ -> Option.bind (Store.get_at t.store ~path:(prefix ^ seg)) (read_tcp_profile ~profile_id:seg))
+      |> List.sort (fun (p1, id1, _, _, _) (p2, id2, _, _, _) ->
+             match Int64.unsigned_compare p1 p2 with 0 -> String.compare id1 id2 | c -> c)
+
+(* §6.13(b) handler-facing outbound dispatch. Answers [`Reply env]; [`No_seam] (the
+   reentry seam is absent: 503 service_unavailable); [`Closed] (503 connection_broken,
+   §6.12); [`Timeout] (503 recv_timeout); [`No_route why] (a third peer with no usable
+   profile, or every establishment failed: 503 service_unavailable, naming which). *)
+let outbound_dispatch (t : t) (conn : conn) ~(uri : string) ~(operation : string)
     ~(params : Model.entity) ?(resource : Cbor.t option) ?(deadline_ms : int64 option)
     ~(capability : Model.entity option)
     ~(granter_peers : Model.entity list) ~(capability_signatures : Model.entity list) ()
-    : [ `Reply of Model.envelope | `No_seam | `Closed | `Timeout | `No_open_connection ] =
-  let send : (Model.envelope -> [ `Reply of Model.envelope | `No_seam | `Closed | `Timeout | `No_open_connection ]) option =
-    match deadline_ms, conn.outbound, conn.outbound_within with
-    | None, Some send, _ ->
-        Some (fun req -> match send req with Some e -> `Reply e | None -> `Closed)
-    | Some ms, _, Some within ->
-        let d = Int64.to_float ms /. 1000. in
-        Some (fun req -> match within req d with `Reply e -> `Reply e | `Closed -> `Closed | `Timeout -> `Timeout)
-    | _ -> None
-  in
+    : [ `Reply of Model.envelope | `No_seam | `Closed | `Timeout | `No_route of string ] =
   (* The audience is the peer the uri names; a peer-relative uri names the
      session's other end, where the request is sent. *)
   (* [uri] has passed dispatch_path at the one caller (dispatch-outbound refuses a
@@ -915,26 +1029,25 @@ let outbound_dispatch (t : t) (conn : conn) ?(open_connection_only = false) ~(ur
   let audience =
     if String.equal named t.local_peer then Option.value ~default:named conn.remote_peer_id else named
   in
-  let rides_open_session =
-    conn.established && (not conn.ended)
-    && (match conn.remote_peer_id with Some r -> String.equal r audience | None -> false)
-  in
-  match send with
-  | _ when open_connection_only && not rides_open_session -> `No_open_connection
-  | None when open_connection_only -> `No_open_connection
-  | None -> `No_seam   (* no reentrant connection → seam unavailable *)
-  | Some send ->
-      let request_id = next_out_request_id conn in
-      if Wire.names_connect_path uri then
-        (* Amendment DRAFT 2 D-6, the sender's half (§4.2a MUST): a connect EXECUTE is SENT
-           with no `author` and no `capability` -- and so no signature, no audience and
-           nothing carried: {root}. Until DRAFT 2 this general path authored every
-           EXECUTE it built, a connect operation included.
-           PLANT P-D6S: author it as below -> m1_amend2 "D6 sender" rows red. *)
-        send { Model.root = Wire.make_connect_execute ~request_id ~operation ~params (); included = [] }
-      else
+  (* The one EXECUTE, built as every send builds it, for a session whose binding is or is
+     not secure. K-09c-3 (core §4.2a): "any authored request on a session whose binding is
+     not secure" is unprotected and "MUST carry `expires_at`" -- this peer's own request
+     included. The value is ours: now + 60 s (haskell's), or + deadline_ms when longer.
+     BEFORE (until 2026-12-10): never set, so on a `plain` session the reentry EXECUTE was
+     refused 400 invalid_request by a conformant target. PLANT P-EXP: test/m1_r15.ml. *)
+  let build ~request_id ~secure : Model.envelope =
+    if Wire.names_connect_path uri then
+      (* Amendment DRAFT 2 D-6, the sender's half (§4.2a MUST): a connect EXECUTE is SENT
+         with no `author` and no `capability` -- and so no signature, no audience and
+         nothing carried: {root}. Until DRAFT 2 this general path authored every
+         EXECUTE it built, a connect operation included.
+         PLANT P-D6S: author it as below -> m1_amend2 "D6 sender" rows red. *)
+      { Model.root = Wire.make_connect_execute ~request_id ~operation ~params (); included = [] }
+    else
+      let life = match deadline_ms with Some d when Int64.compare d outbound_expiry_ms > 0 -> d | _ -> outbound_expiry_ms in
+      let expires_at = if secure then None else Some (Int64.add (now_ms ()) life) in
       let exec =
-        Wire.make_execute ~request_id ~uri ~operation ~params ?resource
+        Wire.make_execute ~request_id ~uri ~operation ~params ?resource ?expires_at
           ~author:t.identity.identity_hash ~audience
           ?capability:(Option.map (fun (c : Model.entity) -> c.Model.hash) capability) ()
       in
@@ -952,7 +1065,55 @@ let outbound_dispatch (t : t) (conn : conn) ?(open_connection_only = false) ~(ur
         @ [ (t.identity.identity_hash, t.identity.peer_entity);   (* grantee + author (us) *)
             (exec_sig.hash, exec_sig) ]
       in
-      send { Model.root = exec; included }
+      { Model.root = exec; included }
+  in
+  let third_peer =
+    (not (String.equal named t.local_peer))
+    && not (match conn.remote_peer_id with Some r -> String.equal r named | None -> false)
+  in
+  if third_peer then
+    (* The target names a peer that is not the caller: dial it (above). A profile that
+       does not connect -- refused, past the bound, the wrong peer answering, any §4.7
+       check -- ends that session with no frame and the next is tried. *)
+    match tcp_profiles_of t named with
+    | [] -> `No_route ("no transport profile for " ^ named)
+    | profiles ->
+        let rec try_each last = function
+          | [] -> `No_route ("no establishment with " ^ named ^ " succeeded: " ^ last)
+          | (_, _, host, port, binding) :: rest -> (
+              match !third_peer_dial t ~expect:named ~binding ~host ~port with
+              | Error why -> try_each why rest
+              | Ok d ->
+                  let deadline = Option.map (fun ms -> Int64.to_float ms /. 1000.) deadline_ms in
+                  let req = build ~request_id:(random_request_id ()) ~secure:d.d_secure in
+                  let r = try d.d_send deadline req with _ -> `Closed in
+                  (* The dialed session stays open after the response (lead, 2026-12-10), served
+                     by this peer like any it dialed, so the peer it reached can use it (a renew
+                     down it, RENEW-DIALER-1). One per named peer: a newer dial replaces the
+                     older, which is closed, so what is held is bounded by the peers named. *)
+                  let key = (t.local_peer, named) in
+                  (match Hashtbl.find_opt dialed_held key with
+                   | Some old -> (try old.d_close () with _ -> ())
+                   | None -> ());
+                  Hashtbl.replace dialed_held key d;
+                  (r :> [ `Reply of Model.envelope | `No_seam | `Closed | `Timeout | `No_route of string ]))
+        in
+        try_each "" profiles
+  else
+  let send : (Model.envelope -> [ `Reply of Model.envelope | `Closed | `Timeout ]) option =
+    match deadline_ms, conn.outbound, conn.outbound_within with
+    | None, Some send, _ ->
+        Some (fun req -> match send req with Some e -> `Reply e | None -> `Closed)
+    | Some ms, _, Some within ->
+        let d = Int64.to_float ms /. 1000. in
+        Some (fun req -> match within req d with `Reply e -> `Reply e | `Closed -> `Closed | `Timeout -> `Timeout)
+    | _ -> None
+  in
+  match send with
+  | None -> `No_seam   (* no reentrant connection → seam unavailable *)
+  | Some send ->
+      (send (build ~request_id:(next_out_request_id conn) ~secure:conn.secure)
+        :> [ `Reply of Model.envelope | `No_seam | `Closed | `Timeout | `No_route of string ])
 
 (* S-9 (peer-key revocation) is WITHDRAWN by revision 12 (§0.4): a stolen key is that
    identity, and what it holds is withdrawn by `configure` / `tree:put` on its policy entry
@@ -3259,25 +3420,9 @@ let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
         | Some (Cbor.Array l) -> (try `List (List.map Model.of_cbor l) with _ -> `Bad)
         | Some _ -> `Bad
       in
-      (* core 0.8.4.12 §6.8 `open_connection_only` (-I), the scaffold: `open_connection_only:
-         true` in params makes this handler MARK ITS OWN outbound sub-request ("added by a
-         handler to a sub-request it dispatches"), so the one send below is made under the
-         mark ([outbound_dispatch]). The field is in no authored contract yet (keystone logs
-         it as a finding); read as a boolean, and a present value that is not one is 400
-         invalid_params like every other malformed member here (fail closed: a mistyped
-         restriction never reads as its absence). The mark is never forwarded: the outbound
-         params are [value] alone. *)
-      let open_connection_only =
-        match Model.field p "open_connection_only" with
-        | None | Some (Cbor.Bool false) -> Ok false
-        | Some (Cbor.Bool true) -> Ok true
-        | Some _ -> Error "open_connection_only must be a boolean"
-      in
       match Model.field p "value", deadline with
       | None, _ -> err 400 "invalid_params" ~message:"dispatch-outbound requires value"
       | Some _, Error m -> err 400 "invalid_params" ~message:m
-      | Some _, Ok _ when Result.is_error open_connection_only ->
-          err 400 "invalid_params" ~message:"open_connection_only must be a boolean"
       | Some value, Ok _ when n_present <> 0 && n_present <> 3 ->
           ignore value;
           err 400 "invalid_params" ~message:"dispatch-outbound reentry authority is all-or-none"
@@ -3362,9 +3507,17 @@ let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
                 err 403 "capability_denied"
                   ~message:"outbound sub-dispatch not authorized by the handler grant"
               else
-                let open_connection_only = Result.value ~default:true open_connection_only in
+                (* [resource] (system/handler/<target>) is the LOCAL gate's input above, never
+                   the sent request's: the EXECUTE names no resource, so the target reads its
+                   own effective_targets from the uri (§5.2; "a sub-dispatch that names NO
+                   resource has NO resource", §6.5). BEFORE (until 2026-12-10): it was placed
+                   in the EXECUTE, so a target whose credential covers the echo's own path but
+                   not system/handler/<target> refused it 403 capability_denied -- unseen while
+                   the only target was the validator; the third-peer dial's control (a harness
+                   peer B, a credential covering /B/system/validate/echo) answered inner 403.
+                   PLANT P-RES: pass ~resource again -> test/m1_r15.ml "D ... no resource" red. *)
                 match
-                  outbound_dispatch t conn ~open_connection_only ~uri:target ~operation ~params:inner ~resource
+                  outbound_dispatch t conn ~uri:target ~operation ~params:inner
                     ?deadline_ms ~capability:cred
                     (* The ancestors travel with the granters: [outbound_dispatch] puts both
                        in the envelope's [included]. *)
@@ -3376,9 +3529,13 @@ let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
                    transport that closed before the response. UNTIL X-10 both were
                    `no_outbound_seam`, a code no spec defines. PLANT X10p. *)
                 | `No_seam -> err 503 "service_unavailable" ~message:"no live section 6.11 reentry connection"
-                (* §6.12: caller-side, no frame was sent and no session was begun. *)
-                | `No_open_connection ->
-                    err 503 "no_open_connection" ~message:"open_connection_only: no session established with the target"
+                (* The third-peer dial (keystone decision 2026-12-10, [outbound_dispatch]): no
+                   usable profile for the target, or no establishment with it succeeded --
+                   refused, past the bound, the wrong peer answering, any §4.7 check. The
+                   text names no code for a failed establishment; 503 service_unavailable is
+                   ours, the message says which. Never 200 for a dial that reached the wrong
+                   peer: nothing was sent to it. *)
+                | `No_route why -> err 503 "service_unavailable" ~message:why
                 | `Closed -> err 503 "connection_broken" ~message:"the reentry connection closed before the response"
                 (* §6.11(c) expiry surfaces as recv_timeout (§7a.1b). *)
                 | `Timeout -> err 503 "recv_timeout" ~message:"outbound reentry exceeded deadline_ms"
@@ -3487,6 +3644,27 @@ let resource_inadmissible (t : t) (exec : Model.entity) : bool =
    `params = {}` reached the handler's params read and answered 500, and
    `resource: {targets: 5}` reached check_permission and answered 403.
    PLANT P-D2: type the structured members as maps only -> m1_amend2 "D2" rows red. *)
+(* core 0.8.4.14 §5.2 *How deep member types goes* (-L): "A `params` whose `content_hash` is
+   under a format the peer does not run cannot be bound, and is refused here, 400
+   unsupported_content_hash_format (§1.2), never as a hash that does not bind. Malformed
+   wins: member types judges every member's type first, a `content_hash` that does not
+   decode included, and only a request whose members all have their declared types reaches
+   this test." A format the peer runs is its OWN set ([Model.hash_form]: 0x00 only), never
+   one a session advertised (§4.5a). [params_under_unrun_format c]: [c] is an entity (a
+   non-empty text `type`, `data`, a byte-string `content_hash`) whose hash DECODES under a
+   format this peer does not run. *)
+let params_under_unrun_format (c : Cbor.t) : bool =
+  match c with
+  | Cbor.Map _ -> (
+      match Model.wire_entity c with
+      | _ -> false
+      | exception Model.Unsupported_hash_format _ -> true
+      | exception _ -> false)
+  | _ -> false
+
+let params_unrun_format (exec : Model.entity) : bool =
+  match Model.field exec "params" with Some c -> params_under_unrun_format c | None -> false
+
 let execute_mistyped (exec : Model.entity) : bool =
   let is_text = function Cbor.Text _ -> true | _ -> false
   and is_uint = function Cbor.Uint _ -> true | _ -> false in
@@ -3543,7 +3721,11 @@ let execute_mistyped (exec : Model.entity) : bool =
      non-decoding author answered 401 at the signature step. *)
   || List.exists (present_not is_hash) [ "author"; "capability" ]
   || present_not resource_target "resource"
-  || present_not Model.binds_as_entity "params"
+  (* core 0.8.4.14 §5.2 *How deep member types goes* (-L): a `params` under a format this
+     peer does not run is WELL-TYPED here (its hash decodes) and is refused after every
+     member is typed, 400 unsupported_content_hash_format ([params_unrun_format], at the
+     caller) -- never as a hash that does not bind. *)
+  || present_not (fun c -> Model.binds_as_entity c || params_under_unrun_format c) "params"
   || present_not bounds "bounds"
   || present_not delivery_spec "deliver_to"
   || present_not is_uint "expires_at"
@@ -3634,6 +3816,13 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
          PLANT P-AL6: move it back below the address gate -> AL6b red. *)
       if execute_mistyped exec then
         err 400 "invalid_request" ~message:"a member the EXECUTE type declares, present with another type"
+      (* core 0.8.4.14 §5.2 / §4.7 step 1a (-L): still member types, once every member is
+         well-typed -- on every EXECUTE path, the connect path (authenticate, renew)
+         included, ahead of the address gate and of connect's 501 / 409.
+         BEFORE (until 2026-12-10): read as a params that does not bind, 400 invalid_request.
+         PLANT P-L4: drop this arm -> test/m1_r15.ml "L4" rows red. *)
+      else if params_unrun_format exec then
+        err 400 "unsupported_content_hash_format" ~message:"params: a content_hash format this peer does not run"
       else if is_connect_uri t uri then
         (* Amendment DRAFT 2 D-6 / D-7: a connect operation is judged in §4.7's order,
            which is the connect handler's (operation -> state -> structure, where an
@@ -3760,6 +3949,9 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
         (* -41-B G4: an address under a format this peer does not run, named by `request`
            (§3.3 names the envelope; the boundary has no reason to withhold it). *)
         | Capability.Req_unsupported_format -> err 400 "unsupported_content_hash_format"
+        (* core 0.8.4.14 §5.2a (-L): an author or a single-sig granter whose key_type this
+           peer does not verify, at the signature / chain step it belongs to. *)
+        | Capability.Req_unsupported_key_type -> err 400 "unsupported_key_type"
         | Capability.Req_authn_fail -> err 401 "authentication_failed"
         (* §5.2's order: the author's deadline, immediately after the signature. *)
         | Capability.Req_request_expired -> err 403 "request_expired"

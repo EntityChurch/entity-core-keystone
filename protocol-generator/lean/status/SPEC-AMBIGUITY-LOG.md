@@ -605,3 +605,67 @@ resource-REQUIRED (`400 path_required`), and the handler reads no URI suffix, so
 names `app/secret`. The omitted form is driven as the root listing of a token whose B covers a root-level entry
 (G-2r), and the handler's own row-1 check on `app/secret` is driven directly (G-2p/G-3p). The named forms are
 refused at `check_permission` on either reading.
+
+## 2026-12-10 — M1 re-pin `0.8.4.13 → 0.8.4.15`: core `-L` (folded at `0.8.4.14`), core `-O` (folded at `0.8.4.15`), and the keystone's dispatch-outbound third-peer arm
+
+**Built to** `spec-data/v0.8.4.15/ENTITY-CORE-PROTOCOL.md` (`9f2e95fd…`). `-O`: the `-I` mode, its code and
+`dispatch-outbound`'s field are removed (the §6.11 seam, tracked in either direction, stays: it is every
+handler-made outbound EXECUTE's road). `-L`: `Identity.verifiesKeyType` (§7.3's `verifies_key_type`) at the author
+(`verifyRequest` step 1 and dispatch's inline signature step), at a single-sig granter (`chainKeyTypeRefused` →
+`Capability.firstFailIsUnverifiedKey`, a wrapper beside `walkUntimed`; `walk` is untouched), not at a multi-granter's
+signer (never counted: `verifiesOver` verifies no other type); `Wire.paramsUnrunFormat` after `executeFieldsTyped`
+at both dispatch sites (pre-establishment `authenticate` and every established EXECUTE, connect operations included).
+`keep`'s signer (§6.2) already refused it. Pre-admission (§4.11) already read exactly the root's and every
+`included` value's `content_hash` and every `included` key.
+
+### A-LEAN-L-1 — an `author` whose `system/peer` has NO `key_type` → **DECISION: `400 unsupported_key_type`**
+§5.2 step 2's pseudocode asks `verifies_key_type(author.data.key_type)` of the resolved author, and §1.5 says a
+`key_type` whose `key_type_code` is null is one the peer does not verify. An absent `key_type` has a null code on the
+plainest reading, so it is `400`, not `401`. The text never says so of absence in words; a reader who takes
+"absent" as "not a `system/peer`, so no author" would answer `401`. Built: `400`; row `KT author with no key_type`.
+
+### A-LEAN-L-2 — a single-sig granter of an unverified `key_type` NOT at the leaf → **NOTE (built: `403` there)**
+§1.5 binds the refusal at "a single-sig `granter` in a chain", and the MANIFEST's counterparty says the requester
+"learns which link". But the per-level loop judges link `i-1` (nearer the leaf) first, and its delegation step's
+`is_attenuated` canonicalizes against each link's own granter `peer_id` (§5.5a), which for link `i`'s unverified
+granter is `peer_id_of` = null. This peer's per-link frame then fails closed at link `i-1` (`403 capability_denied`)
+before link `i`'s signature step is reached, so the `400` is reachable only when the unverified granter signs the
+leaf. The text does not say what a null frame does to `is_attenuated`; if it is meant to defer to link `i`, the
+`400` reaches every depth. Rows cover the leaf position only.
+
+### A-LEAN-L-3 — `params` under an unrun format on a pre-establishment `authenticate` → **NOTE**
+§4.7 step 1a says the `authenticate` has every member but `uri` and `operation` judged at member types, "and one
+refused here is refused as this section refuses an `authenticate`". `-L` adds the unrun-format refusal to step 1a.
+Built: `400 unsupported_content_hash_format` on `authenticate`, answered and then refused like any other refused
+`authenticate` (the session ends). Whether the code or the session-ending is the binding half is not said.
+
+### A-LEAN-DO-1 — dispatch-outbound to a peer that is not the caller (keystone decision 2026-12-10) → **DECISION**
+GUIDE-CONFORMANCE §7a.1 sends back to the caller over the inbound connection; core §4.7's row
+`origination.a_dial_that_names_a_peer_refuses_a_listener_answering_as_another` needs the target to dial a harness
+peer that is not the caller. Built, as at the other four M1 peers: a `target` naming the caller, or peer-relative,
+takes the reentry seam, unchanged; a `target` naming any other peer `P` reads `P`'s profiles from THIS peer's tree
+at `system/peer/transport/{hex(P's identity hash)}/{profile-id}` (EXTENSION-NETWORK §6.5.1, read at its own path, D7),
+rejects a profile whose `transport_type` is not its type suffix (D5) or that lacks a §6.5.1 required member, dials
+only `tcp` (D4's `tcp://host:port`, `channel` absent = `ecs`), in `(priority asc, profile-id lex)` order with
+`primary` unset = 0 (D1), naming `P`, so §4.7's initiator checks refuse any other responder with no frame sent. The
+EXECUTE then goes as the reentry road sends it; the session is then KEPT open (served by the dispatch chain, §4.1;
+never reused; closed when the remote closes it or at shutdown, `closeDialedSessions`), per the lead's addendum.
+**Codes (ours; the text
+names none):** no usable profile, and an establishment that fails for any reason, are both `503
+service_unavailable`, the message saying which. `{h}` is derivable only from an identity-form Ed25519 peer-id; any
+other target has no profile path here (503). The `peer_id` member's VALUE is not compared (D7: position, not the
+field, confers authority). **The ambient arm** (no credential in params): on the reentry road it carries no
+`capability`, unchanged; to a third peer the authority this peer holds there is the grant the target answered our
+`authenticate` with (§4.4), so that token is presented, with the entities that response carried to verify it — a
+request with no `capability` is `403` at any target (§5.2). Measured: without it the oracle row's control read
+inner `403 capability_denied` — but see the next sentence: the measured cause was `resource`. **No `resource` on the
+wire, on either road** (lead's addendum): §3.2 makes it optional and `echo` touches no path; the
+`system/handler/{pattern}` value is THIS peer's §1.4 gate input, which a target's credential scoped to the handler it
+names does not cover (traced at the oracle row's control: inner `403 capability_denied`, "insufficient capability for
+handler scope", with the harness's presented credential carried). A first build closed the dialed session after the
+answer, which turned `security.renew_served_by_the_dialing_end` from WARN to FAIL; the addendum reverses that.
+
+### A-LEAN-EX-1 — how far ahead an unprotected outbound EXECUTE's `expires_at` is set (K-09c-3) → **DECISION**
+§4.2a obliges an authored request over a binding that is not secure to carry `expires_at` and leaves its distance
+to the author. Built: 60 s ahead of the send, or the request's own `deadline_ms` when that is longer (so the
+receiver never refuses `request_expired` a request the caller is still waiting on). The same value as haskell's.

@@ -33,6 +33,7 @@ module EntityCore.Identity
   , verifyOver
   , signatureAtPointer
   , signatureVerifies
+  , verifiesKeyType
   , signatureIn
   , ed25519VerifyRaw
   ) where
@@ -217,6 +218,19 @@ signatureAtPointer h signerPeer = maybe False (\sg -> verifyOver h sg signerPeer
 -- target, and @findSignatureBySigner@ are removed — DRAFT 2 F160 item 5.)
 signatureVerifies :: ByteString -> ByteString -> Entity -> [(ByteString, Entity)] -> Bool
 signatureVerifies target signerId signer included = isJust (signatureIn target signerId signer included)
+
+-- | §7.3's @verifies_key_type@ over a resolved @system/peer@ (core 0.8.4.14 -L, §1.5
+-- *Where this binds*): is its @key_type@ one this peer verifies? This peer verifies
+-- @ed25519@ only. "A @key_type@ string whose code in this section's table is Reserved,
+-- or that the table does not list ... is one the peer does not verify", and so is an
+-- allocated one it does not implement (@ed448@, @ml-dsa-65@). An absent or non-text
+-- @key_type@ is not one the peer verifies either: the pseudocode tests
+-- @author.data.key_type@ as it stands (keystone's reading, SPEC-AMBIGUITY-LOG
+-- A-HS-0815-1). Read where a verdict rests on verifying that identity alone — the
+-- request's @author@ (§5.2 step 2), a single-sig @granter@ (§5.5), @keep@'s
+-- @signer@ (§6.2) — and, as "not counted", over a multi-granter's signers.
+verifiesKeyType :: Entity -> Bool
+verifiesKeyType e = textField e "key_type" == Just "ed25519"
 
 -- | The first candidate in @included@ that 'signatureVerifies' accepts: located by
 -- @target == target@ and @signer == signerId@ (C DRAFT 5 §2 item 2: "in

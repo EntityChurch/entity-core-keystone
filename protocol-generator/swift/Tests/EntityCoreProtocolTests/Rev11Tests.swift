@@ -292,9 +292,13 @@ final class Rev11Tests: XCTestCase {
         XCTAssertNotEqual(ok.status, 403, "ANTECEDENT: the chain through an ed25519 granter, absolute resource (got \(ok.code ?? ""))")
         let foreign = try await run(y.peerEntity, bare, "r11-fb-bare")
         XCTAssertEqual(foreign.status, 403, "ANTECEDENT: a bare `*` is the GRANTER's namespace, not this peer's")
+        // Changed in place 2026-12-10 (core -L, 0.8.4.14 §1.5 *Where this binds*, §5.5): a
+        // single-sig granter whose `key_type` this peer does not verify is now refused NAMED at its
+        // link's signature, `400 unsupported_key_type`, ahead of the frame — still a refusal, never
+        // the local frame. BEFORE: 403 capability_denied (no frame).
         let r = try await run(try y448(), bare, "r11-fb")
-        XCTAssertEqual(r.status, 403, "a granter with no frame is a refusal, never the local frame")
-        XCTAssertEqual(r.code, "capability_denied")
+        XCTAssertEqual(r.status, 400, "a granter with no frame is a refusal, never the local frame")
+        XCTAssertEqual(r.code, "unsupported_key_type")
     }
 
     // MARK: - B1: S-15 at register and configure

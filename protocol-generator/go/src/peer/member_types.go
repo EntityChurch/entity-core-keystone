@@ -34,18 +34,41 @@ import "github.com/entity-core/entity-core-protocol-go/internal/cbor"
 // 5}` reached check_permission (403 capability_denied), `params` was not typed at all
 // (`params = {}` was served 200), and before establishment nothing typed an
 // `authenticate` (`audience: 1` established the session).
-func executeFieldsTyped(exec Entity) bool {
+func executeFieldsTyped(exec Entity) bool { return executeMemberTypesCode(exec) == "" }
+
+// executeMemberTypesCode is the member-types step with its code: "" when every member has
+// its declared type and `params` binds; "invalid_request" when a member does not have its
+// declared type (a `params` whose content_hash does not decode, or under a format this
+// peer runs and does not bind, included); "unsupported_content_hash_format" when every
+// member is well-typed and `params.content_hash` is under a format this peer does not run
+// (core -L, 0.8.4.14 §5.2 *How deep member types goes*: "never as a hash that does not
+// bind", and MALFORMED WINS — the test runs only once every member is typed, so its code
+// does not depend on the peer's format set). The format set is this peer's own
+// (runsHashFormat), never one a session advertised (§4.5, §4.5a).
+// BEFORE (until 2026-12-10): EntityOfCbor refused the unrun format inside paramsEntityTyped,
+// so such a params was 400 invalid_request, as a hash that does not bind.
+func executeMemberTypesCode(exec Entity) string {
 	for _, k := range executeRequiredMembers {
 		if _, ok := exec.Field(k); !ok {
-			return false
+			return "invalid_request"
 		}
 	}
 	for k, typed := range executeMemberTypes {
 		if v, ok := exec.Field(k); ok && !typed(v) {
-			return false
+			return "invalid_request"
 		}
 	}
-	return true
+	if pv, ok := exec.Field("params"); ok && paramsUnderUnrunFormat(pv) {
+		return "unsupported_content_hash_format"
+	}
+	return ""
+}
+
+// paramsUnderUnrunFormat: params' carried content_hash decodes, under a format this peer
+// does not run (classifyHash's hashUnrun). Read only after paramsEntityTyped passed.
+func paramsUnderUnrunFormat(v cbor.Value) bool {
+	h, ok := MapField(v, "content_hash")
+	return ok && h.Kind == cbor.KindBytes && classifyHash(h.Bytes) == hashUnrun
 }
 
 // executeRequiredMembers are the members §3.2 declares without `optional: true`. (`author`
@@ -166,11 +189,27 @@ func deliverySpecTyped(v cbor.Value) bool {
 // content_hash({type, data}) under a format this peer runs. A false hash is the caller's
 // fault and is 400 at member types, never a store's 500. Members beside the three are
 // content (a core/entity held inside `data` is open as content is, §3.1).
+//
+// Core -L (0.8.4.14): a `content_hash` that does not decode is not of its type
+// (system/hash) and fails here; one under a format this peer does not RUN is well-typed
+// here and is refused after every member is typed (executeMemberTypesCode), never as a
+// hash that does not bind — it cannot be bound by a peer that does not run its format.
 func paramsEntityTyped(v cbor.Value) bool {
 	if !recordTyped(v, map[string]func(cbor.Value) bool{
 		"type": isText, "content_hash": isBytes,
 	}, "type", "data", "content_hash") {
 		return false
+	}
+	h, _ := MapField(v, "content_hash")
+	switch classifyHash(h.Bytes) {
+	case hashMalformed:
+		return false
+	case hashUnrun:
+		// The type and data still have to type (core/entity); the binding is not judged.
+		t, _ := MapField(v, "type")
+		d, _ := MapField(v, "data")
+		_, err := MakeEntity(t.Text, d)
+		return err == nil
 	}
 	_, err := EntityOfCbor(v)
 	return err == nil

@@ -401,7 +401,12 @@ public final class PeerClient: @unchecked Sendable {
             author: includeAuthority ? author : nil,
             capability: includeAuthority ? capabilityHash : nil,
             resourceTargets: resourceTargets,
-            audience: includeAuthority ? remotePeerID : nil)
+            audience: includeAuthority ? remotePeerID : nil,
+            // K-09c-3 (core §4.2a): an authored request over a binding that is not secure carries
+            // `expires_at`. BEFORE (until 2026-12-10): never written, so every authored request
+            // this client sent over `plain` was refused 400 invalid_request.
+            expiresAt: includeAuthority && !channel.channel.secure
+                ? nowMillis() + Peer.unprotectedRequestLifetimeMs : nil)
         let sig = try identity.signatureEntity(target: exec.hash)
         var included: [BuiltEntity] = [sig, identity.peerEntity]
         if includeAuthority {

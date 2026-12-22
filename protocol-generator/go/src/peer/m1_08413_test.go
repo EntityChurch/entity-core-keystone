@@ -8,7 +8,7 @@ package peer
 //   2  -K K2, §5.2      TestM1K2StructuralPassPrecedesFormatPass        plant: M3 out of chainStructurallyValid
 //   3  -J, §6.1/§6.2    TestM1JRegisterRecordsExpression,
 //                       TestM1JDispatchRunsOnlyTheRecordedExpression    plant: drop the recorded-hash test in entityNativeDispatch
-//   4  -I, §6.8/§6.12   TestM1IOpenConnectionOnly*                      plant: ignore the mark (ride ctx.conn)
+//   4  (-I, removed at 0.8.4.15 by core -O: its three rows went with it)
 //   5  §6.9a item 4     TestM1SeedIssuanceRecords                       plant: record the default entry at bootstrap
 //   6  §5.2 member types TestM1MemberTypesRequiredMembers*              plant: drop executeRequiredMembers
 //   7  §1.2/§6.2 revoke TestM1RevokeOtherZeroSpellings                 plant: isZeroHash back in revoke
@@ -163,168 +163,8 @@ func TestM1JDispatchRunsOnlyTheRecordedExpression(t *testing.T) {
 	f.want("app/j3", "run", 403, "permission_denied", "J: no grant")
 }
 
-// ── 4 · -I: open_connection_only ──────────────────────────────────────────
-
-type ocoSeam struct {
-	sent  []Envelope
-	fail  bool
-	stale bool // outboundWithin expires (recv_timeout)
-}
-
-func (s *ocoSeam) conn(remote string) *conn {
-	return &conn{
-		established:  true,
-		remotePeerID: remote,
-		outbound: func(req Envelope) (Envelope, bool) {
-			s.sent = append(s.sent, req)
-			if s.fail {
-				return Envelope{}, false
-			}
-			id, _ := req.Root.Text("request_id")
-			return NewEnvelope(MakeResponse(id, 200, mustEntity("primitive/any", emptyMap()))), true
-		},
-		outboundWithin: func(req Envelope, _ time.Duration) (Envelope, bool, bool) {
-			s.sent = append(s.sent, req)
-			if s.stale {
-				return Envelope{}, false, true
-			}
-			if s.fail {
-				return Envelope{}, false, false
-			}
-			id, _ := req.Root.Text("request_id")
-			return NewEnvelope(MakeResponse(id, 200, mustEntity("primitive/any", emptyMap()))), true, false
-		},
-	}
-}
-
-type ocoFix struct {
-	t     *testing.T
-	p     *Peer
-	own   Entity
-	r, tp Identity // the session's remote, and a third peer
-}
-
-func newOco(t *testing.T) ocoFix {
-	t.Helper()
-	p, err := NewPeer(fixedSeed(0xC1), WithConformance())
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, _ := MakeIdentity(fixedSeed(0xC2))
-	tp, _ := MakeIdentity(fixedSeed(0xC3))
-	// The handler's own grant with `peers: *`, so Dimension 4 passes for any target and the
-	// rows measure the session test, not authorization.
-	own, _ := p.mintToken(p.identity.IdentityHash(), grantsCbor(grantSpec{
-		handlers: []string{"system/validate/echo"}, operations: []string{"echo"},
-		resources: []string{"system/handler/system/validate/echo"}, peers: []string{"*"}}), nil, nil)
-	return ocoFix{t: t, p: p, own: own, r: r, tp: tp}
-}
-
-func (f ocoFix) call(via *conn, target string, inherited bool, extra ...cbor.Pair) outcome {
-	pairs := append([]cbor.Pair{
-		cbor.Entry("target", cbor.Text("entity://"+target+"/system/validate/echo")),
-		cbor.Entry("operation", cbor.Text("echo")),
-		cbor.Entry("value", cbor.NewMap(cbor.Entry("x", cbor.Uint(1)))),
-	}, extra...)
-	pattern := "/" + f.p.localPeer + "/system/validate/dispatch-outbound"
-	exec := MakeExecute("oco", pattern, "dispatch", mustEntity("primitive/any", cbor.NewMap(pairs...)))
-	return dispatchOutboundHandler{f.p}.handleOp("dispatch", &dispatchCtx{
-		exec: exec, conn: via, included: make(Included), pattern: pattern, ownGrant: f.own,
-		openConnectionOnly: inherited})
-}
-
-var ocoMark = cbor.Entry("open_connection_only", cbor.Bool(true))
-
-func ocoCode(o outcome) string { c, _ := o.result.Text("code"); return c }
-
-// §6.8 / §6.12 (0.8.4.12): under the mark, a target with no established session is 503
-// no_open_connection, caller-side — no frame sent, no session begun. Control: unmarked,
-// the same dispatch is sent (this peer answers on the inbound connection).
-func TestM1IOpenConnectionOnlyNoSessionDialsNothing(t *testing.T) {
-	f := newOco(t)
-	var seam ocoSeam
-	via := seam.conn(f.r.PeerID())
-	out := f.call(via, f.tp.PeerID(), false, ocoMark)
-	if out.status != 503 || ocoCode(out) != "no_open_connection" {
-		t.Errorf("I: marked, no session with the target: %d %q, want 503 no_open_connection", out.status, ocoCode(out))
-	}
-	if len(seam.sent) != 0 {
-		t.Errorf("I: marked, no session with the target: %d frame(s) sent, want none", len(seam.sent))
-	}
-	// An INHERITED mark (whoever started the dispatch on this peer), with params saying
-	// false: the mark is not removed.
-	out = f.call(via, f.tp.PeerID(), true, cbor.Entry("open_connection_only", cbor.Bool(false)))
-	if out.status != 503 || ocoCode(out) != "no_open_connection" || len(seam.sent) != 0 {
-		t.Errorf("I: an inherited mark, params false: %d %q (%d sent), want 503 no_open_connection, none sent", out.status, ocoCode(out), len(seam.sent))
-	}
-	// Control: unmarked, the dispatch is sent.
-	if out := f.call(via, f.tp.PeerID(), false); out.status != 200 || len(seam.sent) != 1 {
-		t.Errorf("I control: unmarked: %d (%d sent), want 200 and one frame", out.status, len(seam.sent))
-	}
-	// The mark's own type: not a boolean is the handler's params failing, 400.
-	if out := f.call(via, f.tp.PeerID(), false, cbor.Entry("open_connection_only", cbor.Uint(1))); out.status != 400 || ocoCode(out) != "invalid_params" {
-		t.Errorf("I: open_connection_only: 1: %d %q, want 400 invalid_params", out.status, ocoCode(out))
-	}
-}
-
-// Under the mark a session already established with the target carries the dispatch, in
-// either direction: the inbound session the request arrived on, a session the target
-// opened to this peer, or one this peer dialed. The mark is never on the wire.
-func TestM1IOpenConnectionOnlyOpenSessionCarries(t *testing.T) {
-	f := newOco(t)
-	var in ocoSeam
-	via := in.conn(f.r.PeerID())
-	out := f.call(via, f.r.PeerID(), false, ocoMark)
-	if out.status != 200 || len(in.sent) != 1 {
-		t.Fatalf("I: marked, the target is this session's remote: %d %q (%d sent), want 200 over it", out.status, ocoCode(out), len(in.sent))
-	}
-	sent := in.sent[0]
-	if _, ok := sent.Root.Field("open_connection_only"); ok {
-		t.Error("I: the outbound EXECUTE carries open_connection_only — it is never placed on the wire")
-	}
-	if pe, ok := sent.Root.SubEntity("params"); ok {
-		if _, ok := pe.Field("open_connection_only"); ok {
-			t.Error("I: the outbound params carry open_connection_only")
-		}
-	}
-	for _, set := range []string{"accepted", "dialed"} {
-		var other ocoSeam
-		tio := &transportIO{c: other.conn(f.tp.PeerID()), ended: make(chan struct{})}
-		on := f.p.trackLive
-		if set == "dialed" {
-			on = f.p.trackDialed
-		}
-		on(tio, true)
-		before := len(in.sent)
-		out := f.call(via, f.tp.PeerID(), false, ocoMark)
-		if out.status != 200 || len(other.sent) != 1 || len(in.sent) != before {
-			t.Errorf("I: marked, a session %s with the target: %d %q (target %d, inbound %d sent), want 200 over that session",
-				set, out.status, ocoCode(out), len(other.sent), len(in.sent)-before)
-		}
-		close(tio.ended) // ended: no longer established
-		if out := f.call(via, f.tp.PeerID(), false, ocoMark); out.status != 503 || ocoCode(out) != "no_open_connection" {
-			t.Errorf("I: marked, the %s session ended: %d %q, want 503 no_open_connection", set, out.status, ocoCode(out))
-		}
-		on(tio, false)
-	}
-}
-
-// A send over the session the mark rides that fails answers as any send does —
-// connection_broken, or recv_timeout under a deadline — never no_open_connection, and the
-// mark adds no resend.
-func TestM1IOpenConnectionOnlyFailedSendAnswersTheTransportsCode(t *testing.T) {
-	f := newOco(t)
-	broken := ocoSeam{fail: true}
-	out := f.call(broken.conn(f.r.PeerID()), f.r.PeerID(), false, ocoMark)
-	if out.status != 503 || ocoCode(out) != "connection_broken" || len(broken.sent) != 1 {
-		t.Errorf("I: marked, the send fails: %d %q (%d sent), want 503 connection_broken, sent once", out.status, ocoCode(out), len(broken.sent))
-	}
-	stale := ocoSeam{stale: true}
-	out = f.call(stale.conn(f.r.PeerID()), f.r.PeerID(), false, ocoMark, cbor.Entry("deadline_ms", cbor.Uint(100)))
-	if out.status != 503 || ocoCode(out) != "recv_timeout" || len(stale.sent) != 1 {
-		t.Errorf("I: marked, the send times out: %d %q (%d sent), want 503 recv_timeout, sent once", out.status, ocoCode(out), len(stale.sent))
-	}
-}
+// outCode is an outcome's error code (empty for a 200).
+func outCode(o outcome) string { c, _ := o.result.Text("code"); return c }
 
 // ── 5 · §6.9a item 4: the seed's issuance records ─────────────────────────
 
@@ -445,15 +285,15 @@ func TestM1RevokeOtherZeroSpellings(t *testing.T) {
 		"0x00 ‖ 0x00×31 (32 B)": make([]byte, 32),
 		"0x00 ‖ 0x00×33 (34 B)": make([]byte, 34),
 	} {
-		if out := revoke(tok); out.status != 400 || ocoCode(out) != "invalid_params" {
-			t.Errorf("revoke token %s: %d %q, want 400 invalid_params", what, out.status, ocoCode(out))
+		if out := revoke(tok); out.status != 400 || outCode(out) != "invalid_params" {
+			t.Errorf("revoke token %s: %d %q, want 400 invalid_params", what, out.status, outCode(out))
 		}
 	}
-	if out := revoke(make([]byte, 33)); out.status != 400 || ocoCode(out) != "invalid_params" {
-		t.Errorf("revoke ZERO_HASH: %d %q, want 400 invalid_params (-C Am. 5 row 59)", out.status, ocoCode(out))
+	if out := revoke(make([]byte, 33)); out.status != 400 || outCode(out) != "invalid_params" {
+		t.Errorf("revoke ZERO_HASH: %d %q, want 400 invalid_params (-C Am. 5 row 59)", out.status, outCode(out))
 	}
 	if out := revoke(append([]byte{0x00}, bytes.Repeat([]byte{0x3c}, 32)...)); out.status != 200 {
-		t.Errorf("revoke control, a well-formed hash no token has: %d %q, want 200", out.status, ocoCode(out))
+		t.Errorf("revoke control, a well-formed hash no token has: %d %q, want 200", out.status, outCode(out))
 	}
 }
 

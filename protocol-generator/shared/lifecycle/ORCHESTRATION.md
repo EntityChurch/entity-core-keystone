@@ -66,6 +66,20 @@ A fresh sub-agent has none of the overseer's context, so brief it explicitly:
 - The boundaries: spec-data is immutable, oracles are never doctored, no writes
   outside the working tree, container-bound execution with the resource caps.
 
+## One peer first, then the rest
+
+When the same change has to land on several peers, do not brief them all at once. **Brief one —
+the pilot — and run it to its report.** Before any other builder starts, fold what the pilot
+learned back into the brief: every instruction that turned out wrong, every point the text did
+not decide and the reading the pilot chose, every slow step and how to avoid it. Then brief the
+rest with the corrected brief; those may run side by side.
+
+A defect in a brief costs once when the pilot finds it, and once per builder when every builder
+finds it for itself. Launching all at once freezes the brief at its least-informed version. Pick
+as the pilot the peer closest to the reference implementation, so that what goes wrong is the
+brief's fault and not the substrate's. Measure the cost of the pilot and of each follow-on run,
+and it should fall: if the second builder costs as much as the first, the brief did not learn.
+
 ## When several builders take the same rule in parallel
 
 Five builders reading one text will split wherever it is silent or disagrees with itself, and each split is

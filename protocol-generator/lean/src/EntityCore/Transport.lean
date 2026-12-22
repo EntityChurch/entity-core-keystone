@@ -784,4 +784,32 @@ def Dialed.close (d : Dialed) : IO Unit := do
   beginClose d.cio d.conn
   let _ ← IO.wait d.reader
 
+/-- Why a dial ended without a session, as a dispatch's message says it. -/
+def DialError.describe : DialError → String
+  | .connect => "the transport did not connect"
+  | .handshake => "the channel binding's key exchange failed"
+  | .responder why => s!"the responder failed the initiator checks: {why}"
+  | .refused _ => "authenticate was refused"
+  | .noAnswer => "authenticate was not answered"
+  | .grantUnrecorded why => s!"this peer's grant could not be recorded: {why}"
+  | .deadline => "the declared dial bound expired"
+
+/-- `dial` as the handler layer's `Peer.Dialer`: establish a session to `host:port` over
+`binding`, NAMING `expected` (never a discovery dial — an empty name is refused here), so §4.7's
+checks refuse any responder that is not that peer with no frame sent. -/
+def handlerDialer : EntityCore.Peer.Dialer := fun peer binding host port expected => do
+  if expected.isEmpty then return .error "no peer named"
+  if port == 0 || port > 65535 then return .error "no port"
+  match ← dial peer port.toUInt16 expected (binding := binding) (host := some host) with
+  | .ok d =>
+    let inc := d.grantResponse.included.map (·.2)
+    let grant := (inc.find? (·.typ == "system/capability/token")).map (fun t =>
+      (t, inc.filter (fun e => !baEq e.hash t.hash)))
+    pure (.ok { conn := d.conn, close := d.close, grant,
+                alive := do pure !(← IO.hasFinished d.reader) })
+  | .error e => pure (.error e.describe)
+
+/-- Every binary that links the transport gets the dialer (`Peer` cannot import this module). -/
+initialize EntityCore.Peer.dialerRef.set (some handlerDialer)
+
 end EntityCore.Transport

@@ -13,8 +13,7 @@
          `expression`, the hash bound at expression_path when it ran; dispatch runs only
          that expression, else 403 permission_denied without the evaluator; unbound stays
          501. (The published system/handler block is test/type_registry.ml's 580b25a3... pin.)
-     I   §6.8 open_connection_only / §6.12 no_open_connection (-I, 0.8.4.12), driven through
-         system/validate/dispatch-outbound's `open_connection_only: true` scaffold.
+     I   (DELETED 2026-12-10: -I left the core at 0.8.4.15; see test/m1_r15.ml.)
      S5  §6.9a item 4: the detached-signature seed entry has its issuance record; the
          tree-as-trust-root entry has none; a token minted from it is recorded at its mint.
      MT  §5.2 member types judges presence: request_id, uri, operation, params absent ->
@@ -37,7 +36,6 @@
      P-K2m  verify_request's minted_under arm dropped                               -> K2 minted_under row
      P-J    entity_native_dispatch's recorded-hash arm dropped                       -> J 403 rows
      P-Jr   register records no `expression`                                         -> J recorded rows
-     P-I    outbound_dispatch ignores the mark                                       -> I marked rows
      P-S5   create unbinds the self-owner's issuance record                          -> S5 owner row
      P-MT   member types' presence test dropped                                      -> MT rows
      P-RZ   revoke reads every all-zero string as ZERO_HASH again                    -> RZ rows
@@ -46,7 +44,7 @@
      P-T    the published system/handler block loses `expression`                   -> J published row + type-registry 53/54
      P-OV   transport closes an idle session after the 413 again                    -> m1_rules R-j (2), (3)
    Measured: P-K1 6 red (5 K1 + m1_s13's carrier row), P-K2 2, P-K2m 1, P-J 3, P-Jr 29 (3 J +
-   26 rows whose dispatch needs the recorded body), P-I 5, P-S5 3 (1 + m1_k2's two L0 rows),
+   26 rows whose dispatch needs the recorded body), P-S5 3 (1 + m1_k2's two L0 rows),
    P-MT 4, P-RZ 4, P-NM 4, P-V9 5, P-T 1 (+ type-registry), P-OV 2. *)
 
 open Entitycore_codec
@@ -190,107 +188,11 @@ let j ~check =
          | None -> false)
      | None -> false)
 
-(* ── I -- open_connection_only through dispatch-outbound ──────────────────────────── *)
-let i ~check =
-  let cp = M1_k2.fresh '\x38' in
-  let r = id '\x39' and q = id '\x3a' in
-  let now = Peer.now_ms () in
-  (* a root the target [t] minted for this peer: presented authority (§1.4), relaxing
-     Dimension 4 to [t] *)
-  let cred (t : Identity.t) =
-    let root =
-      Model.make ~typ:"system/capability/token"
-        (m [ ("granter", Cbor.Bytes (h t)); ("grantee", Cbor.Bytes (h cp.Peer.identity));
-             ("grants", Cbor.Array [ gr ~handlers:[ "system/validate/echo" ] ~operations:[ "echo" ] ~resources:[ "*" ] () ]);
-             ("created_at", Cbor.Uint now); ("expires_at", Cbor.Uint (Int64.add now 3_600_000L)) ])
-    in
-    [ ("reentry_capability", Model.to_cbor root);
-      ("reentry_granters", Cbor.Array [ Model.to_cbor t.Identity.peer_entity ]);
-      ("reentry_cap_signatures", Cbor.Array [ Model.to_cbor (Identity.sign_entity t root) ]) ]
-  in
-  let sent = ref [] in
-  (* a session established with [r] (or not), its seam answering 200, failing, or timing out *)
-  let conn ?(established = true) ?(seam = `Ok) () =
-    let c = Peer.new_conn () in
-    c.Peer.established <- established;
-    c.Peer.remote_peer_id <- Some r.Identity.peer_id;
-    let reply (env : Model.envelope) =
-      sent := env :: !sent;
-      let rid = Option.value ~default:"" (Model.text_field env.Model.root "request_id") in
-      { Model.root = Wire.make_response ~request_id:rid ~status:200 ~result:Wire.empty_params; included = [] }
-    in
-    (match seam with
-     | `Ok ->
-         c.Peer.outbound <- Some (fun env -> Some (reply env));
-         c.Peer.outbound_within <- Some (fun env _ -> `Reply (reply env))
-     | `Closed ->
-         c.Peer.outbound <- Some (fun env -> sent := env :: !sent; None);
-         c.Peer.outbound_within <- Some (fun env _ -> sent := env :: !sent; `Closed)
-     | `Timeout -> c.Peer.outbound_within <- Some (fun env _ -> sent := env :: !sent; `Timeout)
-     | `None -> ());
-    c
-  in
-  let call ?(root_extra = []) c ~target extra =
-    sent := [];
-    let params =
-      Model.make ~typ:"primitive/any"
-        (m ([ ("target", Cbor.Text target); ("operation", Cbor.Text "echo"); ("value", m [ ("x", Cbor.Uint 1L) ]) ] @ extra))
-    in
-    let exec =
-      Model.make ~typ:"system/protocol/execute"
-        (m ([ ("operation", Cbor.Text "dispatch"); ("params", Model.to_cbor params) ] @ root_extra))
-    in
-    match Peer.validate_own_grant cp "system/validate/dispatch-outbound" with
-    | None -> ((-1, "own grant did not validate"), 0)
-    | Some own_grant ->
-        let o = Peer.dispatch_outbound_handler cp c exec ~own_grant ~included:[] in
-        ((o.Peer.status, Option.value ~default:"" (Model.text_field o.Peer.result "code")), List.length !sent)
-  in
-  let mark = [ ("open_connection_only", Cbor.Bool true) ] in
-  let third = "entity://" ^ q.Identity.peer_id ^ "/system/validate/echo" in
-  let noc = (503, "no_open_connection") in
-  (* rides a session established with the target *)
-  row ~check "I marked, the target is the session's peer: rides the session" (fst (call (conn ()) ~target:"system/validate/echo" (cred r @ mark))) ok200;
-  rowb ~check "I ... one frame sent" (snd (call (conn ()) ~target:"system/validate/echo" (cred r @ mark)) = 1);
-  (* no session with the target: 503 no_open_connection, nothing sent *)
-  let st, n = call (conn ()) ~target:third (cred q @ mark) in
-  row ~check "I marked, no session established with the target (a third peer)" st noc;
-  rowb ~check "I ... no frame sent, nothing dialed" (n = 0);
-  let st, n = call (conn ()) ~target:third (cred q) in
-  row ~check "I CONTROL: unmarked, the same third-peer target is sent on the session" st ok200;
-  rowb ~check "I CONTROL: ... one frame sent" (n = 1);
-  let st, n = call (conn ~established:false ()) ~target:"system/validate/echo" (cred r @ mark) in
-  row ~check "I marked, the session with the target is not established" st noc;
-  rowb ~check "I ... no frame sent" (n = 0);
-  let st, n = call (conn ~seam:`None ()) ~target:"system/validate/echo" (cred r @ mark) in
-  row ~check "I marked, no session at all (no seam)" st noc;
-  rowb ~check "I ... no frame sent" (n = 0);
-  row ~check "I CONTROL: unmarked, no seam" (fst (call (conn ~seam:`None ()) ~target:"system/validate/echo" (cred r)))
-    (503, "service_unavailable");
-  (* a send over the open session that fails answers as any send does *)
-  let st, n = call (conn ~seam:`Closed ()) ~target:"system/validate/echo" (cred r @ mark) in
-  row ~check "I marked, the send over the open session fails (closed)" st (503, "connection_broken");
-  rowb ~check "I ... one frame sent, no resend" (n = 1);
-  let st, n = call (conn ~seam:`Timeout ()) ~target:"system/validate/echo" (cred r @ mark @ [ ("deadline_ms", Cbor.Uint 50L) ]) in
-  row ~check "I marked, the send over the open session times out" st (503, "recv_timeout");
-  rowb ~check "I ... one frame sent, no resend" (n = 1);
-  (* never on the wire *)
-  let _ = call (conn ()) ~target:"system/validate/echo" (cred r @ mark) in
-  rowb ~check "I the mark is never placed on the wire (not in the EXECUTE, not in its params)"
-    (match !sent with
-     | [ env ] ->
-         Model.field env.Model.root "open_connection_only" = None
-         && (match Option.map Model.of_cbor (Model.field env.Model.root "params") with
-             | Some pe -> Model.field pe "open_connection_only" = None
-             | None -> true)
-     | _ -> false);
-  (* an inbound EXECUTE starts a context without it, whatever it carries *)
-  let st, n = call (conn ()) ~target:third ~root_extra:mark (cred q) in
-  row ~check "I an inbound EXECUTE carrying open_connection_only (outside params) starts no marked context" st ok200;
-  rowb ~check "I ... the third-peer send goes out" (n = 1);
-  row ~check "I open_connection_only that is not a boolean"
-    (fst (call (conn ()) ~target:"system/validate/echo" (cred r @ [ ("open_connection_only", Cbor.Text "yes") ])))
-    (400, "invalid_params")
+(* ── I -- DELETED 2026-12-10 (M1 re-pin 0.8.4.13 -> 0.8.4.15): core -O, folded at 0.8.4.15,
+   removed -I (the open-connection-only mark, its 503 code and dispatch-outbound's field)
+   from the core, so its 19 rows asserted a rule the text no longer has. Their names are in
+   test/m1_r15.ml's header. What dispatch-outbound does with a third-peer target now is
+   test/m1_r15.ml's D rows. *)
 
 (* ── S5 -- §6.9a item 4: what the seed writes ────────────────────────────────────── *)
 let s5 ~check =
@@ -424,7 +326,6 @@ let r13 ~check =
   k1 ~check;
   k2 ~check;
   j ~check;
-  i ~check;
   s5 ~check;
   mt ~check;
   rz ~check;

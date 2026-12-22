@@ -108,7 +108,7 @@ import EntityCore.Peer
   , Conn (..)
   , DialTarget (..)
   , OutboundResult (..)
-  , Peer
+  , Peer (..)
   , Remote (..)
   , admitHandshake
   , authDeadlineMs
@@ -133,7 +133,7 @@ import EntityCore.Peer
 import EntityCore.Session hiding (Stream (..))
 import qualified EntityCore.Session as S
 import qualified EntityCore.Tls13 as Tls
-import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, executeMistyped, senderRefusal, frameHeader, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, salvageIsResponse, salvageRequestId, salvageUriOperation)
+import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, executeMemberRefusal, senderRefusal, frameHeader, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, salvageIsResponse, salvageRequestId, salvageUriOperation)
 
 -- ── the byte stream under the session ────────────────────────────────────────
 
@@ -583,7 +583,9 @@ admission :: Bool -> Bool -> Entity -> Admission
 admission sent closing root
   | sent = AdmitDiscard
   | closing && entType root == "system/protocol/execute" = AdmitRefuse 503 "session_closing"
-  | executeMistyped root = AdmitRefuse 400 "invalid_request"
+  -- core 0.8.4.14 -L: member types' second code, a params under an unrun format, after
+  -- every member is typed ('executeMemberRefusal').
+  | Just code <- executeMemberRefusal root = AdmitRefuse 400 code
   | otherwise = Admit
 
 -- | Dispatch one admitted inbound frame and write its response.
@@ -787,10 +789,12 @@ serveConnectionOn serve peer sock = do
       case fr of
         FrOk payload -> case envelopeOfFrame payload of
           Right env
-            | isAuthenticate peer (envRoot env) && executeMistyped (envRoot env) -> do
-                -- authenticate's place, its fields mistyped: refused before
-                -- admission, named by its envelope (§3.3), then drain and close
-                pure (Just (conn, cio, False, refusePreAdmission cio (Just (envelopeName env)) (fromMaybe "" (textField (envRoot env) "request_id")) 400 "invalid_request"))
+            | isAuthenticate peer (envRoot env)
+            , Just code <- executeMemberRefusal (envRoot env) -> do
+                -- authenticate's place, its fields mistyped (or, core 0.8.4.14 -L, its
+                -- params under an unrun format): refused before admission, named by its
+                -- envelope (§3.3), then drain and close
+                pure (Just (conn, cio, False, refusePreAdmission cio (Just (envelopeName env)) (fromMaybe "" (textField (envRoot env) "request_id")) 400 code))
             | isAuthenticate peer (envRoot env) -> do
                 answer <- decideExecute peer conn cio env
                 est <- readIORef (connEstablished conn)
@@ -878,9 +882,24 @@ acceptLoop = acceptLoopOn ServeEcs
 
 -- | Accept forever, serving every connection on the one binding @serve@.
 acceptLoopOn :: Serve -> Peer -> Socket -> IO ()
-acceptLoopOn serve peer sock = forever $ do
-  (conn, _) <- accept sock
-  void (forkIO (serveConnectionOn serve peer conn))
+acceptLoopOn serve peer sock = do
+  installDialer peer
+  forever $ do
+    (conn, _) <- accept sock
+    void (forkIO (serveConnectionOn serve peer conn))
+
+-- | Give a serving peer its dialer ('peerDialer'): how dispatch-outbound reaches a
+-- peer that is not the caller (keystone decision, 2026-12-10). A dial names the peer
+-- ('DialPeer'), so §4.7's initiator checks hold — a responder whose proof names
+-- another peer ends the session with no frame sent — and the address names its
+-- binding ('parseDialAddress'). The established session is served like any other
+-- ('runEstablished') and is not closed here; a failed establishment keeps nothing.
+installDialer :: Peer -> IO ()
+installDialer peer = writeIORef (peerDialer peer) (Just dial)
+  where
+    dial pid addr = do
+      r <- dialAddress peer addr (DialPeer pid)
+      pure (fmap dConn r)
 
 -- ── initiator ────────────────────────────────────────────────────────────────
 

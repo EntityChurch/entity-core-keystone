@@ -46,6 +46,14 @@ def peerIdOf (peer : Entity) : Option String :=
   | some "ed25519", some pk => some (peerIdOfPubkey pk)
   | _, _ => none
 
+/-- §1.5 / §7.3 `verifies_key_type` (core -L, folded 0.8.4.14): does this peer verify
+signatures by `peer`'s `key_type`? `"ed25519"` and nothing else — the one verifier
+`verifiesOver` dispatches to. A Reserved code's name, a string §1.5's table does not list,
+and an absent or non-text `key_type` are all "does not verify" (§7.4's `key_type_code` is
+null). Widen with `peerIdOf` and `verifiesOver`, never alone. -/
+def verifiesKeyType (peer : Entity) : Bool :=
+  textField peer "key_type" == some "ed25519"
+
 /-- The `key_type` of a Base58 peer_id (its leading LEB128 varint), for the §4.6
 unsupported-key-type gate (AGILITY-UNKNOWN-1: a peer_id carrying key_type 0xFD is
 rejected at authenticate even though the field still says "ed25519"). `none` if

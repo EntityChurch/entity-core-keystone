@@ -44,6 +44,15 @@ never a drop-list.
 
 ---
 
+## 2026-12-10 — the core set re-rendered from `ENTITY-CORE-PROTOCOL` 0.8.4.15; no type moved
+
+Re-rendered when the peers moved to the 0.8.4.15 text. `type-registry-core-vectors.cbor` and
+`type-registry-core-shapes.json` are byte-identical to the 0.8.4.13 render: 0.8.4.15 changes no core type block.
+The only change is the `Source:` line of `type-registry-core-vectors.diag`, which now names `ENTITY-CORE-PROTOCOL.md`
+0.8.4.15 and its sha256. The harvest set is untouched.
+
+---
+
 ## 2026-12-09 (later) — the core set re-rendered from `ENTITY-CORE-PROTOCOL` 0.8.4.13; one type moved
 
 The core set is rendered from the newest vendored text, which is now 0.8.4.13. **One type moved,

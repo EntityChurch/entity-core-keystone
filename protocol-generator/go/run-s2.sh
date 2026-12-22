@@ -327,10 +327,17 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #  483 = 0.8.4.11 §5.5, 2026-12-08: + K-08l-1 the stored-authority walker applies created_at at every
 #        link, entry and root included (k08l_test.go) — a past not_before no longer hides it (red before).
 #  496 = M1 re-pin 0.8.4.11 → 0.8.4.13, 2026-12-09: + thirteen rows (m1_08413_test.go) — -K K1/K2,
-#        -J (two), -I open_connection_only (three), the §6.9a seed records, member types'
+#        -J (two), -I (three; removed at 0.8.4.15), the §6.9a seed records, member types'
 #        required members (two), revoke's other zero spellings, */x at mint, §7.3's varint
 #        One encoding at three sites; each planted red. TestS13's carrier row inverted (K1).
-FLOOR="${GO_TEST_FLOOR:-496}"
+#  504 = M1 re-pin 0.8.4.13 → 0.8.4.15, 2026-12-10: − the three -I rows (m1_08413_test.go:
+#        TestM1IOpenConnectionOnly{NoSessionDialsNothing, OpenSessionCarries,
+#        FailedSendAnswersTheTransportsCode} — core -O removed the rule); + eleven in
+#        repin_08415_test.go — -L (author and granter key_type, the multi-granter count,
+#        params under an unrun format at member types, an included value's hash
+#        pre-admission), dispatch-outbound dialing a third peer (five), K-09c-3 expires_at
+#        on plain; each planted red.
+FLOOR="${GO_TEST_FLOOR:-504}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

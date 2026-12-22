@@ -119,6 +119,16 @@ let sign_entity (t : t) (target : Model.entity) : Model.entity =
    key_type, an absent one included, has no verifier and fails closed. This peer does NOT
    verify Ed448 (mirage-crypto-ec has none; A-OC-002). Every verification of a signature
    the protocol defines in this peer reaches the primitive through here. *)
+(* core 0.8.4.14 §1.5 *Where this binds* (-L): whether this peer VERIFIES the key type of
+   an identity it is asked to verify alone (§7.3) -- an author (§5.2 step 2), a single-sig
+   granter (§5.5), keep's signer (§6.2). The one verifier this peer has is Ed25519
+   ([verify_over]); a key_type string the §1.5 table lists as Reserved, one it does not
+   list, one this peer does not implement (Ed448, ML-DSA-65: A-OC-002), and an absent or
+   non-text key_type are all one it does not verify (400 unsupported_key_type at those
+   sites; not counted at a multi-granter). *)
+let verifies_key_type (peer : Model.entity) : bool =
+  Model.text_field peer "key_type" = Some "ed25519"
+
 let verify_over ~(target : string) (signature : Model.entity) (signer_peer : Model.entity) : bool =
   match Model.text_field signer_peer "key_type",
         Model.bytes_field signature "signature",

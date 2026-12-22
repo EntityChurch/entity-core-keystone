@@ -21,6 +21,10 @@ public enum Verdict: Sendable, Equatable {
     /// -41-B G4 (DRAFT 7): an ADDRESS (§1.2: a hash a protocol algorithm resolves) under a
     /// format this peer does not run, refused named at the step that resolves it.
     case unsupportedFormat              // 400 unsupported_content_hash_format
+    /// core -L (0.8.4.14, §1.5 *Where this binds*): an identity a verdict rests on verifying
+    /// alone — the request's `author` (§5.2 step 2), a single-sig `granter` in the chain (§5.5) —
+    /// whose `key_type` this peer does not verify (§7.3), Reserved and unlisted strings included.
+    case unsupportedKeyType             // 400 unsupported_key_type
 
     public var capabilityDenied: Verdict { .authzDeny(code: "capability_denied") }
 }
@@ -1076,6 +1080,9 @@ public enum Capability {
         var seen = Set<HashKey>()
         for signerHash in mg.signers where seen.insert(HashKey(signerHash)).inserted {
             guard let signerPeer = resolve(signerHash) else { continue }
+            // core -L (0.8.4.14, §1.5, §5.5): a signer whose `key_type` this peer does not verify
+            // is NOT COUNTED, and nothing is refused for it — the threshold decides.
+            guard verifiesKeyType(signerPeer.data.textAt("key_type")) else { continue }
             // 0.8.3.29 §5.5 M4: `signature_verifies(root.content_hash, candidate, identity,
             // included)` per constituent (F159) — the count is of constituents for which ANY
             // candidate verifies.
@@ -1336,6 +1343,14 @@ public enum Capability {
             // over the link was taken and required to be the granter's.
             guard let granterHash = current.data.bytesAt("granter"),
                   let granter = resolve(granterHash) else { return deny }
+            // core -L (0.8.4.14, §1.5 *Where this binds*, §5.5 `verify_capability_chain`): a
+            // single-sig granter whose `key_type` this peer does not verify (§7.3) is `400
+            // unsupported_key_type`, named at that link, before its signature is asked. (A chain
+            // ROOT never reaches here with one: root trust denied it first, `peer_id_of` null.)
+            // BEFORE (until 2026-12-10): the signature did not verify, `403 capability_denied`.
+            guard verifiesKeyType(granter.data.textAt("key_type")) else {
+                return ChainOutcome(verdict: .unsupportedKeyType, validity: .valid)
+            }
             // 0.8.3.29 §5.5: `signature_verifies(current.content_hash, current.granter, granter,
             // included)` (F159 — the single-sig link).
             guard signatureVerifies(target: current.contentHash ?? [], signerID: granterHash,
@@ -1637,6 +1652,11 @@ public enum Capability {
         default: return nil
         }
     }
+
+    /// §7.3 `verifies_key_type` (core -L, 0.8.4.14): this peer verifies the `key_type` — one
+    /// §1.5's table lists, not Reserved, with a verifier here. Ed25519 only; an absent, unlisted
+    /// or Reserved string, and every other allocated one, is not verified.
+    static func verifiesKeyType(_ keyType: String?) -> Bool { keyTypeCode(keyType) != nil }
 
     /// §1.5's `key_type` string → code table, restricted to what this peer VERIFIES.
     static func keyTypeCode(_ keyType: String?) -> UInt64? {

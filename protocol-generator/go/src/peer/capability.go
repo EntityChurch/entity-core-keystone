@@ -68,7 +68,32 @@ const (
 	// VerdictAuthorUnsupportedFormat — -41-B G4 at the signature step: the `author` is
 	// under a format this peer does not run (-> the same 400, before the deadline).
 	VerdictAuthorUnsupportedFormat
+	// VerdictAuthorUnsupportedKeyType — core -L (0.8.4.14, §1.5 *Where this binds*, §5.2
+	// step 2): the `author` resolves and its `key_type` is a string this peer does not
+	// verify (§7.3) -> 400 unsupported_key_type, at the signature step, before the
+	// deadline; never 401.
+	VerdictAuthorUnsupportedKeyType
+	// VerdictUnsupportedKeyType — core -L (§5.2 step 3 item 4, §5.5): a single-sig
+	// `granter` below the root resolves and its `key_type` is a string this peer does not
+	// verify -> 400 unsupported_key_type, named, at that link (the chain step). The root
+	// is the exception: root trust (peer_id_of null) denies it first, 403.
+	VerdictUnsupportedKeyType
 )
+
+// verifiesKeyType is §5.2's / §5.5's `verifies_key_type` (core -L, 0.8.4.14): the
+// identity's `key_type` is one this peer verifies (§7.3) — Ed25519 alone. ok is false
+// when `key_type` is not a text string at all (absent included): such an entity names no
+// key_type, and the site keeps its earlier answer for it (401 at the author, 403 at a
+// granter) — §1.5 binds the 400 to "a key_type string" (SPEC-AMBIGUITY-LOG A-GO-0815-1).
+// A Reserved or unlisted string ("ed448", "secp256k1", "x") is not verified: verified
+// false, ok true.
+func verifiesKeyType(identity Entity) (verified, ok bool) {
+	kt, isText := identity.Text("key_type")
+	if !isText {
+		return false, false
+	}
+	return kt == "ed25519", true
+}
 
 // ── S-8: one validity predicate, on the verifier's clock ─────────────────────
 
@@ -1687,6 +1712,12 @@ func verifyCollectedChain(localPeer, rootPeer string, chain []Entity, resolve re
 			if !gok || !bytesEqual(granter.Hash, gh) {
 				return VerdictAuthzDeny
 			}
+			// Core -L (0.8.4.14 §5.5 per-level loop): a single-sig granter whose key_type
+			// this peer does not verify is 400 unsupported_key_type, named, at this link.
+			// (A root's never reaches here: root trust above denied it, peer_id_of null.)
+			if verified, isKT := verifiesKeyType(granter); isKT && !verified {
+				return VerdictUnsupportedKeyType
+			}
 			if _, sok := signatureVerifies(current.Hash, gh, granter, included); !sok { // F159
 				return VerdictAuthzDeny
 			}
@@ -1959,6 +1990,13 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 	if !ok {
 		return VerdictAuthnFail
 	}
+	// Core -L (0.8.4.14 §5.2 step 2): an author whose key_type this peer does not verify
+	// is 400 unsupported_key_type, after it resolves and before its signature is tried.
+	// BEFORE (until 2026-12-10): it fell through to signatureVerifies, which verifies
+	// nothing under a key_type it has no verifier for, and answered 401.
+	if verified, isKT := verifiesKeyType(author); isKT && !verified {
+		return VerdictAuthorUnsupportedKeyType
+	}
 	if _, ok := signatureVerifies(exec.Hash, authorH, author, included); !ok { // F159
 		return VerdictAuthnFail
 	}
@@ -2027,6 +2065,8 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 	switch v := verifyCollectedChain(localPeer, localPeer, chain, carriedResolve(included), included); v {
 	case VerdictAuthzDeny:
 		return VerdictAuthzDeny
+	case VerdictUnsupportedKeyType:
+		return VerdictUnsupportedKeyType
 	case VerdictUnresolvableGrantee:
 		return VerdictUnresolvableGrantee
 	case VerdictAllow, VerdictExpired, VerdictNotYetValid:

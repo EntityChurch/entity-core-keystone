@@ -541,9 +541,9 @@ func (io *transportIO) readLoop(onExecute func(Envelope)) {
 			// F110 (carried §3): structure before signature. An EXECUTE whose fields do
 			// not type passed the receive boundary, so its signed 400 names the envelope
 			// (DRAFT 6 §3a) as well as carrying its request_id.
-			if !executeFieldsTyped(env.Root) {
+			if code := executeMemberTypesCode(env.Root); code != "" {
 				requestID, _ := env.Root.Text("request_id")
-				io.refusePreAdmission(requestID, env.Name(), 400, "invalid_request")
+				io.refusePreAdmission(requestID, env.Name(), 400, code)
 				continue
 			}
 			io.inflight.Add(1)
@@ -586,15 +586,11 @@ type netState struct {
 	bucketAt time.Time
 	sessionN atomic.Uint64
 	live     map[*transportIO]struct{}
-	// dialed are the established sessions this peer DIALED (Peer.Dial). Shutdown does not
-	// read it; openSessionWith does, because §6.8's `open_connection_only` rides a session
-	// established with the target "in either direction".
-	dialed map[*transportIO]struct{}
 }
 
 func (p *Peer) sessions() *netState {
 	p.netOnce.Do(func() {
-		p.netSt = &netState{bucket: HandshakesPerSecond, bucketAt: time.Now(), live: map[*transportIO]struct{}{}, dialed: map[*transportIO]struct{}{}}
+		p.netSt = &netState{bucket: HandshakesPerSecond, bucketAt: time.Now(), live: map[*transportIO]struct{}{}}
 	})
 	return p.netSt
 }
@@ -655,56 +651,6 @@ func (p *Peer) trackLive(tio *transportIO, on bool) {
 	} else {
 		delete(n.live, tio)
 	}
-}
-
-// trackDialed records (on) or forgets an established session this peer dialed.
-func (p *Peer) trackDialed(tio *transportIO, on bool) {
-	n := p.sessions()
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if on {
-		n.dialed[tio] = struct{}{}
-	} else {
-		delete(n.dialed, tio)
-	}
-}
-
-// ended reports whether the transport has ended (closeIO ran).
-func (io *transportIO) hasEnded() bool {
-	select {
-	case <-io.ended:
-		return true
-	default:
-		return false
-	}
-}
-
-// openSessionWith is §6.8 `open_connection_only`'s carrier (core 0.8.4.12 -I): a session
-// ALREADY ESTABLISHED with targetPeer, in either direction — the session the dispatch's
-// own request arrived on (via) when its remote is the target, else any live session this
-// peer accepted from the target or dialed to it. nil when there is none: the caller then
-// fails 503 no_open_connection, and nothing is dialed and no session begun. It begins
-// nothing itself.
-func (p *Peer) openSessionWith(via *conn, targetPeer string) *conn {
-	if targetPeer == "" || targetPeer == p.localPeer {
-		return nil // a session is with another peer; there is none with oneself
-	}
-	if via != nil && via.remotePeerID == targetPeer && via.outbound != nil {
-		return via
-	}
-	n := p.sessions()
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for _, set := range []map[*transportIO]struct{}{n.live, n.dialed} {
-		for tio := range set {
-			c := tio.c
-			if c == nil || !c.established || c.remotePeerID != targetPeer || c.outbound == nil || tio.hasEnded() {
-				continue
-			}
-			return c
-		}
-	}
-	return nil
 }
 
 // Shutdown closes every live session by §4.0 *Close* and waits (bounded) for them.
@@ -1034,8 +980,8 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 		return false // §4.2 / §6.5: anything else ends the session, no frame
 	}
 	var oc outcome
-	if !executeFieldsTyped(exec) {
-		oc = errOutcome(400, "invalid_request", "member types")
+	if code := executeMemberTypesCode(exec); code != "" {
+		oc = errOutcome(400, code, "member types")
 	} else {
 		oc = connectHandler{p}.authenticate(&dispatchCtx{exec: exec, conn: c, included: env.Included})
 	}
@@ -1436,8 +1382,12 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 	}
 	go func() {
 		if cc.serve != nil {
+			// A dialed session a peer serves is one of its live sessions: Shutdown closes it
+			// (§4.0), and nothing else need hold it (dispatch-outbound's third-peer dial leaves
+			// it open, 2026-12-10).
+			cc.serve.trackLive(tio, true)
 			tio.readLoop(executeServer(cc.serve, c, tio))
-			cc.serve.trackDialed(tio, false)
+			cc.serve.trackLive(tio, false)
 		} else {
 			tio.readLoop(func(env Envelope) {
 				// A peer that serves nothing refuses like any other (§4.1): no handler.
@@ -1491,9 +1441,6 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 	sc.Established()
 	c.established = true
 	cc.remotePeerID = cc.expectPeer
-	if cc.serve != nil && !tio.hasEnded() {
-		cc.serve.trackDialed(tio, true) // §6.8 open_connection_only reads it (openSessionWith)
-	}
 	cc.capability = token
 	cc.granterPeer = granterPeer
 	cc.capSignature = capSig

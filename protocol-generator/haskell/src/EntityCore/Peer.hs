@@ -70,8 +70,8 @@ module EntityCore.Peer
   , dispatch
   , internalErrorResponse
   , outboundDispatch
-  , openSessionTo
-  , parseOpenConnectionOnly
+  , Dialer
+  , transportProfilesFor
   , OutboundResult (..)
   , responseMalformed
   , maxDeadlineMs
@@ -150,11 +150,14 @@ data Peer = Peer
     -- (core -F F1, 2026-12-07: the per-identity @peerHandshakeLive@ slot is gone with
     -- §4.2's "at most one live handshake token per remote identity", which -F withdraws;
     -- a mint revokes nothing, 'mintGrantFor'.)
-  , peerOpenSessions :: TVar [(Text, Text, Conn)]
-    -- ^ core 0.8.4.13 §6.8 @open_connection_only@ (-I): every ESTABLISHED session, in
-    -- either direction, as (remote peer_id, session id, its state) — what a marked
-    -- outbound dispatch may ride ('openSessionTo'). Kept beside the @system/connection@
-    -- record and by the same two calls ('recordConnection'); in memory only.
+  , peerDialer :: IORef (Maybe Dialer)
+    -- ^ how a dispatch reaches a peer that is not the caller: dial @address@ (a
+    -- channel-prefixed @host:port@, 'EntityCore.Transport.parseDialAddress') expecting
+    -- @peer_id@, answering the established session.
+    -- Installed by the transport when the peer serves ('EntityCore.Transport.acceptLoopOn');
+    -- 'Nothing' (no transport) means no peer but the caller can be reached.
+    -- (Replaced, 2026-12-10: @peerOpenSessions@, the -I open-session index a marked
+    -- dispatch rode; core 0.8.4.15 -O removes -I from the core, and nothing else read it.)
   }
 
 -- | §4.10 (e)–(h) (0.8.3.26): the pre-authentication bounds, each finite and
@@ -351,26 +354,12 @@ responseMalformed root =
       Just (VText c) -> not (T.null c)
       _ -> False
 
--- | core 0.8.4.13 §6.8 @open_connection_only@ (-I): the session a marked outbound
--- dispatch to @target@ may ride — "carried by a session already established with the
--- target, in either direction" — or 'Nothing', which is @503 no_open_connection@ with
--- no frame sent and nothing dialed (§6.12). The serving session first when its peer
--- is the target; otherwise any established session this peer holds with it, either
--- direction ('peerOpenSessions'). A session counts only when it is established and
--- its outbound seam is up. This looks; it never begins a session.
-openSessionTo :: Peer -> Conn -> Text -> IO (Maybe Conn)
-openSessionTo p serving target = do
-  others <- readTVarIO (peerOpenSessions p)
-  firstUsable (serving : [c | (rid, _, c) <- others, rid == target])
-  where
-    firstUsable [] = pure Nothing
-    firstUsable (c : cs) = do
-      est <- readIORef (connEstablished c)
-      mr <- readIORef (connRemote c)
-      seam <- readIORef (connOutbound c)
-      if est && fmap remotePeerId mr == Just target && isJust seam
-        then pure (Just c)
-        else firstUsable cs
+-- | A dial to a named peer: @peer_id@, then the address. 'Right' is the established
+-- session (its outbound seam up, served by this peer's dispatch chain like any other,
+-- §4.1); 'Left' says why the
+-- establishment failed. The initiator's §4.7 checks are the dialer's: a responder
+-- whose proof names any other peer ends the session with no byte sent.
+type Dialer = Text -> String -> IO (Either String Conn)
 
 -- | What one outbound EXECUTE through the §6.11 reentry seam came to.
 data OutboundResult
@@ -1564,10 +1553,6 @@ initiatorAuthenticate p chan binding remote requestId = do
 recordConnection :: Peer -> Conn -> Text -> Text -> Bool -> IO ()
 recordConnection p conn session address active = do
   mremote <- readIORef (connRemote conn)
-  -- -I: the in-memory index of open sessions moves with the record ('openSessionTo').
-  atomically $ modifyTVar' (peerOpenSessions p) $ \ss ->
-    [e | e@(_, sid, _) <- ss, sid /= session]
-      ++ [(remotePeerId r, session, conn) | active, Just r <- [mremote]]
   case mremote of
     Nothing -> pure ()
     Just remote -> do
@@ -3392,20 +3377,9 @@ parseDeadlineMs prm = case field prm "deadline_ms" of
     | otherwise -> Right (Just d)
   Just _ -> Left "deadline_ms must be a positive integer"
 
--- | core 0.8.4.13 §6.8 @open_connection_only@ (-I), as the conformance scaffold
--- carries it: @open_connection_only: true@ in dispatch-outbound's params marks the
--- handler's OWN outbound sub-request ("added by a handler to a sub-request it
--- dispatches"). Absent or @false@: no mark. Any other value is @400 invalid_params@,
--- nothing sent: the field is in no authored contract yet, and reading a malformed
--- restriction as absent would widen (keystone's choice, stated).
-parseOpenConnectionOnly :: Entity -> Either Text Bool
-parseOpenConnectionOnly prm = case field prm "open_connection_only" of
-  Nothing -> Right False
-  Just (VBool b) -> Right b
-  Just _ -> Left "open_connection_only must be a boolean"
-
--- | dispatch-outbound — originate exactly one outbound EXECUTE via §6.11 reentry
--- back to the caller, return the downstream response verbatim (generic relay).
+-- | dispatch-outbound — originate exactly one outbound EXECUTE, back to the caller via
+-- §6.11 reentry, or (keystone decision, 2026-12-10) to a third peer the target names by
+-- dialing it ('dialThirdPeer'); return the downstream response verbatim (generic relay).
 dispatchOutboundHandler ::
   Peer -> Conn -> Entity ->
   Entity ->                 -- this handler's OWN grant, as dispatch VALIDATED it (§6.8)
@@ -3467,7 +3441,6 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
             -- §7a.1b (R-h): a malformed or unhonourable deadline_ms is refused before
             -- anything leaves the peer, whatever the triple says.
             | Left why <- parseDeadlineMs prm -> pure (errMsg 400 "invalid_params" why)
-            | Left why <- parseOpenConnectionOnly prm -> pure (errMsg 400 "invalid_params" why)
             | nPresent /= 0 && nPresent /= 3 ->
                 pure (errMsg 400 "invalid_params" "dispatch-outbound reentry authority is all-or-none")
             | ancestorsPresent && isNothing mancestors ->
@@ -3554,25 +3527,40 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
                         let mdeadline = either (const Nothing) id (parseDeadlineMs prm)
                         -- The ancestors travel with the granters: outboundDispatch puts both
                         -- in the outbound @included@ (§7a.1, 0.8.3.39).
-                        -- core 0.8.4.13 §6.8 (-I): under open_connection_only the
-                        -- sub-request "MUST NOT begin a session (§4), or dial a
-                        -- transport": it rides a session already established with the
-                        -- target, in either direction ('openSessionTo'), or fails 503
-                        -- no_open_connection, caller-side, no frame sent (§6.12). A send
-                        -- that then fails answers as any send does, below; the mark
-                        -- adds no resend. The mark is never placed on the wire: the
-                        -- outbound EXECUTE is built exactly as an unmarked one.
-                        -- (Unmarked, this handler rides the serving session as before —
-                        -- this peer has no dialing road from a dispatch.)
-                        let markOnly = either (const False) id (parseOpenConnectionOnly prm)
-                            sendOn c = outboundDispatch p c target operation inner (Just resource) mcred (ancestors ++ granterPeers) capSignatures mdeadline
+                        -- WHERE THE ONE EXECUTE GOES (keystone decision, 2026-12-10; the
+                        -- GUIDE-CONFORMANCE §7a.1 gap routed by the lead). A target that names
+                        -- the caller's peer, or no peer (peer-relative, or this peer), rides
+                        -- the serving session back to the caller: the §6.11 reentry path,
+                        -- unchanged. A target naming a peer P that is NOT the caller is
+                        -- reached by DIALING P ('dialThirdPeer'): P's transport profiles are
+                        -- read from this peer's own tree, the dial names P (§4.7: the
+                        -- responder's proof must name P, or the session ends with no byte
+                        -- sent), and the EXECUTE is built and sent exactly as on the reentry
+                        -- path. The dialed session is NOT closed after the response (lead's
+                        -- addendum, 2026-12-10: the harness renews down it): it stays a live
+                        -- dialed session served by this peer's dispatch chain (§4.1), ended
+                        -- when the remote closes or the peer stops. No profile, or no
+                        -- establishment, is 503 service_unavailable
+                        -- (the text names no code for a failed establishment; ours, stated).
+                        -- (Until 2026-12-10 every target rode the serving session, so a
+                        -- target naming a third peer was sent to the CALLER; and core
+                        -- 0.8.4.13's -I mode rode an open session or answered a 503 of its
+                        -- own. -I left the core at 0.8.4.15, -O.)
+                        -- The EXECUTE carries NO @resource@ (lead's addendum, 2026-12-10), on
+                        -- both paths: §3.2 makes it optional and echo touches no path. The
+                        -- @system/handler/{pattern}@ value above is this peer's OWN §1.4 gate
+                        -- input, which a target's credential (scoped to the handler it
+                        -- names) does not cover, so a target refused it 403. BEFORE (until
+                        -- 2026-12-10): sent on the wire.
+                        let sendOn c = outboundDispatch p c target operation inner Nothing mcred (ancestors ++ granterPeers) capSignatures mdeadline
+                            thirdPeer = uriPeer /= peerLocal p && Just uriPeer /= fmap remotePeerId mremote
                         mres <-
-                          if markOnly
-                            then openSessionTo p conn targetPeer >>= maybe (pure Nothing) (fmap Just . sendOn)
-                            else Just <$> sendOn conn
+                          if thirdPeer
+                            then dialThirdPeer p uriPeer sendOn
+                            else Right <$> sendOn conn
                         case mres of
-                         Nothing -> pure (errMsg 503 "no_open_connection" "open_connection_only: no session established with the target")
-                         Just res -> case res of
+                         Left why -> pure (errMsg 503 "service_unavailable" why)
+                         Right res -> case res of
                           -- ASCII-ONLY WIRE STRING (see the forbidden_pattern note above): the
                           -- `§6.11` this message used to carry is encoded and sent.
                           -- X-10 (post-0.8.3.24 proposal rev 1, §3.3's 503 row): a generic
@@ -3603,6 +3591,92 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
                             let status = fromMaybe 0 (uintField (envRoot env) "status")
                                 resultCbor = fromMaybe (VMap []) (field (envRoot env) "result")
                              in pure (ok (makeEntity "primitive/any" (VMap [(VText "status", VUInt status), (VText "result", resultCbor)])))
+
+-- | dispatch-outbound to a peer @pid@ that is not the caller (keystone decision,
+-- 2026-12-10): read @pid@'s transport profiles from this peer's OWN tree
+-- ('transportProfilesFor'), try each in order until one establishes a session with
+-- @pid@ through this peer's own dialer ('peerDialer'), send the one EXECUTE over it
+-- (@send@, the reentry path's builder). The session is left open (served, §4.1) after
+-- the response; one whose establishment failed is never kept. 'Left' is the message of the 503: no profile, no dialer, or every
+-- establishment failed (refused, timed out, another peer answering, any §4.7 check).
+-- A session whose responder is not @pid@ is ended by the dialer with no byte sent,
+-- so nothing reaches an impostor. Every message is ASCII (it goes on the wire).
+dialThirdPeer :: Peer -> Text -> (Conn -> IO OutboundResult) -> IO (Either Text OutboundResult)
+dialThirdPeer p pid send = do
+  addrs <- transportProfilesFor p pid
+  mdial <- readIORef (peerDialer p)
+  case (addrs, mdial) of
+    ([], _) -> pure (Left ("no transport profile for the target peer under system/peer/transport/: nothing was dialed"))
+    (_, Nothing) -> pure (Left "this peer has no dialer: nothing was dialed")
+    (_, Just dial) -> tryEach dial addrs []
+  where
+    tryEach :: Dialer -> [String] -> [Text] -> IO (Either Text OutboundResult)
+    tryEach _ [] errs = pure (Left ("could not establish a session with the target peer: " <> T.intercalate "; " (reverse errs)))
+    tryEach dial (a : rest) errs = do
+      r <- dial pid a
+      case r of
+        Left e -> tryEach dial rest (T.filter (\c -> c >= ' ' && c <= '~') (T.pack (a ++ ": " ++ e)) : errs)
+        Right c -> Right <$> send c
+
+-- | The dial addresses of @pid@'s transport profiles, in EXTENSION-NETWORK §6.5.1a's
+-- order. The profiles are read from this peer's own tree at
+-- @system/peer/transport/{h}/{profile-id}@, @{h}@ the lowercase hex of @pid@'s
+-- @system/peer@ identity entity's content hash (core §3.13's table, §4's
+-- @system/peer/transport@ paragraph). That entity is recovered from an identity-form
+-- Ed25519 @pid@; a @pid@ it cannot be recovered from has no profile here. Only
+-- @system/peer/transport/tcp@ is dialed (the one transport this peer speaks); a profile
+-- that fails §6.5.1's field rules ('tcpProfileAddress') is skipped, never repaired.
+-- Ordered by @(priority asc, profile-id lex)@, @priority@ absent = 100 and @0@ for
+-- the reserved id @primary@.
+transportProfilesFor :: Peer -> Text -> IO [String]
+transportProfilesFor p pid = case parsePeerId (TE.encodeUtf8 pid) of
+  Right (PeerIdParts 0x01 0x00 pk) | BS.length pk == 32 -> do
+    let prefix = "/" <> peerLocal p <> "/system/peer/transport/" <> hexOf (entHash (peerEntityOfPubkey pk)) <> "/"
+    bound <- Store.bindingsUnder (peerStore p) prefix
+    let found =
+          [ (prio, pidSeg, addr)
+          | (path, e) <- bound
+          , let pidSeg = T.drop (T.length prefix) path
+          , not (T.null pidSeg)
+          , not ("/" `T.isInfixOf` pidSeg)
+          , Just (prio, addr) <- [tcpProfileAddress pidSeg e]
+          ]
+    pure [addr | (_, _, addr) <- sortOn (\(pr, sg, _) -> (pr, sg)) found]
+  _ -> pure []
+
+-- | One @system/peer/transport/tcp@ profile (EXTENSION-NETWORK §6.5.1, §6.5.1a,
+-- §6.5.2a) as @(priority, dial address)@, or 'Nothing' when it fails the field rules:
+-- the seven required members present and of their types; @transport_type@ equal to
+-- the type's suffix (D5: "Decoders MUST reject a mismatch"); @endpoint@ a map whose
+-- one @url@ is @tcp://host:port@ (D4); @channel@ absent (= @ecs@) or one of @ecs@,
+-- @tls13@, @plain@ ("A dialer speaks only the binding a profile names"); @priority@
+-- absent or an unsigned integer. The inner @peer_id@ is required but NOT compared
+-- with @pid@ (D7: "self-description and is not evidence") — the position named it,
+-- and §4.7 proves who answers.
+tcpProfileAddress :: Text -> Entity -> Maybe (Word64, String)
+tcpProfileAddress profileId e = do
+  _ <- if entType e == "system/peer/transport/tcp" then Just () else Nothing
+  _ <- textField e "peer_id"
+  tt <- textField e "transport_type"
+  _ <- if tt == "tcp" then Just () else Nothing
+  url <- field e "endpoint" >>= (`mapGet` "url") >>= \case VText u -> Just u; _ -> Nothing
+  _ <- field e "supported_ops" >>= \case VArray xs | all isTextV xs -> Just (); _ -> Nothing
+  _ <- textField e "freshness"
+  _ <- field e "nonce_required" >>= \case VBool _ -> Just (); _ -> Nothing
+  _ <- textField e "cap_flow"
+  chan <- case field e "channel" of
+    Nothing -> Just "ecs"
+    Just (VText c) | c `elem` ["ecs", "tls13", "plain"] -> Just c
+    _ -> Nothing
+  prio <- case field e "priority" of
+    Nothing -> Just (if profileId == "primary" then 0 else 100)
+    Just (VUInt n) -> Just n
+    _ -> Nothing
+  hostPort <- T.stripPrefix "tcp://" url
+  _ <- if T.null hostPort || "/" `T.isInfixOf` hostPort then Nothing else Just ()
+  pure (prio, T.unpack (chan <> "://" <> hostPort))
+  where
+    isTextV v = case v of VText _ -> True; _ -> False
 
 -- ── carried material persists nothing (D8; post-0.8.3.25 S-10 rev 9) ──────────
 --
@@ -4043,6 +4117,9 @@ dispatch p conn env = do
                   -- -41-B G4: the author under a format this peer does not run, named
                   -- (the signature step's).
                   ReqUnsupportedFormat -> pure (errOc 400 "unsupported_content_hash_format")
+                  -- core 0.8.4.14 -L: the author's key_type unverifiable, the signature
+                  -- step's 400 (never 401).
+                  ReqUnsupportedKeyType -> pure (errMsg 400 "unsupported_key_type" "the request's author has a key_type this peer does not verify")
                   ReqAuthnFail -> pure (errOc 401 "authentication_failed")
                   -- Spike §4 step 3: the author's deadline, after the signature
                   -- and before the capability check (§5.5's predicate: expired at
@@ -4061,6 +4138,9 @@ dispatch p conn env = do
                   -- an address inside the chain included. BEFORE (until 2026-12-09):
                   -- answered with the author's, above the deadline.
                   ReqChainUnsupportedFormat -> pure (errOc 400 "unsupported_content_hash_format")
+                  -- core 0.8.4.14 -L: a single-sig granter in the chain, named, a chain
+                  -- refusal (after the author's deadline).
+                  ReqChainUnsupportedKeyType -> pure (errMsg 400 "unsupported_key_type" "a capability link's granter has a key_type this peer does not verify")
                   ReqUnresolvable -> pure (errOc 401 "unresolvable_grantee")
                   ReqChainTooDeep -> pure (errOc 400 "chain_depth_exceeded")
                   ReqAuthzDeny -> pure (errOc 403 "capability_denied")
@@ -4341,9 +4421,9 @@ createPeer seed seedPolicy conformance = do
   identity <- either error pure (identityOfSeed seed)
   store <- Store.newStore
   admission <- newAdmission
-  sessions <- newTVarIO []
+  dialer <- newIORef Nothing
   let localPeer = idPeerId identity
-      p = Peer identity store localPeer seedPolicy conformance admission sessions
+      p = Peer identity store localPeer seedPolicy conformance admission dialer
   -- local identity entity in the store (root-granter resolution)
   Store.putEntity store (idPeerEntity identity)
   -- §9.5 type floor (render-from-model seam; minimal seed at S3, A-HS-009)

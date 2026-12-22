@@ -1007,18 +1007,6 @@ extension Peer {
             }
             deadlineMs = ms
         }
-        // core 0.8.4.12 -I (§6.8 `open_connection_only`), the scaffold's spelling: the oracle sets
-        // `open_connection_only: true` in params and this handler MARKS ITS OWN OUTBOUND
-        // SUB-REQUEST. (That param is in no authored contract yet — keystone logs it.) A present
-        // value that is not a boolean is `400 invalid_params`, before anything is sent. `false`
-        // removes nothing: a context that already carries the mark keeps it (no handler removes it).
-        var openConnectionOnly = ctx.openConnectionOnly
-        if let v = p.mapValue("open_connection_only") {
-            guard case let .bool(b) = v else {
-                return try errorResponse(requestID: requestID, status: 400, code: "invalid_params")
-            }
-            if b { openConnectionOnly = true }
-        }
         // The triple is ALL-OR-NONE (§7a.1): all three present selects the PRESENTED
         // arm, all three absent selects the AMBIENT arm, and a PARTIAL set is 400
         // invalid_params — a partial credential is malformed, not ambient. An empty
@@ -1075,33 +1063,55 @@ extension Peer {
             return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
         }
 
-        // THE ROUTE (core 0.8.4.12 -I, §6.8 / §6.12). Unmarked: the §6.13b reentry seam, the
-        // session the request arrived on, as before. MARKED (`open_connection_only`): the
-        // sub-request MUST NOT begin a session or dial — this peer never dials from here anyway —
-        // and rides a session ALREADY ESTABLISHED with its target, in either direction: the
-        // inbound one when the target is the peer at its other end (a peer-relative target is
-        // the caller, §6.11's seam), else another established session with the target
-        // (`openSessionSeam`). With none it fails `503 no_open_connection`, caller-side: no frame
-        // is sent and no session is begun. A send over the chosen session that fails answers as
-        // any send does (below: `connection_broken`, `recv_timeout`, `session_closing`), never
-        // `no_open_connection`, and is not resent.
+        // THE ROUTE (keystone decision 2026-12-10; GUIDE-CONFORMANCE §7a.1 names only the first).
+        //   * `target` peer-relative, or naming the peer at the other end of the session this
+        //     request arrived on (the caller, §6.13b), or this peer → the §6.11 reentry seam, the
+        //     inbound session, as before.
+        //   * `target` naming another peer P → this peer DIALS P with its own dialer, at P's
+        //     transport profile read from the LOCAL tree (`system/peer/transport/{h}/`, core §4;
+        //     EXTENSION-NETWORK §6.5.1 / §6.5.1a), expecting P: §4.7's initiator checks hold on
+        //     the responder's first frame or the session ends with no byte. One EXECUTE goes out,
+        //     exactly as the reentry would, and the dialed session stays open after the answer.
+        //     No profile, and an establishment that fails for any reason, are `503
+        //     service_unavailable` (the text names no code for either), the message saying which.
+        // BEFORE (until 2026-12-10; core -I's dispatch mark, built at 0.8.4.13, rode here until -O
+        // removed it at 0.8.4.15): every target went out over the inbound session, so a target
+        // naming a third peer was sent to the caller, addressed to the third peer.
         var route = outbound
         var routeAudience = ctx.sessionPeerID
-        if openConnectionOnly {
-            // The authorization gate above resolved the same target (`outboundTargetPeer`), so a
-            // `nil` here cannot be reached; it is refused as no open session, sending nothing.
-            guard let targetPeer = await outboundTargetPeer(target, ctx: ctx) else {
-                return try errorResponse(requestID: requestID, status: 503, code: "no_open_connection")
+        var routeSecure = ctx.sessionSecure
+        var dialed: PeerClient?
+        let outRequestID = Wire.freshRequestID()
+        let peerRelative = Capability.extractPeer(target, localPeerID: identity.peerID) == identity.peerID
+        if !peerRelative, let p = await outboundTargetPeer(target, ctx: ctx), p != ctx.sessionPeerID {
+            let profiles = await transportProfiles(for: p)
+            guard !profiles.isEmpty else {
+                return try errorResponse(requestID: requestID, status: 503, code: "service_unavailable",
+                                         message: "no transport profile for \(p) under system/peer/transport/")
             }
-            if targetPeer == ctx.sessionPeerID {
-                route = outbound
-            } else if let seam = openSessionSeam(to: targetPeer) {
-                route = seam
-                routeAudience = targetPeer
-            } else {
-                return try errorResponse(requestID: requestID, status: 503, code: "no_open_connection")
+            var failures: [String] = []
+            for prof in profiles {
+                do {
+                    dialed = try await outboundDial(prof, expecting: p)
+                    routeSecure = prof.binding.secure
+                    break
+                } catch {
+                    failures.append("\(prof.id): \(error)")
+                }
             }
+            guard let client = dialed else {
+                return try errorResponse(requestID: requestID, status: 503, code: "service_unavailable",
+                                         message: "establishment with \(p) failed: " + failures.joined(separator: "; "))
+            }
+            route = { bytes, deadline in try await client.send(bytes, requestID: outRequestID, deadlineMs: deadline) }
+            routeAudience = p
+            if let old = dialedSessions[p], old !== client { Task { await old.close() } }
+            dialedSessions[p] = client
         }
+        // The dialed session stays open after the answer (lead, 2026-12-10), held above as this
+        // peer's session with P and served by it; closing it left the peer it reached unable to
+        // renew down it (security.renew_served_by_the_dialing_end). It is not reused for the next
+        // dispatch: a newer dial to P replaces it, and the older is closed.
 
         // We AUTHOR the reentry EXECUTE with our own key (author = us == grantee), sign
         // it, and bundle the reentry cap + its granter peers + our author identity + the
@@ -1115,10 +1125,15 @@ extension Peer {
         // bytes, hex — never derived from the inbound one. BEFORE: `requestID + "-reentry"`,
         // so a caller that re-sent its dispatch under the same id had this peer originate the
         // same request_id again, and a kept answer to the first would name the second.
+        // K-09c-3 (core §4.2a): an AUTHORED request sent over a binding that is not secure
+        // (`plain`) carries `expires_at` — the author's deadline, since nothing about the channel
+        // binds the request to it. 60 s past now. BEFORE (until 2026-12-10): never written, so the
+        // receiving end refused every reentry over `plain` 400 invalid_request.
         let outExec = try Wire.buildExecute(
-            requestID: Wire.freshRequestID(), uri: target, operation: op, params: outParams,
+            requestID: outRequestID, uri: target, operation: op, params: outParams,
             author: identity.identityHash, capability: hasCred ? capEnt?.contentHash : nil,
-            resourceTargets: nil, audience: routeAudience)
+            resourceTargets: nil, audience: routeAudience,
+            expiresAt: routeSecure ? nil : nowMillis() + Peer.unprotectedRequestLifetimeMs)
         let execSig = try identity.signatureEntity(target: outExec.hash)
         var execIncluded: [BuiltEntity] = []
         if hasCred, let c = capEnt {
@@ -1198,7 +1213,7 @@ extension Peer {
     /// invalid and the legitimate reentry is refused. The bundle merges them in, plus
     /// whatever the store already holds for the chain.
     /// §1.4 `target_peer` of a sub-dispatch's `target`, ONE reading for the authorization gate
-    /// (`authorizeOutboundSubDispatch`) and the route (`open_connection_only`, core 0.8.4.12 -I):
+    /// (`authorizeOutboundSubDispatch`) and the route (a third peer is dialed, 2026-12-10):
     /// `extract_peer(uri, local_peer_id)`, and where that is the local peer (a peer-relative
     /// target), the CALLER — the destination of the §6.11 seam. The caller's `system/peer`
     /// resolves through the REQUEST'S VIEW (D8); one that does not resolve is `nil`, a refusal —
@@ -1212,6 +1227,98 @@ extension Peer {
         if callerPeer == nil { callerPeer = await store.getByHash(callerHash) }
         guard let cp = callerPeer else { return nil }
         return Capability.peerIDOf(cp)
+    }
+
+    /// The lifetime of an authored request this peer originates over a binding that is not
+    /// secure: its `expires_at` is now + this (core §4.2a; K-09c-3). Generous against skew, short
+    /// enough that a captured request is not replayable for long.
+    static let unprotectedRequestLifetimeMs: UInt64 = 60_000
+
+    /// One dialable `system/peer/transport/tcp` profile (EXTENSION-NETWORK §6.5.2a).
+    struct TransportProfile: Sendable, Equatable {
+        let id: String
+        let priority: UInt64
+        let host: String
+        let port: UInt16
+        let binding: ChannelBinding
+    }
+
+    /// The content hash of the `system/peer` identity entity a peer-id names — the `{h}` of
+    /// `system/peer/transport/{h}/` (core §4, EXTENSION-NETWORK §6.5.1). Derived from the id: an
+    /// Ed25519 id in its declared form (identity multihash) carries its public key, and the
+    /// identity entity is `{public_key, key_type: "ed25519"}` (§3.5). `nil` for any other id.
+    static func identityHash(ofPeerID peerID: String) -> [UInt8]? {
+        guard let id = try? PeerID.parse(peerID), id.keyType == 0x01, id.hashType == 0x00,
+              id.digest.count == 32 else { return nil }
+        return try? Model.make(type: "system/peer", fields: [
+            ("public_key", .bytes(id.digest)), ("key_type", .text("ed25519")),
+        ]).hash
+    }
+
+    /// The `tcp` profiles this peer holds for `peerID` under its OWN tree, at
+    /// `system/peer/transport/{h}/{profile-id}` (position is the authority, EXTENSION-NETWORK
+    /// §6.5.1a D7; the inner `peer_id` is self-description and is not read as evidence), in
+    /// §6.5.1a's order: `(priority asc, profile-id lex)`, `priority` default 100 and `primary`'s
+    /// unset priority 0. A profile is a candidate only when it is a `system/peer/transport/tcp`
+    /// carrying §6.5.1's required fields at their types, a `transport_type` equal to the type's
+    /// suffix (D5: a mismatch is rejected), an `endpoint.url` of the form `tcp://host:port` (D4),
+    /// and a `channel` this peer dials (absent = `ecs`). Anything else is skipped, never repaired.
+    func transportProfiles(for peerID: String) async -> [TransportProfile] {
+        guard let h = Peer.identityHash(ofPeerID: peerID) else { return [] }
+        let dir = "/" + identity.peerID + "/system/peer/transport/" + Hex.encode(h)
+        var out: [TransportProfile] = []
+        for entry in await store.listing(prefix: dir) where entry.hash != nil {
+            guard let e = await store.getAt(path: dir + "/" + entry.segment),
+                  let prof = Peer.tcpProfile(e, id: entry.segment) else { continue }
+            out.append(prof)
+        }
+        return out.sorted { a, b in
+            a.priority != b.priority ? a.priority < b.priority
+                : Array(a.id.utf8).lexicographicallyPrecedes(Array(b.id.utf8))
+        }
+    }
+
+    /// EXTENSION-NETWORK §6.5.1 / §6.5.1a / §6.5.2a on one entity: a dialable `tcp` profile, or nil.
+    static func tcpProfile(_ e: Entity, id: String) -> TransportProfile? {
+        let d = e.data
+        guard e.type == "system/peer/transport/tcp",
+              d.textAt("peer_id") != nil,
+              d.textAt("transport_type") == "tcp",
+              let url = d.mapValue("endpoint")?.textAt("url"),
+              let ops = d.arrayAt("supported_ops"), ops.allSatisfy({ $0.textValue != nil }),
+              d.textAt("freshness") != nil,
+              case .bool = d.mapValue("nonce_required") ?? .null,
+              d.textAt("cap_flow") != nil else { return nil }
+        let priority: UInt64
+        if let pv = d.mapValue("priority") {
+            guard let p = pv.uintValue else { return nil }
+            priority = p
+        } else {
+            priority = id == "primary" ? 0 : 100
+        }
+        let binding: ChannelBinding
+        if let cv = d.mapValue("channel") {
+            guard let c = cv.textValue, let b = ChannelBinding(rawValue: c) else { return nil }
+            binding = b
+        } else {
+            binding = .ecs
+        }
+        guard url.hasPrefix("tcp://") else { return nil }
+        let hostPort = url.dropFirst("tcp://".count)
+        guard let colon = hostPort.lastIndex(of: ":"),
+              let port = UInt16(hostPort[hostPort.index(after: colon)...]), port != 0 else { return nil }
+        let host = String(hostPort[..<colon])
+        guard !host.isEmpty, !host.contains("/") else { return nil }
+        return TransportProfile(id: id, priority: priority, host: host, port: port, binding: binding)
+    }
+
+    /// Dial `prof` with this peer's own dialer, EXPECTING `peerID` (§4.7 *A dial names a peer*):
+    /// the responder is authenticated from its first frame before this peer identifies itself,
+    /// and any failure ends the session with no frame (`PeerClient.establish`). This peer serves
+    /// on the session, so it sends `grant` (§4.4).
+    func outboundDial(_ prof: TransportProfile, expecting peerID: String) async throws -> PeerClient {
+        try await PeerClient.connect(to: prof.port, host: prof.host, binding: prof.binding,
+                                     expecting: peerID, identity: identity, servePeer: self)
     }
 
     func authorizeOutboundSubDispatch(

@@ -82,6 +82,20 @@ ALLOWLIST = {
     # earlier "standalone call to the same .so returns the sender's hash" was true and
     # tested a DIFFERENT FUNCTION than the peer runs. Both halves fixed; the check PASSes.
     #
+    # ---- security/renew_of_an_empty_assembly_is_an_empty_grant, THE 5 M1 PEERS, added 2026-12-10 ----
+    # A DRAFT ROW THE ORACLE ITSELF MARKS NOT-APPLICABLE. Its spec_ref is core -M DRAFT 1 M1, row RENEW-EMPTY-1, which
+    # the pinned 0.8.4.15 text does not contain (tools/draft-rows.toml holds the -M rows that FAIL; this one never
+    # reaches a verdict). It needs a dialing peer whose floor and policy give the harness NOTHING; our seed policy's
+    # floor gives an unknown harness 3 grant entries at authenticate, so the state cannot be built. Its control held
+    # (a policy entry granting one path was renewed with it). THE DISCLOSURE: CONFORMANCE-MATRIX.md's 2026-12-10 note.
+    # REMOVE these five lines when -M folds: the row is then text, and whether our floor should leave a harness with
+    # nothing becomes a question about the text, not the draft.
+    ("go", "security", "renew_of_an_empty_assembly_is_an_empty_grant"),
+    ("haskell", "security", "renew_of_an_empty_assembly_is_an_empty_grant"),
+    ("lean", "security", "renew_of_an_empty_assembly_is_an_empty_grant"),
+    ("ocaml", "security", "renew_of_an_empty_assembly_is_an_empty_grant"),
+    ("swift", "security", "renew_of_an_empty_assembly_is_an_empty_grant"),
+    #
     # ---- connectivity/connect_ping_before_hello, ALL 46 PEERS, added 2026-09-08 (F59) ----
     # NOT A PEER GAP, AND THE REFERENCE PEER SKIPS IT TOO -- which is what locates it
     # upstream rather than in the cohort. §5.1 `ping` is a NETWORK-extension operation; a

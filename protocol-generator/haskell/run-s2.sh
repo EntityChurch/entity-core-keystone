@@ -411,7 +411,18 @@ run() {
 #         carriers); re-pointed in place: LiveSpec R-j (2) (idle oversize now continues),
 #         RestrictionFailClosedSpec's presented-carrier row (Deny -> Allow), the system/
 #         handler floor pin, and five member-types fixtures that omitted params.
-FLOOR="${HS_TEST_FLOOR:-1331}"
+#   1347 = 2026-12-10, the M1 re-pin core 0.8.4.13 -> 0.8.4.15, net +16: + Repin0815Spec 17
+#         (-L: the author's key_type KA1-KA5 + control, a single-sig granter's KG1-KG3 +
+#         control, a multi-granter's uncounted signer KM1 + control, params under an unrun
+#         format at member types PF1-PF3 + control, pre-admission PA) and + LiveSpec 4
+#         (dispatch-outbound to a third peer, keystone decision 2026-12-10: D1 right peer,
+#         D2 an impostor at the address, D3 no profile, D4 profile order and field rules);
+#         - 5 DELETED with -I (core -O removes it at 0.8.4.15): LiveSpec (I1)-(I4),
+#         Repin0813Spec (I6).
+#   1349 = + LiveSpec 2 (the lead's addendum, 2026-12-10: D5 the dialed session stays open
+#         and serves a renew; R1 the reentry EXECUTE carries no resource; D1 re-pointed to
+#         assert no resource on the dial path).
+FLOOR="${HS_TEST_FLOOR:-1349}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

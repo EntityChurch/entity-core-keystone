@@ -337,6 +337,29 @@ public enum Wire {
     /// was typed as "a map" and no deeper, so `resource: {targets: 5}` reached
     /// `check_permission`, which skipped the resource dimension for it (`ResourceTarget`).
     public static func executeMistyped(_ root: Entity) -> Bool {
+        memberTypesRefusal(root) == "invalid_request"
+    }
+
+    /// §5.2's member-types step as ONE verdict (core -L, 0.8.4.14): `nil` (every member has its
+    /// declared type and `params` binds), `"invalid_request"` (a member mistyped, absent where
+    /// required, or a `params` whose hash does not bind), or `"unsupported_content_hash_format"`
+    /// — a `params` whose `content_hash` is under a format this peer does not run (its OWN set,
+    /// `runs_format` §7.2, never what a session advertised), which cannot be bound. MALFORMED
+    /// WINS: that last answer is given only when every other member is well-typed, a
+    /// `content_hash` that does not decode included. All 400. BEFORE (until 2026-12-10): such a
+    /// `params` was a hash that did not bind, `400 invalid_request`.
+    public static func memberTypesRefusal(_ root: Entity) -> String? {
+        if executeMistypedBody(root) { return "invalid_request" }
+        if root.type == executeType, let ch = root.data.mapValue("params")?.mapValue("content_hash")?.bytesValue,
+           Capability.hashRead(ch) == .unrun {
+            return "unsupported_content_hash_format"
+        }
+        return nil
+    }
+
+    /// Every member's type; a `params` under an unrun format counts as well-typed here (its
+    /// verdict is `memberTypesRefusal`'s, after this). `false` for a root that is not an EXECUTE.
+    private static func executeMistypedBody(_ root: Entity) -> Bool {
         guard root.type == executeType else { return false }
         let d = root.data
         guard case .map = d else { return true }
@@ -365,7 +388,7 @@ public enum Wire {
                 guard let h = v.bytesValue, Capability.hashRead(h) != .malformed else { return true }
             }
         }
-        if let v = d.mapValue("params"), !isBoundCoreEntity(v) { return true }
+        if let v = d.mapValue("params"), !isBoundCoreEntity(v), !isUnrunFormatCoreEntity(v) { return true }
         if let v = d.mapValue("resource"), !isResourceTarget(v) { return true }
         if let v = d.mapValue("bounds"), !isBounds(v) { return true }
         if let v = d.mapValue("deliver_to"), !isDeliverySpec(v) { return true }
@@ -392,6 +415,15 @@ public enum Wire {
               let ch = v.mapValue("content_hash")?.bytesValue,
               let computed = try? ContentHash.contentHash(formatCode: 0x00, type: t, data: data) else { return false }
         return ch.elementsEqual(computed)
+    }
+
+    /// A `core/entity` whose members are all at their types and whose `content_hash` DECODES under
+    /// a format this peer does not run (core -L): it cannot be bound here, and it is not
+    /// malformed — `memberTypesRefusal` answers it `unsupported_content_hash_format`.
+    static func isUnrunFormatCoreEntity(_ v: CBORValue) -> Bool {
+        guard isMap(v), v.mapValue("type")?.textValue != nil, v.mapValue("data") != nil,
+              let ch = v.mapValue("content_hash")?.bytesValue else { return false }
+        return Capability.hashRead(ch) == .unrun
     }
 
     /// `system/protocol/resource-target` (§3.2): `targets` required, `exclude` optional.

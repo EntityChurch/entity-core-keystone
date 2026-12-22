@@ -79,6 +79,7 @@ import qualified K07iSpec
 import qualified RoundESpec
 import qualified K08lSpec
 import qualified Repin0813Spec
+import qualified Repin0815Spec
 
 main :: IO ()
 main = hspec $ do
@@ -159,3 +160,4 @@ main = hspec $ do
   RoundESpec.spec
   K08lSpec.spec
   Repin0813Spec.spec
+  Repin0815Spec.spec

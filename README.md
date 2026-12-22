@@ -159,7 +159,7 @@ architecture, never patched here. They are gitignored local tools, not committed
   **`--profile core` is the gating profile.**
 
 Every published number is **anchored on a content digest with its full breakdown** — the `go` peer
-reads `1059 · 0F — 597P/332W/0F/130S @ c9e73748…` (its core figure, without the 130 out-of-profile skips, `929 · 0F`) — never a bare percentage, and never a commit hash ([ADR-0012]
+reads `1083 · 10F — 609P/330W/10F/134S @ b35e97eb…`, every one of the ten a declared check for a draft proposal the pinned text does not yet contain (its core figure, without the 134 out-of-profile skips, `949`, with the same ten) — never a bare percentage, and never a commit hash ([ADR-0012]
 Amendment 1: published commits are authored fresh at the release boundary, so a hash from our
 internal history resolves for no outside reader, while a digest of the oracle's own check set
 survives it — `CONFORMANCE-MATRIX.md` §"The pin" carries the full anchor set). A skip counts as a failure. A peer measured on a different set of
@@ -218,7 +218,7 @@ subdirectory, never an in-place edit.
 
 | Input | Path |
 |---|---|
-| **The spec** — 3 normative files, the conformance-suite document, plus the channel bindings | `protocol-generator/shared/spec-data/v0.8.4.13/` (the one current text; `v0.8.4.11` is kept while the lower tiers catch up to it, `v0.8.0` only because the codec C-ABI contract cites into it, and `v0.8.2.11` because one conformance tool is derived from it) |
+| **The spec** — 3 normative files, the conformance-suite document, plus the channel bindings | `protocol-generator/shared/spec-data/v0.8.4.15/` (the one current text; `v0.8.4.11` is kept while the lower tiers catch up to it, `v0.8.0` only because the codec C-ABI contract cites into it, and `v0.8.2.11` because one conformance tool is derived from it) |
 | **Conformance / diagnostic vectors** — ECF codec, crypto-agility, type-registry corpora | `protocol-generator/shared/test-vectors/{ecf-conformance,crypto-agility,type-registry}/` |
 
 The spec snapshot is a verbatim, byte-for-byte, SHA-256-pinned copy with provenance in its own
@@ -234,7 +234,7 @@ target, not a normative pin, and says so in its own changelog.
 ## Conformance state, honestly
 
 The cohort is measured at **two** pins, by the tier policy: tier M1 (5 peers) at the current
-1059-check set `c9e73748…`, against the spec snapshot `v0.8.4.13`, which folds into the `0.8.4` release the amendments on what a withdrawal
+1083-check set `b35e97eb…`, against the spec snapshot `v0.8.4.15`, 0-FAIL outside ten checks for draft proposals that the pinned text does not yet contain, each declared by name (measured 2026-12-10). `v0.8.4.15` is `v0.8.4.13` with an unsupported key type refused at the author and the granter, and the open-connection-only dispatch rule removed. Earlier, from 2026-12-09, the then-current 1059-check set `c9e73748…` against `v0.8.4.13`, which folds into the `0.8.4` release the amendments on what a withdrawal
 reaches, what a fresh token revokes, which peer a path grant is scoped to, that every link of a capability chain is a capability token, the order of a request's authorization tests, one definition per type, the type handler's `validate` types, a dispatch that may only travel over an open connection, the handler type's `expression`, and the order of a capability chain's passes (measured 2026-12-09; the three opt-in checks for the open-connection rule are not in the set, because the harness cannot yet drive them at a core-only peer; earlier, from 2026-12-08, the 1044-check set `d69f55d0…` against `v0.8.4.11`, re-measured 2026-12-08 at an oracle corrected so that five checks can fail what they name, two checks added: a pattern that matches nothing refused in any grant entry, bare listing entries, each core type exactly as defined, and a cut frame answered by how it was cut; earlier that day at the then-current 1042-check set `1e33e6ce…`, at an oracle that required those types where the handler is registered, the same 1042 checks; earlier that day against `v0.8.4.10`, after two fixes, no check moving; first measured 2026-12-07, with the session in the core profile; the
 then-current 1040-check set `bfafe19e…` earlier that day, without the last; the then-current 1033-check set `65b94fde…` earlier that day, without the last; the then-current 1028-check set
 `920cb19d…`, against `v0.8.4` plus the final draft of one proposed amendment on what a peer answers before a connection is

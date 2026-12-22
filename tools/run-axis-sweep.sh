@@ -303,11 +303,10 @@ fi
 # -- `ps --format {{.Mounts}}` prints the CONTAINER-side path and can never fire)
 # and never on the command line, which is the standing `pgrep -f` trap.
 if command -v podman >/dev/null 2>&1; then
-  HOLDERS="$(podman ps -q 2>/dev/null | xargs -r podman inspect \
-               --format '{{.Id}} {{.Config.Image}} {{range .Mounts}}{{.Source}} {{end}}' 2>/dev/null \
-             | awk -v r="$REPO_ROOT" 'index($0, r) { printf "    %.12s  %s\n", $1, $2 }')"
+  . "$REPO_ROOT/tools/relabel-holders.sh"
+  HOLDERS="$(relabel_holders "$REPO_ROOT")"
   if [ -n "$HOLDERS" ]; then
-    echo "$AXIS-sweep: REFUSING TO START — another container already holds this repo:" >&2
+    echo "$AXIS-sweep: REFUSING TO START — a container that can relabel this repo holds it (no label=disable):" >&2
     echo "$HOLDERS" >&2
     echo "" >&2
     echo "  Two containers relabeling the same host path with ':Z' race. The loser" >&2

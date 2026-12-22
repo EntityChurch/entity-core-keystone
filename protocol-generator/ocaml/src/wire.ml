@@ -142,8 +142,8 @@ let make_connect_execute ~(request_id : string) ~(operation : string) ~(params :
          (Cbor.Text "params", Model.to_cbor params) ])
 
 let make_execute ~(request_id : string) ~(uri : string) ~(operation : string)
-    ~(params : Model.entity) ?(resource : Cbor.t option) ~(author : string) ?(audience : string option)
-    ?(capability : string option) () : Model.entity =
+    ~(params : Model.entity) ?(resource : Cbor.t option) ?(expires_at : int64 option) ~(author : string)
+    ?(audience : string option) ?(capability : string option) () : Model.entity =
   require_request_id request_id;
   if names_connect_path uri then invalid_arg "Wire.make_execute: a connect EXECUTE is built by make_connect_execute (no author)";
   Model.make ~typ:"system/protocol/execute"
@@ -155,7 +155,10 @@ let make_execute ~(request_id : string) ~(uri : string) ~(operation : string)
           (Cbor.Text "author", Cbor.Bytes author) ]
         @ (match audience with Some a -> [ (Cbor.Text "audience", Cbor.Text a) ] | None -> [])
         @ (match capability with Some c -> [ (Cbor.Text "capability", Cbor.Bytes c) ] | None -> [])
-        @ (match resource with Some r -> [ (Cbor.Text "resource", r) ] | None -> [])))
+        @ (match resource with Some r -> [ (Cbor.Text "resource", r) ] | None -> [])
+        (* core §4.2a: an unprotected request carries `expires_at` (K-09c-3; the caller
+           decides whether its binding protects it). *)
+        @ (match expires_at with Some e -> [ (Cbor.Text "expires_at", Cbor.Uint e) ] | None -> [])))
 
 (* system/protocol/error result entity (§3.3). *)
 let error_result ?message (code : string) : Model.entity =

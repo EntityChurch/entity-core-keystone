@@ -18,6 +18,8 @@ module EntityCore.Wire
   , salvageUriOperation
   , salvageIsResponse
   , executeMistyped
+  , executeParamsUnrun
+  , executeMemberRefusal
   , senderRefusal
   , isConnectPath
     -- * §4.11 pre-admission refusals (0.8.2.25)
@@ -165,13 +167,49 @@ isDeliverySpec m = isMapV m && req "uri" isText m && opt "operation" isText m
 -- | §3.2 @params@: a @core/entity@ — a non-empty text @type@, @data@, and a
 -- @content_hash@ byte string that binds @{type, data}@ (§1.8; D-2: "@params@ is an
 -- entity whose @content_hash@ binds it").
+--
+-- core 0.8.4.14 -L: a @content_hash@ under a format this peer does not run is NOT a
+-- typing failure here — it "cannot be bound, and is refused [at member types], 400
+-- unsupported_content_hash_format, never as a hash that does not bind", and only once
+-- every member is well-typed ('executeMemberRefusal'). So such a @params@ is typed
+-- (its @type@, @data@ and a hash that DECODES) and the format test is the next one.
+-- BEFORE (until 2026-12-10): 'entityOfCbor' refused it, and it was 400 invalid_request.
 isBindingEntity :: Value -> Bool
 isBindingEntity v =
   isMapV v
     && req "type" (\t -> case t of VText s -> not (T.null s); _ -> False) v
     && req "data" (const True) v
     && req "content_hash" isBytes v
-    && either (const False) (const True) (entityOfCbor v)
+    && (either (const False) (const True) (entityOfCbor v) || req "content_hash" isUnrunHash v)
+
+-- | §1.2's @unsupported_format(h)@ (core 0.8.4.13 §5.2): @h@ decodes ('isDecodingHash':
+-- the format varint in its one encoding and a non-empty digest), is not @ZERO_HASH@
+-- (whose code is @0x00@), and names a format code this peer does not run — every
+-- code but @0x00@, ECFv1-SHA-256, the one this peer computes ('entityOfCbor').
+isUnrunHash :: Value -> Bool
+isUnrunHash v = case v of
+  VBytes b | isDecodingHash v, Right (code, _) <- varintDecode b -> code /= 0x00
+  _ -> False
+
+-- | core 0.8.4.14 -L (§5.2 *How deep member types goes*, §3.2's @params@ row, §5.2a,
+-- §4.7 step 1a): an EXECUTE whose @params.content_hash@ is under a format this peer
+-- does not run (its OWN set, never one a session advertised or negotiated). Judged
+-- only after 'executeMistyped' passes ("Malformed wins").
+executeParamsUnrun :: Entity -> Bool
+executeParamsUnrun e =
+  entType e == "system/protocol/execute"
+    && maybe False (\pv -> req "content_hash" isUnrunHash pv) (field e "params")
+
+-- | §5.2's member-types step whole, as one code: every member typed first
+-- ('executeMistyped', @invalid_request@), then a @params@ under an unrun format
+-- (@unsupported_content_hash_format@). Read at admission on an established session and
+-- at @authenticate@'s place before establishment, so @connect:renew@ and every other
+-- EXECUTE share it (§4.7 step 1a: "every EXECUTE path shares this one rule").
+executeMemberRefusal :: Entity -> Maybe Text
+executeMemberRefusal e
+  | executeMistyped e = Just "invalid_request"
+  | executeParamsUnrun e = Just "unsupported_content_hash_format"
+  | otherwise = Nothing
 
 -- | §1.6 SHOULD bound — 16 MiB.
 maxFrame :: Int

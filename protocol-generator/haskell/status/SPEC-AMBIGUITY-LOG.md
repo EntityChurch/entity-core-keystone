@@ -756,3 +756,48 @@ LiveSpec's -I block. Readings (ours, each fail-closed, each for arch to overrule
 - **§4.11, the oversize frame.** After establishment the declared body is skipped and the session continues
   whether or not anything is in flight (the text permits closing only after establishing nothing admitted is
   outstanding; this peer's in-flight count drops at its own write, which is not the caller's view).
+
+## 2026-12-10 — the M1 re-pin core `0.8.4.13 → 0.8.4.15`: readings taken where the text did not decide
+
+Built: core -L (folded at `0.8.4.14`: §1.5 *Where this binds*, §5.2 step 2 and *The order*, §5.5 per link and
+multi-granter, §5.2 *How deep member types goes*, §4.7 step 1a, §4.11's pre-admission row); -O (`0.8.4.15`)
+removed -I, so the three -I readings of the 2026-12-09 entry above are WITHDRAWN with the mode (nothing replaces
+them); and dispatch-outbound to a third peer (keystone decision, 2026-12-10, with the lead's addendum). Tests:
+`test/Repin0815Spec.hs`, LiveSpec's third-peer block (D1-D5, R1). Readings (ours, each for arch to overrule):
+
+- **A-HS-0815-1 — `verifies_key_type` of an absent or non-text `key_type`.** §1.5 names a Reserved or unlisted
+  STRING; the §5.2 / §5.5 pseudocode tests `author.data.key_type` (resp. the granter's) as it stands. We read an
+  absent or non-text `key_type` as one the peer does not verify: the author's is `400 unsupported_key_type` at the
+  signature step, a single-sig granter's the same at its link, a multi-granter signer's is not counted. (The
+  alternatives, `401` as an identity that cannot sign, or `400 invalid_request` as a malformed `system/peer`, have
+  no step in the order to sit at.) Row (KA4).
+- **A-HS-0815-2 — "named, at that link".** The granter's refusal is the code `unsupported_key_type` with a message
+  saying a link's granter is unverifiable; the link is not identified by hash in the result. The text does not say
+  what names it.
+- **A-HS-0815-3 — what "every member is well-typed" covers for `params`.** A `params` whose `type` is absent or
+  empty, or whose `data` is absent, or whose `content_hash` does not decode, is `400 invalid_request` even when its
+  `content_hash` is under an unrun format (malformed wins, row (PF2)). "Unrun" is §5.2's `unsupported_format`:
+  decodes, not `ZERO_HASH`, code not `0x00` (this peer's only format). The rule is judged at admission, so it binds
+  every EXECUTE on an established session (`connect:renew` included) and `authenticate`'s place before
+  establishment.
+- **A-HS-0815-4 — dispatch-outbound to a third peer, the profile.** Read from this peer's own tree at
+  `system/peer/transport/{h}/{profile-id}`, `{h}` the hex of P's identity entity hash, recovered from an
+  identity-form Ed25519 `peer_id` (any other form has no profile here: `503`). Only `system/peer/transport/tcp` is
+  dialed. A profile missing any of EXTENSION-NETWORK §6.5.1's seven required members or with one of the wrong type,
+  whose `transport_type` is not `tcp`, whose `endpoint.url` is not `tcp://host:port`, whose `channel` is not one of
+  `ecs` / `tls13` / `plain` (absent = `ecs`), or whose `priority` is not an unsigned integer is SKIPPED, never
+  repaired. The inner `peer_id` is required but not compared with P (§6.5.1a D7: "self-description and is not
+  evidence"); §4.7's initiator check is what proves who answers. Order `(priority asc, profile-id lex)`, `primary`
+  unset = 0, else 100.
+- **A-HS-0815-5 — dispatch-outbound to a third peer, the codes and the clock.** No profile, no dialer, or no
+  establishment over every profile (refused, timed out, a responder proving another peer, any §4.7 check) is
+  `503 service_unavailable` with a message saying which; the text names no code for a failed establishment. The
+  establishment runs under the dial's own §4.10(i) bound (10 s); `deadline_ms` bounds the EXECUTE only, from its
+  send, as on the reentry path. A target naming this peer's own id rides the reentry path, as a peer-relative one
+  does (unchanged).
+- **A-HS-0815-6 — the dialed session after the response (lead's addendum).** Left open and served by this peer's
+  dispatch chain (§4.1), ended when the remote closes or the peer stops; never pooled for a later dispatch-outbound
+  (each third-peer dispatch dials). A failed establishment keeps nothing.
+- **A-HS-0815-7 — `resource` on the outbound EXECUTE (lead's addendum).** Not sent, on either path: the
+  `system/handler/{pattern}` target is this peer's own §1.4 gate input. (BEFORE: sent, and a target whose credential
+  names only the handler refused it `403`.)

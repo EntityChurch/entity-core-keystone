@@ -114,9 +114,12 @@ lean_exe conformance where
 
 -- S3 pure verdict-core faithfulness selftest (§5.4 matcher + §5.6 attenuation).
 -- Links the codec .so because Model.make computes content_hashes over the FFI.
+-- Test code only, so its C is compiled at -O0: at Lean's default -O3, clang spent 623 s on one core on Selftest's
+-- one generated C file (measured 2026-12-10, 15,356 lines in one module). The shipping targets keep -O3.
 @[default_target]
 lean_exe selftest where
   root := `Selftest
+  moreLeancArgs := #["-O0"]
   moreLinkArgs := #["-L/codec", "-lentitycore_codec", "/usr/lib64/libssl.so.3", "/usr/lib64/libcrypto.so.3", "-Wl,--allow-shlib-undefined"]
 
 -- S3 peer host — the runnable validate-peer target (Transport + Peer + crypto).

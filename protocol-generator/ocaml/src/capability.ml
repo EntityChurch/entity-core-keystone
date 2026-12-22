@@ -1496,6 +1496,10 @@ let verifying_signers ~resolve_fn (cap : Model.entity) (mg : multi_granter)
          else
            match resolve_fn s with
            | None -> acc
+           (* core 0.8.4.14 §5.5 (-L): "if not verifies_key_type(candidate_identity.data.key_type):
+              continue ; not counted (§1.5)" -- and nothing is refused for it.
+              PLANT P-L3 (refuse the chain instead): test/m1_r15.ml "L3" rows red. *)
+           | Some signer_peer when not (Identity.verifies_key_type signer_peer) -> acc
            | Some signer_peer ->
                if signature_verifies ~target:cap.Model.hash ~signer_id:s ~signer:signer_peer included then s :: acc
                else acc)
@@ -1602,6 +1606,10 @@ let holds_issuance_record ~local_peer ~store (h : string) : bool =
    held marker on a link -- answered 403 capability_revoked in the chain step, and no
    record without a marker [Chain_denied], both ahead of scope and validity. *)
 type chain_verdict = Chain_ok | Chain_denied | Chain_expired | Chain_not_yet_valid
+  (* core 0.8.4.14 §5.5 (-L): a single-sig `granter` on a non-root link whose key_type this
+     peer does not verify -- 400 unsupported_key_type, named, at that link (§1.5). A ROOT's
+     is root trust's 403 first (peer_id_of is null, §7.4). *)
+  | Chain_unsupported_key_type
 
 (* A WELL-FORMED system/hash (B5): a minimal varint format code this peer knows the
    digest length of (0x00 SHA-256, 0x01 SHA-384), exactly that many digest bytes, and
@@ -1728,6 +1736,7 @@ let chain_verdict ?root_peer ?(carried = false) ~local_peer ~store (capability :
       else begin
         let n = List.length chain in
         let ok = ref true in
+        let key_type_refused = ref false in
         List.iteri
           (fun i current ->
             if !ok then begin
@@ -1740,11 +1749,21 @@ let chain_verdict ?root_peer ?(carried = false) ~local_peer ~store (capability :
               (match Model.bytes_field current "granter" with
                | Some gh ->
                    (match resolve_fn gh with
+                    (* core 0.8.4.14 §5.5 (-L): "if not verifies_key_type(granter.data.key_type):
+                       return DENY ; 400 unsupported_key_type, named (§1.5)" -- after the
+                       granter resolves, before its signature; the link's later tests are
+                       not asked (the first failing test decides, §5.2).
+                       BEFORE (until 2026-12-10): the signature simply did not verify (no
+                       verifier for the key type), 403 capability_denied.
+                       PLANT P-L2: drop this arm -> test/m1_r15.ml "L2" rows red. *)
+                    | Some granter when not (Identity.verifies_key_type granter) ->
+                        ok := false; key_type_refused := true
                     | Some granter ->
                         if not (signature_verifies ~target:current.Model.hash ~signer_id:gh ~signer:granter included) then
                           ok := false
                     | None -> ok := false)
                | None -> ok := false);
+              if not !key_type_refused then begin
               (* B5 (rev 8, kept): an absent, zero or malformed grantee is 401
                  unresolvable_grantee; a WELL-FORMED one that does not resolve through the
                  request's view denies the link (the leaf's was already matched with the
@@ -1777,10 +1796,11 @@ let chain_verdict ?root_peer ?(carried = false) ~local_peer ~store (capability :
                        of delegated links only. *)
                 | _ -> ok := false
               end
+              end
              end
             end)
           chain;
-        if not !ok then Chain_denied
+        if not !ok then (if !key_type_refused then Chain_unsupported_key_type else Chain_denied)
         else
           (* S-8 on every link, the root included: §5.5's four tests ([link_validity_at], the
              created_at test first -- E6), each link on the one clock sample [f].
@@ -1874,6 +1894,9 @@ type req_verdict =
   (* -41-B G4: an address the request path resolves is under a hash format this peer does
      not run: 400 unsupported_content_hash_format, named. *)
   | Req_unsupported_format
+  (* core 0.8.4.14 §5.2 steps 2 and 3 (-L): the author's, or a single-sig granter's,
+     key_type is one this peer does not verify: 400 unsupported_key_type (§1.5). *)
+  | Req_unsupported_key_type
   (* BEFORE (2026-11-19 -> 11-27): [Req_revoked], -K DRAFT 2's chain-step
      capability_revoked. Gone with [Chain_revoked] (0.8.3.34 §5.2 step 4b). *)
 
@@ -1965,6 +1988,12 @@ let verify_request ?(deadline_passed = false) ~local_peer ~store (env : Model.en
   | _ -> (
   match author_h, Option.bind author_h (fun a -> Model.included_get env a) with
   | None, _ | _, None -> Req_authn_fail
+  (* core 0.8.4.14 §5.2 step 2 (-L): "if not verifies_key_type(author.data.key_type): return
+     INVALID(unsupported_key_type) ; 400, §1.5" -- once the author resolves, before its
+     signature: a key the peer cannot verify is never read as a bad signature (401).
+     BEFORE (until 2026-12-10): no verifier for the key type, so 401 authentication_failed.
+     PLANT P-L1: drop this arm -> test/m1_r15.ml "L1" rows red. *)
+  | Some _, Some author when not (Identity.verifies_key_type author) -> Req_unsupported_key_type
   | Some author_hash, Some author ->
       if not (signature_verifies ~target:exec.hash ~signer_id:author_hash ~signer:author included) then Req_authn_fail
       else if deadline_passed then Req_request_expired
@@ -2007,6 +2036,7 @@ let verify_request ?(deadline_passed = false) ~local_peer ~store (env : Model.en
                 | `Ok _ -> (
                     match chain_verdict ~carried:true ~local_peer ~store capability included with
                     | Chain_denied -> Req_authz_deny
+                    | Chain_unsupported_key_type -> Req_unsupported_key_type
                     | Chain_expired -> Req_expired
                     | Chain_not_yet_valid -> Req_not_yet_valid
                     | Chain_ok -> Req_allow)))))
@@ -2093,7 +2123,7 @@ let target_minted_presented ~(local_peer : string) ~(target_peer : string) ~stor
       try
         match chain_verdict ~root_peer:target_peer ~local_peer ~store cred included with
         | Chain_ok | Chain_expired | Chain_not_yet_valid -> true
-        | Chain_denied -> false
+        | Chain_denied | Chain_unsupported_key_type -> false
       with
       | (Store.Storage_error _ | Store.Storage_full _) as e -> raise e
       | _ -> false

@@ -246,9 +246,18 @@ def executeFieldsTyped (exec : Entity) : Bool :=
   let isTextArray (v : Value) : Bool := match v with | .array xs => xs.all isText | _ => false
   let member (m : Value) (k : String) (ok : Value → Bool) : Bool :=
     match mapGet m k with | none => true | some v => ok v
+  -- core -L (0.8.4.14, §5.2 *How deep member types goes*): a `params` whose `content_hash` is
+  -- under a format this peer does not run is WELL-TYPED here (its hash decodes); it cannot be
+  -- bound, and is refused after every member has typed, `400 unsupported_content_hash_format`
+  -- (`paramsUnrunFormat`, asked by the caller). Malformed wins: a hash that does not decode, or
+  -- a run format at the wrong width, is still `invalid_request` here. BEFORE (until 2026-12-10):
+  -- an unrun format failed this test, `400 invalid_request`.
   let isBoundEntity (v : Value) : Bool :=
     match v with
-    | .map _ => (match wireEntityE v with | .ok _ => true | .error _ => false)
+    | .map _ => (match wireEntityE v with
+                 | .ok _ => true
+                 | .error .unsupportedHashFormat => true
+                 | .error _ => false)
     | _ => false
   let isResourceTarget (v : Value) : Bool :=
     match v with
@@ -283,6 +292,17 @@ def executeFieldsTyped (exec : Entity) : Bool :=
     && is "resource" isResourceTarget
     && is "bounds" isBounds
     && is "deliver_to" isDelivery
+
+/-- Core -L (0.8.4.14, §5.2 member types, §3.2's `params` row, §4.7 step 1a): asked only of an
+EXECUTE that `executeFieldsTyped` accepted — is its `params`' `content_hash` under a format this
+peer does not run (its OWN set, `wireHashForm`; never one a session advertised)? Then it is
+`400 unsupported_content_hash_format`, at member types, and never "a hash that does not bind". -/
+def paramsUnrunFormat (exec : Entity) : Bool :=
+  match field exec "params" with
+  | some v@(.map _) => (match wireEntityE v with
+                        | .error .unsupportedHashFormat => true
+                        | _ => false)
+  | _ => false
 
 /-- §4.2a / §1.4: is `uri` a CONNECTION PATH, in any spelling — `system/protocol/connect`,
 `/{peer}/system/protocol/connect`, `entity://{peer}/system/protocol/connect`? This is the

@@ -853,10 +853,16 @@ let () =
   M1_k08l.k08l ~check;
   (* 2026-12-09: the M1 re-pin 0.8.4.11 -> 0.8.4.13 -- -K K1 (the carrier of a caveat is not
      denied for it), -K K2 (the chain step's passes), -J (register records `expression`;
-     dispatch runs only it), -I (open_connection_only), §6.9a item 4's seed records, member
+     dispatch runs only it), -I (its I rows deleted 2026-12-10, -O), §6.9a item 4's seed records, member
      types' presence, revoke's other zero spellings, NEVER_MATCH at request, nine-byte
      varints at three sites (test/m1_r13.ml). Item 11 is m1_rules R-j's rewritten rows. *)
   M1_r13.r13 ~check;
+  (* 2026-12-10: the M1 re-pin 0.8.4.13 -> 0.8.4.15 -- core -L (an author's / a single-sig
+     granter's key_type this peer does not verify: 400 unsupported_key_type; a multi-granter
+     does not count it; params under an unrun format at member types; pre-admission and keep
+     rows), -O (m1_r13's I rows deleted), dispatch-outbound's third-peer dial (keystone
+     decision) and K-09c-3's expires_at on plain (test/m1_r15.ml). *)
+  M1_r15.r15 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1166,7 +1172,10 @@ let () =
      m1_d41 F9; m1_k07f H-3's tree-written handler carries `expression`.
      Red first: "selftest: 39 of 3416 FAILED" (36 m1_r13 rows + R-j 2 + S13 1) and
      type-registry 53/54 (system/handler). Plants in m1_r13's header. *)
-  let floor = 3416 in
+  (* 3465 = 3416 - 19 + 68 (2026-12-10, the M1 re-pin 0.8.4.13 -> 0.8.4.15: test/m1_r15.ml 68 --
+     L1 13, L2 9, L3 3, L4 15, L5 5, L6 3, D 17, E 3). DELETED: m1_r13's I rows (19), -I left the
+     core at 0.8.4.15 (-O); their names are in m1_r15's header. Plants in m1_r15's header. *)
+  let floor = 3465 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

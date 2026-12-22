@@ -351,3 +351,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   Arch has recorded the tool defect against its inbox. **Enforcement point, not yet built:**
   `watermark-scan --sending` should refuse when `git branch --show-current` is not `dev`. First
   occurrence: anti-pattern, candidate for that check.
+
+- **"GO" IN A PACKET TO GO MEANS GO'S REPO TO THE READER, EVEN WHEN WE MEANT OUR GENERATED GO PEER.**
+  2026-12-10: our `-09-c` §2 tabled the M1 sites that omit `expires_at` under `plain`, and its row `go` cited
+  `Peer.outboundDispatch` — our `protocol-generator/go/` peer. Go read it as a claim about `entity-core-go`, checked
+  its own `Connection.Execute` (which signs `expires_at` on every non-secure binding), and spent a paragraph of
+  `-10-a` correcting the row. **Mechanism:** one of our five M1 peers shares its name with a counterpart seat, and
+  inside our tree "go" always means the generated peer, so nothing reads as ambiguous to the writer. **Rule:** in
+  anything sent out, an M1 peer is `go (generated)` and the seat is `entity-core-go`; the same holds for `rust` and
+  `python` against `entity-core-rust` and `entity-core-py`. **Enforcement point, not yet built:** `watermark-scan
+  --sending` could flag a bare `| go |` / `| rust |` / `| python |` table cell in a new packet. First occurrence:
+  anti-pattern, candidate for that check.

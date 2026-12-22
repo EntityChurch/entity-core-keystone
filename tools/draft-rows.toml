@@ -1,0 +1,79 @@
+# draft-rows.toml — oracle rows an M1 report is allowed to FAIL because they test a DRAFT, not the pinned text.
+#
+# This file is the ONLY way an M1 report may carry a FAIL, and every entry is a deliberate act: it names the row,
+# the draft it tests, and the peers it fails at. tools/draft-rows-gate.py (in `make lint`) holds it to the reports:
+#   - an M1 report FAIL that is not declared here is an ERROR (a real failure);
+#   - a declared row that does not FAIL at a peer it names is an ERROR (it passes, warns, or left the oracle:
+#     the exclusion has outlived its reason, so delete the entry);
+#   - a declared draft that the M1 peers' pinned snapshot has FOLDED is an ERROR (it is text now: build it).
+# The oracle runs every row and the reports keep every FAIL. Nothing here passes `-exclude` to the oracle,
+# because `-exclude` deletes a check from the report and a deleted row is a forgotten one.
+#
+# Why it exists (operator, 2026-12-10): go's oracle carries rows for drafts it builds ahead of the fold, and our
+# rule is vendor, then implement (arch -09-e §1; arch -09-f: the security drafts "reach us at their fold").
+# Adding an entry is a decision; record who made it and when.
+#
+# `fold_marker` is how the draft is named in a snapshot MANIFEST's **Spec version:** paragraph when it folds
+# (e.g. "core `-N`"). The gate looks for it there, in the snapshot every M1 peer's spec_pin names.
+
+decided = "operator, 2026-12-10: pin go e76822a4 for 0.8.4.15; its -N/-M DRAFT 1 rows are not M1's to build until they fold"
+
+[[row]]
+check = "capability.caveat_mint_request_under_no_delegation_refused"
+draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-1"
+fold_marker = "core `-N`"
+peers = ["go", "haskell", "lean", "ocaml", "swift"]
+
+[[row]]
+check = "capability.caveat_mint_configure_under_no_delegation_refused"
+draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-2"
+fold_marker = "core `-N`"
+peers = ["go", "haskell", "lean", "ocaml", "swift"]
+
+[[row]]
+check = "capability.caveat_mint_request_carries_the_depth_that_remains"
+draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-3"
+fold_marker = "core `-N`"
+peers = ["go", "haskell", "lean", "ocaml", "swift"]
+
+[[row]]
+check = "capability.caveat_mint_request_lifetime_within_the_ttl"
+draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-4"
+fold_marker = "core `-N`"
+peers = ["go", "haskell", "lean", "ocaml", "swift"]
+
+[[row]]
+check = "capability.caveat_mint_request_depth_from_an_ancestor"
+draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-5"
+fold_marker = "core `-N`"
+peers = ["go", "haskell", "lean", "ocaml", "swift"]
+
+[[row]]
+check = "capability.caveat_mint_handshake_under_a_configured_entry_carries_its_depth"
+draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-6"
+fold_marker = "core `-N`"
+peers = ["go", "haskell", "lean", "ocaml", "swift"]
+
+[[row]]
+check = "security.response_to_another_author_carries_the_responders_identity"
+draft = "core PROPOSAL-POST-0.8.4-M DRAFT 1 M2, row RESP-IDENT-1"
+fold_marker = "core `-M`"
+peers = ["go", "haskell", "lean", "ocaml", "swift"]
+
+[[row]]
+check = "security.refusal_to_another_author_carries_the_responders_identity"
+draft = "core PROPOSAL-POST-0.8.4-M DRAFT 1 M2, row RESP-IDENT-2"
+fold_marker = "core `-M`"
+peers = ["go", "haskell", "lean", "ocaml", "swift"]
+
+[[row]]
+check = "tree_operations.put_removal_answers_zero_hash"
+draft = "core PROPOSAL-POST-0.8.4-M DRAFT 1 M4, row PUT-RESULT-2"
+fold_marker = "core `-M`"
+peers = ["go", "haskell", "lean", "ocaml", "swift"]
+
+[[row]]
+check = "tree_operations.put_answers_the_bound_hash_as_a_system_hash"
+draft = "core PROPOSAL-POST-0.8.4-M DRAFT 1 M4, row PUT-RESULT-1"
+fold_marker = "core `-M`"
+peers = ["go"]

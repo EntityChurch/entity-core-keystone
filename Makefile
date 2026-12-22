@@ -197,6 +197,10 @@ lint:
 	@# reported but do not fail the gate (disclosed debt, matrix §3); the gated set is
 	@# the publishable one, so this can only ratchet tighter.
 	@python3 tools/check-set-gate.py --tracked --quiet
+	@# An M1 report may FAIL only the oracle rows tools/draft-rows.toml declares (drafts the pinned text has not
+	@# folded; operator 2026-12-10). Errors on an undeclared FAIL, on a declared row that stops failing, and on a
+	@# declared draft the pinned snapshot has folded. Regression suite: `python3 tools/draft-rows-gate.py --self-test`.
+	@python3 tools/draft-rows-gate.py --quiet
 	@# Core -K's restart row cannot run in the oracle's census (a validator cannot restart a peer it
 	@# did not launch), so tools/k-probe/ measures it across two harness runs under one peer key.
 	@# Arch asked for it standing (A-17e-3): every M1 peer carries status/K-PROBE-REPORT.json taken
@@ -361,6 +365,7 @@ lint:
 	@python3 tools/doc-standard-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: doc-standard-gate — re-run: python3 tools/doc-standard-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/cost/harvest.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: cost-harvest — re-run: python3 tools/cost/harvest.py --self-test" >&2; exit 1; }
 	@python3 tools/watermark-scan.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: watermark-scan — re-run: python3 tools/watermark-scan.py --self-test" >&2; exit 1; }
+	@python3 tools/draft-rows-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: draft-rows-gate — re-run: python3 tools/draft-rows-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/kprobe-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: kprobe-gate — re-run: python3 tools/kprobe-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/s3-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: s3-gate — re-run: python3 tools/s3-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/vendor-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: vendor-gate — re-run: python3 tools/vendor-gate.py --self-test" >&2; exit 1; }

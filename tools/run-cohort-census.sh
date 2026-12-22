@@ -463,11 +463,10 @@ if command -v podman >/dev/null 2>&1; then
   # is exactly what the first cut of this guard did: it reported "no holders" with
   # fifteen containers running and then lost the report write anyway. `inspect` is
   # the only place the host SOURCE appears. Measured, not assumed.
-  HOLDERS="$(podman ps -q 2>/dev/null | xargs -r podman inspect \
-               --format '{{.Id}} {{.Config.Image}} {{range .Mounts}}{{.Source}} {{end}}' 2>/dev/null \
-             | awk -v r="$REPO_ROOT" 'index($0, r) { printf "    %.12s  %s\n", $1, $2 }')"
+  . "$REPO_ROOT/tools/relabel-holders.sh"
+  HOLDERS="$(relabel_holders "$REPO_ROOT")"
   if [ -n "$HOLDERS" ]; then
-    echo "census: REFUSING TO START — another container already holds this repo:" >&2
+    echo "census: REFUSING TO START — a container that can relabel this repo holds it (no label=disable):" >&2
     echo "$HOLDERS" >&2
     echo "" >&2
     echo "  Two containers relabeling the same host path with ':Z' race. Every check" >&2

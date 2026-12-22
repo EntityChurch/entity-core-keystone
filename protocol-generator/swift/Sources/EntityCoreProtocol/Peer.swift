@@ -102,20 +102,18 @@ public final class HandlerContext: @unchecked Sendable {
     /// every context dispatch builds (a wire request always serves its caller). Distinct from
     /// `handlerGrant`, which is the TARGET handler's own grant.
     public let ownBehalfGrant: Entity?
-    /// core 0.8.4.12 -I (§6.8 `open_connection_only` `[MUST]`): while set, an outbound dispatch
-    /// made under this context MUST NOT begin a session or dial; it rides a session already
-    /// established with its target, in either direction, or fails `503 no_open_connection`
-    /// (§6.12). Every sub-request dispatched under the context inherits it and no handler removes
-    /// it. It is NEVER on the wire: every context dispatch builds for an inbound EXECUTE starts
-    /// without it (`false`), whatever the EXECUTE carries.
-    public let openConnectionOnly: Bool
+    /// Whether the session this request arrived on runs a SECURE binding (§4.0: `ecs`, `tls13`;
+    /// `plain` is not). An authored request this peer originates over that session carries
+    /// `expires_at` when it is not (§4.2a) — the outbound sub-dispatch reads it here (K-09c-3).
+    /// `true` for an internal context, which has no session and originates nothing.
+    public let sessionSecure: Bool
     init(execute: Entity, included: [HashKey: Entity], pattern: String, suffix: String,
          resourceTarget: Capability.ResourceTarget?, callerIdentityHash: [UInt8]?,
          callerCapability: Entity?, handlerGrant: Entity? = nil,
          serveBound: [Capability.GrantEntry]?, callerFrame: String? = nil, outbound: OutboundDispatch?,
          sessionPeerID: String? = nil, matchedGrant: Capability.GrantEntry? = nil,
-         ownBehalfGrant: Entity? = nil, openConnectionOnly: Bool = false) {
-        self.openConnectionOnly = openConnectionOnly
+         ownBehalfGrant: Entity? = nil, sessionSecure: Bool = true) {
+        self.sessionSecure = sessionSecure
         self.execute = execute; self.included = included; self.pattern = pattern
         self.suffix = suffix; self.resourceTarget = resourceTarget
         self.callerIdentityHash = callerIdentityHash; self.callerCapability = callerCapability
@@ -140,6 +138,12 @@ public actor Peer {
     /// handler, read+cleared by `dispatch` into the DispatchResult (N5 result-side
     /// included preservation). Actor-isolated, so no race.
     var pendingIncluded: [BuiltEntity] = []
+
+    /// Sessions `dispatch-outbound` dialed to a third peer (keystone decision, 2026-12-10). Each
+    /// stays open after its answer, served by this peer (§4.1), so the peer it reached can use it
+    /// (a renew down the dialed session, RENEW-DIALER-1). One per peer: a newer dial to the same
+    /// peer replaces and closes the older, so holding them is bounded by the peers named.
+    var dialedSessions: [String: PeerClient] = [:]
 
     // (Rev-11 M1 round, 2026-10-11: the case-(b) per-revoker quota, the root-grantee
     // quota, the multi-granter audience switch and the key-revocation cache are DELETED,
@@ -640,7 +644,6 @@ public actor Peer {
         let s = Session(); sessions[id] = s; return s
     }
     func dropSession(_ id: Int) async {
-        sessionSeams[id] = nil
         guard let s = sessions.removeValue(forKey: id) else { return }
         await recordEnded(s)
     }
@@ -681,34 +684,13 @@ public actor Peer {
     /// The INITIATOR's half of establishment: its `authenticate` answered 200, after it had
     /// authenticated the responder from the first frame (§4.7). From here an EXECUTE the
     /// responder sends on the session is served like any other (§4.1 symmetry).
-    func establishInitiatorSession(_ id: Int, remotePeerID: String, remoteIdentityHash: [UInt8],
-                                   outbound: OutboundDispatch? = nil) async {
+    func establishInitiatorSession(_ id: Int, remotePeerID: String, remoteIdentityHash: [UInt8]) async {
         let s = session(id)
         s.role = .initiator
         s.established = true
         s.remotePeerID = remotePeerID
         s.remoteIdentityHash = remoteIdentityHash
-        if let o = outbound { sessionSeams[id] = o }
         await recordEstablished(s)
-    }
-
-    /// core 0.8.4.12 -I: each ESTABLISHED session's outbound seam (the transport's "send an
-    /// EXECUTE over this session and await its answer"), by session id, whichever end began it.
-    /// Set when the session establishes, removed when it is dropped. Read only by
-    /// `openSessionSeam`, which is how an outbound dispatch under `open_connection_only` finds a
-    /// session already established with its target instead of beginning one.
-    private var sessionSeams: [Int: OutboundDispatch] = [:]
-
-    /// The seam of a session ALREADY ESTABLISHED with `peerID`, in either direction (§6.8
-    /// `open_connection_only`), or `nil` — never a dial. Lowest session id first, so the choice
-    /// is stable.
-    func openSessionSeam(to peerID: String) -> OutboundDispatch? {
-        for id in sessionSeams.keys.sorted() {
-            guard let s = sessions[id], s.established, !s.ended, s.remotePeerID == peerID,
-                  let seam = sessionSeams[id] else { continue }
-            return seam
-        }
-        return nil
     }
 
     /// A fresh session id for an initiator session. Negative, so it can never collide with a
@@ -821,9 +803,6 @@ public actor Peer {
         // §3.13: a session that just established gets its `system/connection` entry, written
         // before the response goes out.
         if sess.established, sess.connectionPath == nil { await recordEstablished(sess) }
-        // -I: the session's outbound seam, known once it is established (the responder's half;
-        // the initiator's is `establishInitiatorSession`'s), for `open_connection_only`'s route.
-        if sess.established, sessionSeams[connID] == nil, let o = outbound { sessionSeams[connID] = o }
         return DispatchResult(response: response, included: included)
     }
 
@@ -867,8 +846,8 @@ public actor Peer {
         // at dispatch, so an in-process caller meets the same order. Before establishment an
         // `authenticate` refused here is refused as §4.7 refuses an `authenticate` — 400, and
         // the transport then ends the session (it is not established).
-        if Wire.executeMistyped(root) {
-            return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
+        if let code = Wire.memberTypesRefusal(root) {
+            return (try? errorResponse(requestID: reqID, status: 400, code: code)) ?? fallbackError()
         }
 
         // The session's own operations (§4.2, §4.2a): system/protocol/connect. §4.7's refusal
@@ -955,6 +934,8 @@ public actor Peer {
             return (try? errorResponse(requestID: reqID, status: 400, code: "chain_depth_exceeded")) ?? fallbackError()
         case .unsupportedFormat:
             return (try? errorResponse(requestID: reqID, status: 400, code: "unsupported_content_hash_format")) ?? fallbackError()
+        case .unsupportedKeyType:
+            return (try? errorResponse(requestID: reqID, status: 400, code: "unsupported_key_type")) ?? fallbackError()
         case .allow:
             break
         }
@@ -1104,7 +1085,8 @@ public actor Peer {
             execute: root, included: env.included, pattern: handlerPatternRel, suffix: resolved.suffix,
             resourceTarget: resourceTarget, callerIdentityHash: root.data.bytesAt("author"),
             callerCapability: caller, handlerGrant: ownGrant, serveBound: bound, callerFrame: granterFrame,
-            outbound: outbound, sessionPeerID: sess.remotePeerID, matchedGrant: matched)
+            outbound: outbound, sessionPeerID: sess.remotePeerID, matchedGrant: matched,
+            sessionSecure: sess.channel.secure)
         return await invokeHandler(pattern: handlerPatternRel, operation: operation, requestID: reqID, ctx: ctx)
     }
 
@@ -1548,6 +1530,11 @@ public actor Peer {
         // the caller proves who it is on the wire, not by store reference). Absent
         // from included → authentication-class failure (401), not a store fallback.
         guard let authorEntity = env.included(author) else { return .authDeny }
+        // core -L (0.8.4.14, §1.5 *Where this binds*, §5.2 step 2): an `author` whose `key_type`
+        // this peer does not verify (§7.3) — Reserved and unlisted strings included — is `400
+        // unsupported_key_type`, at the signature step, never `401`. BEFORE (until 2026-12-10): no
+        // signature verified under it, `401 authentication_failed`.
+        guard Capability.verifiesKeyType(authorEntity.data.textAt("key_type")) else { return .unsupportedKeyType }
         // D-5 (amendment DRAFT 2): ANY signature over the root by `author` that verifies
         // suffices; every other signature over the root is ignored. BEFORE: the FIRST signature
         // over the root in `included`'s (hash-table) order was taken and then required to be the

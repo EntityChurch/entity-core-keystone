@@ -175,17 +175,6 @@ type dispatchCtx struct {
 	// which no request and no wire route reaches.
 	ownBehalf    bool
 	handlerGrant Entity
-
-	// openConnectionOnly is §6.8's `open_connection_only` (core 0.8.4.12 -I): while set,
-	// an outbound dispatch made under this context MUST NOT begin a session or dial — it
-	// rides a session already established with its target (openSessionWith) or fails 503
-	// no_open_connection. It is NEVER read from the wire: every context runChain and the
-	// connect route build leave it false ("an inbound EXECUTE starts a context without
-	// it"). A handler that dispatches under a marked context passes it on, and none
-	// clears it. This peer's one outbound dispatch is dispatch-outbound's, which also
-	// marks its own sub-request when its params ask (GUIDE scaffold); it has no internal
-	// sub-dispatch and no deliver_to delivery, so there is no other inheritor today.
-	openConnectionOnly bool
 }
 
 // accessAuthority is §14.4's `authority_of_this_access(request, ctx)` (core -F Am. 5
@@ -636,11 +625,27 @@ func (p *Peer) outboundDispatch(c *conn, uri, operation string, params Entity, c
 	opts := []execOpt{
 		withAuthor(p.identity.IdentityHash()),
 		withAudience(c.remotePeerID), // §3.2: required with author — the session's peer
-		withResource(resource),
+	}
+	if resource.Kind == cbor.KindMap {
+		opts = append(opts, withResource(resource))
 	}
 	ambient := len(granterPeers) == 0 && len(capSigs) == 0
 	if !ambient {
 		opts = append(opts, withCapability(capability.Hash))
+	}
+	// K-09c-3 (core §4.2a): an authored request sent over a binding that is not secure
+	// carries `expires_at` — the receiver refuses one without it (400 invalid_request, the
+	// structure step). The deadline ClientConnection.BuildExecute signs in, or the
+	// caller's deadline_ms when that is longer, so the request does not expire while this
+	// peer still waits on it (SPEC-AMBIGUITY-LOG A-GO-0815-4).
+	// BEFORE (until 2026-12-10): this sender never set it, so every reentry it made over
+	// `plain` was refused at the target's structure step.
+	if !session.Secure(c.channel) {
+		lifetime := DefaultRequestLifetime
+		if deadline > lifetime {
+			lifetime = deadline
+		}
+		opts = append(opts, withExpiresAt(nowMillis()+uint64(lifetime/time.Millisecond)))
 	}
 	exec := MakeExecute(requestID, uri, operation, params, opts...)
 	execSig := p.identity.SignEntity(exec)
@@ -1051,6 +1056,11 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if verdict == VerdictAuthorUnsupportedFormat {
 		return errOutcome(400, "unsupported_content_hash_format", "author")
 	}
+	// Core -L (0.8.4.14 §5.2 step 2): an author whose key_type this peer does not verify,
+	// at the signature step — so before the deadline, and never 401.
+	if verdict == VerdictAuthorUnsupportedKeyType {
+		return errOutcome(400, "unsupported_key_type", "author")
+	}
 	// K-29-1 AL-1 (carried-request §3: "signature (401) → the author's deadline → chain
 	// linkage, signatures, attenuation and caveats"): the author's deadline is judged
 	// immediately after the request's own signature (an unauthenticated sender learns
@@ -1072,6 +1082,10 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 		// -41-B G4: an address the chain step resolves, under a format this peer does
 		// not run — named, never looked up or read as a miss.
 		return errOutcome(400, "unsupported_content_hash_format", "")
+	case VerdictUnsupportedKeyType:
+		// Core -L (§5.2 step 3 item 4): a single-sig granter in the chain whose key_type
+		// this peer does not verify — a chain-step refusal, after the deadline.
+		return errOutcome(400, "unsupported_key_type", "granter")
 	case VerdictExpired:
 		deferred, hasDeferred = errOutcome(403, "capability_expired", ""), true
 	case VerdictNotYetValid:

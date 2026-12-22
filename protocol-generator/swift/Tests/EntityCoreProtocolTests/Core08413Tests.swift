@@ -9,8 +9,9 @@
 //   J    §3.7 / §6.1 step 2 / §6.2 `process_registration` / §6.8 item 1: `system/handler.expression`
 //        records the expression `register` saw; dispatch runs only it (else 403 permission_denied,
 //        no evaluator); an unbound `expression_path` stays 501.
-//   I    §6.8 `open_connection_only` / §6.12 `no_open_connection` (0.8.4.12), through the
-//        dispatch-outbound scaffold (`open_connection_only: true` in its params).
+//   (I    §6.8's dispatch mark and §6.12's code for it (0.8.4.12): REMOVED from the core by -O at
+//        0.8.4.15, and its three rows with it — see Core08415Tests' header. The failed-send row
+//        stays, unmarked: it is §6.12's, not -I's.)
 //   SEED §6.9a item 4: a detached-signature seed entry is written with its issuance record; this
 //        peer writes no tree-as-trust-root seed entry.
 //   MT   §5.2 member types: an EXECUTE missing `request_id`, `uri`, `operation` or `params` is 400
@@ -28,11 +29,7 @@
 //         with-a-child rows go `.allow`.
 //   P-K2  the pass-1 M3 loop in `verifyChainDetailed` removed → K2 answers `.unsupportedFormat`.
 //   P-J   `expressionAdmission` always `.proceed` → the mismatch / recorded-none rows go 501.
-//   P-I   the `open_connection_only` param ignored → the no-session and other-session rows are
-//         sent over the inbound seam, not 503 / not over the target's session.
-//   P-I2  a failed send under the mark answered `no_open_connection` → the failed-send row is red.
-//   P-I3  the inbound context read a wire member `open_connection_only` → the never-on-the-wire row
-//         answers 503.
+//   (P-I, P-I2, P-I3: removed with -I at 0.8.4.15.)
 //   P-SEED the named seed entries' `recordIssuance` skipped → SEED goes red.
 //   P-MT  the presence loop in `Wire.executeMistyped` removed → the four absent-member rows serve.
 //   P-RZ  the `hashRead` switch in `capabilityRevoke` removed → the four spellings are 200/unexpected_params.
@@ -244,7 +241,7 @@ final class Core08413Tests: XCTestCase {
         expect(try await run(p, "app/j-h", "j-6"), 501, "unsupported_operation", "J: the recorded expression bound again")
     }
 
-    // MARK: - I (§6.8 open_connection_only, §6.12 no_open_connection; through dispatch-outbound)
+    // MARK: - dispatch-outbound fixtures (§6.12's failed send; -I's rows removed at 0.8.4.15)
 
     final class Seam: @unchecked Sendable {
         enum Mode { case answer, broken, timeout }
@@ -271,9 +268,8 @@ final class Core08413Tests: XCTestCase {
 
     /// A dispatch-outbound EXECUTE from `client` targeting `target` (an absolute path in `to`'s
     /// namespace, or peer-relative when `to` is nil — the caller), carrying a credential minted by
-    /// the target peer (PD-2), and `open_connection_only` when given. `rootExtra` is a member added
-    /// to the EXECUTE's own data.
-    func outboundRequest(_ rid: String, to: Identity?, oco: CBORValue?, rootExtra: (String, CBORValue)? = nil)
+    /// the target peer (PD-2). `rootExtra` is a member added to the EXECUTE's own data.
+    func outboundRequest(_ rid: String, to: Identity?, rootExtra: (String, CBORValue)? = nil)
         throws -> (BuiltEntity, BuiltEntity) {
         let targetPeer = to ?? client
         let reentry = try Model.make(type: "system/capability/token", data: .textMap([
@@ -285,13 +281,12 @@ final class Core08413Tests: XCTestCase {
             ("created_at", .uint(1)),
         ]))
         func ent(_ b: BuiltEntity) -> CBORValue { .textMap([("type", .text(b.type)), ("data", b.data)]) }
-        var fields: [(String, CBORValue)] = [
+        let fields: [(String, CBORValue)] = [
             ("target", .text(to.map { "/" + $0.peerID + "/system/validate/echo" } ?? "system/validate/echo")),
             ("operation", .text("echo")), ("value", .textMap([("v", .uint(42))])),
             ("reentry_capability", ent(reentry)), ("reentry_granter", ent(targetPeer.peerEntity)),
             ("reentry_cap_signature", ent(try targetPeer.signatureEntity(target: reentry.hash))),
         ]
-        if let o = oco { fields.append(("open_connection_only", o)) }
         let c = try cap(["system/validate/dispatch-outbound"], ["dispatch"])
         var exec = try execute(rid, "system/validate/dispatch-outbound", "dispatch",
                                params: try Model.make(type: "primitive/any", data: .textMap(fields)), c)
@@ -299,86 +294,17 @@ final class Core08413Tests: XCTestCase {
         return (exec, c)
     }
 
-    /// Establish a session with `who` on `connID` whose seam is `seam` (the responder's half).
-    func establish(_ p: Peer, _ who: Identity, connID: Int, seam: Seam) async throws {
-        let h = (0..<32).map { _ in UInt8.random(in: 0...255) }
-        await p.openSession(connID, binding: h, role: .responder)
-        let r = await p.dispatch(try Wire.decodeEnvelope(try authenticateEnvelope(who, binding: h, requestID: "i-auth-\(connID)")),
-                                 connID: connID, outbound: seam.dispatch)
-        XCTAssertEqual(r.response.entity.data.uintAt("status"), 200, "precondition: \(who.peerID) establishes")
-    }
-
-    func sentAudience(_ s: Seam) -> String? {
-        s.sent.last.flatMap { try? Wire.decodeEnvelope($0) }?.root.data.textAt("audience")
-    }
-
-    func testINoOpenSessionDialsNothing() async throws {
-        let p = try await peer()
-        let inbound = Seam()
-        let (e, c) = try outboundRequest("i-1", to: third, oco: .bool(true))
-        expect(try await send(p, e, c, outbound: inbound.dispatch), 503, "no_open_connection",
-               "I: marked, no session with the target")
-        XCTAssertEqual(inbound.sent.count, 0, "I: no frame was sent")
-        // CONTROL — the same request unmarked is sent (over the §6.13b seam, as before).
-        let (e2, c2) = try outboundRequest("i-1c", to: third, oco: nil)
-        expect(try await send(p, e2, c2, outbound: inbound.dispatch), 200, nil, "I CONTROL: unmarked")
-        XCTAssertEqual(inbound.sent.count, 1, "I CONTROL: the unmarked request went out")
-        // A non-boolean mark is the params' fault, before anything is sent.
-        let (e3, c3) = try outboundRequest("i-1n", to: third, oco: .uint(1))
-        expect(try await send(p, e3, c3, outbound: inbound.dispatch), 400, "invalid_params", "I: open_connection_only: 1")
-        XCTAssertEqual(inbound.sent.count, 1, "I: the refused request sent nothing")
-    }
-
-    func testIOpenSessionCarriesInEitherDirection() async throws {
-        let p = try await peer()
-        let inbound = Seam(), toThird = Seam(), toFourth = Seam()
-        // The inbound session: the caller is the target (a peer-relative target).
-        let (e1, c1) = try outboundRequest("i-2", to: nil, oco: .bool(true))
-        expect(try await send(p, e1, c1, outbound: inbound.dispatch), 200, nil, "I: the inbound session carries")
-        XCTAssertEqual(inbound.sent.count, 1)
-        // Another session, accepted from the target (responder side).
-        try await establish(p, third, connID: 2, seam: toThird)
-        let (e2, c2) = try outboundRequest("i-3", to: third, oco: .bool(true))
-        expect(try await send(p, e2, c2, outbound: inbound.dispatch), 200, nil, "I: an accepted session with the target carries")
-        XCTAssertEqual(toThird.sent.count, 1, "I: it rode the target's session")
-        XCTAssertEqual(inbound.sent.count, 1, "I: not the inbound one")
-        XCTAssertEqual(sentAudience(toThird), third.peerID, "I: addressed to the target")
-        // A session this peer began (initiator side).
-        await p.openSession(3, binding: (0..<32).map { _ in UInt8.random(in: 0...255) }, role: .initiator)
-        await p.establishInitiatorSession(3, remotePeerID: fourth.peerID, remoteIdentityHash: fourth.identityHash,
-                                          outbound: toFourth.dispatch)
-        let (e3, c3) = try outboundRequest("i-4", to: fourth, oco: .bool(true))
-        expect(try await send(p, e3, c3, outbound: inbound.dispatch), 200, nil, "I: a dialed session with the target carries")
-        XCTAssertEqual(toFourth.sent.count, 1)
-        // A dropped session carries nothing.
-        await p.dropSession(2)
-        let (e4, c4) = try outboundRequest("i-5", to: third, oco: .bool(true))
-        expect(try await send(p, e4, c4, outbound: inbound.dispatch), 503, "no_open_connection", "I: the session ended")
-        XCTAssertEqual(toThird.sent.count, 1, "I: nothing more over the ended session")
-    }
-
-    func testIFailedSendAnswersTheTransportsCode() async throws {
+    /// §6.12: a send over the session that fails answers the transport's code (`connection_broken`,
+    /// `recv_timeout`), and is sent once, never resent (§6.11(c)). (Was -I's failed-send row, run
+    /// under the mark; unmarked since -O.)
+    func testFailedReentrySendAnswersTheTransportsCode() async throws {
         let p = try await peer()
         for (mode, code) in [(Seam.Mode.broken, "connection_broken"), (Seam.Mode.timeout, "recv_timeout")] {
             let s = Seam(mode)
-            let (e, c) = try outboundRequest("i-6-\(code)", to: nil, oco: .bool(true))
-            expect(try await send(p, e, c, outbound: s.dispatch), 503, code, "I: a failed send over an open session")
-            XCTAssertEqual(s.sent.count, 1, "I: sent once, never resent")
+            let (e, c) = try outboundRequest("i-6-\(code)", to: nil)
+            expect(try await send(p, e, c, outbound: s.dispatch), 503, code, "a failed send over the session")
+            XCTAssertEqual(s.sent.count, 1, "sent once, never resent")
         }
-    }
-
-    func testIMarkIsNeverOnTheWire() async throws {
-        let p = try await peer()
-        let inbound = Seam()
-        let (e, c) = try outboundRequest("i-7", to: nil, oco: .bool(true))
-        expect(try await send(p, e, c, outbound: inbound.dispatch), 200, nil, "antecedent")
-        let out = try Wire.decodeEnvelope(try XCTUnwrap(inbound.sent.last)).root.data
-        XCTAssertNil(out.mapValue("open_connection_only"), "I: not a member of the outbound EXECUTE")
-        XCTAssertNil(out.mapValue("params")?.mapValue("data")?.mapValue("open_connection_only"), "I: nor of its params")
-        // An inbound EXECUTE carrying the field as a member starts an UNMARKED context.
-        let (e2, c2) = try outboundRequest("i-8", to: third, oco: nil, rootExtra: ("open_connection_only", .bool(true)))
-        expect(try await send(p, e2, c2, outbound: inbound.dispatch), 200, nil, "I: a wire member marks nothing")
-        XCTAssertEqual(inbound.sent.count, 2)
     }
 
     // MARK: - SEED (§6.9a item 4 as amended at 0.8.4.13)

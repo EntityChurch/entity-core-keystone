@@ -12177,6 +12177,12 @@ granters and `sigs` as its signatures. (answer, whether the stub seam saw a requ
 def kdOut (p : EntityCore.Peer.Peer) (cred : Entity) (carried sigs : List Entity) (op : String := "echo") :
     IO ((Nat × String) × Bool) := do
   let (c, seen) ← stubConn (.reply (mkResp "x"))
+  -- RE-POINTED 2026-12-10 (not counted): the session's peer is the TARGET, so the send takes the
+  -- reentry seam these rows observe. Since the third-peer arm (dispatch-outbound to a peer that is
+  -- not the caller DIALS it, `m15DoCases`) a target other than the session's peer is not this
+  -- seam's. The rows' question — the sender's §1.4 PD-2 check of a credential the target minted —
+  -- runs before either road and is unchanged.
+  c.remotePeerId.set (some xSelf.peerId)
   let params := make "primitive/any" (.map
     [ (.text "target", .text ("/" ++ xSelf.peerId ++ "/system/validate/echo")),
       (.text "operation", .text op), (.text "value", .map [(.text "x", .uint 1)]),
@@ -12465,7 +12471,8 @@ envelope sent. (answer, the envelope that left, if any). -/
 def f39Call (p : EntityCore.Peer.Peer) (extra : List (Value × Value)) :
     IO ((Nat × String) × Option Envelope) := do
   let conn ← establishedConn
-  conn.remotePeerId.set none
+  -- RE-POINTED 2026-12-10 (not counted): the session's peer is the target, as `kdOut`'s.
+  conn.remotePeerId.set (some xSelf.peerId)
   let sent ← IO.mkRef (none : Option Envelope)
   conn.outbound.set (some (fun env _ => do sent.set (some env); pure (.reply (mkResp "f39"))))
   let params := make "primitive/any" (.map
@@ -14603,8 +14610,7 @@ def k08lCases : IO (List (String × Bool × Bool)) := do
 --   K1 (-K, §5.7): a link's delegation_caveats deny the links delegated from it, not the carrier.
 --   K2 (-K, §5.2 *The order* / §5.5 passes): M3 is pass (1), before pass (2)'s address formats.
 --   J  (-J, §3.7 / §6.1 step 2 / §6.2): `register` records `expression`; dispatch runs only it.
---   I  (-I, §6.8 / §6.12): `open_connection_only` — ride an established session or 503
---      no_open_connection, nothing sent.
+--   I  (-I, §6.8 / §6.12): REMOVED at 0.8.4.15 (core -O took the mode out of the text).
 --   SD (§6.9a item 4): the detached-signature seed entry is recorded; the tree-as-trust-root
 --      `default` entry has no record; a token minted from it is recorded at its mint.
 --   MT (§3.2 / §5.2): request_id, uri, operation, params absent → 400 invalid_request.
@@ -14765,67 +14771,8 @@ def m13JCases : IO (List (String × Bool × Bool)) := do
     ("J a compiled handler (no expression_path) carries no `expression`", none3, true),
     ("J system/handler's block declares `expression: {type_ref: system/hash, optional: true}`", specOk, true) ]
 
-/-- dispatch-outbound through the REAL dispatch on an established session with `clientSelf`, its
-own grant re-minted with `peers: ["*"]` (so Dimension 4 passes for any target), the seam a stub
-answering `res`. Answers (status, code), how many frames the seam was handed, the last one. -/
-def m13Out (mark : Option Value) (target : EntityCore.Identity.Self) (res : EntityCore.Peer.OutboundResult) :
-    IO ((Nat × String) × Nat × Option Envelope) := do
-  let peer ← tCreate (openGrants := false) (conformance := true)
-  let dout := "system/validate/dispatch-outbound"
-  let g := match EntityCore.Peer.ownGrantsFor dout with
-    | [.map kvs] => .map (kvs ++ [(.text "peers", scopeV ["*"] [])])
-    | _ => .null
-  let (tk, sg) := EntityCore.Peer.mintTokenAt peer 1 peer.identity.identityHash none none [g]
-  EntityCore.Store.bind peer.store (grantPathFor peer.localPeer dout) tk
-  EntityCore.Store.bind peer.store (sigPathOf peer tk.hash) sg
-  let conn ← establishedConn
-  let calls ← IO.mkRef 0
-  let sent ← IO.mkRef (none : Option Envelope)
-  conn.outbound.set (some (fun e _ => do calls.modify (· + 1); sent.set (some e); pure res))
-  let params := make "primitive/any" (.map
-    ([ (.text "target", .text ("/" ++ target.peerId ++ "/system/validate/echo")),
-       (.text "operation", .text "echo"), (.text "value", .map [(.text "x", .uint 1)]) ]
-     ++ (match mark with | some m => [(.text "open_connection_only", m)] | none => [])))
-  let a ← rdSendParams peer EntityCore.Peer.openGrantsScope dout "dispatch" params (some conn)
-  pure (a, ← calls.get, ← sent.get)
-
-def m13ICases : IO (List (String × Bool × Bool)) := do
-  let yes : Option Value := some (.bool true)
-  let (i1, n1, _) ← m13Out yes zSelf (.reply (mkResp "x"))
-  let (i2, n2, s2) ← m13Out yes clientSelf (.reply (mkResp "x"))
-  let (i3, n3, _) ← m13Out yes clientSelf .closed
-  let (i4, _, _) ← m13Out yes clientSelf .timedOut
-  let (i5, n5, _) ← m13Out none zSelf (.reply (mkResp "x"))
-  let (i6, n6, _) ← m13Out (some (.bool false)) zSelf (.reply (mkResp "x"))
-  let (i7, n7, _) ← m13Out (some (.uint 1)) clientSelf (.reply (mkResp "x"))
-  let noMember := match s2 with
-    | some e => (field e.root "open_connection_only").isNone
-        && ((EntityCore.Peer.entityField e.root "params").bind (field · "open_connection_only")).isNone
-    | none => false
-  -- the seam itself, marked, on a session that is not established: nothing sent
-  let peer ← tCreate (openGrants := false) (conformance := false)
-  let c ← EntityCore.Peer.Conn.new
-  c.remotePeerId.set (some clientSelf.peerId)
-  let cCalls ← IO.mkRef 0
-  c.outbound.set (some (fun _ _ => do cCalls.modify (· + 1); pure (.reply (mkResp "x"))))
-  let r9 ← EntityCore.Peer.outboundDispatch peer c ("/" ++ clientSelf.peerId ++ "/system/validate/echo") "echo"
-    (make "primitive/any" (.map [])) none none [] [] (openConnectionOnly := true) (targetPeer := some clientSelf.peerId)
-  let is9 := match r9 with | some .noOpenConnection => true | _ => false
-  let n9 ← cCalls.get
-  pure [
-    (s!"I marked, no session established with the target -> 503 no_open_connection (got {i1})", r4Is i1 503 "no_open_connection", true),
-    (s!"I ... and no frame was sent (seam handed {n1})", n1 == 0, true),
-    (s!"I marked, the target is the session's peer -> carried, 200 (got {i2})", i2.1 == 200 && n2 == 1, true),
-    (s!"I marked, the send fails (transport closed) -> 503 connection_broken, never no_open_connection (got {i3})",
-      r4Is i3 503 "connection_broken" && n3 == 1, true),
-    (s!"I marked, the send times out -> 503 recv_timeout (got {i4})", r4Is i4 503 "recv_timeout", true),
-    (s!"I control: unmarked, the same target -> handed to the seam (unchanged) (got {i5}, {n5})", n5 == 1, true),
-    (s!"I control: open_connection_only false -> unmarked (got {i6}, {n6})", n6 == 1, true),
-    (s!"I open_connection_only not a boolean -> 400 invalid_params, nothing sent (got {i7}, {n7})",
-      r4Is i7 400 "invalid_params" && n7 == 0, true),
-    ("I the mark is never placed on the wire: the outbound EXECUTE carries no open_connection_only", noMember, true),
-    (s!"I the seam, marked, on a session not established -> no_open_connection, nothing sent ({n9})",
-      is9 && n9 == 0, true) ]
+-- (`m13Out` / `m13ICases`, -I's 10 rows through dispatch-outbound, stood here 0.8.4.13 → 0.8.4.15.
+-- Core -O removed the rule they tested from the text at 0.8.4.15; deleted with it.)
 
 def m13SeedCases : IO (List (String × Bool × Bool)) := do
   let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
@@ -14972,30 +14919,470 @@ def m13ViCases : IO (List (String × Bool × Bool)) := do
     (s!"VI a carried parent 80 00 ‖ 32 -> 403 capability_denied (got {pnm})", r4Is pnm 403 "capability_denied", true) ]
 
 def m13Cases : IO (List (String × Bool × Bool)) := do
-  pure ((← m13K1Cases) ++ (← m13K2Cases) ++ (← m13JCases) ++ (← m13ICases) ++ (← m13SeedCases)
+  pure ((← m13K1Cases) ++ (← m13K2Cases) ++ (← m13JCases) ++ (← m13SeedCases)
     ++ (← m13MtCases) ++ (← m13RvCases) ++ (← m13NmCases) ++ (← m13ViCases))
+
+-- ════════════════════════════════════════════════════════════════════════════════
+-- M1 re-pin, core 0.8.4.13 → 0.8.4.15 (2026-12-10, `m15Cases`). One block per brief item:
+--   KT (-L, §1.5 *Where this binds*, §5.2 steps 2-3, §5.5): a `key_type` this peer does not verify
+--      → 400 unsupported_key_type at the author and at a single-sig granter; a multi-granter's
+--      such signer is not counted; a chain root is the exception (403).
+--   PF (-L, §5.2 member types, §4.7 step 1a): a `params` under a format this peer does not run →
+--      400 unsupported_content_hash_format, after every member types (malformed wins).
+--   PA (-L, §4.11): pre-admission's hash-format cause reads the root's and every `included`
+--      value's `content_hash` and every `included` key — and nothing nested in a `data`.
+--   DO (keystone decision 2026-12-10): dispatch-outbound reaches a peer that is not the caller by
+--      dialing its transport profile, naming it; any failure is 503 service_unavailable.
+--   EX (K-09c-3, §4.2a): an authored outbound EXECUTE over a binding that is not secure carries
+--      `expires_at`.
+-- Every row was red first against its plant (see the floor's comment, selftest-floor.sh).
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- A `system/peer` this peer cannot verify: `key_type` `kt` (or none), a 57-byte key. -/
+def m15Foreign (kt : Option String) (b : UInt8 := 0x31) : Entity :=
+  make "system/peer" (.map ([(.text "public_key", .bytes (ByteArray.mk (Array.replicate 57 b)))]
+    ++ (match kt with | some k => [(.text "key_type", .text k)] | none => [])))
+
+/-- A `system/signature` over `target` naming `signer`, with 64 zero bytes: what a signer of a
+key type this peer cannot run would present (it verifies nothing here). -/
+def m15FakeSig (target signer : ByteArray) : Entity :=
+  make "system/signature" (.map [(.text "target", .bytes target), (.text "signer", .bytes signer),
+    (.text "signature", .bytes (ByteArray.mk (Array.replicate 64 0)))])
+
+/-- A token `granterH → grantee` over echo under `parent` (none = a root). -/
+def m15Tok (granterH grantee : ByteArray) (parent : Option ByteArray) (now : UInt64) : Entity :=
+  make "system/capability/token" (.map
+    ([ (.text "granter", .bytes granterH), (.text "grantee", .bytes grantee),
+       (.text "grants", .array [kEchoG]), (.text "created_at", .uint now) ]
+     ++ (match parent with | some p => [(.text "parent", .bytes p)] | none => [])))
+
+/-- echo at `p`, authored by the entity `authorE` (signed by `sigs`), presenting `cap`, with
+`inc` beside; on a session whose peer is the author. -/
+def m15Send (p : EntityCore.Peer.Peer) (authorE : Entity) (sigs : Entity → List Entity)
+    (cap : Option ByteArray) (inc : List (ByteArray × Entity)) : IO (Nat × String) := do
+  let exec := tExec "m15" (localAbs p "system/validate/echo") "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) authorE.hash cap
+  let inc' : List (ByteArray × Entity) := [(authorE.hash, authorE)]
+    ++ (sigs exec).map (fun e => (e.hash, e)) ++ [(p.identity.identityHash, p.identity.peerEntity)] ++ inc
+  let env : Envelope := { root := exec, included := inc' }
+  pure (kdAns (← EntityCore.Peer.dispatch p (← establishedConnOf env) env))
+
+def m15KtCases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let now ← EntityCore.Net.nowMs ()
+  let fake (e : Entity) (signerH : ByteArray) : List Entity := [m15FakeSig e.hash signerH]
+  let real (k : EntityCore.Identity.Self) (e : Entity) : List Entity := [EntityCore.Identity.signEntity k e]
+  -- the author
+  let (r, rs) ← kRoot p
+  let rInc := [(r.hash, r), (rs.hash, rs)]
+  let x448 := m15Foreign (some "ed448")
+  let xUnl := m15Foreign (some "frobnicate-25519")
+  let xRes := m15Foreign (some "reserved-0x04")
+  let xNone := m15Foreign none
+  let a1 ← m15Send p x448 (fake · x448.hash) none []
+  let a2 ← m15Send p xUnl (fake · xUnl.hash) none []
+  let a3 ← m15Send p xRes (fake · xRes.hash) none []
+  let a4 ← m15Send p xNone (fake · xNone.hash) none []
+  let a5 ← m15Send p clientSelf.peerEntity (fake · clientSelf.identityHash) (some r.hash) rInc
+  let a6 ← m15Send p clientSelf.peerEntity (real clientSelf) (some r.hash) rInc
+  -- a single-sig granter: R (p -> X) and the leaf L (X -> clientSelf), X under each key type
+  let chainVia (xE : Entity) (leafSig : Entity → List Entity) (leafGrantee : ByteArray := clientSelf.identityHash) :
+      IO (Nat × String) := do
+    let (R, Rs) ← EntityCore.Peer.mintToken p xE.hash none [kEchoG]
+    let _ ← EntityCore.Peer.recordIssuance p R
+    let L := m15Tok xE.hash leafGrantee (some R.hash) now
+    m15Send p clientSelf.peerEntity (real clientSelf) (some L.hash)
+      ([(L.hash, L), (R.hash, R), (Rs.hash, Rs), (xE.hash, xE)] ++ (leafSig L).map (fun e => (e.hash, e)))
+  let g1 ← chainVia x448 (fake · x448.hash)
+  let g2 ← chainVia xUnl (fake · xUnl.hash)
+  let g3 ← chainVia ySelf.peerEntity (real ySelf)
+  let g4 ← chainVia ySelf.peerEntity (fake · ySelf.identityHash)
+  let g5 ← chainVia x448 (fake · x448.hash) (leafGrantee := zSelf.identityHash)
+  -- a ROOT whose granter is of such a type: root trust denies first (§1.5's exception)
+  let R2 := m15Tok x448.hash clientSelf.identityHash none now
+  let g6 ← m15Send p clientSelf.peerEntity (real clientSelf) (some R2.hash)
+    [(R2.hash, R2), (x448.hash, x448), ((m15FakeSig R2.hash x448.hash).hash, m15FakeSig R2.hash x448.hash)]
+  -- a multi-granter root {p, X, Y} 2-of-3: X is never counted and refuses nothing
+  let me := p.identity
+  let M := r4MultiRoot p.localPeer [me.identityHash, x448.hash, ySelf.identityHash] 2 clientSelf.identityHash
+  let _ ← EntityCore.Peer.recordIssuance p M
+  let mBase := [(M.hash, M), (x448.hash, x448), (ySelf.identityHash, ySelf.peerEntity)]
+  let sigPair (e : Entity) := (e.hash, e)
+  let m1 ← m15Send p clientSelf.peerEntity (real clientSelf) (some M.hash)
+    (mBase ++ [sigPair (EntityCore.Identity.signEntity me M), sigPair (EntityCore.Identity.signEntity ySelf M),
+               sigPair (m15FakeSig M.hash x448.hash)])
+  let m2 ← m15Send p clientSelf.peerEntity (real clientSelf) (some M.hash)
+    (mBase ++ [sigPair (EntityCore.Identity.signEntity me M), sigPair (m15FakeSig M.hash x448.hash)])
+  pure [
+    (s!"KT author key_type ed448 -> 400 unsupported_key_type, never 401 (got {a1})", r4Is a1 400 "unsupported_key_type", true),
+    (s!"KT author key_type a string the table does not list -> 400 unsupported_key_type (got {a2})", r4Is a2 400 "unsupported_key_type", true),
+    (s!"KT author key_type a Reserved-code name -> 400 unsupported_key_type (got {a3})", r4Is a3 400 "unsupported_key_type", true),
+    (s!"KT author with no key_type -> 400 unsupported_key_type (key_type_code null) (got {a4})", r4Is a4 400 "unsupported_key_type", true),
+    (s!"KT control: an ed25519 author whose signature does not verify -> 401 authentication_failed (got {a5})", r4Is a5 401 "authentication_failed", true),
+    (s!"KT control: an ed25519 author that verifies -> 200 (got {a6})", a6.1 == 200, true),
+    (s!"KT a single-sig granter (the leaf's) of key_type ed448 -> 400 unsupported_key_type (got {g1})", r4Is g1 400 "unsupported_key_type", true),
+    (s!"KT ... of a key_type the table does not list -> 400 unsupported_key_type (got {g2})", r4Is g2 400 "unsupported_key_type", true),
+    (s!"KT control: the same chain through an ed25519 granter -> 200 (got {g3})", g3.1 == 200, true),
+    (s!"KT control: ... whose link signature does not verify -> 403 capability_denied (got {g4})", r4Is g4 403 "capability_denied", true),
+    (s!"KT order: the leaf's grantee is not the author -> 403 capability_denied before any granter (got {g5})", r4Is g5 403 "capability_denied", true),
+    (s!"KT a ROOT whose granter is ed448 -> 403 capability_denied (root trust first, §1.5's exception) (got {g6})", r4Is g6 403 "capability_denied", true),
+    (s!"KT a multi-granter 2-of-3 (p, X ed448, Y) signed by p and Y -> 200 (X not counted) (got {m1})", m1.1 == 200, true),
+    (s!"KT ... signed by p and X alone -> 403 capability_denied, nothing refused for X (got {m2})", r4Is m2 403 "capability_denied", true) ]
+
+/-- An EXECUTE whose `params` carries `content_hash` `h` over its real `{type, data}`. -/
+def m15WithParamsHash (exec : Entity) (h : ByteArray) : Entity :=
+  pcWith exec "params" (some (.map [(.text "type", .text "primitive/any"),
+    (.text "data", .map [(.text "ping", .uint 1)]), (.text "content_hash", .bytes h)]))
+
+def m15PfCases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let d (n : Nat) : ByteArray := ByteArray.mk (List.replicate n (7 : UInt8)).toArray
+  let unrun := ByteArray.mk #[0x01] ++ d 32
+  let unrunShort := ByteArray.mk #[0x01] ++ d 16
+  let wrongW := ByteArray.mk #[0x00] ++ d 16
+  let undec := ByteArray.mk #[0x80]
+  let notBind := ByteArray.mk #[0x00] ++ d 32
+  let (cap, capSig) ← EntityCore.Peer.mintToken p clientSelf.identityHash none EntityCore.Peer.openGrantsScope
+  let _ ← EntityCore.Peer.recordIssuance p cap
+  let send (h : ByteArray) (edit : Entity → Entity := id) (badSig : Bool := false) : IO (Nat × String) := do
+    let exec := edit (m15WithParamsHash (tExec "m15-pf" (localAbs p "system/validate/echo") "echo"
+      (make "primitive/any" (.map [])) clientSelf.identityHash (some cap.hash)) h)
+    let sg := if badSig then m15FakeSig exec.hash clientSelf.identityHash else EntityCore.Identity.signEntity clientSelf exec
+    let env : Envelope := { root := exec, included := [(clientSelf.identityHash, clientSelf.peerEntity), (sg.hash, sg),
+      (cap.hash, cap), (capSig.hash, capSig), (p.identity.identityHash, p.identity.peerEntity)] }
+    pure (kdAns (← EntityCore.Peer.dispatch p (← establishedConn) env))
+  let ctl ← do
+    let exec := tExec "m15-pf" (localAbs p "system/validate/echo") "echo"
+      (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some cap.hash)
+    let sg := EntityCore.Identity.signEntity clientSelf exec
+    pure (kdAns (← EntityCore.Peer.dispatch p (← establishedConn)
+      { root := exec, included := [(clientSelf.identityHash, clientSelf.peerEntity), (sg.hash, sg),
+        (cap.hash, cap), (capSig.hash, capSig), (p.identity.identityHash, p.identity.peerEntity)] }))
+  let f1 ← send unrun
+  let f2 ← send unrunShort
+  let f3 ← send wrongW
+  let f4 ← send undec
+  let f5 ← send notBind
+  let f6 ← send unrun (fun e => pcWith e "resource" (some (.map [(.text "targets", .uint 5)])))
+  let f7 ← send unrun (badSig := true)
+  let f8 ← send unrun (fun e => pcWith e "uri" (some (.text "/../x")))
+  -- the connect road (§4.7 step 1a): `renew` on an established session, and a pre-establishment
+  -- `authenticate`, each with params under an unrun format
+  let connectExec (op : String) (h : ByteArray) (extra : List (Value × Value) := []) : Entity :=
+    m15WithParamsHash (make "system/protocol/execute" (.map ([(.text "request_id", .text "m15-c"),
+      (.text "uri", .text "system/protocol/connect"), (.text "operation", .text op),
+      (.text "params", toCbor (make "primitive/any" (.map [])))] ++ extra))) h
+  let rn ← do
+    let r ← EntityCore.Peer.dispatch p (← establishedConn) { root := connectExec "renew" unrun, included := [] }
+    pure (kdAns r)
+  let rnCtl ← do
+    let r ← EntityCore.Peer.dispatch p (← establishedConn) { root := connectExec "renew" wrongW, included := [] }
+    pure (kdAns r)
+  let au ← do
+    let r ← EntityCore.Peer.dispatch p (← sessConn) { root := connectExec "authenticate" unrun, included := [] }
+    pure (kdAns r)
+  let auMal ← do
+    let r ← EntityCore.Peer.dispatch p (← sessConn)
+      { root := connectExec "authenticate" unrun [(.text "audience", .uint 1)], included := [] }
+    pure (kdAns r)
+  pure [
+    (s!"PF control: params that bind -> 200 (got {ctl})", ctl.1 == 200, true),
+    (s!"PF params content_hash under an unrun format (0x01, 32 B) -> 400 unsupported_content_hash_format (got {f1})",
+      r4Is f1 400 "unsupported_content_hash_format", true),
+    (s!"PF ... at another length (0x01, 16 B): unsupported whatever its length (got {f2})", r4Is f2 400 "unsupported_content_hash_format", true),
+    (s!"PF a run format at the wrong width -> 400 invalid_request (malformed) (got {f3})", r4Is f3 400 "invalid_request", true),
+    (s!"PF a hash that does not decode -> 400 invalid_request (got {f4})", r4Is f4 400 "invalid_request", true),
+    (s!"PF control: a run-format hash that does not bind -> 400 invalid_request, unchanged (got {f5})", r4Is f5 400 "invalid_request", true),
+    (s!"PF malformed wins: an unrun params AND resource.targets = 5 -> 400 invalid_request (got {f6})", r4Is f6 400 "invalid_request", true),
+    (s!"PF member types before the signature: an unrun params AND a bad signature -> 400 unsupported_content_hash_format (got {f7})",
+      r4Is f7 400 "unsupported_content_hash_format", true),
+    (s!"PF member types before the address gate: an unrun params AND uri /../x -> 400 unsupported_content_hash_format (got {f8})",
+      r4Is f8 400 "unsupported_content_hash_format", true),
+    (s!"PF connect:renew with params under an unrun format -> 400 unsupported_content_hash_format (got {rn})",
+      r4Is rn 400 "unsupported_content_hash_format", true),
+    (s!"PF control: connect:renew with a wrong-width params hash -> 400 invalid_request (got {rnCtl})", r4Is rnCtl 400 "invalid_request", true),
+    (s!"PF authenticate (before establishment) with params under an unrun format -> 400 unsupported_content_hash_format (got {au})",
+      r4Is au 400 "unsupported_content_hash_format", true),
+    (s!"PF ... and with audience: 1 too -> 400 invalid_request (malformed wins) (got {auMal})", r4Is auMal 400 "invalid_request", true) ]
+
+def m15PaCases : IO (List (String × Bool × Bool)) := do
+  let d (n : Nat) : ByteArray := ByteArray.mk (List.replicate n (7 : UInt8)).toArray
+  let unrun := ByteArray.mk #[0x01] ++ d 32
+  let undec := ByteArray.mk #[0x80]
+  let e := make "primitive/any" (.map [(.text "x", .uint 1)])
+  let wire (en : Entity) (h : ByteArray) : Value :=
+    .map [(.text "type", .text en.typ), (.text "data", en.data), (.text "content_hash", .bytes h)]
+  let exec := tExec "m15-pa" "/x/system/validate/echo" "echo" e clientSelf.identityHash none
+  let rootV := toCbor exec
+  let pa1 := boundaryCause (wire exec unrun) []
+  let pa2 := boundaryCause rootV [(.bytes e.hash, wire e unrun)]
+  let pa3 := boundaryCause rootV [(.bytes unrun, toCbor e)]
+  let nested := m15WithParamsHash exec unrun
+  let pa4 := boundaryCause (toCbor nested) []
+  let pa5 := boundaryCause rootV [(.bytes unrun, toCbor e), (.bytes e.hash, wire e undec)]
+  pure [
+    ("PA the root's content_hash under an unrun format -> 400 unsupported_content_hash_format", pa1 == some .unsupportedHashFormat, true),
+    ("PA an included value's content_hash under an unrun format -> unsupported", pa2 == some .unsupportedHashFormat, true),
+    ("PA an included key under an unrun format -> unsupported", pa3 == some .unsupportedHashFormat, true),
+    ("PA a hash nested in the root's data (params.content_hash) is not pre-admission's (admitted)", pa4 == none, true),
+    ("PA malformed wins across the frame: an unrun key and an undecodable value hash -> malformed", pa5 == some .malformed, true) ]
+
+/-- A `system/peer/transport/<typ>` profile for `pid` at `url` (§6.5.1's required members),
+with `extra` members. -/
+def m15Profile (pid url : String) (typ : String := "tcp") (tt : String := "tcp")
+    (extra : List (Value × Value) := []) : Entity :=
+  make ("system/peer/transport/" ++ typ) (.map ([(.text "peer_id", .text pid), (.text "transport_type", .text tt),
+    (.text "endpoint", .map [(.text "url", .text url)]), (.text "supported_ops", .array [.text "EXECUTE"]),
+    (.text "freshness", .text "live"), (.text "nonce_required", .bool true), (.text "cap_flow", .text "both")] ++ extra))
+
+/-- Bind profile `e` on `at_` for peer `of_` under `pid`. -/
+def m15Publish (at_ : EntityCore.Peer.Peer) (of_ : EntityCore.Identity.Self) (pid : String) (e : Entity) : IO Unit :=
+  EntityCore.Store.bind at_.store (localAbs at_ ("system/peer/transport/" ++ hex of_.identityHash ++ "/" ++ pid)) e
+
+/-- Serve `pb` on one loopback connection; its port. -/
+def m15Serve (pb : EntityCore.Peer.Peer) : IO UInt16 := do
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let _ ← IO.asTask (do
+    let s ← EntityCore.Net.tcpAccept lfd
+    EntityCore.Net.tcpClose lfd
+    EntityCore.Transport.serveConnection pb s) .dedicated
+  pure port
+
+/-- A responder that answers AS `pc` (its real first frame) and then counts every frame it
+reads until the transport ends. Port, the count, and the task to wait on. -/
+def m15Impostor (pc : EntityCore.Peer.Peer) : IO (UInt16 × IO.Ref Nat × Task (Except IO.Error Unit)) := do
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let frames ← IO.mkRef 0
+  let t ← IO.asTask (do
+    let s ← EntityCore.Net.tcpAccept lfd
+    EntityCore.Net.tcpClose lfd
+    let count ← IO.mkRef 0
+    match ← (try EntityCore.Transport.respondChannel .ecs s count catch _ => pure none) with
+    | none => EntityCore.Net.tcpClose s
+    | some sio =>
+      let cio ← EntityCore.Transport.ConnIO.new sio (some pc.identity)
+      let _ ← EntityCore.Transport.writeFramed cio (← EntityCore.Peer.responderFirstFrame pc sio.binding .ecs)
+      repeat
+        match ← EntityCore.Session.readFrame sio with
+        | .payload _ => frames.modify (· + 1)
+        | _ => break
+      EntityCore.Net.tcpClose s) .dedicated
+  pure (port, frames, t)
+
+/-- dispatch-outbound at A (its own grant re-minted with `peers: ["*"]`) on an established
+session with `clientSelf` whose seam is a counting stub, to `target`; with B's credential when
+`pb?` is given (minted by B for A, recorded at B). (outer (status, code), inner status, seam calls). -/
+def m15Out (pa : EntityCore.Peer.Peer) (target : String) (pb? : Option EntityCore.Peer.Peer)
+    (credGrants : List Value := EntityCore.Peer.openGrantsScope) (sentRef : Option (IO.Ref (Option Envelope)) := none) :
+    IO ((Nat × String) × Nat × Nat) := do
+  let dout := "system/validate/dispatch-outbound"
+  let g := match EntityCore.Peer.ownGrantsFor dout with
+    | [.map kvs] => .map (kvs ++ [(.text "peers", scopeV ["*"] [])])
+    | _ => .null
+  let (tk, sg) := EntityCore.Peer.mintTokenAt pa 1 pa.identity.identityHash none none [g]
+  EntityCore.Store.bind pa.store (grantPathFor pa.localPeer dout) tk
+  EntityCore.Store.bind pa.store (sigPathOf pa tk.hash) sg
+  let conn ← establishedConn
+  let calls ← IO.mkRef 0
+  conn.outbound.set (some (fun e _ => do
+    calls.modify (· + 1)
+    if let some r := sentRef then r.set (some e)
+    pure (.reply (mkResp "x"))))
+  let cred : List (Value × Value) ← match pb? with
+    | some pb => do
+      let (c, cs) := EntityCore.Peer.mintTokenAt pb 1 pa.identity.identityHash none none credGrants
+      let _ ← EntityCore.Peer.recordIssuance pb c
+      pure [(.text "reentry_capability", toCbor c), (.text "reentry_granters", .array [toCbor pb.identity.peerEntity]),
+            (.text "reentry_cap_signatures", .array [toCbor cs])]
+    | none => pure []
+  let params := make "primitive/any" (.map
+    ([ (.text "target", .text target), (.text "operation", .text "echo"),
+       (.text "value", .map [(.text "x", .uint 1)]) ] ++ cred))
+  let (cap, capSig) ← EntityCore.Peer.mintToken pa clientSelf.identityHash none EntityCore.Peer.openGrantsScope
+  let _ ← EntityCore.Peer.recordIssuance pa cap
+  let exec := tExec "m15-do" (localAbs pa dout) "dispatch" params clientSelf.identityHash (some cap.hash)
+  let es := EntityCore.Identity.signEntity clientSelf exec
+  let env : Envelope := { root := exec, included := [(clientSelf.identityHash, clientSelf.peerEntity), (es.hash, es),
+    (cap.hash, cap), (capSig.hash, capSig), (pa.identity.identityHash, pa.identity.peerEntity)] }
+  let r ← (within 20000 (EntityCore.Peer.dispatch pa conn env))
+  let r := r.getD none
+  let inner := match r with
+    | some e => (((field e.root "result").bind ofCbor).bind (uintField · "status")).getD 0
+    | none => 0
+  pure (kdAns r, inner.toNat, ← calls.get)
+
+def m15DoCases : IO (List (String × Bool × Bool)) := do
+  let echoAt (pid : String) := "/" ++ pid ++ "/system/validate/echo"
+  -- right peer
+  let pa ← tCreate (openGrants := false) (conformance := true)
+  let pb ← tCreate (openGrants := true) (conformance := true)
+  let portB ← m15Serve pb
+  m15Publish pa pb.identity "primary" (m15Profile pb.localPeer s!"tcp://127.0.0.1:{portB}")
+  let (d1, i1, n1) ← m15Out pa (echoAt pb.localPeer) (some pb)
+  -- the dialed session stays open after the answer (lead's addendum): kept, and alive
+  let kept ← EntityCore.Peer.dialedSessions.get
+  let keptAlive ← match kept with
+    | d :: _ => d.alive
+    | [] => pure false
+  let keptIsB ← match kept with
+    | d :: _ => pure ((← d.conn.remotePeerId.get) == some pb.localPeer)
+    | [] => pure false
+  -- wrong peer at the address: an impostor answering as C
+  let pa2 ← tCreate (openGrants := false) (conformance := true)
+  let pb2 ← tCreate (openGrants := true) (conformance := true)
+  let pc ← tCreate (openGrants := true) (conformance := true)
+  let (portC, framesC, tC) ← m15Impostor pc
+  m15Publish pa2 pb2.identity "primary" (m15Profile pb2.localPeer s!"tcp://127.0.0.1:{portC}")
+  let (d2, _, n2) ← m15Out pa2 (echoAt pb2.localPeer) (some pb2)
+  let _ ← within 5000 (IO.wait tC)
+  let fC ← framesC.get
+  -- no profile
+  let pa3 ← tCreate (openGrants := false) (conformance := true)
+  let (d3, _, n3) ← m15Out pa3 (echoAt zSelf.peerId) none
+  -- a transport_type that does not match the type suffix: rejected, so no usable profile
+  -- (B4 really listens, so a profile that were NOT rejected would reach it and answer 200. A
+  -- listener nobody connects to leaves an accept thread the runtime waits for at a normal
+  -- exit, so it is released below by a bare connect.)
+  let pa4 ← tCreate (openGrants := false) (conformance := true)
+  let pb4 ← tCreate (openGrants := true) (conformance := true)
+  let portB4 ← m15Serve pb4
+  m15Publish pa4 pb4.identity "primary" (m15Profile pb4.localPeer s!"tcp://127.0.0.1:{portB4}" (tt := "websocket"))
+  let (d4, _, _) ← m15Out pa4 (echoAt pb4.localPeer) (some pb4)
+  let rel ← EntityCore.Net.tcpConnect portB4
+  if rel != EntityCore.Net.badfd then EntityCore.Net.tcpClose rel
+  -- fallback in (priority, profile-id) order: `primary` (implicit 0) is dead, `zz` (7) is B
+  let pa5 ← tCreate (openGrants := false) (conformance := true)
+  let pb5 ← tCreate (openGrants := true) (conformance := true)
+  let portB5 ← m15Serve pb5
+  let deadL ← EntityCore.Net.tcpListen 0
+  let deadPort ← EntityCore.Net.tcpBoundPort deadL
+  EntityCore.Net.tcpClose deadL
+  m15Publish pa5 pb5.identity "primary" (m15Profile pb5.localPeer s!"tcp://127.0.0.1:{deadPort}")
+  m15Publish pa5 pb5.identity "zz" (m15Profile pb5.localPeer s!"tcp://127.0.0.1:{portB5}" (extra := [(.text "priority", .uint 7)]))
+  let (d5, i5, _) ← m15Out pa5 (echoAt pb5.localPeer) (some pb5)
+  -- the AMBIENT arm to a third peer: the grant B answered authenticate with is presented
+  let pa8 ← tCreate (openGrants := false) (conformance := true)
+  let pb8 ← tCreate (openGrants := true) (conformance := true)
+  let portB8 ← m15Serve pb8
+  m15Publish pa8 pb8.identity "primary" (m15Profile pb8.localPeer s!"tcp://127.0.0.1:{portB8}")
+  let (d8, i8, _) ← m15Out pa8 (echoAt pb8.localPeer) none
+  -- no `resource` on the wire (lead's addendum): B's credential is scoped to the echo path
+  -- itself, which `system/handler/...` as a resource would not be covered by
+  let pa9 ← tCreate (openGrants := false) (conformance := true)
+  let pb9 ← tCreate (openGrants := false) (conformance := true)
+  let portB9 ← m15Serve pb9
+  m15Publish pa9 pb9.identity "primary" (m15Profile pb9.localPeer s!"tcp://127.0.0.1:{portB9}")
+  let narrow := [gV ["system/validate/echo"] ["/" ++ pb9.localPeer ++ "/system/validate/echo"] ["echo"]]
+  let (d9, i9, _) ← m15Out pa9 (echoAt pb9.localPeer) (some pb9) (credGrants := narrow)
+  -- the target IS the caller: the reentry road, unchanged — and it carries no `resource` either
+  let pa6 ← tCreate (openGrants := false) (conformance := true)
+  let sent6 ← IO.mkRef (none : Option Envelope)
+  let (d6, _, n6) ← m15Out pa6 (echoAt clientSelf.peerId) none (sentRef := some sent6)
+  let res6 := ((← sent6.get).map (fun e => (field e.root "resource").isNone)).getD false
+  -- shutdown closes every kept dialed session (and so ends B's serving threads)
+  EntityCore.Peer.closeDialedSessions
+  -- selection order and the field rules, read without dialing
+  let pa7 ← tCreate (openGrants := false) (conformance := true)
+  let u := "tcp://127.0.0.1:9"
+  m15Publish pa7 zSelf "b" (m15Profile zSelf.peerId u)
+  m15Publish pa7 zSelf "primary" (m15Profile zSelf.peerId u)
+  m15Publish pa7 zSelf "a" (m15Profile zSelf.peerId u)
+  m15Publish pa7 zSelf "c" (m15Profile zSelf.peerId u (extra := [(.text "priority", .uint 5)]))
+  m15Publish pa7 zSelf "p" (m15Profile zSelf.peerId u (extra := [(.text "channel", .text "plain")]))
+  m15Publish pa7 zSelf "q" (m15Profile zSelf.peerId u (extra := [(.text "channel", .text "quic")]))
+  m15Publish pa7 zSelf "ws" (m15Profile zSelf.peerId "wss://h/x" (typ := "websocket") (tt := "websocket"))
+  m15Publish pa7 zSelf "nofresh" (pcWith (m15Profile zSelf.peerId u) "freshness" none)
+  m15Publish pa7 zSelf "mm" (m15Profile zSelf.peerId u (tt := "websocket"))
+  let (cs, rej) ← EntityCore.Peer.transportCandidatesFor pa7 zSelf.peerId
+  let order := cs.map (·.profileId)
+  let pBinding := (cs.find? (·.profileId == "p")).map (·.binding.name)
+  pure [
+    (s!"DO a target naming a third peer, its profile on file -> dialed, 200 with B's inner 200 (got {d1}, inner {i1})",
+      d1.1 == 200 && i1 == 200, true),
+    (s!"DO ... and nothing went back over the caller's session (seam handed {n1})", n1 == 0, true),
+    (s!"DO the dialed session stays open after the answer, kept and alive (kept {kept.length}, alive {keptAlive}, B {keptIsB})",
+      keptAlive && keptIsB, true),
+    (s!"DO no resource on the wire: a credential scoped to the echo path itself -> 200, inner 200 (got {d9}, inner {i9})",
+      d9.1 == 200 && i9 == 200, true),
+    ("DO no resource on the reentry road either: the EXECUTE sent to the caller carries none", res6, true),
+    (s!"DO the listener at the address answers as another peer -> 503 service_unavailable, never 200 (got {d2})",
+      r4Is d2 503 "service_unavailable" && n2 == 0, true),
+    (s!"DO ... and the impostor read no frame: no authenticate, no EXECUTE (read {fC})", fC == 0, true),
+    (s!"DO no transport profile for the target -> 503 service_unavailable, nothing sent (got {d3}, seam {n3})",
+      r4Is d3 503 "service_unavailable" && n3 == 0, true),
+    (s!"DO a profile whose transport_type does not match its type is rejected -> 503 service_unavailable (got {d4})",
+      r4Is d4 503 "service_unavailable", true),
+    (s!"DO fallback in (priority, profile-id) order: primary refused, then the next -> 200 (got {d5}, inner {i5})",
+      d5.1 == 200 && i5 == 200, true),
+    (s!"DO the ambient arm to a third peer presents the grant it answered authenticate with -> 200, inner 200 (got {d8}, inner {i8})",
+      d8.1 == 200 && i8 == 200, true),
+    (s!"DO control: the target is the caller -> the reentry seam, unchanged (got {d6}, seam {n6})", d6.1 == 200 && n6 == 1, true),
+    (s!"DO selection order: primary (implicit 0), c (5), then a, b, p at 100 by id (got {order})",
+      order == ["primary", "c", "a", "b", "p"], true),
+    (s!"DO channel plain names the plain binding (got {pBinding})", pBinding == some "plain", true),
+    (s!"DO an unknown channel, a non-tcp profile and a missing required member are not candidates ({rej.length} rejected)",
+      !order.contains "q" && !order.contains "ws" && !order.contains "nofresh", true),
+    (s!"DO a tcp profile whose transport_type is not its type suffix is rejected (D5) ({rej})",
+      !order.contains "mm" && rej.any (fun r => r.startsWith "mm:") && rej.length == 4, true) ]
+
+def m15ExCases : IO (List (String × Bool × Bool)) := do
+  let p ← tCreate (openGrants := false) (conformance := false)
+  let sendOver (b : EntityCore.Channel.Binding) (dl : Option Nat) : IO (Option UInt64) := do
+    let c ← EntityCore.Peer.Conn.new b
+    c.remotePeerId.set (some clientSelf.peerId)
+    let sent ← IO.mkRef (none : Option Envelope)
+    c.outbound.set (some (fun e _ => do sent.set (some e); pure (.reply (mkResp "x"))))
+    let _ ← EntityCore.Peer.outboundDispatch p c ("/" ++ clientSelf.peerId ++ "/system/validate/echo") "echo"
+      (make "primitive/any" (.map [])) none none [] [] dl
+    pure ((← sent.get).bind (fun e => uintField e.root "expires_at"))
+  let now ← EntityCore.Net.nowMs ()
+  let e1 ← sendOver .plain none
+  let e2 ← sendOver .ecs none
+  let e3 ← sendOver .tls13 none
+  let e4 ← sendOver .plain (some 120000)
+  pure [
+    (s!"EX an authored outbound EXECUTE over plain carries expires_at ahead of now (got {e1})",
+      (e1.map (fun x => decide (x > now))).getD false, true),
+    (s!"EX ... over ecs carries none, unchanged (got {e2})", e2.isNone, true),
+    (s!"EX ... over tls13 carries none, unchanged (got {e3})", e3.isNone, true),
+    (s!"EX over plain with deadline_ms 120000 the expiry covers the deadline (got {e4})",
+      (e4.map (fun x => decide (x ≥ now + 120000))).getD false, true) ]
+
+def m15Cases : IO (List (String × Bool × Bool)) := do
+  pure ((← m15KtCases) ++ (← m15PfCases) ++ (← m15PaCases) ++ (← m15DoCases) ++ (← m15ExCases))
+
+
+/-- Names each test group on stderr before it runs, so a run stopped by selftest-floor.sh's timeout
+    reports the group that hung (2026-12-10: a row that left a listener open hung the run at exit). -/
+def grp {α : Type} (name : String) (act : IO α) : IO α := do
+  let e ← IO.getStderr
+  e.putStrLn s!"selftest group: {name}"
+  e.flush
+  act
 
 def main : IO Unit := do
   let peer ← tCreate (openGrants := false) (conformance := false)
-  let io ← ioCases peer
-  let rc ← rcCases
-  let ra ← raCases
-  let rd ← rdCases
-  let re ← reCases
-  let rb ← rbCases
-  let ri ← riCases
-  let rl ← rlCases
-  let rht ← rhTransport
-  let rhh ← rhHandler
-  let rj ← rjCases
-  let rf ← rfCases
-  let rm ← rmCases
-  let rn ← rnCases
+  let io ← grp "ioCases" (ioCases peer)
+  let rc ← grp "rcCases" rcCases
+  let ra ← grp "raCases" raCases
+  let rd ← grp "rdCases" rdCases
+  let re ← grp "reCases" reCases
+  let rb ← grp "rbCases" rbCases
+  let ri ← grp "riCases" riCases
+  let rl ← grp "rlCases" rlCases
+  let rht ← grp "rhTransport" rhTransport
+  let rhh ← grp "rhHandler" rhHandler
+  let rj ← grp "rjCases" rjCases
+  let rf ← grp "rfCases" rfCases
+  let rm ← grp "rmCases" rmCases
+  let rn ← grp "rnCases" rnCases
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
-    ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
-    ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← p4Cases) ++ (← d5Cases) ++ (← d6Cases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases) ++ (← x2Cases) ++ (← x12Cases) ++ (← kdCases)
-    ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases) ++ (← fCases) ++ (← gCases) ++ (← alignCases) ++ (← k7fCases) ++ (← k7iCases) ++ (← k08lCases) ++ (← m13Cases)
+    ++ rm ++ rn ++ (← grp "outIdCases" outIdCases) ++ (← grp "rxWire" rxWire) ++ rxCodecRows ++ (← grp "ruCases" ruCases) ++ (← grp "rzCases" rzCases) ++ (← grp "rzaCases" rzaCases) ++ (← grp "caCases" caCases) ++ (← grp "rvCases" rvCases) ++ trancheA
+    ++ q7CodecRows ++ (← grp "q7Wire" q7Wire) ++ (← grp "q3Cases" q3Cases) ++ (← grp "q2Cases" q2Cases) ++ (← grp "q5Cases" q5Cases) ++ (← grp "q6Wire" q6Wire) ++ q6CodecRows ++ (← grp "q8Cases" q8Cases)
+    ++ (← grp "qrCases" qrCases) ++ (← grp "qrWire" qrWire) ++ (← grp "v24Cases" v24Cases) ++ (← grp "xCases" xCases) ++ (← grp "s7Cases" s7Cases) ++ (← grp "s13Cases" s13Cases) ++ (← grp "r4Cases" r4Cases) ++ (← grp "r4fCases" r4fCases) ++ (← grp "r56Cases" r56Cases) ++ (← grp "m11Cases" m11Cases) ++ (← grp "r12Cases" r12Cases) ++ (← grp "r14Cases" r14Cases) ++ (← grp "r14TreeCases" r14TreeCases) ++ (← grp "r14ExpiryCases" r14ExpiryCases) ++ (← grp "r15Cases" r15Cases) ++ (← grp "b2Cases" b2Cases) ++ (← grp "sessCases" sessCases) ++ (← grp "k29Cases" k29Cases) ++ (← grp "chCases" chCases) ++ (← grp "pe612Cases" pe612Cases) ++ (← grp "tlsBudgetCases" tlsBudgetCases) ++ (← grp "p4Cases" p4Cases) ++ (← grp "d5Cases" d5Cases) ++ (← grp "d6Cases" d6Cases) ++ (← grp "k31Cases" k31Cases) ++ (← grp "k31F128Exp" k31F128Exp) ++ (← grp "k32Cases" k32Cases) ++ (← grp "k33Cases" k33Cases) ++ (← grp "pcCases" pcCases) ++ ptCases ++ (← grp "c5Cases" c5Cases) ++ (← grp "c67Cases" c67Cases) ++ (← grp "d2Cases" d2Cases) ++ (← grp "kc15Cases" kc15Cases) ++ (← grp "x2Cases" x2Cases) ++ (← grp "x12Cases" x12Cases) ++ (← grp "kdCases" kdCases)
+    ++ (← grp "f38Cases" f38Cases) ++ (← grp "f39Cases" f39Cases) ++ (← grp "p41Cases" p41Cases) ++ (← grp "fCases" fCases) ++ (← grp "gCases" gCases) ++ (← grp "alignCases" alignCases) ++ (← grp "k7fCases" k7fCases) ++ (← grp "k7iCases" k7iCases) ++ (← grp "k08lCases" k08lCases) ++ (← grp "m13Cases" m13Cases) ++ (← grp "m15Cases" m15Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

@@ -141,7 +141,11 @@ final class Fold0839Tests: XCTestCase {
         let ctx = HandlerContext(execute: exec.entity, included: [HashKey(local.identityHash): local.peerEntity.entity],
                                  pattern: "system/validate/dispatch-outbound", suffix: "", resourceTarget: nil,
                                  callerIdentityHash: nil, callerCapability: nil, handlerGrant: grant,
-                                 serveBound: nil, outbound: out)
+                                 serveBound: nil, outbound: out,
+                                 // The session's peer is the target (the caller minted the
+                                 // credential), so the echo is the §6.11 reentry. Since 2026-12-10
+                                 // a target naming any other peer is DIALED (Core08415Tests D).
+                                 sessionPeerID: remote.peerID)
         let r = try await p.dispatchOutboundHandler(operation: "dispatch", requestID: "f39", ctx: ctx)
         return (r.entity.data.uintAt("status"), r.entity.data.mapValue("result")?.mapValue("data")?.textAt("code"), seam.sent)
     }

@@ -321,10 +321,10 @@ public actor Connection {
             guard root.type == Wire.executeType else { await finish("pre-establishment: a frame that is not an EXECUTE"); return }
             // `authenticate`'s place, its fields mistyped: refused before admission, named by
             // its envelope (it passed the receive boundary — DRAFT 6/7 §3a), then drain and close.
-            if Peer.isAuthenticate(env), Wire.executeMistyped(root) {
+            if Peer.isAuthenticate(env), let code = Wire.memberTypesRefusal(root) {
                 refusalDecided()
                 await refusePreAdmission(requestID: root.data.textAt("request_id") ?? "",
-                                         status: 400, code: "invalid_request", request: env.name)
+                                         status: 400, code: code, request: env.name)
                 refuseAuthenticateAndClose()
                 return
             }
@@ -389,8 +389,11 @@ public actor Connection {
             // Carried-request §3 / §3a (F110; DRAFT 6/7): structure before the signature. A root
             // whose fields do not type as an EXECUTE is refused before admission; its envelope
             // passed the boundary, so the refusal names it.
-            if Wire.executeMistyped(env.root) {
-                await refusePreAdmission(requestID: reqID, status: 400, code: "invalid_request", request: env.name)
+            // core -L (0.8.4.14): a `params` under a format this peer does not run, once every
+            // member is well-typed, is `400 unsupported_content_hash_format` here — `connect:renew`
+            // included (§4.7 step 1a).
+            if let code = Wire.memberTypesRefusal(env.root) {
+                await refusePreAdmission(requestID: reqID, status: 400, code: code, request: env.name)
                 return
             }
             let connID = self.connID
@@ -429,8 +432,7 @@ public actor Connection {
                 // The peer's session view is established before the caller resumes and before
                 // the next frame is read (the read loop awaits this).
                 await peer.establishInitiatorSession(connID, remotePeerID: auth.remotePeerID,
-                                                     remoteIdentityHash: auth.remoteIdentityHash,
-                                                     outbound: makeOutbound())
+                                                     remoteIdentityHash: auth.remoteIdentityHash)
                 markEstablished()
             }
         }

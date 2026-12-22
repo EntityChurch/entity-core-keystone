@@ -703,3 +703,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   and only two were compared. This is the third rot of a pin sentence while the numbers held. **Enforcement:**
   `spec-pin-gate` check 5 (4 plants, one is this rot verbatim): the live `spec_snapshot` must equal every M1 row's
   `spec_pin`. At a re-pin, move the line and run `tools/status-banner.py` for each M1 peer.
+
+- **AN ORACLE NAMED "THE ORACLE FOR SPEC X" CAN CARRY ROWS FOR DRAFTS PAST X; COUNT ITS NEW ROWS BY `spec_ref` BEFORE
+  YOU SUMMARISE THEM.** 2026-12-10: go's `-10-a` named `e76822a4` as M1's `0.8.4.15` oracle, and our tracker had already
+  summarised it from go's `-09-j` as *"three new rows"*. The unchanged M1 peers ran it on 2026-12-10 at **1084 checks, 25 more than
+  `f2aa28ee`, 14 or 15 FAIL**: four `-L` rows (folded at `0.8.4.14`), §4.7's dial row, and **ten rows citing core `-N`
+  DRAFT 1 and `-M` DRAFT 1**, drafts arch said reach us at their fold (`-09-f`). Arch had ruled the same shape once
+  already (`3871582d`, `-09-e` §1: not our pin). **Mechanism:** go builds drafts continuously, so "the oracle at spec
+  X" means "the newest oracle that is at least X", and a summary written from a packet counts what the packet
+  mentions, not what the binary runs. **Rule:** before rowing an oracle as a pin, run the unchanged M1 peers against it
+  and classify every FAIL by its `spec_ref` (folded at the snapshot, or `DRAFT`). **Enforcement:** the draft rows an M1
+  report may FAIL are declared in `tools/draft-rows.toml` (operator's condition: deliberate, and self-retiring), and
+  `tools/draft-rows-gate.py` errors on an undeclared FAIL, on a declared row that no longer FAILs, and on a declared
+  draft the pinned snapshot has folded. The oracle's `-exclude` is NOT used: it deletes the row from the report.

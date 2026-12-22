@@ -71,6 +71,12 @@ from __future__ import annotations
 import os, sys, json, hashlib, pathlib, collections
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+
+import importlib.util
+_spec = importlib.util.spec_from_file_location("draft_rows_gate", REPO / "tools" / "draft-rows-gate.py")
+DR = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(DR)
+
 PIN = REPO / "tools" / "oracle-pin.env"
 DEFAULT_DIRS = [REPO / "output" / "scratch" / "census"]
 # Reports that intentionally supersede an earlier one for the same peer.
@@ -158,6 +164,19 @@ def collect(args):
     return reports
 
 
+def clean_outside_drafts(doc, peer):
+    """0 FAIL, or every FAIL a row tools/draft-rows.toml declares for this peer (draft-rows-gate holds the list).
+
+    A peer whose only FAILs are declared draft rows is claimed as "0F outside the declared draft rows", never as
+    a bare 0F; the FAILs stay in the report and the banner names them.
+    """
+    failed = doc.get("summary", {}).get("failed")
+    if failed == 0:
+        return True
+    fails = DR.failing(doc)
+    return bool(fails) and failed == len(fails) and fails <= DR.declared_for(REPO, peer)
+
+
 def publishable_peers(expected):
     """Peers this repo currently CLAIMS are publishable: 0-FAIL on the pinned check set.
 
@@ -199,7 +218,7 @@ def publishable_peers(expected):
             doc = json.loads(p.read_text())
         except Exception:
             continue
-        if doc.get("summary", {}).get("failed") == 0 and digest(check_set(doc)) == expected:
+        if clean_outside_drafts(doc, p.stem) and digest(check_set(doc)) == expected:
             out.add(p.stem)
     if found:
         fresher = sorted(
@@ -274,7 +293,7 @@ def tracked_gate(expected, quiet=False):
         return 0
 
     stale_claims = sorted(r[0] for r in behind if r[0] in claims)
-    print(f"\n  publishable peers (0-FAIL at pin) : {len(claims)}")
+    print(f"\n  publishable peers (0-FAIL at pin, outside declared draft rows) : {len(claims)}")
     print(f"  of those, stale committed report  : {len(stale_claims)}")
 
     if not stale_claims:

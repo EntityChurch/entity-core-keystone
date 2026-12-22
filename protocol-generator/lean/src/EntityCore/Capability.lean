@@ -885,6 +885,23 @@ def walkUntimed (localPeer : String) : Nat → List ResolvedLink → ChainVerdic
               | parent :: _ => !link.isMultiSig && link.sigValid && edgeOk localPeer depth link parent)
         if here then walkUntimed localPeer (depth + 1) rest else .deny
 
+/-- Core -L (0.8.4.14): walking `links` leaf first under `walkUntimed`'s tests, is the FIRST
+link that fails one whose single-sig granter's `key_type` this peer does not verify
+(`unverified`, parallel to `links`)? The key-type test opens a link's signature step (§5.5's
+per-level loop), so it is asked before the link's other tests. A WRAPPER beside `walkUntimed`,
+not an arm of `walk`, which is a T4/T5a proof surface. -/
+def firstFailIsUnverifiedKey (localPeer : String) : List Bool → Nat → List ResolvedLink → Bool
+  | u :: us, depth, link :: rest =>
+      if u then true
+      else if !link.granteeResolvable then false
+      else
+        let here := temporalFieldsRepresentable link.entity
+          && (match rest with
+              | []          => if link.isMultiSig then true else link.sigValid
+              | parent :: _ => !link.isMultiSig && link.sigValid && edgeOk localPeer depth link parent)
+        if here then firstFailIsUnverifiedKey localPeer us (depth + 1) rest else false
+  | _, _, _ => false
+
 /-- The §5.2 chain step's outcome with S-6's validity codes: `expired` / `notYetValid`
 when the chain is refused ONLY for a link's interval (S-8), `deny` for anything else. -/
 inductive ChainOutcome where

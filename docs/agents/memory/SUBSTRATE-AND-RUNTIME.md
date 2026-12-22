@@ -692,3 +692,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   refused session escaped (e); go-gen's drain still skipped frames by declared length. **Enforcement point:** each M1
   peer's DRAFT 6 tests (go-gen `p4_draft6_test.go`; haskell `test/Draft6Spec.hs`; lean `Selftest.lean` `d6Cases`; ocaml
   `test/m1_d6.ml`; swift `Draft6Tests.swift`), each red before or under a named plant; none of it has a wire row.
+
+- **LEAN: A TEST THAT LEAVES A LISTENER OPEN HANGS THE WHOLE SELFTEST AT EXIT, WITH EVERY ROW GREEN.** 2026-12-10, the
+  0.8.4.15 re-pin: one lean S2 run sat 25+ minutes at ~0% CPU after the last row; it ignored SIGTERM. Cause (the lean
+  builder's diagnosis): a new dispatch-outbound row opened a listener nobody connected to, and at process exit the Lean
+  runtime waits for every DEDICATED task, so one thread blocked in `accept` holds the exit forever. The log shows no
+  marker, so it reads as "slow", not "hung". **Rule:** every listener a lean row opens is consumed or released before
+  the row returns. **Enforcement point, owed:** a wall-clock `timeout` around the selftest in `run-s2.sh` that fails S2
+  and names the last row started (`LEAN-PERF` brief goal 3). Same session: one S2 iteration costs ~12 min because
+  `Selftest.lean` (15,356 lines, one module) compiles to one C file: elaborate 84 s, **clang 623 s on one core**. First
+  occurrence of each; the brief for the fix is in the handoff.

@@ -1792,17 +1792,6 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 	if nPresent != 0 && nPresent != 3 {
 		return errOutcome(400, "invalid_params", "dispatch-outbound reentry authority is all-or-none")
 	}
-	// §6.8 `open_connection_only` (core 0.8.4.12 -I), the GUIDE scaffold: `open_connection_only:
-	// true` in params marks THIS handler's own outbound sub-request. It is a mark the handler
-	// adds, never removes: `false` (or absent) leaves an inherited mark set. Present and not a
-	// boolean is the handler's params failing their type, 400 invalid_params.
-	openOnly := ctx.openConnectionOnly
-	if ov, present := params.Field("open_connection_only"); present && ov.Kind != cbor.KindNull {
-		if ov.Kind != cbor.KindBool {
-			return errOutcome(400, "invalid_params", "open_connection_only must be a boolean")
-		}
-		openOnly = openOnly || ov.Bool
-	}
 	hasCred := nPresent == 3
 	// GUIDE-CONFORMANCE §7a.1 `reentry_ancestors` (built with -37-A's wire rows, 0.8.3.39):
 	// the credential's parent links, leaf's parent first up to and including the root.
@@ -1898,21 +1887,38 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 		return errOutcome(403, "capability_denied", "outbound sub-dispatch not authorized by the handler grant")
 	}
 
-	// §6.8 `open_connection_only` (-I): under the mark the dispatch rides a session already
-	// established with the target, in either direction, or fails 503 no_open_connection,
-	// caller-side — no frame sent, nothing dialed, no session begun. Decided after the
-	// authorization above (an unauthorized dispatch is 403 whatever sessions exist). A send
-	// over the session it rides that then fails answers below as any send does
-	// (connection_broken or recv_timeout), never no_open_connection, and is not resent.
-	// Unmarked, the dispatch answers on the inbound connection as before.
+	// Keystone decision (2026-12-10, outbound_dial.go): a target naming a peer that is not
+	// the caller is reached by DIALING it through its transport profile in this peer's
+	// tree, never over the inbound connection to the caller. Decided after the
+	// authorization above (an unauthorized dispatch is 403 whatever is reachable). A
+	// failed establishment, or no profile, is 503 service_unavailable, nothing sent. The
+	// dialed session stays open after its response (served, never pooled for reuse).
+	// BEFORE (until 2026-12-10): every target rode the inbound connection, so a target
+	// naming a third peer sent its EXECUTE to the caller, audience the caller.
 	via := ctx.conn
-	if openOnly {
-		if via = p.openSessionWith(ctx.conn, targetPeer); via == nil {
-			return errOutcome(503, "no_open_connection", "open_connection_only: no session is established with "+targetPeer)
+	caller := ""
+	if ctx.conn != nil {
+		caller = ctx.conn.remotePeerID
+	}
+	if targetPeer != p.localPeer && targetPeer != caller {
+		dialed, why := p.dialNamedPeer(targetPeer)
+		if dialed == nil {
+			return errOutcome(503, "service_unavailable", why)
 		}
+		// The dialed session stays open, served by this peer like any session it dialed
+		// (§4.1), until shutdown or the remote closes it. Closing it after the response made
+		// the peer it reached unable to renew down it (security.renew_served_by_the_dialing_end).
+		via = dialed.c
 	}
 	// The ancestors travel with the granters: outboundDispatch puts both in `included`.
-	env, ok, timedOut := p.outboundDispatch(via, target, operation, inner, capability, append(ancestors, granterPeers...), capSigs, resource, deadline)
+	// The outbound EXECUTE carries NO `resource` (2026-12-10): `operation` on `target`
+	// accesses no data path this handler can name (§3.2: `resource` "identifies the data
+	// paths being accessed"; absent, the resource dimension is unchecked at dispatch, §5.2).
+	// `resource` above is the §1.4 gate's Dimension 2 at THIS peer, never a claim to the
+	// target. BEFORE (until 2026-12-10): it was sent as the EXECUTE's `resource`
+	// (`system/handler/{pattern}`), and a target-minted credential scoped to the echo path
+	// itself (`/{P}/system/validate/echo`) did not cover it: P answered 403.
+	env, ok, timedOut := p.outboundDispatch(via, target, operation, inner, capability, append(ancestors, granterPeers...), capSigs, cbor.Value{}, deadline)
 	if timedOut {
 		// §6.11(c) expiry surfaces as recv_timeout (§7a.1b).
 		return errOutcome(503, "recv_timeout", "outbound reentry exceeded deadline_ms")

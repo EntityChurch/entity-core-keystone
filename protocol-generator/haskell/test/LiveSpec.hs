@@ -22,9 +22,10 @@ module LiveSpec (spec) where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar
-import Control.Exception (bracket)
+import Control.Exception (SomeException, bracket, catch)
 import qualified Data.ByteString as BS
-import Data.Maybe (fromMaybe)
+import Control.Monad (join)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word64)
@@ -36,11 +37,12 @@ import Test.Hspec
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (ChannelKind (..), DialTarget (..), OutboundResult (..), Peer (..), createPeer, newConn, responderFirstFrame, responseMalformed, signResponseEnv, withFields)
+import EntityCore.Peer (ChannelKind (..), DialTarget (..), OutboundResult (..), Peer (..), createPeer, newConn, responderFirstFrame, responseMalformed, signResponseEnv, transportProfilesFor, withFields)
+import qualified EntityCore.Store as Store
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import EntityCore.Session (newChannel, releaseOps, responderHandshake)
 import EntityCore.Transport (Dialed (..), acceptLoop, dialSession, listenOn, pendingCount, sendOverWithin, socketStream)
-import EntityCore.Wire (frameHeader, frameOfEnvelope, makeExecute, makeResponse, maxFrame)
+import EntityCore.Wire (frameHeader, frameOfEnvelope, makeConnectExecute, makeExecute, makeResponse, maxFrame)
 import PeerHarness (H (..), capFor, grantOf)
 import WireHarness (Got (..), WConn, closeW, dialSessionRaw, mkWConn, readFrameW, registerTestPeer, sendCloseW, sendFrameRaw, wireHandshakeAs)
 
@@ -260,6 +262,83 @@ isBroken _ = False
 isReply (OutReply _) = True
 isReply _ = False
 
+-- ── third-peer dispatch-outbound (keystone decision, 2026-12-10) ─────────────
+
+-- | A scripted listener presenting @who@'s identity: it accepts ONE session, runs the
+-- key exchange as the responder and sends @who@'s genuine first frame, then logs every
+-- frame that arrives as (operation, carries a @resource@), answering an
+-- @authenticate@ with a grant and anything else with a signed 200. It stops reading
+-- after the first non-@authenticate@ EXECUTE and hands the session over (still open);
+-- a session that ends first hands over nothing. @act@ gets the port and an action
+-- answering (the log, the handed-over session), bounded.
+scriptedListener :: Peer -> (Int -> IO ([(Text, Bool)], Maybe WConn) -> IO a) -> IO a
+scriptedListener who act =
+  bracket (listenOn 0) (\(ls, _) -> close ls) $ \(ls, port) -> do
+    logV <- newMVar []
+    handoff <- newEmptyMVar
+    sockV <- newEmptyMVar
+    let serve = do
+          (sock, _) <- accept ls
+          putMVar sockV sock
+          let st = socketStream sock
+          r <- responderHandshake releaseOps st
+          case r of
+            Left _ -> putMVar handoff Nothing
+            Right (sess, h) -> do
+              ch <- newChannel sess st
+              let w = mkWConn sock ch h
+                  loop = do
+                    g <- readFrameT bound w
+                    case g of
+                      GotEnv env -> do
+                        let root = envRoot env
+                            op = fromMaybe "?" (textField root "operation")
+                            rid = fromMaybe "" (textField root "request_id")
+                            res =
+                              if op == "authenticate"
+                                then makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (BS.replicate 33 0))])
+                                else makeEntity "primitive/any" (VMap [(VText "ping", VUInt 1)])
+                        modifyMVar_ logV (pure . (++ [(op, isJust (field root "resource"))]))
+                        signResponseEnv who (Just (envelopeName env)) (Envelope (makeResponse rid 200 res) []) >>= sendEnv w
+                        if op == "authenticate" then loop else putMVar handoff (Just w)
+                      _ -> putMVar handoff Nothing
+              first <- responderFirstFrame who ChanEcs h
+              sendEnv w first
+              loop
+        finish = tryReadMVar sockV >>= maybe (pure ()) close
+    bracket (forkIO (serve `catch` \e -> const (putMVar handoff Nothing) (e :: SomeException))) (\t -> killThread t >> finish) $ \_ ->
+      act port $ do
+        mw <- timeout bound (readMVar handoff)
+        l <- readMVar logV
+        pure (l, join mw)
+
+-- | A @system/peer/transport/tcp@ profile (EXTENSION-NETWORK §6.5.2a) for @who@ at
+-- @port@, with @extra@ members over the seven required ones.
+tcpProfile :: Text -> Int -> [(Value, Value)] -> Entity
+tcpProfile pid port extra =
+  makeEntity "system/peer/transport/tcp" . VMap $
+    [kv | kv@(k, _) <- base, k `notElem` map fst extra] ++ extra
+  where
+   base =
+    [ (VText "peer_id", VText pid)
+    , (VText "transport_type", VText "tcp")
+    , (VText "endpoint", VMap [(VText "url", VText ("tcp://127.0.0.1:" <> T.pack (show port)))])
+    , (VText "supported_ops", VArray [VText "EXECUTE"])
+    , (VText "freshness", VText "live")
+    , (VText "nonce_required", VBool True)
+    , (VText "cap_flow", VText "both")
+    ]
+
+-- | Bind @e@ at @p@'s @system/peer/transport/{hex(identity hash of who)}/{profileId}@.
+bindProfile :: Peer -> Identity -> Text -> Entity -> IO ()
+bindProfile p who profileId =
+  Store.bind (peerStore p) ("/" <> peerLocal p <> "/system/peer/transport/" <> hexOf (idIdentityHash who) <> "/" <> profileId)
+
+-- | The relayed @{status, result}@'s inner status, if the envelope carries one.
+relayedStatus :: Envelope -> Maybe Integer
+relayedStatus env =
+  field (envRoot env) "result" >>= either (const Nothing) Just . entityOfCbor >>= (`uintField` "status") >>= Just . fromIntegral
+
 spec :: Spec
 spec = do
   describe "R-j: §4.11 — the oversize close is BOUNDED by what is in flight (option (b))" $ do
@@ -315,59 +394,102 @@ spec = do
           GotEof -> pure ()
           other -> expectationFailure ("expected the session to end with no byte, got " ++ show other)
 
-  -- core 0.8.4.13 §6.8 `open_connection_only` / §6.12 `no_open_connection` (-I, M1
-  -- re-pin item 4), through the §7a scaffold: `open_connection_only: true` in
-  -- dispatch-outbound's params marks the handler's own outbound sub-request.
-  -- PLANT I1: ignore the mark (ride the serving session whatever the target) → (I1) red.
-  -- PLANT I2: answer every marked dispatch 503 no_open_connection → (I2) (I3) red.
-  -- PLANT I4: read a non-boolean mark as absent → (I4) red.
-  describe "-I: open_connection_only — a marked dispatch rides an open session or fails 503 no_open_connection" $ do
-    let mark = [(VText "open_connection_only", VBool True)]
-    it "(I1) no session with the target: 503 no_open_connection, and no frame reaches anyone" $
+  -- Keystone decision 2026-12-10 (the core §4.7 row
+  -- origination.a_dial_that_names_a_peer_refuses_a_listener_answering_as_another):
+  -- dispatch-outbound whose target names a peer P that is NOT the caller dials P from
+  -- P's transport profile in this peer's tree, expecting P (§4.7), sends the one
+  -- EXECUTE, and leaves the session open (lead's addendum, 2026-12-10). No profile, or no establishment: 503
+  -- service_unavailable. (Superseded rows: -I's (I1)-(I4), deleted with -I at 0.8.4.15.)
+  -- PLANT D-right: never dial (every target rides the serving session) → (D1) red.
+  -- PLANT D-wrong: dial with DialDiscover accepting any peer → (D2) red.
+  -- PLANT D-none: with no profile, ride the serving session → (D3) red.
+  -- PLANT D-order: ignore priority (profile-id order only) → (D4) red.
+  -- PLANT D-close: close the dialed session after the response → (D5) red.
+  describe "dispatch-outbound to a third peer: dial its profile, expecting it" $ do
+    let echoTo pid = outboundTo ("/" <> pid <> "/system/validate/echo")
+    it "(D1) the right peer at the profile's address: 200, the echo relayed (200); B read authenticate then exactly one echo, with no resource" $
+      withLive $ \h sock -> do
+        b <- createPeer (BS.replicate 32 0x73) SeedPolicyStandard False
+        scriptedListener b $ \port bLog -> do
+          bindProfile (hPeer h) (ident 0x73) "primary" (tcpProfile (peerLocal b) port [])
+          sendEnv sock (execEnv h "d1" "system/validate/dispatch-outbound" "dispatch" (echoTo (peerLocal b) (reentryCredBy (ident 0x73) h)))
+          g <- readFrameT (2 * bound) sock
+          got <- case g of
+            GotEnv env -> pure (statusCode env, relayedStatus env)
+            other -> pure (("", -1, Just (T.pack (show other))), Nothing)
+          (seen, _) <- bLog
+          (got, seen) `shouldBe` ((("d1", 200, Nothing), Just 200), [("authenticate", False), ("echo", False)])
+    it "(D2) another peer (C) answering at B's profile address: 503 service_unavailable, and C read no frame at all" $
+      withLive $ \h sock -> do
+        c <- createPeer (BS.replicate 32 0x74) SeedPolicyStandard False
+        scriptedListener c $ \port cLog -> do
+          bindProfile (hPeer h) (ident 0x73) "primary" (tcpProfile (idPeerId (ident 0x73)) port [])
+          sendEnv sock (execEnv h "d2" "system/validate/dispatch-outbound" "dispatch" (echoTo (idPeerId (ident 0x73)) (reentryCredBy (ident 0x73) h)))
+          g <- readFrameT (2 * bound) sock
+          got <- case g of
+            GotEnv env -> pure (statusCode env)
+            other -> pure ("", -1, Just (T.pack (show other)))
+          (seen, _) <- cLog
+          (got, seen) `shouldBe` (("d2", 503, Just "service_unavailable"), [])
+    it "(D5) the dialed session is NOT closed after the response: B's connect:renew down it is answered 200" $
+      withLive $ \h sock -> do
+        b <- createPeer (BS.replicate 32 0x73) SeedPolicyStandard False
+        scriptedListener b $ \port bLog -> do
+          bindProfile (hPeer h) (ident 0x73) "primary" (tcpProfile (peerLocal b) port [])
+          sendEnv sock (execEnv h "d5" "system/validate/dispatch-outbound" "dispatch" (echoTo (peerLocal b) (reentryCredBy (ident 0x73) h)))
+          _ <- readFrameT (2 * bound) sock
+          (_, mw) <- bLog
+          case mw of
+            Nothing -> expectationFailure "precondition: B never received the echo"
+            Just w -> do
+              threadDelay 200000 -- past any close that follows the response
+              sendEnv w (Envelope (makeConnectExecute "rn" "renew" (makeEntity "primitive/any" (VMap []))) [])
+              g <- readFrameT bound w
+              case g of
+                GotEnv env -> let (rid, st, _) = statusCode env in (rid, st) `shouldBe` ("rn", 200)
+                other -> expectationFailure ("the dialed session did not serve the renew: " ++ show other)
+    -- Lead's addendum 2026-12-10, item 1: the outbound EXECUTE carries no resource, on
+    -- the reentry path too (D1 holds it on the dial path).
+    -- PLANT R-res: send the handler-pattern resource again → (R1) (D1) red.
+    it "(R1) the reentry EXECUTE carries no resource" $
+      withLive $ \h sock -> do
+        out <- admitHeld h sock "r1" []
+        (fmap (isJust . (`field` "resource") . envRoot) out) `shouldBe` Just False
+        answer (hClient h) sock out
+        _ <- readFrameT bound sock
+        pure ()
+    it "(D3) no profile for the target peer: 503 service_unavailable, nothing dialed, and no frame reaches the caller" $
       withLive $ \h sock -> do
         let z = ident 0x77
-        sendEnv sock (execEnv h "i1" "system/validate/dispatch-outbound" "dispatch" (outboundTo ("/" <> idPeerId z <> "/system/validate/echo") (reentryCredBy z h ++ mark)))
+        sendEnv sock (execEnv h "d3" "system/validate/dispatch-outbound" "dispatch" (echoTo (idPeerId z) (reentryCredBy z h)))
         g <- readFrameT bound sock
-        case g of
-          GotEnv env -> statusCode env `shouldBe` ("i1", 503, Just "no_open_connection")
-          other -> expectationFailure ("expected the 503, got " ++ show other)
-        -- No stray EXECUTE: the follow-up echo's answer is the very next frame (a
-        -- short-timeout read is not usable here — this harness reports an interrupted
-        -- read as GotEof; see DX1).
-        sendEnv sock (execEnv h "i1b" "system/validate/echo" "echo" (makeEntity "primitive/any" (VMap [(VText "ping", VUInt 1)])))
+        first' <- case g of
+          GotEnv env | entType (envRoot env) == "system/protocol/execute" -> pure ("", -2, Just "a reentry EXECUTE reached the caller")
+          GotEnv env -> pure (statusCode env)
+          other -> pure ("", -1, Just (T.pack (show other)))
+        -- the follow-up echo's answer is the very next frame: no stray EXECUTE (DX1's idiom)
+        sendEnv sock (execEnv h "d3b" "system/validate/echo" "echo" (makeEntity "primitive/any" (VMap [(VText "ping", VUInt 1)])))
         g2 <- readFrameT bound sock
-        case g2 of
-          GotEnv env -> let (rid, st, _) = statusCode env in (rid, st) `shouldBe` ("i1b", 200)
-          other -> expectationFailure ("expected the echo's 200 next, got " ++ show other)
-    it "(I2) the target is the session's peer: the sub-request rides the open session and is relayed (200); the mark is not on the wire" $
-      withLive $ \h sock -> do
-        out <- admitHeld h sock "i2" mark
-        let onWire = case out of
-              Just req -> case entData (envRoot req) of
-                VMap kvs -> any ((== VText "open_connection_only") . fst) kvs
-                  || maybe False (\pe -> case entData pe of VMap pk -> any ((== VText "open_connection_only") . fst) pk; _ -> False) (entityField (envRoot req) "params")
-                _ -> False
-              Nothing -> True
-        onWire `shouldBe` False
-        answer (hClient h) sock out
-        g <- readFrameT bound sock
-        case g of
-          GotEnv env -> let (rid, st, _) = statusCode env in (rid, st) `shouldBe` ("i2", 200)
-          other -> expectationFailure ("the marked dispatch was not relayed: " ++ show other)
-    it "(I3) a send over the open session that fails answers as any send does (503 recv_timeout), never no_open_connection" $
-      withLive $ \h sock -> do
-        _ <- admitHeld h sock "i3" (mark ++ [(VText "deadline_ms", VUInt 300)])
-        g <- readFrameT bound sock
-        case g of
-          GotEnv env -> statusCode env `shouldBe` ("i3", 503, Just "recv_timeout")
-          other -> expectationFailure ("expected 503 recv_timeout, got " ++ show other)
-    it "(I4) open_connection_only that is not a boolean -> 400 invalid_params, nothing sent" $
-      withLive $ \h sock -> do
-        sendEnv sock (execEnv h "i4" "system/validate/dispatch-outbound" "dispatch" (outboundParams (reentryCred h ++ [(VText "open_connection_only", VText "yes")])))
-        g <- readFrameT bound sock
-        case g of
-          GotEnv env -> statusCode env `shouldBe` ("i4", 400, Just "invalid_params")
-          other -> expectationFailure ("expected 400, got " ++ show other)
+        next' <- case g2 of
+          GotEnv env -> pure (statusCode env)
+          other -> pure ("", -1, Just (T.pack (show other)))
+        (first', next') `shouldBe` (("d3", 503, Just "service_unavailable"), ("d3b", 200, Nothing))
+    it "(D4) the profiles, in process: ordered (priority asc, profile-id lex), primary unset = 0; a transport_type mismatch, an unknown channel, a missing member or another type is skipped" $ do
+      p <- createPeer (BS.replicate 32 0x75) SeedPolicyStandard False
+      let x = ident 0x76
+          pid = idPeerId x
+          prof port extra = tcpProfile pid port extra
+      bindProfile p x "primary" (prof 1 [])
+      bindProfile p x "b" (prof 2 [(VText "priority", VUInt 5)])
+      bindProfile p x "a" (prof 3 [(VText "priority", VUInt 5)])
+      bindProfile p x "tls" (prof 6 [(VText "priority", VUInt 7), (VText "channel", VText "tls13")])
+      bindProfile p x "early" (prof 7 [(VText "priority", VUInt 1), (VText "transport_type", VText "websocket")])
+      bindProfile p x "quic" (prof 8 [(VText "priority", VUInt 1), (VText "channel", VText "quic")])
+      bindProfile p x "nofresh" (makeEntity "system/peer/transport/tcp" (case entData (prof 9 [(VText "priority", VUInt 1)]) of VMap kvs -> VMap [kv | kv@(k, _) <- kvs, k /= VText "freshness"]; v -> v))
+      bindProfile p x "ws" (makeEntity "system/peer/transport/websocket" (entData (prof 10 [(VText "priority", VUInt 1)])))
+      Store.bind (peerStore p) ("/" <> peerLocal p <> "/system/peer/transport/" <> hexOf (idIdentityHash x) <> "/deep/er") (prof 11 [])
+      transportProfilesFor p pid
+        `shouldReturn` ["ecs://127.0.0.1:1", "ecs://127.0.0.1:3", "ecs://127.0.0.1:2", "tls13://127.0.0.1:6"]
 
   -- Post-0.8.3.30 D DRAFT 2 item 1, §4 row (a), live: "nothing is dispatched" is
   -- observable here as no reentry EXECUTE reaching the client's socket. The target is

@@ -35,6 +35,7 @@ USAGE
     tools/status-banner.py --check <peer>...      # report drift, write nothing
 """
 import hashlib
+import importlib.util
 import json
 import pathlib
 import re
@@ -43,6 +44,10 @@ import sys
 REPO = pathlib.Path(__file__).resolve().parent.parent
 PIN = REPO / "tools" / "oracle-pin.env"
 MARKER = "<!-- current-pin-banner:"
+
+_spec = importlib.util.spec_from_file_location("draft_rows_gate", REPO / "tools" / "draft-rows-gate.py")
+DR = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(DR)
 
 
 def pin_values():
@@ -84,7 +89,15 @@ def banner(peer, doc, pin, has_history):
     s = doc["summary"]
     date = doc["timestamp"][:10]
     executed = check_set_digest(doc)
-    verdict = "PASS, 0 FAIL" if s["failed"] == 0 else f'FAIL, {s["failed"]} FAIL'
+    fails = DR.failing(doc)
+    drafts = fails and fails <= DR.declared_for(REPO, peer)
+    if s["failed"] == 0:
+        verdict = "PASS, 0 FAIL"
+    elif drafts:
+        # Never a bare "0 FAIL": the FAILs stand in the report and the banner says what they are.
+        verdict = f'0 FAIL outside the declared draft rows; {s["failed"]} FAIL, all declared'
+    else:
+        verdict = f'FAIL, {s["failed"]} FAIL'
     lines = [
         f"{MARKER}{executed[:12]} -->",
         f'> **CURRENT ({date}) — spec snapshot `{pin["spec_snapshot"].split()[0]}`, '
@@ -100,6 +113,15 @@ def banner(peer, doc, pin, has_history):
         "> artifact; `tools/check-set-gate.py --tracked` gates it, and this banner is generated",
         "> from it by `tools/status-banner.py` rather than typed.",
     ]
+    if drafts:
+        lines += [
+            ">",
+            f"> **The {s['failed']} FAILs are rows for DRAFT proposals the pinned spec text does not yet",
+            "> contain.** The oracle carries them ahead of the fold; this peer is written against the",
+            "> pinned text, so it does not implement them yet. Each is declared by name in",
+            "> `tools/draft-rows.toml`, and `tools/draft-rows-gate.py` fails if any other row FAILs, if a",
+            "> declared row stops failing, or once the draft is folded into the pinned text.",
+        ]
     if has_history:
         lines += [
             ">",

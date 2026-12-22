@@ -400,12 +400,19 @@ kat() {
 #  3416 = 3325 + 91 (2026-12-09, the M1 re-pin 0.8.4.11 -> 0.8.4.13; test/m1_r13.ml): K1 13 (-K K1:
 #         a caveat's carrier is not denied for it, its child is), K2 4 (-K K2: minted_under and the
 #         structural pass, M3 included, before the format pass), J 14 (-J: register records
-#         `expression`, dispatch runs only it), I 19 (-I: open_connection_only through
-#         dispatch-outbound), S5 5 (§6.9a item 4), MT 5 (member types' presence), RZ 6 (revoke's
+#         `expression`, dispatch runs only it), I 19 (-I: its mark through
+#         dispatch-outbound; deleted at 3416 -> below, -O), S5 5 (§6.9a item 4), MT 5 (member types' presence), RZ 6 (revoke's
 #         other zero spellings), NM 7 (NEVER_MATCH at request), V9 18 (nine-byte varints at three
 #         sites). Rewritten, count unchanged: m1_rules R-j (2)/(3), m1_s13's carrier row, m1_rev11 B6.
 #         Red first: "selftest: 39 of 3416 FAILED".
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3416}"
+#  3465 = 3416 - 19 + 68 (2026-12-10, the M1 re-pin 0.8.4.13 -> 0.8.4.15; test/m1_r15.ml): L1 13
+#         (-L: an author's key_type this peer does not verify, 400 unsupported_key_type), L2 9 (a
+#         single-sig granter's, at the leaf), L3 3 (a multi-granter does not count it), L4 15 (params
+#         under an unrun format at member types, connect included), L5 5 (pre-admission), L6 3 (keep),
+#         D 17 (dispatch-outbound dials a third peer: profiles, the named peer, 503s, closed after), E 3
+#         (expires_at on plain, K-09c-3). DELETED: m1_r13 I 19 (-I left the core at 0.8.4.15, -O).
+#         Plants in m1_r15's header.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3465}"
 
 core() {
   local out

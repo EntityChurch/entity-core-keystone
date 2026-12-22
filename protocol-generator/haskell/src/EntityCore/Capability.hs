@@ -137,7 +137,7 @@ import Data.Word (Word64)
 import qualified EntityCore.Codec.CBOR as CBOR
 import EntityCore.Codec.Varint (varintDecode)
 import EntityCore.Codec.Value (Value (..))
-import EntityCore.Identity (peerIdOf, signatureVerifies)
+import EntityCore.Identity (peerIdOf, signatureVerifies, verifiesKeyType)
 import EntityCore.Model
 import qualified EntityCore.PeerId as PeerId
 
@@ -181,6 +181,16 @@ data ReqVerdict
     -- whatever its status"). BEFORE (until 2026-12-09, the 0.8.4.13 re-pin): one
     -- constructor for both, so an expired request whose capability was under an
     -- unrun format answered 400 ahead of 403 request_expired.
+  | ReqUnsupportedKeyType
+    -- ^ core 0.8.4.14 -L (§1.5 *Where this binds*, §5.2 step 2): the request's
+    -- @author@ resolves and its @key_type@ is not one this peer verifies (§7.3):
+    -- @400 unsupported_key_type@ at the SIGNATURE step, never @401@. BEFORE (until
+    -- 2026-12-10): no verifying signature by it was found, @401 authentication_failed@.
+  | ReqChainUnsupportedKeyType
+    -- ^ core 0.8.4.14 -L (§5.2 *The order* pass 4, §5.5): a single-sig @granter@ in
+    -- the chain whose @key_type@ this peer does not verify: @400
+    -- unsupported_key_type@, at that link, a CHAIN-step refusal (after the author's
+    -- deadline). BEFORE (until 2026-12-10): its signature did not verify, @403@.
   deriving (Eq, Show)
 
 -- | A pure entity resolver: included set ∪ content-store snapshot. (N8: the
@@ -1218,6 +1228,9 @@ verifiedSigners resolve included cap mg =
           else case resolve s of
             Nothing -> acc
             Just signerPeer
+              -- core 0.8.4.14 -L (§1.5, §5.5): "a signer whose key_type the peer does not
+              -- verify is not counted, and nothing is refused for it".
+              | not (verifiesKeyType signerPeer) -> acc
               | signatureVerifies (entHash cap) s signerPeer included -> acc ++ [s]
               | otherwise -> acc
     )
@@ -1605,6 +1618,10 @@ data ChainVerdict
     -- first and answers that case itself.
   | ChainStorageError
     -- ^ a record or marker read failed: @500 storage_error@, never an absence
+  | ChainUnsupportedKeyType
+    -- ^ core 0.8.4.14 -L: a single-sig link's @granter@ resolves and its @key_type@ is
+    -- not one this peer verifies — @400 unsupported_key_type@, named, at that link
+    -- (the root excepted: its @peer_id_of@ is null and root trust denies first)
   deriving (Eq, Show)
 
 verifyChain :: VCtx -> Text -> Resolver -> [(ByteString, Entity)] -> Entity -> ChainVerdict
@@ -1662,6 +1679,14 @@ verifyChain ctx rootPeer resolve included capability =
                         Just granter -> signatureVerifies (entHash current) gh granter included
                         Nothing -> False
                       Nothing -> False
+                    -- core 0.8.4.14 -L (§5.5 verify_capability_chain, per link): "granter =
+                    -- included[current.data.granter]; if granter is null: return DENY; if
+                    -- not verifies_key_type(granter.data.key_type): return DENY ; 400
+                    -- unsupported_key_type, named (§1.5)" — before the link's signature.
+                    -- A root cannot reach here so: root trust ('rootOk') denied it first.
+                    keyTypeUnverified = case bytesField current "granter" >>= resolve of
+                      Just granter -> not (verifiesKeyType granter)
+                      Nothing -> False
                     -- §5.5 PR-3's 401 carve-out is the LEAF's (B5 of the M1 round:
                     -- "only for an absent, zero or malformed grantee, or the
                     -- author's own that does not resolve"). An intermediate link's
@@ -1706,7 +1731,9 @@ verifyChain ctx rootPeer resolve included capability =
                     -- reached as an ancestor is presented as much as the leaf.
                     -- K5 (§1.3): @minted_under: null@ is absent, not carried.
                     notMintedUnder = not (carriesMintedUnder current)
-                 in if not sigOk
+                 in if keyTypeUnverified
+                      then Just ChainUnsupportedKeyType
+                      else if not sigOk
                       then Just ChainDenied
                       else
                         if granteeUnres
@@ -1922,6 +1949,10 @@ verifyRequest ctx env =
         _ -> case authorH >>= \a -> (,) a <$> includedGet env a of
           Nothing -> ReqAuthnFail
           Just (aH, author)
+            -- core 0.8.4.14 -L, §5.2 step 2: "if not verifies_key_type(author.data.key_type):
+            -- return INVALID(unsupported_key_type)", after the author resolves and before
+            -- its signature is judged.
+            | not (verifiesKeyType author) -> ReqUnsupportedKeyType
             | not (signatureVerifies (entHash exec) aH author included) -> ReqAuthnFail
             -- From here on every refusal is the CHAIN step's, emitted after the
             -- author's deadline (core 0.8.4.13 §5.2 *The order*): an unrun format is
@@ -1977,6 +2008,7 @@ verifyRequest ctx env =
                                 -- revocation, emitted after scope.
                                 ChainNoRecord -> ReqAllowRevoked "capability_denied"
                                 ChainStorageError -> ReqStorageError
+                                ChainUnsupportedKeyType -> ReqChainUnsupportedKeyType
 
 -- ── §1.4 PD-2: outbound sub-dispatch authorization ────────────────────────────
 

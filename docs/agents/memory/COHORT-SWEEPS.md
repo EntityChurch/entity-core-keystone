@@ -10,6 +10,21 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
+- **THE M1 RE-PIN NEVER TOOK THE VANGUARD RULE THE 41 SWEEPS RUN ON — FIVE BUILDERS ON ONE BRIEF FIND EACH BRIEF
+  DEFECT SEPARATELY, AND THE BRIEF NEVER LEARNS.** CANDIDATE 2026-12-10 (operator: *"we gotta stop just churning
+  through all these agents … do one, see what the changes are, then refine the process"*). **What happened:** the
+  `0.8.4.15` re-pin briefed go, haskell, lean, ocaml and swift at once. Two of the brief's instructions were wrong:
+  it sent `resource` on the third-peer dial (the oracle's credential does not cover `system/handler/…`: go and ocaml
+  each hit the 403 independently), and it closed the dialed session (which turned the dialing-end renew rows red).
+  The session cost 3.32 h with 610 overseer turns plus five builders (`COST-LEDGER.csv`, session `a4091131`), and
+  the same lesson was paid for more than once. The 41-peer sweeps have run *vanguard first* since `0.8.2.31`;
+  every M1 re-pin since has fanned out. **Mechanism:** a parallel launch freezes the brief at its least-informed
+  version, and the M1 cohort is small enough that fanning out *looks* cheap. **Do:** `ORCHESTRATION.md` *"One peer
+  first, then the rest"*: pilot one (go, the one closest to the reference), fold its corrections into the brief, then
+  run the other four on it. The per-builder rows in `COST-LEDGER.csv` should fall after the pilot.
+  **Enforcement point: none yet, so this is theater until one lands.** The candidate check: in the cost ledger, a re-pin
+  session's pilot row must precede every other builder's row.
+
 - CURRENT STATE 2026-08-21 — the `c1b0708` re-pin IS landed; M1 is 5/5 at 0-FAIL
 - BRING ONE OR TWO PEERS ALL THE WAY TO THE TARGET BEFORE SWEEPING 45 — IT IS THE ONLY THING THAT ANSWERS "IS THE TEXT IMPLEMENTABLE AS WRITTEN", AND IT PAYS FOR ITSELF IN ONE CORRECTION
 - A CATCH-UP'S SESSION STEP BREAKS EVERY HARNESS THAT DIALS THE PEER, NOT ONLY THE ORACLE — SO THE WIRE A HARNESS SPEAKS IS DECLARED PER PEER, NEVER GUESSED, AND A CATCH-UP RE-RUNS THE PLANTS AS WELL AS THE REPORT

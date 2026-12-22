@@ -642,3 +642,49 @@ one predicate `validateOwnGrant` and `entryIsLive` call; the root's record is no
   operation-spec), and `unregister` reads no params, so `primitive/any` changes nothing on the wire.
 - **R8 at `request` only**, as the pilot reads the rule; `authenticate`/`renew` with an entry `ttl_ms: 0` still mint
   an already-expired handshake token (Rev12Tests C3, unchanged), and `delegate` is unchanged.
+
+## 2026-12-10 — M1 re-pin core 0.8.4.13 → 0.8.4.15 (`-L` folded at 0.8.4.14, `-O` at 0.8.4.15) + the dispatch-outbound dial (keystone decision) + K-09c-3
+
+Built from the 0.8.4.15 text (`9f2e95fd…`); unit rows and plants in `Core08415Tests`. Readings taken, each ours to state:
+
+- **A-SWIFT-L-1 — `verifies_key_type` is the verifier table, not the allocation table.** §1.5 refuses "a `key_type` it
+  does not verify (§7.3)" and says a Reserved or unlisted string is "the same". This peer verifies Ed25519 only, so
+  `ed448` (Validated in §7.3's table, but not here), `ml-dsa-65` (allocated, validation deferred) and any unlisted
+  string all answer `400 unsupported_key_type` at the author and at a single-sig granter. One predicate,
+  `Capability.verifiesKeyType`, is the same `keyTypeCode` table `peer_id_of` and the signature verifier use, so the
+  three cannot disagree.
+- **A-SWIFT-L-2 — the granter's key-type test sits before its signature, after it resolves.** The pseudocode puts
+  `verifies_key_type(granter)` after `granter is null → DENY` and before `signature_verifies`; built in that order, so
+  an unresolvable granter is still `403` and a resolvable unverifiable one is `400`, named at that link (leaf first). A
+  chain root never reaches it (root trust: `peer_id_of` null → `403`), as §1.5's exception says. Consequence recorded:
+  `Rev11Tests.testD8UnresolvableGranterFrameIsARefusalNotTheLocalFrame` (an `ed448` granter, whose missing §5.5a frame
+  was the subject) now answers `400 unsupported_key_type` at the signature, before the frame is read — changed in
+  place; the frame fallback is no longer reachable on the wire through a key type.
+- **A-SWIFT-L-3 — `params`'s format verdict is computed after the whole member-types pass.** "Only a request whose
+  members all have their declared types reaches this test": `Wire.memberTypesRefusal` types every member first (an
+  unrun-format `params` counts as well-typed there: map, text `type`, `data` present, a `content_hash` that DECODES),
+  then answers `unsupported_content_hash_format`. A `params.content_hash` that does not decode, or `0x00` at the
+  wrong width, is `invalid_request` (malformed wins). The same function runs at the three member-types sites: the
+  responder's pre-establishment `authenticate`, the established-session check (so `connect:renew`, §4.7 step 1a), and
+  dispatch. "A format the peer runs" is `0x00` only, this peer's own set; nothing reads a session's `hash_formats`.
+- **A-SWIFT-D-1 — dispatch-outbound to a third peer: which peer is "the caller".** The keystone contract says a
+  `target` naming the caller takes today's reentry path. Read as: the peer at the other end of the session the request
+  arrived on (`ctx.sessionPeerID`, §6.13b's seam), plus a peer-relative `target` and one naming this peer, which
+  always went to the caller. A `target` naming the AUTHOR of a carried request (author ≠ session peer) is therefore
+  DIALED, not sent over a session with someone else.
+- **A-SWIFT-D-2 — profile validation.** EXTENSION-NETWORK §6.5.1's MUST list (`peer_id`, `transport_type`,
+  `endpoint`, `supported_ops`, `freshness`, `nonce_required`, `cap_flow`) is required at type; `transport_type` must
+  equal the type's suffix (D5); `endpoint.url` must be `tcp://host:port` (D4); `channel` absent = `ecs`, an unknown
+  one rejects the profile. Only `system/peer/transport/tcp` is dialed (the one live transport this peer has). The
+  inner `peer_id` is NOT compared with the target (D7: position is the authority, the field is self-description);
+  the §4.7 check against the dialed peer is what protects the dial. `{h}` is derived from the target's peer-id (an
+  Ed25519 id carries its key), so a non-Ed25519 target has no profile here: `503 service_unavailable`.
+- **A-SWIFT-D-3 — the dial is a serving dial.** It runs `PeerClient.connect` with this peer as `servePeer`, so its
+  `authenticate` carries `grant` (§4.4) and the peer serves what the dialed peer sends on the session until it closes.
+  **Superseded by the lead, 2026-12-10:** the session was first closed once the one EXECUTE was answered, and
+  `security.renew_served_by_the_dialing_end` (RENEW-DIALER-1), which renews down the dialed session after the dispatch
+  returns, went WARN → FAIL. The session now stays open, held as `Peer.dialedSessions[P]`; a newer dial to P replaces
+  and closes it.
+- **A-SWIFT-E-1 — the `expires_at` window.** §4.2a requires `expires_at` on an authored request over a binding that
+  is not secure and names no value. 60 s past now (`Peer.unprotectedRequestLifetimeMs`), as haskell's. Applies to the
+  reentry over the inbound session, the third-peer dial over its profile's binding, and `PeerClient.execute`.

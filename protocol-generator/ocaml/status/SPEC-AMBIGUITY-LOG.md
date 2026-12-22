@@ -542,3 +542,70 @@ P4-b with the responder's CLOSE, P4-c, P7-a all PASS). One obligation built; the
   nothing once (f) is met.
 - **Observed, not a spec reading:** under ecs, an initiator built on the C-ABI cannot send an unknown type or a CLOSE
   with a body (`ec_session_seal` seals neither), so (iii) is driven there only by a message that fails its tag.
+
+## 2026-12-10 — M1 re-pin 0.8.4.13 → 0.8.4.15: core `-L` (0.8.4.14), core `-O` (0.8.4.15), dispatch-outbound's third peer, K-09c-3
+
+Read from `spec-data/v0.8.4.15/ENTITY-CORE-PROTOCOL.md` (`9f2e95fd…`). Rows: `test/m1_r15.ml`. `-O` removed `-I` whole
+(the mark, its 503 code, dispatch-outbound's field); nothing of it needed a reading.
+
+### A-OC-015: a `key_type` that is absent or not a string (`-L`) · BUILT, provisional
+
+§1.5 *Where this binds* refuses "a `key_type` string whose code … is Reserved, or that the table does not list" with
+`400 unsupported_key_type`. It does not say what an `author`'s or a single-sig `granter`'s `system/peer` with **no**
+`key_type`, or a non-text one, is. **Reading taken:** a key type this peer does not verify (`Identity.verifies_key_type`
+is `key_type = "ed25519"` and nothing else), so `400 unsupported_key_type` at the same step. The other readings are
+`401` (no identity to verify against) or `400 invalid_request` (a malformed `system/peer`, but nothing types an
+`included` value at member types). Rows: `L1 an author of key_type absent / an integer`.
+
+### A-OC-016: a single-sig granter "in a chain" is reachable as `400` only at the LEAF, at this peer (`-L`) · BUILT, finding
+
+§1.5 lists "a single-sig `granter` in a chain (§5.5)" and §5.5's walk refuses it "named, at that link". But the walk
+runs per level from the leaf, and a link's delegation test (`is_attenuated(current, parent)`) reads the PARENT's frame,
+`frame_of(parent)` → `peer_id_of(parent's granter)`. §7.4: "An implementation MUST derive with the same `key_type` table
+it verifies signatures with", and this peer verifies Ed25519 only, so `peer_id_of` of an Ed448 / ML-DSA-65 / Reserved /
+unlisted identity is null here and the CHILD's attenuation fails first: `403 capability_denied` at the child link. So
+at this peer the named `400` is observable only for the leaf's granter; a middle granter of such a key answers `403`.
+**Tension in the text:** §1.5 now glosses `key_type_code` as null for "Reserved, or that the table does not list" — the
+§1.5 table, under which Ed448 (`0x02`) and ML-DSA-65 (`0x03`) DO derive a peer_id, and the middle link would reach its own
+`400`. §7.4's MUST says the opposite for a peer that does not verify them. We kept §7.4 (no change to
+`Identity.key_type_code`). Rows: `L2 the MIDDLE link's granter is unverifiable … 403` and `L2 ORDER … 400 (from the leaf)`.
+Also noticed, not changed: in `Capability.chain_verdict`'s per-link walk a link whose signature fails still has its
+grantee tested (a malformed one raises `401 unresolvable_grantee`), where "the first failing test decides" reads as
+`403`. Only the new key-type arm short-circuits the rest of its link.
+
+### A-OC-017: dispatch-outbound to a third peer — the profile read (keystone decision 2026-12-10) · BUILT, ours
+
+The contract is the keystone's (GUIDE-CONFORMANCE §7a.1 sends back to the caller only). Readings taken where
+EXTENSION-NETWORK §6.5.1 / §6.5.1a / §6.5.2a leave room:
+- **Required fields**, fail closed: a profile missing `peer_id`, `transport_type`, `endpoint`, `supported_ops`,
+  `freshness`, `nonce_required` or `cap_flow`, or holding one of another type (text; `supported_ops` an array of text;
+  `nonce_required` a bool; `endpoint` `{url: "tcp://host:port"}`), is skipped. The enum VALUES of `freshness` and
+  `cap_flow` are not checked. The inner `peer_id` is typed and never compared (§6.5.1a D7: not evidence; the dial names
+  P and its session proof decides).
+- **Only `system/peer/transport/tcp`** is dialed (the one family this peer has a dialer for); `transport_type` must equal
+  the suffix (D5). `channel` absent = `ecs`; a `channel` this peer does not speak skips the profile (§6.5.1: never a
+  fallback). `priority` unset = 100, `primary` unset = 0; a non-uint `priority` skips the profile.
+- **`{h}`** is recovered from P's peer_id only for an identity-form Ed25519 id (the digest is the key, §1.5); any other
+  form has no profile path here and answers as "no profile".
+- **Codes:** no usable profile, and an establishment that fails for any reason, are `503 service_unavailable` (the
+  text names none; the message says which). `deadline_ms` bounds the EXECUTE's answer, not the dial, which has its own
+  §4.10(i) bound (10 s). The dialed session was first closed after the answer; **the lead reversed that (2026-12-10)**: it stays open, one held per named peer (a newer dial closes the older), because the oracle renews down it (RENEW-DIALER-1).
+
+### A-OC-018: the value of `expires_at` on this peer's own unprotected request (K-09c-3, core §4.2a) · BUILT, ours
+
+§4.2a obliges presence only. **Value taken:** now + 60 s (haskell's), or now + `deadline_ms` when that is longer, so a
+deadline never outlives the request. Set wherever `Peer.outbound_dispatch` builds an authored EXECUTE on a session whose
+binding is not secure (the reentry seam and the third-peer dial alike). Not set by `bin/host.ml`'s `-check` probe client,
+which is not a peer path.
+
+### A-OC-019: dispatch-outbound's sent EXECUTE named the gate's `resource` (found by the third-peer dial) · FIXED, ours
+
+The scaffold builds `resource: {targets: ["system/handler/<target>"]}` as the input of §1.4's outbound gate (the
+handler-pattern / resources dimensions, peer-relative). It ALSO put that value in the EXECUTE it sent, so the target
+judged the request against `system/handler/<target>`, not against the echo's own path. Unseen while the only target was
+the validator; the harness peer B of `origination.a_dial_that_names_a_peer_refuses_a_listener_answering_as_another`
+presents a credential covering `/B/system/validate/echo` only and answered the control `403 capability_denied`
+("insufficient capability for handler scope"). **Reading taken:** the gate's resource stays local; the EXECUTE names no
+resource, so the target reads its effective targets from the `uri` (§5.2, §6.5 "a sub-dispatch that names NO resource
+has NO resource"). Every reentry row still passes at `e76822a4` and `b65b3431`. **Cohort note:** haskell and go build the
+same `resource` into their outbound EXECUTE (`Peer.hs` `dispatchOutbound`, go `peer.go` `outboundDispatch`'s caller).

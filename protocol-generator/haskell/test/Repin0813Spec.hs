@@ -2,9 +2,10 @@
 
 -- | The M1 re-pin core 0.8.4.11 → 0.8.4.13 (2026-12-09), built at the haskell peer.
 -- Each row names the item of the builder brief it measures and the text it reads.
--- The two live items (-I's open_connection_only through dispatch-outbound, and §4.11's
--- oversize frame on an established session) are in 'LiveSpec', beside the rows they
--- share a harness with; the in-process half of -I (the session index) is here.
+-- The live item (§4.11's oversize frame on an established session) is in 'LiveSpec',
+-- beside the rows it shares a harness with. Item 4 (-I, the open-session index a marked
+-- dispatch rode) was DELETED with its rows at the 0.8.4.15 re-pin (2026-12-10): core -O
+-- removes -I from the core.
 --
 --   1. -K K1, §5.7: a link's delegation_caveats are read when a link is delegated from
 --      it; the carrier presented alone is admitted.           → (K1a) (K1b) (K1c) (K1-c)
@@ -12,7 +13,7 @@
 --      link precedes the format pass.                        → (K2a) (K2b) (K2c) (K2-c)
 --   3. -J, §3.7 / §6.1 / §6.2: register records the bound expression's hash; dispatch
 --      runs only that expression.                            → (J1) (J2) (J3) (J4)
---   4. -I, §6.8 / §6.12: the open-session index a marked dispatch rides.     → (I6)
+--   4. (deleted 2026-12-10 with -I, core 0.8.4.15 -O: (I6) the open-session index)
 --   5. §6.9a item 4: the detached-signature seed entry has its record; the
 --      tree-as-trust-root entry has none; its mints are recorded.            → (S1)
 --   6. §5.2 member types judges presence.                          → (M6) (M6-c)
@@ -23,7 +24,6 @@
 module Repin0813Spec (spec) where
 
 import qualified Data.ByteString as BS
-import Data.IORef
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Word (Word64)
@@ -34,7 +34,7 @@ import EntityCore.Codec.CBOR (encode)
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Conn (..), OutboundResult (..), Peer (..), newConn, openSessionTo, recordConnection, withFields)
+import EntityCore.Peer (Peer (..), newConn, withFields)
 import qualified EntityCore.Store as Store
 import qualified EntityCore.Transport as Tr
 import EntityCore.Wire (envelopeOfFrame, executeMistyped, makeExecute, preAdmissionRefusal)
@@ -164,31 +164,6 @@ spec = describe "M1 re-pin core 0.8.4.11 -> 0.8.4.13" $ do
       h <- newH True
       registerApp h "j4" [(VText "expression_path", VText "app/j4-expr")] `shouldReturn` 200
       hit h "app/j4" `shouldReturn` (501, Just "unsupported_operation")
-
-  -- ── 4 ─────────────────────────────────────────────────────────────────────
-  -- PLANT I6: 'openSessionTo' reads the serving session only → (I6) red.
-  describe "(4) -I, §6.8: the sessions a marked outbound dispatch may ride" $
-    it "(I6) the serving session to the target; else an established session with it in either direction; never an unestablished or ended one" $ do
-      h <- newH True
-      let p = hPeer h
-          seam = Just (\_ _ -> pure OutUnavailable)
-      serving <- connFor (hClient h)
-      writeIORef (connOutbound serving) seam
-      other <- connFor cx
-      writeIORef (connOutbound other) seam
-      let tag = maybe "none" (\c -> if connEstablished c == connEstablished other then "other" else if connEstablished c == connEstablished serving then "serving" else "?" :: String)
-          look t = tag <$> openSessionTo p serving t
-      r0 <- look (idPeerId cx)
-      recordConnection p other "sI6" "" True
-      r1 <- look (idPeerId cx)
-      r2 <- look (idPeerId (hClient h))
-      writeIORef (connEstablished other) False
-      r3 <- look (idPeerId cx)
-      writeIORef (connEstablished other) True
-      recordConnection p other "sI6" "" False
-      r4 <- look (idPeerId cx)
-      r5 <- look (idPeerId w)
-      [r0, r1, r2, r3, r4, r5] `shouldBe` ["none", "other", "serving", "none", "none", "none"]
 
   -- ── 5 ─────────────────────────────────────────────────────────────────────
   -- PLANT S1: 'createPeer' writes no record for the owner entry → (S1) red.

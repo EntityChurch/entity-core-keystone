@@ -579,3 +579,64 @@ drain; it is not restarted when the drain begins. (f) still ends at the decision
   past the decision; the transport ended 1.00 s after the decision before (red ×3 bindings), 0.60 s after.
   CLOSE-first, the drain's closed list of ends and P7-a unchanged (every `TestD6*`/`TestP4*` green).
 - `run-s2.sh` 438 · 0 failed · 0 skipped (floor 437 → 438).
+
+## 2026-12-10 — M1 re-pin 0.8.4.13 → 0.8.4.15: core `-L` built, `-I` removed (`-O`), dispatch-outbound reaches a third peer
+
+Read from `spec-data/v0.8.4.15/ENTITY-CORE-PROTOCOL.md` (`9f2e95fd…`). `-I` (the context mark and
+its 503 code) is gone with its three unit rows; what it added and nothing else read (the dialed-session
+set, `trackDialed`, `openSessionWith`, `transportIO.hasEnded`, the context mark) is gone with it. Four choices the
+text leaves:
+
+### A-GO-0815-1: an identity whose `key_type` is not a text string at all
+
+**Text:** §1.5 *Where this binds* refuses "a `key_type` it does not verify" at a request's `author` and a single-sig
+`granter`, and extends it to "a `key_type` **string** whose code … is Reserved, or that the table does not list". The
+`verify_request` pseudocode tests `verifies_key_type(author.data.key_type)`, which a literal reader would make false
+for an absent member too.
+**Reading taken:** the `400 unsupported_key_type` is for a `key_type` that is a text string other than `"ed25519"`
+(Reserved, unlisted, or simply not one this peer verifies). An identity with no `key_type`, or a non-text one, names
+no key type, and keeps the answer it had: `401 authentication_failed` as the `author`, `403 capability_denied` as a
+granter. `verifiesKeyType` (`src/peer/capability.go`); pinned by `TestL0815AuthorKeyTypeUnverifiable`'s
+no-key_type row.
+
+### A-GO-0815-2: dispatch-outbound to a third peer — the parts the keystone contract does not fix
+
+**Contract (keystone, 2026-12-10):** a `target` naming a peer P that is not the caller is reached by dialing P through
+its profile in this peer's tree; failure is `503 service_unavailable`. **Choices made here:**
+- `{h}` is rebuilt from P's peer-id: only an Ed25519 id in its declared form (identity `hash_type`, the digest is the
+  key) names an identity this peer can rebuild. Any other id has no profile here: 503.
+- Only `system/peer/transport/tcp` profiles are dialed; a profile of another transport, one missing a §6.5.1 required
+  field, one whose `transport_type` is not its type suffix (§6.5.1a D5), one whose url is not `tcp://host:port`, and
+  one whose `channel` is not `ecs`/`tls13`/`plain` are skipped as not dialable. `channel` absent is `ecs`, and the
+  dialer speaks only the profile's binding. The inner `peer_id` is not read (D7: position is the authority).
+- The ambient arm on the dialed session carries no `capability`, exactly as the reentry ambient arm does; it does
+  NOT present the grant P delivered at `authenticate`. The presented arm is unchanged.
+- `deadline_ms` bounds the send, not the establishment: the dial carries its own bound (`DialEstablishDeadline`,
+  10 s, -41-B G14).
+- A target naming the local peer is still rewritten to the caller (the reentry path).
+- **The outbound EXECUTE carries no `resource`, on both roads** (the reentry path included). `system/handler/{pattern}`
+  is the §1.4 gate's Dimension 2 at this peer, not a data path the request accesses at the target (§3.2); absent,
+  the target leaves the resource dimension unchecked (§5.2). Sent, it was not covered by a target-minted credential
+  scoped to the echo path itself (`/{P}/system/validate/echo`), so P answered 403 — the oracle row's control. Measured
+  at `e76822a4`: `origination` 16/16 with the reentry rows and `concurrency` 6/6 unchanged.
+- **The dialed session is closed after the response** (the contract). Measured at `e76822a4`: this turns
+  `security.renew_served_by_the_dialing_end` and `security.renew_of_an_empty_assembly_is_an_empty_grant` from WARN
+  (inconclusive: the peer never dialed) into FAIL, because the harness renews down the session after the answer. With
+  the close removed (an experiment, not kept) the first passes and the second is not applicable. Not decided here.
+
+### A-GO-0815-3: core `-L` params under an unrun format — the `type`/`data` of such a params
+
+**Text:** §5.2: a `params` whose `content_hash` is under a format the peer does not run "cannot be bound, and is
+refused here, `400 unsupported_content_hash_format` … never as a hash that does not bind", after every member is
+well-typed. **Reading taken:** such a `params` must still be a `core/entity` (`type` text, `data` encodable) to count
+as well-typed; only the binding is not judged. A `params` whose `content_hash` does not decode is malformed
+(`400 invalid_request`) whatever its code. Applies on every EXECUTE path that runs member types, the established
+read loop (so `connect:renew`) and the pre-establishment `authenticate`. `executeMemberTypesCode`
+(`src/peer/member_types.go`).
+
+### A-GO-0815-4: K-09c-3 — the `expires_at` dispatch-outbound signs over `plain`
+
+**Text:** §4.2a: an authored request over a binding that is not secure carries `expires_at`; the value is the
+author's. **Reading taken:** now + 60 s (`DefaultRequestLifetime`, as `ClientConnection.BuildExecute`), or now +
+`deadline_ms` when the caller asked for a longer wait, so the reentry does not expire at the target while this peer
+still waits on it. Over `ecs` and `tls13` none (unchanged).
