@@ -823,6 +823,10 @@ let () =
      reads whole, (f) met at the decision, the drain's closed list of ends, P7-a, at every
      binding (test/m1_d6.ml). *)
   M1_d6.d6 ~check;
+  (* 2026-12-07: core -F DRAFT 1 + Amendment 1 (F3, F3 widened, F6, F-7, F-8), -E DRAFT 2
+     Am. 2 (E2a/E2b, E3, E7), -A R8, ported from the go pilot (test/m1_roundf.ml). F1 is
+     m1_fold39's inverted "F1" rows. *)
+  M1_roundf.roundf ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1059,6 +1063,12 @@ let () =
        two red). Re-derived from §2.10, count unchanged (`once` left the core at .40): 17 rows
        that asserted withdrawn `once` behaviour, in m1_draft7 O1/O6/O10, m1_align AL2a/AL2b/AL7,
        m1_fold D1/D2, m1_amend2 D1/D7. See run-s2.sh.
+     3000 = 2918 + 82 (2026-12-07, core -F DRAFT 1 + Amendment 1, -E DRAFT 2 Am. 2, -A R8,
+       ported from the go pilot; test/m1_roundf.ml 79: F3 5, F3 CLOSED 5, F3W 18, F6 8, F-7 12,
+       F-8 10, E2 5, E3 4, E7 7, R8 5), + m1_fold39 1 (the -P/B1 "P" rows inverted in place to
+       "F1", 18 -> 19), + m1_d41 2 (F9's record row inverted to F6, with a revoke control).
+       Re-pointed, count unchanged: m1_fix11 "F1 entry ttl_ms 0" (R8: 403 capability_expired,
+       nothing recorded) and m1_k2 SWEEP (ttl_ms 1, not 0: R8 refuses the empty interval).
      2918 = 2857 + 61 (2026-12-02, PROPOSAL-POST-0.8.3.42-A DRAFT 6: K-02c-1's count by the
      unit a binding reads whole, (f) met at the decision, the drain's closed list of ends and
      P7-a, at ecs, tls13, plain, test/m1_d6.ml: G 16, F4 6, X 12, M 12, E 6, P7 3, R 6 (the
@@ -1081,7 +1091,7 @@ let () =
        "non-matching" expected_hash that is an unrun format (Z2: C6, PUT, PUT-H, KC15), and
        ZT re-derived to Z-h (200). Plants in m1_d41's header. See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 2918 in
+  let floor = 3000 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

@@ -342,14 +342,10 @@ public actor Peer {
     // MARK: - Issuance records (post-0.8.3.33 -K DRAFT 2, K2–K5)
 
     /// A record write failed: the mint fails and delivers nothing (K3: `500 storage_error`).
-    /// `markerWriteFailed` (0.8.3.38, -P): the marker revoking the handshake token a fresh mint
-    /// replaces did not land, and the mint fails the same way (§5.1).
-    enum IssuanceError: Error { case recordWriteFailed, markerWriteFailed }
-
-    /// §4.2's "at most one live handshake token per remote identity" (0.8.3.38, -P): the last
-    /// token a handshake mint (`mintGrant`: `authenticate`, `renew`, and the dialer's
-    /// `authenticate.grant`) delivered to each remote, keyed by its identity hash.
-    var handshakeLive: [HashKey: BuiltEntity] = [:]
+    /// BEFORE (until 2026-12-07): also `markerWriteFailed` (0.8.3.38 -P), the replaced handshake
+    /// token's marker not landing, and the `handshakeLive` slot it was keyed on; core -F F1
+    /// withdrew the rule (a mint revokes nothing), and both went with it.
+    enum IssuanceError: Error { case recordWriteFailed }
 
     /// K3's record path: `system/capability/issued/{hex(h)}`, `h` the root's content hash.
     nonisolated func issuanceRecordPath(_ h: [UInt8]) -> String {
@@ -999,15 +995,8 @@ public actor Peer {
         guard Capability.temporalFieldsRepresentable(g) else { return nil }
         let now = nowMillis()
         if let parentHash = g.data.bytesAt("minted_under") {  // B C-10: S-15 rule 3's link
-            // The grant's END is its own `expires_at` (= the parent's); its START is carried
-            // by the parent link (§5.5's predicate over the parent, below), not by the
-            // grant's `created_at`, the registration instant.
-            guard Capability.validity(start: g.data.uintAt("not_before"), end: g.data.uintAt("expires_at"),
-                                      f: now) == .valid else { return nil }
-            // The grant's own marker, then the chain it was minted under: `minted_under` is not a
-            // §5.5 link, so `is_revoked` does not walk across it on its own.
-            if await revocationMarkerExists(gh) { return nil }
-            guard await mintedUnderHolds(parentHash, now: now) else { return nil }
+            // -F F6: the one stored-authority predicate `entryIsLive` also calls.
+            guard await storedAuthorityHolds(g, mintedUnder: parentHash, now: now) else { return nil }
             return g
         }
         if let nb = g.data.uintAt("not_before"), now < nb { return nil }
@@ -1015,31 +1004,157 @@ public actor Peer {
         return g
     }
 
-    /// -41-C F9 (DRAFT 3/5, §6.8 item 5 *Provenance*): the chain a grant (or a policy entry) was
-    /// minted under, as THIS peer persisted it at the mint (`persistAuthority`; -41-B G7: stored
-    /// authority is what the handler kept, not a request), re-read for the facts that can change
-    /// after the mint — that it is still HELD (every link resolves in the store), every link's
-    /// VALIDITY interval, every link's REVOCATION (§5.1 `is_revoked`), and the ROOT's issuance
-    /// record (§5.5 *Root trust*). Signatures and linkage were verified when it was persisted
-    /// and cannot change (every link is named by its content hash). Any failure: the grant
-    /// fails dispatch-time validation, 403 permission_denied. BEFORE (until 2026-12-01): only the
-    /// named link's validity and the chain's markers were read — not the other links' validity,
-    /// nor the root's record.
+    /// -F F6 (core -F §10.1; §5.1 *A stored entry carrying `minted_under` does not read its
+    /// root's record*, and §6.8 item 5 as amended): THE predicate over a piece of stored
+    /// authority this peer minted at a caller's request — a handler grant `register` stored
+    /// (`validateOwnGrant`) and a policy entry `configure` wrote (`entryIsLive`, read at
+    /// `authenticate`, `renew` and `request`). ONE function, so the two readers cannot disagree.
+    ///
+    /// The entry's own interval (§5.5's predicate; a grant's start is its `not_before`, an entry
+    /// has none, and the START of either is carried by the link it was minted under, not by the
+    /// mint instant) and its own marker, then `mintedUnderHolds` over the chain it rests on.
+    func storedAuthorityHolds(_ e: Entity, mintedUnder head: [UInt8], now: UInt64) async -> Bool {
+        let start = e.type == "system/capability/token" ? e.data.uintAt("not_before") : nil
+        guard Capability.validity(start: start, end: e.data.uintAt("expires_at"), f: now) == .valid else { return false }
+        // The entry's own marker, then the chain it was minted under: `minted_under` is not a
+        // §5.5 link, so `is_revoked` does not walk across it on its own.
+        if let h = e.contentHash, await revocationMarkerExists(h) { return false }
+        return await mintedUnderHolds(head, now: now)
+    }
+
+    /// The chain a grant (or a policy entry) was minted under, as THIS peer persisted it at the
+    /// mint (`persistAuthority`; -41-B G7: stored authority is what the handler kept, not a
+    /// request), re-read for the facts that can change after the mint — that it is still HELD
+    /// (every link resolves in the store), every link's VALIDITY interval, and every link's
+    /// REVOCATION (§5.1 `is_revoked`). Signatures and linkage were verified when it was persisted
+    /// and cannot change (every link is named by its content hash). Any failure: the stored
+    /// authority is refused (a handler grant fails dispatch-time validation, 403
+    /// permission_denied; a policy entry still matches and grants nothing).
+    ///
+    /// -F F6: the ROOT's issuance record is NOT read here (§5.1). A dropped record ends the root
+    /// when it is presented (§5.2 step 4b, 403 capability_denied), and nothing built under it; a
+    /// `revoke` of the root ends both (its marker, read by `isRevoked` below).
+    /// BEFORE (2026-12-01 to 2026-12-07): -41-C F9 (§6.8 item 5's "the root's issuance record")
+    /// — the root's record was re-read here, so a dropped record ended every handler built under
+    /// that root, while `entryIsLive` read no record: the two readers disagreed. Before
+    /// 2026-12-01 only the named link's validity and the chain's markers were read.
     func mintedUnderHolds(_ head: [UInt8], now: UInt64) async -> Bool {
         guard let first = await store.getByHash(head) else { return false }
         var current = first
-        var currentHash = head
         for _ in 0...64 {
             guard Capability.linkValidity(current, now: now) == .valid else { return false }
             guard let ph = current.data.bytesAt("parent") else {
-                guard await holdsIssuanceRecord(currentHash) else { return false }
                 return !(await isRevoked(cap: first, capHash: head, snapshot: [:]))
             }
             guard let next = await store.getByHash(ph) else { return false }
             current = next
-            currentHash = ph
         }
         return false   // past the depth bound: fail closed
+    }
+
+    // MARK: - -F F3: every root issued to an identity
+
+    /// A stored entry or record the naming could not judge (fail closed: never a short list).
+    struct IssuedRootsError: Error, CustomStringConvertible { let description: String }
+
+    /// -F F3 (§6.2 *Withdrawal reaches live connections*, `[MUST]` to be able to, SHOULD expose),
+    /// widened by Amendment 1 (§10.2): every unexpired, unrevoked root whose grantee is
+    /// `identityHash` and which this peer holds —
+    ///
+    ///  (a) through its ISSUANCE RECORD: the tokens `authenticate` and `renew` delivered and those
+    ///      `request` minted alike, since every root is recorded at mint (§5.1) and a mint revokes
+    ///      nothing (§4.2, F1); and
+    ///  (b) as the root of a chain a STORED ENTRY carrying `minted_under` persisted (§6.2 *Mints at
+    ///      a caller's request* rule 3; §6.5): every handler grant under
+    ///      `system/capability/grants/` and every policy entry under `system/capability/policy/`,
+    ///      walked from `minted_under` (or a stored grant's legacy `parent`), then each link's own
+    ///      `parent`, to the link with neither. Under F6 such an entry outlives its root's record,
+    ///      so without (b) a withdrawal could not name the root it rests on.
+    ///
+    /// Deduplicated by root hash. A complete withdrawal is the policy write, then `revoke` of
+    /// every root this names.
+    ///
+    /// It FAILS CLOSED: a record or entry that is listed and cannot be read, a record that does
+    /// not bind the root its path names, a root with no grantee, a persisted chain that does not
+    /// resolve or runs past the depth bound is an ERROR, never a skip. A stored entry that
+    /// `storedAuthorityHolds` already refuses (expired, revoked, a link that does not resolve) is
+    /// skipped: dispatch and resolution refuse it already. No issuer check (§5.5 *Root trust*
+    /// admitted every stored root when it was persisted). Expiry is §5.5's end test: at or past
+    /// `expires_at + S` is expired.
+    func issuedRootsFor(_ identityHash: [UInt8], now: UInt64) async throws(IssuedRootsError) -> [Entity] {
+        var roots: [Entity] = []
+        var seen = Set<HashKey>()
+        // (a) the issuance records.
+        let issued = "/" + identity.peerID + "/system/capability/issued/"
+        for e in await store.listing(prefix: issued) {
+            guard let bound = e.hash else { continue }
+            let path = issued + e.segment
+            guard let rec = await store.getAt(path: path) else {
+                throw IssuedRootsError(description: "issued roots: record unreadable at \(path)")
+            }
+            guard Hex.encode(bound) == e.segment, rec.contentHash.map({ $0.elementsEqual(bound) }) ?? true else {
+                throw IssuedRootsError(description: "issued roots: the record at \(path) binds another root")
+            }
+            if try await rootNamed(rec, bound, for: identityHash, now: now, at: path),
+               seen.insert(HashKey(bound)).inserted { roots.append(rec) }
+        }
+        // (b) the stored entries carrying `minted_under` and the chains they persisted.
+        let base = "/" + identity.peerID + "/system/capability/"
+        // The hop the readers follow, and only it: `validateOwnGrant` and `entryIsLive` read
+        // `minted_under` alone, so a root reached through a legacy `parent` is one a `revoke`
+        // would not end there, and naming it would claim a withdrawal that is not.
+        for path in [base + "grants/", base + "policy/"] {
+            for at in await boundPaths(under: path) {
+                guard let e = await store.getAt(path: at) else {
+                    throw IssuedRootsError(description: "issued roots: stored entry unreadable at \(at)")
+                }
+                guard let head = e.data.bytesAt("minted_under") else {
+                    continue   // not minted at a caller's request: rests on no remote's root
+                }
+                guard await storedAuthorityHolds(e, mintedUnder: head, now: now) else { continue }
+                var h = head
+                var reached: Entity? = nil
+                for _ in 0...64 {
+                    guard let link = await store.getByHash(h) else {
+                        throw IssuedRootsError(description: "issued roots: the chain under \(at) does not resolve")
+                    }
+                    guard let ph = link.data.bytesAt("parent") else { reached = link; break }
+                    h = ph
+                }
+                guard let root = reached else {
+                    throw IssuedRootsError(description: "issued roots: the chain under \(at) runs past the depth bound")
+                }
+                if try await rootNamed(root, h, for: identityHash, now: now, at: at),
+                   seen.insert(HashKey(h)).inserted { roots.append(root) }
+            }
+        }
+        return roots
+    }
+
+    /// F3's test of one root: its grantee is `identityHash`, it is unexpired (§5.5's end test) and
+    /// unrevoked. A root that names no grantee cannot be judged: an error, never a skip.
+    private func rootNamed(_ root: Entity, _ h: [UInt8], for identityHash: [UInt8], now: UInt64,
+                           at what: String) async throws(IssuedRootsError) -> Bool {
+        guard let grantee = root.data.bytesAt("grantee") else {
+            throw IssuedRootsError(description: "issued roots: the root at \(what) names no grantee")
+        }
+        guard grantee.elementsEqual(identityHash) else { return false }
+        if let ea = root.data.uintAt("expires_at"),
+           Capability.validity(start: nil, end: ea, f: now) == .expired { return false }
+        return !(await revocationMarkerExists(h))
+    }
+
+    /// Every bound path at or below `prefix` (a directory), depth-first.
+    func boundPaths(under prefix: String) async -> [String] {
+        var out: [String] = []
+        var pending = [prefix]
+        while let dir = pending.popLast() {
+            for e in await store.listing(prefix: dir) {
+                if e.hash != nil { out.append(dir + e.segment) }
+                if e.hasChildren { pending.append(dir + e.segment + "/") }
+            }
+        }
+        return out
     }
 
     /// Row 2 (§6.8) for a built-in's OWN write: `system/tree:put` on `path` (canonical) under

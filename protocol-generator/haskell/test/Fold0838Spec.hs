@@ -4,7 +4,7 @@
 -- the peer does: -K's record step moved after validity and revocation (.34, §5.2 step
 -- 4b), the token @nonce@ (.34, §3.6 / §5.1), a marker that does not land is 500/507
 -- (.34, §5.1), -M's @patterns_overlap@ (.36, §5.2), and -P's revoke-on-replace (.38,
--- §4.2). -L (.35) and -I (.37) changed no code here: @tree:put@ binds only the entity
+-- §4.2; withdrawn by core -F, its rows inverted in FoldFSpec). -L (.35) and -I (.37) changed no code here: @tree:put@ binds only the entity
 -- its params carry, and the PD-2 sender rows were built at -I DRAFT 1 (IDraft1Spec).
 --
 -- Mirrors go's @fold_0838_test.go@. Every request goes through the real
@@ -14,20 +14,19 @@ module Fold0838Spec (spec) where
 
 import qualified Data.ByteString as BS
 import Data.ByteString (ByteString)
-import Data.IORef (readIORef)
 import Data.Maybe (isJust, listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Test.Hspec
 
-import EntityCore.Capability (afterPeer, issuedBase, patternsOverlap)
+import EntityCore.Capability (afterPeer, patternsOverlap)
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Conn (..), Peer (..), handshakeMint, newConn)
+import EntityCore.Peer (Peer (..), handshakeMint, newConn)
 import qualified EntityCore.Peer as P
 import qualified EntityCore.Store as Store
-import EntityCore.Wire (makeConnectExecute, makeExecute)
+import EntityCore.Wire (makeExecute)
 import PeerHarness
 
 anyP :: [(Value, Value)] -> Entity
@@ -92,19 +91,6 @@ tokenOf env = do
   t <- listToMaybe [e | (_, e) <- envIncluded env, entType e == "system/capability/token"]
   s <- listToMaybe [e | (_, e) <- envIncluded env, entType e == "system/signature", bytesField e "target" == Just (entHash t)]
   pure (t, s)
-
--- | A peer whose policy gives the client a token that reads data/x, and the datum.
-withPolicy :: IO H
-withPolicy = do
-  h <- newH False
-  bindAt h "data/x" (anyP [(VText "v", VUInt 1)])
-  let clientHex = hexOf (idIdentityHash (hClient h))
-  bindAt h ("system/capability/policy/" <> clientHex)
-    (makeEntity "system/capability/policy-entry" (VMap [(VText "peer_pattern", VText clientHex), (VText "grants", VArray [treeGet])]))
-  pure h
-
-readWith :: H -> (Entity, Entity) -> IO (Int, Maybe Text)
-readWith h t = (\r -> (rStatus r, rCode r)) <$> callAs h t [] "system/tree" "get" (anyP []) (Just (treeGetResource [relPath h "data/x"] []))
 
 spec :: Spec
 spec = describe "core 0.8.3.34–.38 (spec-data v0.8.3.38)" $ do
@@ -181,60 +167,8 @@ spec = describe "core 0.8.3.34–.38 (spec-data v0.8.3.38)" $ do
       (full, repeat') `shouldBe` ((507, Just "storage_full"), (200, Nothing))
 
   -- ── .38 §4.2 (-P) ─────────────────────────────────────────────────────────
-  -- PLANT P (drop the revocation of the replaced token in 'mintGrantFor'): P1, P2 and P4
-  -- go red; P3, the control, stays green.
-  describe ".38 §4.2 (-P): a fresh handshake mint revokes, by marker, the token it replaces" $ do
-    it "(P1) a second authenticate by the same remote: the first token is marked and refused capability_revoked; the fresh one serves" $ do
-      h <- withPolicy
-      c1 <- newConn
-      Just old <- tokenOf <$> handshakeEnv (hPeer h) c1 (hClient h)
-      pre <- readWith h old
-      c2 <- newConn
-      Just fresh <- tokenOf <$> handshakeEnv (hPeer h) c2 (hClient h)
-      oldMarked <- markerAt h (entHash (fst old))
-      oldNow <- readWith h old
-      freshNow <- readWith h fresh
-      (pre, entHash (fst old) /= entHash (fst fresh), oldMarked, oldNow, freshNow)
-        `shouldBe` ((200, Nothing), True, True, (403, Just "capability_revoked"), (200, Nothing))
-    it "(P2) renew on the session replaces its token the same way" $ do
-      h <- withPolicy
-      c1 <- newConn
-      Just old <- tokenOf <$> handshakeEnv (hPeer h) c1 (hClient h)
-      renewed <- P.dispatch (hPeer h) c1 (Envelope (makeConnectExecute "r1" "renew" (anyP [])) [])
-      let fresh = renewed >>= tokenOf
-      oldMarked <- markerAt h (entHash (fst old))
-      (isJust fresh, fmap ((/= entHash (fst old)) . entHash . fst) fresh, oldMarked) `shouldBe` (True, Just True, True)
-    it "(P3) control: another remote's handshake does not revoke this remote's token" $ do
-      h <- withPolicy
-      c1 <- newConn
-      Just mine <- tokenOf <$> handshakeEnv (hPeer h) c1 (hClient h)
-      c2 <- newConn
-      _ <- handshakeEnv (hPeer h) c2 (seedIdentity 0x77)
-      (,) <$> markerAt h (entHash (fst mine)) <*> readWith h mine `shouldReturn` (False, (200, Nothing))
-    it "(P4) the replaced token's marker fails to land -> the fresh authenticate is 500 storage_error, no token, not established" $ do
-      h <- withPolicy
-      c1 <- newConn
-      _ <- handshakeEnv (hPeer h) c1 (hClient h)
-      Store.setFaults (peerStore (hPeer h)) (faultMarkers Store.FaultError)
-      c2 <- newConn
-      env <- handshakeEnv (hPeer h) c2 (hClient h)
-      est <- readIORef (connEstablished c2)
-      (answer (Just env), tokenOf env, est) `shouldBe` ((500, Just "storage_error"), Nothing, False)
-    -- B1 (0.8.3.41 §4.2): record and revocation are one step, so the failed marker also
-    -- unbinds the fresh token's issuance record: no recorded, undelivered token stays
-    -- live. PLANT (drop the unbind in mintGrantFor): the record count rises by one.
-    it "(P5) B1: the same failure leaves no fresh issuance record bound (record and revocation are one step)" $ do
-      h <- withPolicy
-      c1 <- newConn
-      _ <- handshakeEnv (hPeer h) c1 (hClient h)
-      let records = either (const (-1)) length <$> Store.tryBindingsUnder (peerStore (hPeer h)) (issuedBase (peerLocal (hPeer h)) <> "/")
-      nBefore <- records
-      Store.setFaults (peerStore (hPeer h)) (faultMarkers Store.FaultError)
-      c2 <- newConn
-      env <- handshakeEnv (hPeer h) c2 (hClient h)
-      Store.setFaults (peerStore (hPeer h)) Store.noFaults
-      nAfter <- records
-      (answer (Just env), nBefore >= 1, nAfter) `shouldBe` ((500, Just "storage_error"), True, nBefore)
+  -- Withdrawn by core -F (2026-12-07), with -39-B B1 (0.8.3.41): a mint revokes nothing.
+  -- P1–P5 are INVERTED in FoldFSpec (F1a–F1d), not deleted.
 
   -- ── .36 §5.2 (-M) ─────────────────────────────────────────────────────────
   -- PLANT M (restore the prefix-only patternsOverlap): M1 goes red.

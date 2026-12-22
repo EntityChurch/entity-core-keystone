@@ -1434,11 +1434,12 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 // credential (§4.4: renew delivers what the authenticate exchange would deliver now). It
 // answers false, adopting nothing, when the response delivers no acceptable grant.
 //
-// 0.8.3.38 §4.2: a granter that mints fresh at renew revokes the token it replaces, so a
-// client that renews and goes on presenting its authenticate token is refused
-// `403 capability_revoked` (a granter MAY instead return the live token, which is why this
-// was never observed against a peer that reuses). BEFORE (until 2026-11-27): no such path;
-// every caller kept the authenticate token across a renew.
+// A client that renews presents what renew delivered: it is the current grant (§4.2). Core
+// -F (2026-12-07) withdrew 0.8.3.38's replace-revoke, so the earlier token also stays live
+// until it expires or is revoked; adopting the newer one is a choice, not a necessity.
+// BEFORE (until 2026-12-07): under 0.8.3.38 §4.2 a granter that minted fresh at renew
+// revoked the token it replaced, so a client that kept presenting it was refused
+// `403 capability_revoked`. Before 2026-11-27 no such path existed.
 func (cc *ClientConnection) AdoptDeliveredGrant(r Envelope) bool {
 	token, granterPeer, capSig, code := acceptDeliveredGrant(r)
 	if code != "" {

@@ -3,8 +3,10 @@
 // go 934d066e, each derived from the draft text:
 //
 //   row                                                                       test
-//   -C F9 (§6.8 item 5): the minting chain's ROOT issuance record is re-read   testF9ProvenanceRereadsTheRootRecord
-//        at dispatch; dropped → 403 permission_denied
+//   -C F9 (§6.8 item 5): the minting chain's ROOT issuance record was re-read  testF9ProvenanceRereadsTheRootRecord
+//        at dispatch; superseded by §5.1 as core -F §10.1 (F6) rules it: the
+//        record is NOT read, a dropped record leaves the handler served, and a
+//        `revoke` of the root ends it (403 permission_denied)
 //   -C F4: a present manifest.pattern differing BY BYTES from the resource's   testF4ManifestPatternMismatch
 //        pattern → 400 manifest_pattern_mismatch, nothing installed; equal or
 //        absent → installed
@@ -86,9 +88,10 @@ final class Release41Tests: XCTestCase {
 
     // MARK: - -C F9
 
-    /// -C F9 (DRAFT 5): "the facts about that chain that can change after the mint: that it is
-    /// still held, every link's revocation, every link's validity interval, and the root's
-    /// issuance record". The record is the one F9 adds to what this peer re-read.
+    /// §5.1 (core -F §10.1, F6): a handler grant minted under a caller's token does not read its
+    /// root's issuance record at dispatch. A dropped record leaves the handler served; a `revoke`
+    /// of the root ends it (403 permission_denied).
+    /// BEFORE (2026-12-01 to 2026-12-07): -C F9 — a dropped record answered 403 permission_denied.
     func testF9ProvenanceRereadsTheRootRecord() async throws {
         let peer = try await Peer(seed: localSeed)
         let reg = grant("system/handler", "register"), tget = grant("system/tree", "get")
@@ -100,8 +103,13 @@ final class Release41Tests: XCTestCase {
         XCTAssertEqual(r.status, 501, "antecedent: the grant holds; no runnable body (\(r.code ?? ""))")
         await peer.store.unbind(path: peer.issuanceRecordPath(t.hash))
         r = try await run(peer, "app/f9", rid: "f9-b")
-        XCTAssertEqual(r.status, 403, "the minting chain's root is no longer recorded")
-        XCTAssertEqual(r.code, "permission_denied", "6.8 item 5: a grant that fails provenance")
+        XCTAssertEqual(r.status, 501, "§5.1: the registrant's root record dropped, the handler still served (\(r.code ?? ""))")
+        let marker = try Model.make(type: "system/capability/revocation",
+                                    data: .textMap([("token", .bytes(t.hash)), ("revoked_at", .uint(now))]))
+        await peer.store.bind(path: peer.revocationMarkerPath(t.hash), marker.entity)
+        r = try await run(peer, "app/f9", rid: "f9-c")
+        XCTAssertEqual(r.status, 403, "control: the registrant's root revoked")
+        XCTAssertEqual(r.code, "permission_denied", "6.8 item 5: a grant whose chain is revoked")
     }
 
     // MARK: - -C F4

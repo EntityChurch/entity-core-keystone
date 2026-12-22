@@ -138,6 +138,16 @@ aheadOfCorpus =
     ( "system/delivery-spec"
     , (Just "dd3caa625ef40c3527f8d8f528e4dcfe202a3c9833fac4408166785ac656a70c", "dd6866ff29054b5cb22e4f39e705f6a60d0a4002cc0c379373659b2a99714e1e")
     )
+  , -- -E E2a (2026-12-07, §3.7's blocks are the home): + `constraint_keys` on
+    -- system/handler; the manifest as its block states it (no `extends`, `pattern`
+    -- optional, + `constraint_keys`). Ours equals the go pilot's pin of the oracle's
+    -- render of the spec's block (go 92d8350d); the corpus still carries the old shapes.
+    ( "system/handler"
+    , (Just "dd2302c241b75a2f412b6208b0140782dcc1443280a27c27a5baa4d6c0919935", "ff85b74c69279650e303b920b324fc3828e54ac0594ec58341e60a6884641719")
+    )
+  , ( "system/handler/manifest"
+    , (Just "cae7ff32dada03996aaf05682ef7413746606e7c31ba47e025e9c26d63f1e2e7", "c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9")
+    )
   ]
 
 -- | Parse one @{name, content_hash, ...}@ vector row → (name, digest-hex).

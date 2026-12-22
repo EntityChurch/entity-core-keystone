@@ -59,7 +59,9 @@ func coreBootstrapSpecs() []bootstrapSpec {
 			func(p *Peer) handler { return treeHandler{p} }, nil, treeMaxScope},
 		{"system/handler", "Handlers", []opSpec{
 			{"register", "system/handler/register-request", "system/handler/register-result"},
-			{"unregister", "system/handler/unregister-request", ""}},
+			// -E E2b (§6.2's manifest, matching §3.12): unregister's params are primitive/any.
+			// BEFORE (until 2026-12-07): system/handler/unregister-request, a type no home defines.
+			{"unregister", "primitive/any", ""}},
 			func(p *Peer) handler { return handlersHandler{p} },
 			func(*Peer) cbor.Value { return handlersHandlerScope() }, nil},
 		{"system/capability", "Capability", []opSpec{

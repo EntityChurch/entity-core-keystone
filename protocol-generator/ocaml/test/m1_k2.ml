@@ -266,9 +266,11 @@ let k_request ~check =
       rowb ~check ("K3 ... and no token is delivered and nothing recorded (" ^ what ^ ")")
         ((match r with Some env -> env.Model.included = [] | None -> false) && issued_count p = before))
     [ (Store.Storage_error "injected", storage_error, "storage_error"); (Store.Storage_full "injected", (507, "storage_full"), "storage_full") ];
-  (* SWEEP: a ttl_ms 0 root (expires_at = created_at) is dropped once past expires_at + S;
+  (* SWEEP: a ttl_ms 1 root (expires_at = created_at + 1) is dropped once past expires_at + S;
+     (ttl_ms 0 until 2026-12-07: -A R8 now refuses `request`'s empty interval, 403
+     capability_expired, and records nothing -- m1_fix11 F1 and m1_roundf R8);
      the session token (open grants: no expires_at) is kept; a failed read drops nothing *)
-  (match Option.bind (request ~ttl:0L ()) (fun env -> Option.bind (Model.field env.Model.root "result") (fun res -> delivered (Model.of_cbor res) env.Model.included)) with
+  (match Option.bind (request ~ttl:1L ()) (fun env -> Option.bind (Model.field env.Model.root "result") (fun res -> delivered (Model.of_cbor res) env.Model.included)) with
    | Some (et, _) ->
        let e = Option.get (Model.uint_field et "expires_at") in
        rowb ~check "SWEEP antecedent: the expired root is recorded and the session token has no expires_at"
@@ -282,7 +284,7 @@ let k_request ~check =
        ignore (Peer.sweep_issued ~now:(Int64.add e (Int64.add Capability.skew_ms 1L)) p);
        rowb ~check "SWEEP past expires_at + S: dropped" (not (recorded p et));
        rowb ~check "SWEEP a root with no expires_at keeps its record" (recorded p (fst tb))
-   | None -> rowb ~check "SWEEP request ttl 0 delivered a token" false)
+   | None -> rowb ~check "SWEEP request ttl 1 delivered a token" false)
 
 (* ── K-OFF: a root signed outside any operation of the peer ─────────────────── *)
 let k_off ~check =

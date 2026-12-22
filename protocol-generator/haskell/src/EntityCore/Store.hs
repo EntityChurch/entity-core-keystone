@@ -41,6 +41,7 @@ module EntityCore.Store
   , tryUnbindIfBound
   , tryListing
   , tryBindingsUnder
+  , tryBoundUnder
   , snapshotTreeRead
   , putEntity
   , getByHash
@@ -410,6 +411,21 @@ tryBindingsUnder st prefix = do
   if any (\p -> prefix `T.isPrefixOf` p && fRead f p) (Map.keys tm)
     then pure (Left FaultError)
     else Right <$> bindingsUnder st prefix
+
+-- | Every binding at or under @prefix@ with its bound hash and, where the content
+-- store holds it, its entity — over ONE atomic snapshot of tree and content, through
+-- the fault seam: any failed read under the prefix fails it ('Left'). Unlike
+-- 'bindingsUnder' a bound path whose content is missing is RETURNED ('Nothing'), so a
+-- reader that must fail closed (-F F3's naming) can tell "listed but unreadable" from
+-- "not listed".
+tryBoundUnder :: Store -> Text -> IO (Either StoreFault [(Text, ByteString, Maybe Entity)])
+tryBoundUnder st prefix = do
+  (tm, cm, f) <- atomically ((,,) <$> readTVar (stTree st) <*> readTVar (stContent st) <*> readTVar (stFaults st))
+  let under = [(p, h) | (p, h) <- Map.toList tm, prefix `T.isPrefixOf` p]
+  pure $
+    if any (fRead f . fst) under
+      then Left FaultError
+      else Right [(p, h, Map.lookup h cm) | (p, h) <- under]
 
 -- | One-level listing under @prefix@ (a path ending in "/"). Returns
 -- @(segment, hash?, has_children)@ per @system/tree/listing-entry@ (§3.9). A

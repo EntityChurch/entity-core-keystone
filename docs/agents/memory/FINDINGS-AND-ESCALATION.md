@@ -169,6 +169,15 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   the new gate**, which is not a coincidence: passing required exactly the behaviour §6.5 step 3
   forbids. A check whose PASS branch rewards a defect is worse than no check, and the oracle deleted
   it rather than re-pointing it.)*
+  **Third occurrence (2026-12-07, F330, caught by the recipient before harm):** our packet asserted
+  that only three core sentences state the one-live-token rule and *"no channel document mentions
+  it"*. The search was for the rule's own words (*one live*, *handshake token*) over one repo's
+  `specs/`. Arch found two more statements in other words in documents the search never opened:
+  `ENTITY-CHANNEL-PLAIN` §5 (*"an injected `renew` revokes the victim's current token"*) and
+  `EXTENSION-NETWORK` §6.6 (*"names every live handshake token"*). **Search a rule's CONSEQUENCES
+  (here: *revok*, *replac*, *renew*, *minted_capability*), over every document set that can restate
+  it, extensions and channels included, and name the sets searched in the claim.** No gate: the
+  enforcement is the claim's own scope line, which `-F` §5 models.
 
 - **RATIFIED, FIFTH OCCURRENCE OF THE FALSE-NEGATIVE CLASS AND THE FIRST THAT UNDERSTATES A
   CAPABILITY: A SURVEY KEYED ON A LIST YOU AUTHORED CANNOT SEE WHAT YOU DID NOT THINK OF, AND IT

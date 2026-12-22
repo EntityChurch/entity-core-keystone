@@ -174,10 +174,10 @@ def runCheck (addr : String) : IO UInt32 := do
     | _ => (0, false, none)
   t.row "renew_response_signed" (rs == 200 && rv) s!"status={rs}"
   let target := "system/type/system/peer"
-  -- 0.8.3.38 §4.2: a granter that mints fresh at renew revokes the token it replaces, so
-  -- every later row presents the token renew delivered (CHECKS.md row 3), taken as the dial
-  -- takes authenticate's. BEFORE (until 2026-11-27): every row kept the authenticate token,
-  -- and a -P peer answered 403 capability_revoked.
+  -- Every later row presents the token renew delivered (CHECKS.md row 3), taken as the dial
+  -- takes authenticate's: it is the current grant (§4.2). Since core -F a mint revokes nothing,
+  -- so this is a choice. BEFORE (until 2026-12-07): under 0.8.3.38 §4.2 a -P peer revoked the
+  -- authenticate token at renew and answered it 403 capability_revoked.
   let myGrant := match renewed with
     | some r => if rs == 200 && rv then (grantOf r).orElse (fun _ => grantOf d.grantResponse) else grantOf d.grantResponse
     | none => grantOf d.grantResponse
@@ -271,7 +271,7 @@ def runCheck (addr : String) : IO UInt32 := do
   let (s, c, v) ← sendAs me (some later) (some false) myGrant (← EntityCore.Peer.freshRequestId)
   t.row "once_false_is_absent" (s == 200 && v) s!"{s} {c} (want 200)"
   -- renew_once_ignored (§4.7 step 4 no longer refuses `once`; §2.10): the renew is served,
-  -- signed and named. It mints, so it revokes the token row 3 delivered (§4.2, 0.8.3.41); no
+  -- signed and named. It mints, and a mint revokes nothing (§4.2, core -F F1); no
   -- later row here presents the session grant (18–19 are unsigned, 20–21 renew for
   -- themselves, 22–24 dial sessions of their own), so nothing is adopted from it.
   let renewOnce := connectEnvelope "renew" (← EntityCore.Peer.freshRequestId) [(.text "once", .bool true)]

@@ -220,6 +220,8 @@ func TestKC19RegisterCardinality(t *testing.T) {
 		r4Expect(t, send(op, selfExcluded), 400, "path_required", op+" targets:[P] exclude:[P]")
 		r4Expect(t, send(op, ResourceTarget("system/handler/app/kc19a", "system/handler/app/kc19b")), 400, "ambiguous_resource", op+" two targets")
 		r4Expect(t, send(op, ResourceTarget("system/handler/app/kc19-*")), 400, "malformed_resource", op+" a pattern target")
+		// -E E7: a trailing `/` names a listing, never a binding (§3.3, §1.4).
+		r4Expect(t, send(op, ResourceTarget("system/handler/app/kc19c/")), 400, "malformed_resource", op+" a trailing /")
 	}
 	if _, ok := p.store.GetAt("/" + p.localPeer + "/system/handler/app/kc19-*"); ok {
 		t.Error("a pattern target installed a handler")

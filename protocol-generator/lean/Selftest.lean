@@ -5514,7 +5514,7 @@ def fxF1 : IO (List (String × Bool × Bool)) := do
   let (_, _, t6c) ← fxRequest p6 held [r56EchoG] (some 900000)
   let p7 ← rdPeer
   pol p7 hx [r56EchoG] (some 0)
-  let (a7, _, t7) ← fxRequest p7 held [r56EchoG]
+  let (a7, c7, t7) ← fxRequest p7 held [r56EchoG]
   let p8 ← rdPeer
   pol p8 "default" [r56EchoG] (some 7000)
   let (_, _, t8) ← fxRequest p8 held [r56EchoG]
@@ -5538,7 +5538,11 @@ def fxF1 : IO (List (String × Bool × Bool)) := do
       a6 == 200 && m11TtlIs t6 (some 60000), true),
     ("F1 ... a shorter request ttl_ms 5000 wins (MIN_DEFINED)", m11TtlIs t6b (some 5000), true),
     ("F1 ... a longer request ttl_ms 900000 is clamped to the entry's 60000, at 200", m11TtlIs t6c (some 60000), true),
-    (s!"F1 ttl_ms 0 -> expires_at = created_at (landed §5.6 rule 2) (got {a7})", a7 == 200 && m11TtlIs t7 (some 0), true),
+    -- -A R8 (§6.2 rule 2 binds `request`): an entry ttl_ms of 0 bounds the root at created_at,
+    -- an empty interval, so the mint is refused and nothing is delivered.
+    -- BEFORE (until 2026-12-07): 200 with expires_at == created_at.
+    (s!"F1→R8 entry ttl_ms 0 -> 403 capability_expired, no token (got {a7} {c7})",
+      a7 == 403 && c7 == "capability_expired" && t7.isNone, true),
     ("F1 the default entry's ttl_ms 7000 caps a caller it matches", m11TtlIs t8 (some 7000), true),
     (s!"F1 an entry ttl_ms that overflows created_at drops the term: 200, no expires_at (got {a9})",
       a9 == 200 && m11TtlIs t9 none, true) ]
@@ -11896,9 +11900,10 @@ def kdKCases : IO (List (String × Bool × Bool)) := do
       tAf.isNone && noTokIn oAf.included && !(← cAf.established.get), true),
     ("KD-K4 ... and revokes nothing: the token it would have replaced still serves -> 200",
       (← kdEcho p t tinc).1 == 200, true) ]
-  -- B1 (0.8.3.41 §4.2): the record and the revocation of the token it replaces are ONE step. A
-  -- handshake whose marker write fails delivers nothing and leaves no fresh record bound.
-  -- PLANT B1-R: drop `currentGrant`'s unbind on a failed marker — the record count rises by one.
+  -- -F F1 (§4.2): a mint revokes nothing, so a handshake whose every marker write would fail
+  -- writes none and still mints: one fresh record, nothing unbound, the earlier token live.
+  -- INVERTED 2026-12-07: under B1 (0.8.3.41, withdrawn by core -F) the same fault was 500 and
+  -- the fresh record was unbound (the record count stayed).
   let recCount : IO Nat := do
     pure ((← EntityCore.Store.treeSnapshot p.store).filter (·.1.startsWith issuedPfx)).length
   let nBefore ← recCount
@@ -11908,9 +11913,9 @@ def kdKCases : IO (List (String × Bool × Bool)) := do
   let nAfter ← recCount
   let eKept ← kdEcho p t tinc
   rows := rows ++ [
-    (s!"KD-B1 authenticate whose replaced token's marker write fails -> 500 storage_error, no token (got {oMf.status})",
-      oMf.status == 500 && tMf.isNone, true),
-    (s!"KD-B1 ... and its fresh record is unbound: records {nBefore} -> {nAfter}", nAfter == nBefore, true),
+    (s!"KD-B1→F1 authenticate with every marker write faulted -> 200 with a token: the mint writes no marker (got {oMf.status})",
+      oMf.status == 200 && tMf.isSome, true),
+    (s!"KD-B1→F1 ... its fresh record is bound and none dropped: records {nBefore} -> {nAfter}", nAfter == nBefore + 1, true),
     (s!"KD-B1 ... and the token it would have replaced still serves -> 200 (got {eKept})", eKept.1 == 200, true) ]
   -- §7's "A store failure on either read is 500 storage_error, never an absence".
   EntityCore.Store.injectFaults p.store { readFail := [issuedPfx] }
@@ -12168,6 +12173,8 @@ def kdCases : IO (List (String × Bool × Bool)) := do
 --   the record step read ahead of the chain walk, answering `capability_denied` at once ->
 --     F38-K1, KD-K3's two-condition row, KD-K5 x2 (4 fail);
 --   `currentGrant`'s revoke-on-replace dropped -> F38-P1 x3, F38-P2 x2 (5 fail).
+-- -P (.38) is WITHDRAWN by core -F F1 (2026-12-07): the F38-P rows are inverted in place (a
+-- fresh mint revokes nothing; a faulted marker write fails nothing), and fCases carries F1.
 -- ════════════════════════════════════════════════════════════════════════════════
 
 /-- `nonce` is present and 16 bytes. -/
@@ -12252,7 +12259,7 @@ def f38Cases : IO (List (String × Bool × Bool)) := do
     (s!"F38-R ... the token a failed revoke named is not revoked -> 200 (got {eR})", eR.1 == 200, true),
     (s!"F38-R control: the revoke retried -> 200, then the token -> 403 capability_revoked (got {rvOk} / {eR2})",
       rvOk.1 == 200 && kdIs eR2 403 "capability_revoked", true) ]
-  -- ── .38 §4.2 (-P): a fresh handshake mint revokes the token it replaces ──
+  -- ── .38 §4.2 (-P), WITHDRAWN by core -F F1: a fresh handshake mint revokes nothing ──
   let (oT2, tT2, cT2) ← kdAuth p
   let some t2 := tT2 | return rows ++ [(s!"F38-P antecedent: a second authenticate delivers a token (got {oT2.status})", false, true)]
   let tMarked ← EntityCore.Peer.revocationMarkerExists p t.hash
@@ -12271,24 +12278,24 @@ def f38Cases : IO (List (String × Bool × Bool)) := do
   rows := rows ++ [
     (s!"F38-P1 a second authenticate by the same remote -> 200 with a different token (got {oT2.status})",
       oT2.status == 200 && !baEq t2.hash t.hash, true),
-    ("F38-P1 ... the token it replaces carries a revocation marker", tMarked, true),
-    (s!"F38-P1 ... presenting the replaced token -> 403 capability_revoked (got {eOld})", kdIs eOld 403 "capability_revoked", true),
+    ("F38-P1→F1 ... the earlier token carries NO revocation marker", tMarked, false),
+    (s!"F38-P1→F1 ... presenting the earlier token -> 200 (got {eOld})", eOld.1 == 200, true),
     (s!"F38-P1 ... the fresh token -> 200 (got {eNew})", eNew.1 == 200, true),
     (s!"F38-P1 a handshake by a DIFFERENT remote -> 200, and the first remote's live token is not revoked (got {oY.status})",
       oY.status == 200 && t2Kept, true),
-    (s!"F38-P1 renew -> 200, and the token it replaces is revoked; the renewed token -> 200 (got {oRn.status} / {e3})",
-      oRn.status == 200 && t2Marked && e3.1 == 200, true) ]
-  -- A replacement whose marker cannot be written fails the mint: no token, no session.
+    (s!"F38-P1→F1 renew -> 200, and the earlier token is NOT revoked; the renewed token -> 200 (got {oRn.status} / {e3})",
+      oRn.status == 200 && !t2Marked && e3.1 == 200, true) ]
+  -- F1: the mint writes no marker, so a faulted marker write fails nothing: token, session.
   let live := match t3 with | some x => x | none => t2
   EntityCore.Store.injectFaults p.store { bindFail := [revPfx] }
   let (oF, tF, cF) ← kdAuth p
   EntityCore.Store.injectFaults p.store {}
   let eLive ← kdEcho p live oRn.included
   rows := rows ++ [
-    (s!"F38-P2 authenticate whose replacement marker fails -> 500 storage_error (got {oF.status} {(textField oF.result "code").getD ""})",
-      oF.status == 500 && textField oF.result "code" == some "storage_error", true),
-    ("F38-P2 ... delivers no token, and the session is NOT established", tF.isNone && !(← cF.established.get), true),
-    (s!"F38-P2 ... the token it would have replaced is still live -> 200 (got {eLive})", eLive.1 == 200, true) ]
+    (s!"F38-P2→F1 authenticate with marker writes faulted -> 200 (got {oF.status} {(textField oF.result "code").getD ""})",
+      oF.status == 200, true),
+    ("F38-P2→F1 ... delivers a token, and the session IS established", tF.isSome && (← cF.established.get), true),
+    (s!"F38-P2→F1 ... the earlier token is still live -> 200 (got {eLive})", eLive.1 == 200, true) ]
   let _ := cT
   -- ── .36 §5.2 (-M): patterns_overlap ──
   let P := "/" ++ clientSelf.peerId
@@ -12577,7 +12584,8 @@ def p41Cases : IO (List (String × Bool × Bool)) := do
       kdIs g11Zero 401 "unresolvable_grantee", true) ]
   -- ══ F9 (DRAFT 5): what dispatch re-reads of a `minted_under` chain. `parentValid` is the
   -- predicate `validateOwnGrantAt` answers `403 permission_denied` on. PLANT F9: read only
-  -- the named link (the record and interior-validity rows turn red).
+  -- the named link (the interior-validity row turns red). The record row is INVERTED by core
+  -- -F Amendment 1 F6 (2026-12-07): §5.1 governs, the root's record is not re-read.
   let now ← EntityCore.Net.nowMs ()
   let hr : UInt64 := 3600 * 1000
   let (rOk, _) := EntityCore.Peer.mintTokenAt p 11 me none (some (now + hr)) grants
@@ -12602,7 +12610,7 @@ def p41Cases : IO (List (String × Bool × Bool)) := do
   let f9Gone ← EntityCore.Peer.parentValid p (k32H0 32 0x3c) now
   rows := rows ++ [
     ("-41-C F9 control: a held, recorded, unexpired, unrevoked root -> valid", f9Ok, true),
-    ("-41-C F9 the root's issuance record is not held -> not valid (403 permission_denied)", f9NoRec, false),
+    ("-41-C F9→F6 the root's issuance record is not held -> STILL valid (§5.1: a stored minted_under entry does not read its root's record)", f9NoRec, true),
     ("-41-C F9 a valid link whose PARENT's interval has ended -> not valid (every link's interval)", f9Interior, false),
     ("-41-C F9 a revoked link -> not valid", f9Rev, false),
     ("-41-C F9 a chain no longer held -> not valid", f9Gone, false) ]
@@ -12655,6 +12663,425 @@ def p41Cases : IO (List (String × Bool × Bool)) := do
   pure rows
 
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- core -F (PROPOSAL-POST-0.8.4-F DRAFT 1 + Amendment 1, 2026-12-07), -E DRAFT 2 Am. 2 and
+-- -A R8 — the rows a generated peer owes, ported from the go pilot (fold_f_test.go,
+-- round_e_test.go) and extended by Amendment 1 (F6, F3 widened, F-7, F-8):
+--
+--   F1 (§4.2 [MUST]) a mint revokes nothing: a token minted for an identity, at authenticate
+--      or renew, leaves every earlier token as it was — no marker, no record dropped.
+--      → F1-a, F1-b (and the inverted KD-B1 / F38-P rows, whose rule -F withdraws)
+--   F3 (§6.2 *Withdrawal*, widened by §10.2) `issuedRootsFor` names every unexpired, unrevoked
+--      root of the identity held through its record OR as the root of a chain a stored entry
+--      carrying `minted_under` persisted; it fails closed. → F3-a, F3-c, F3-w
+--   F6 (§10.1) a stored `minted_under` entry does not read its root's issuance record, at
+--      every reader — one predicate (`storedAuthorityVerdict`). → F6-r (and the -41-C F9 row)
+--   F-7 / F-8 (§10.3) driven in process through raw dispatch and the real connect handler.
+--   E2a/E2b type and interface shapes · E3 listings show marker-bound paths · E7 a trailing
+--   `/` is 400 malformed_resource at put, register and unregister · R8 request refuses an
+--   empty interval 403 capability_expired, nothing recorded.
+-- Every peer here is RAW `EntityCore.Peer.create` and every request RAW dispatch, so the
+-- off-protocol record fixture (`tRecord`) never records a root these rows mean unrecorded.
+-- PLANTS: see the commit report (record re-read put back at one reader; the stored-entry walk
+-- removed from F3; the F1 marker put back).
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- `authenticate` as `k` through the REAL connect handler on a fresh session. -/
+def fAuth (p : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self) (rid : String := "f-auth") :
+    IO (EntityCore.Peer.Outcome × Option Entity × EntityCore.Peer.Conn) := do
+  let conn ← sessConn
+  let env := authEnvFor k testH rid
+  let o ← EntityCore.Peer.connectHandler p conn env.root env.included
+  let tok := (bytesField o.result "token").bind (fun h => (o.included.find? (fun kv => baEq kv.1 h)).map (·.2))
+  pure (o, tok, conn)
+
+/-- `k` sends `op` at local `rel` presenting `cap` (its bundle in `inc`), RAW dispatch. -/
+def fSend (p : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self) (cap : Entity)
+    (inc : List (ByteArray × Entity)) (rel op : String)
+    (params : Entity := make "primitive/any" (.map [(.text "ping", .uint 1)]))
+    (resource : Option Value := none) : IO ((Nat × String) × Option Envelope) := do
+  let exec := tExec "f" (localAbs p rel) op params k.identityHash (some cap.hash) resource
+  let sg := EntityCore.Identity.signEntity k exec
+  let env : Envelope := { root := exec, included :=
+    [(k.identityHash, k.peerEntity), (sg.hash, sg), (cap.hash, cap)] ++ inc }
+  let r ← EntityCore.Peer.dispatch p (← establishedConn k) env
+  pure (kdAns r, r)
+
+def fRevoke (p : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self) (cap : Entity)
+    (inc : List (ByteArray × Entity)) (target : ByteArray) : IO (Nat × String) := do
+  let params := make "system/capability/revoke-request" (.map [(.text "token", .bytes target)])
+  pure (← fSend p k cap inc "system/capability" "revoke" params
+    (some (targetsV ["system/capability/revocations/" ++ hex target]))).1
+
+/-- `register` at `system/handler/{pattern}` with a literal body at `{pattern}-lit`. -/
+def fRegister (p : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self) (cap : Entity)
+    (inc : List (ByteArray × Entity)) (pattern : String) : IO (Nat × String) := do
+  let req := make "system/handler/register-request" (.map [(.text "manifest", .map
+    [(.text "name", .text pattern), (.text "operations", .map []),
+     (.text "expression_path", .text (pattern ++ "-lit"))])])
+  let a ← fSend p k cap inc "system/handler" "register" req (some (targetsV ["system/handler/" ++ pattern]))
+  EntityCore.Store.bind p.store (localAbs p (pattern ++ "-lit")) (make "compute/literal" (.map [(.text "value", .uint 7)]))
+  pure a.1
+
+def fConfigure (p : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self) (cap : Entity)
+    (inc : List (ByteArray × Entity)) (pp : String) (grants : List Value) : IO (Nat × String) := do
+  pure (← fSend p k cap inc "system/capability" "configure" (m11Entry pp grants)).1
+
+def fNames (r : Except String (List Entity)) (h : ByteArray) : Bool :=
+  match r with
+  | .ok l => l.any (fun e => baEq e.hash h)
+  | .error _ => false
+
+def fCount (r : Except String (List Entity)) (h : ByteArray) : Nat :=
+  match r with
+  | .ok l => (l.filter (fun e => baEq e.hash h)).length
+  | .error _ => 0
+
+def fIsErr (r : Except String (List Entity)) : Bool := match r with | .error _ => true | .ok _ => false
+
+def fGrantsOf (t : Option Entity) : Option Value := t.bind (fun e => field e "grants")
+
+/-- `Value` has no `BEq`: two values are equal iff their canonical encodings are. -/
+def fValEq (a b : Value) : Bool := baEq (make "primitive/any" a).hash (make "primitive/any" b).hash
+
+def fRecCount (p : EntityCore.Peer.Peer) : IO Nat := do
+  let pfx := "/" ++ p.localPeer ++ "/system/capability/issued/"
+  pure ((← EntityCore.Store.treeSnapshot p.store).filter (·.1.startsWith pfx)).length
+
+def fMark (p : EntityCore.Peer.Peer) (h : ByteArray) : IO Unit := do
+  EntityCore.Store.bind p.store (EntityCore.Peer.revocationMarkerPath p.localPeer h)
+    (make "system/capability/revocation" (.map [(.text "token", .bytes h), (.text "revoked_at", .uint (← EntityCore.Net.nowMs ()))]))
+
+/-- F1: a fresh mint at authenticate and at renew revokes nothing and drops no record. -/
+def fF1Cases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let (o1, t1?, c1) ← fAuth p clientSelf "f1-a"
+  let (o2, t2?, _) ← fAuth p clientSelf "f1-b"
+  let some t1 := t1? | return [(s!"F1 antecedent: authenticate delivers a token (got {o1.status})", false, true)]
+  let some t2 := t2? | return [(s!"F1 antecedent: a second authenticate delivers a token (got {o2.status})", false, true)]
+  let oR ← EntityCore.Peer.connectRenew p c1
+  let t3 := (bytesField oR.result "token").bind (fun h => (oR.included.find? (fun kv => baEq kv.1 h)).map (·.2))
+  let (_, _, _) ← fAuth p ySelf "f1-y"
+  let m1 ← EntityCore.Peer.revocationMarkerExists p t1.hash
+  let m2 ← EntityCore.Peer.revocationMarkerExists p t2.hash
+  let r1 ← kdRecordHeld p t1.hash
+  let r2 ← kdRecordHeld p t2.hash
+  let e1 ← kdEcho p t1 o1.included
+  let e2 ← kdEcho p t2 o2.included
+  let e3 ← match t3 with | some x => kdEcho p x oR.included | none => pure (0, "no token")
+  let rows1 := [
+    (s!"F1-a a second authenticate by the same remote mints a different token (got {o2.status})",
+      o2.status == 200 && !baEq t1.hash t2.hash, true),
+    ("F1-a ... the earlier token carries NO revocation marker (a mint revokes nothing)", m1, false),
+    ("F1-a ... and its issuance record is still held (a mint drops no record)", r1, true),
+    (s!"F1-a ... presenting the earlier token -> 200 (got {e1})", e1.1 == 200, true),
+    (s!"F1-a ... the fresh token -> 200 (got {e2})", e2.1 == 200, true),
+    (s!"F1-a renew on the first session -> 200 and a fresh token -> 200 (got {oR.status} / {e3})",
+      oR.status == 200 && t3.any (fun x => !baEq x.hash t1.hash && !baEq x.hash t2.hash) && e3.1 == 200, true),
+    ("F1-a ... and the renew revoked neither earlier token, and dropped neither record", m1 || m2 || !r1 || !r2, false) ]
+  -- F1-b: the mint writes nothing under revocations/ — every marker write faulted, two mints
+  -- still land, and every earlier record stays (inverts KD-B1 and F38-P2).
+  let revPfx := "/" ++ p.localPeer ++ "/system/capability/revocations/"
+  let issuedPfx := "/" ++ p.localPeer ++ "/system/capability/issued/"
+  let before := ((← EntityCore.Store.treeSnapshot p.store).filter (·.1.startsWith issuedPfx)).map (·.1)
+  EntityCore.Store.injectFaults p.store { bindFail := [revPfx] }
+  let (oF1, tF1, cF1) ← fAuth p clientSelf "f1-f1"
+  let (oF2, tF2, _) ← fAuth p clientSelf "f1-f2"
+  EntityCore.Store.injectFaults p.store {}
+  let after := ((← EntityCore.Store.treeSnapshot p.store).filter (·.1.startsWith issuedPfx)).map (·.1)
+  let e1b ← kdEcho p t1 o1.included
+  pure (rows1 ++ [
+    (s!"F1-b with every marker write faulted, authenticate still mints -> 200 with a token, twice (got {oF1.status}, {oF2.status})",
+      oF1.status == 200 && oF2.status == 200 && tF1.isSome && tF2.isSome && (← cF1.established.get), true),
+    (s!"F1-b ... two records added and none dropped ({before.length} -> {after.length})",
+      after.length == before.length + 2 && before.all (after.contains ·), true),
+    (s!"F1-b ... the first token still serves -> 200 (got {e1b})", e1b.1 == 200, true) ])
+
+/-- F3 (DRAFT 1's naming): every root for the identity through the records, and nothing else. -/
+def fF3Cases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let now ← EntityCore.Net.nowMs ()
+  let S : UInt64 := UInt64.ofNat EntityCore.Capability.SKEW_S_MS
+  let (o1, t1?, c1) ← fAuth p clientSelf "f3-a"
+  let (_, t2?, _) ← fAuth p clientSelf "f3-b"
+  let oR ← EntityCore.Peer.connectRenew p c1
+  let t4? := (bytesField oR.result "token").bind (fun h => (oR.included.find? (fun kv => baEq kv.1 h)).map (·.2))
+  let some t1 := t1? | return [("F3 antecedent: authenticate delivers a token", false, true)]
+  let some t2 := t2? | return [("F3 antecedent: a second authenticate delivers a token", false, true)]
+  let some t4 := t4? | return [("F3 antecedent: renew delivers a token", false, true)]
+  let (aR, t3?, _) ← kdRequest p t1 o1.included ["echo"]
+  let some t3 := t3? | return [(s!"F3 antecedent: request mints (got {aR})", false, true)]
+  let echoG := gV ["system/validate/echo"] [] ["echo"]
+  let (xp, _) := EntityCore.Peer.mintTokenAt p (now - 20 * S) clientSelf.identityHash none (some (now - 10 * S)) [echoG]
+  let _ ← EntityCore.Peer.recordIssuance p xp
+  let (rv, _) := EntityCore.Peer.mintTokenAt p now clientSelf.identityHash none none [echoG, gV ["f3"] [] ["rv"]]
+  let _ ← EntityCore.Peer.recordIssuance p rv
+  fMark p rv.hash
+  let (oth, _) := EntityCore.Peer.mintTokenAt p now ySelf.identityHash none none [echoG]
+  let _ ← EntityCore.Peer.recordIssuance p oth
+  let r ← EntityCore.Peer.issuedRootsFor p clientSelf.identityHash (← EntityCore.Net.nowMs ())
+  let n := match r with | .ok l => l.length | .error _ => 0
+  pure [
+    ("F3-a names T1 (authenticate)", fNames r t1.hash, true),
+    ("F3-a names T2 (a second authenticate)", fNames r t2.hash, true),
+    ("F3-a names T4 (renew)", fNames r t4.hash, true),
+    ("F3-a names T3 (request)", fNames r t3.hash, true),
+    ("F3-a does not name an expired root", fNames r xp.hash, false),
+    ("F3-a does not name a revoked root", fNames r rv.hash, false),
+    ("F3-a does not name another identity's root", fNames r oth.hash, false),
+    (s!"F3-a names exactly those four (got {n})", n == 4, true) ]
+
+/-- F3 fails closed: what it cannot judge is an error, never a skip — records and stored
+entries alike. -/
+def fF3ClosedCases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let now ← EntityCore.Net.nowMs ()
+  let echoG := gV ["system/validate/echo"] [] ["echo"]
+  let id := clientSelf.identityHash
+  let (a, _) := EntityCore.Peer.mintTokenAt p now id none none [echoG]
+  let (b, _) := EntityCore.Peer.mintTokenAt p now id none none [echoG, gV ["f3c"] [] ["b"]]
+  let _ ← EntityCore.Peer.recordIssuance p a
+  let _ ← EntityCore.Peer.recordIssuance p b
+  let ok0 ← EntityCore.Peer.issuedRootsFor p id now
+  -- a record whose path names one root and whose binding is another
+  EntityCore.Store.bind p.store (kdIssued p a.hash) b
+  let e1 ← EntityCore.Peer.issuedRootsFor p id now
+  EntityCore.Store.bind p.store (kdIssued p a.hash) a
+  -- a record naming no grantee
+  let odd := make "system/capability/token" (.map [(.text "granter", .bytes p.identity.identityHash),
+    (.text "grants", .array [echoG]), (.text "created_at", .uint 5)])
+  EntityCore.Store.bind p.store (kdIssued p odd.hash) odd
+  let e2 ← EntityCore.Peer.issuedRootsFor p id now
+  EntityCore.Store.unbind p.store (kdIssued p odd.hash)
+  -- a record read that fails
+  EntityCore.Store.injectFaults p.store { readFail := ["/" ++ p.localPeer ++ "/system/capability/issued/"] }
+  let e3 ← EntityCore.Peer.issuedRootsFor p id now
+  EntityCore.Store.injectFaults p.store {}
+  -- a stored entry carrying minted_under whose root names no grantee (the chain resolves and
+  -- is live, so the predicate does not refuse it: it is judged, and cannot be)
+  EntityCore.Store.putEntity p.store odd
+  let stored := make "system/capability/token" (.map [(.text "minted_under", .bytes odd.hash), (.text "created_at", .uint 6)])
+  EntityCore.Store.bind p.store (grantPathFor p.localPeer "app/f3c") stored
+  let e4 ← EntityCore.Peer.issuedRootsFor p id now
+  EntityCore.Store.unbind p.store (grantPathFor p.localPeer "app/f3c")
+  -- a stored entry read that fails (the grants/ and policy/ prefixes are both read)
+  EntityCore.Store.injectFaults p.store { readFail := ["/" ++ p.localPeer ++ "/system/capability/grants/"] }
+  let e5 ← EntityCore.Peer.issuedRootsFor p id now
+  EntityCore.Store.injectFaults p.store { readFail := ["/" ++ p.localPeer ++ "/system/capability/policy/"] }
+  let e6 ← EntityCore.Peer.issuedRootsFor p id now
+  EntityCore.Store.injectFaults p.store {}
+  -- a stored entry the shared predicate refuses (its link does not resolve) is SKIPPED
+  let dangling := make "system/capability/token" (.map [(.text "minted_under", .bytes (k32H0 32 0x3d)), (.text "created_at", .uint 7)])
+  EntityCore.Store.bind p.store (grantPathFor p.localPeer "app/f3d") dangling
+  let s7 ← EntityCore.Peer.issuedRootsFor p id now
+  pure [
+    ("F3-c control: two recorded roots -> named, no error", fNames ok0 a.hash && fNames ok0 b.hash, true),
+    ("F3-c a record binding another root -> an error, not a skip", fIsErr e1, true),
+    ("F3-c a record naming no grantee -> an error", fIsErr e2, true),
+    ("F3-c a record read that fails -> an error", fIsErr e3, true),
+    ("F3-c a stored minted_under entry whose root names no grantee -> an error (§10.2)", fIsErr e4, true),
+    ("F3-c a stored handler grant that cannot be read -> an error (§10.2)", fIsErr e5, true),
+    ("F3-c a stored policy entry that cannot be read -> an error (§10.2)", fIsErr e6, true),
+    ("F3-c a stored entry the shared predicate refuses (unresolvable link) is skipped, not an error",
+      !fIsErr s7 && fNames s7 a.hash, true) ]
+
+/-- F3 widened (§10.2) and F6 (§10.1): R registers a handler and configures an entry under T1;
+T1's record is dropped; T1 is still named, through the stored chains, and both readers of a
+stored `minted_under` entry agree that the drop ends nothing. -/
+def fF3WCases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  let id := clientSelf.identityHash
+  -- (1) a handler alone
+  let pH ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let (oH, tH?, _) ← fAuth pH clientSelf "f3w-h"
+  let some tH := tH? | return [("F3-w antecedent: authenticate delivers a token", false, true)]
+  let rgH ← fRegister pH clientSelf tH oH.included "app/f3w"
+  EntityCore.Store.unbind pH.store (kdIssued pH tH.hash)
+  let nH ← EntityCore.Peer.issuedRootsFor pH id (← EntityCore.Net.nowMs ())
+  rows := rows ++ [
+    (s!"F3-w antecedent: register under T1 -> 200 (got {rgH})", rgH.1 == 200, true),
+    ("F3-w T1's record dropped, a handler registered under it -> T1 still named (the stored chain)",
+      fNames nH tH.hash, true) ]
+  -- (2) a policy entry alone
+  let pE ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let (oE, tE?, _) ← fAuth pE clientSelf "f3w-e"
+  let some tE := tE? | return rows ++ [("F3-w antecedent: authenticate delivers a token", false, true)]
+  let cfE ← fConfigure pE clientSelf tE oE.included ySelf.peerId [gV ["app/f3e"] ["*"] ["run"]]
+  let nE0 ← EntityCore.Peer.issuedRootsFor pE id (← EntityCore.Net.nowMs ())
+  EntityCore.Store.unbind pE.store (kdIssued pE tE.hash)
+  let nE ← EntityCore.Peer.issuedRootsFor pE id (← EntityCore.Net.nowMs ())
+  fMark pE tE.hash
+  let nEr ← EntityCore.Peer.issuedRootsFor pE id (← EntityCore.Net.nowMs ())
+  rows := rows ++ [
+    (s!"F3-w antecedent: configure under T1 -> 200 (got {cfE})", cfE.1 == 200, true),
+    ("F3-w record held AND an entry rests on T1 -> T1 named exactly once (deduplicated by root hash)",
+      fCount nE0 tE.hash == 1, true),
+    ("F3-w T1's record dropped, an entry configured under it -> T1 still named", fNames nE tE.hash, true),
+    ("F3-w control: T1 revoked -> no longer named, and no error (the predicate refuses the entry)",
+      !fIsErr nEr && !fNames nEr tE.hash, true) ]
+  -- (3) F6: both readers of a stored minted_under entry, on one dropped root record.
+  let pA ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let (oA, tA?, _) ← fAuth pA clientSelf "f6-a"
+  let some tA := tA? | return rows ++ [("F6 antecedent: authenticate delivers a token", false, true)]
+  let _ ← fRegister pA clientSelf tA oA.included "app/f6"
+  let _ ← fConfigure pA clientSelf tA oA.included ySelf.peerId [gV ["app/f6"] ["*"] ["run"]]
+  let readers : IO (Bool × Bool) := do
+    let now ← EntityCore.Net.nowMs ()
+    let g ← EntityCore.Peer.validateOwnGrantAt pA (localAbs pA "app/f6") now
+    let entry ← EntityCore.Store.getAt pA.store (localAbs pA ("system/capability/policy/" ++ ySelf.peerId))
+    let live ← match entry with
+      | some e => EntityCore.Peer.policyEntryLive pA e now
+      | none => pure false
+    pure ((match g with | .ok (some _) => true | _ => false), live)
+  let held ← readers
+  EntityCore.Store.unbind pA.store (kdIssued pA tA.hash)
+  let dropped ← readers
+  fMark pA tA.hash
+  let revoked ← readers
+  rows := rows ++ [
+    (s!"F6-r antecedent: both readers accept the entries while the record is held (got {held})", held == (true, true), true),
+    (s!"F6-r T1's record dropped -> the handler grant (dispatch) AND the policy entry (resolution) both still accept (got {dropped})",
+      dropped == (true, true), true),
+    (s!"F6-r control: T1 revoked -> both refuse (got {revoked})", revoked == (false, false), true) ]
+  pure rows
+
+/-- F-7 and F-8 (-F §10.3), in process through raw dispatch and the real connect handler.
+R = clientSelf, Q = ySelf, the peer operator O = aSelf (the open `default` entry covers it). -/
+def fF78Setup : IO (Option (EntityCore.Peer.Peer × Entity × List (ByteArray × Entity) × Nat × Nat)) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let (o1, t1?, _) ← fAuth p clientSelf "f7-r"
+  let some t1 := t1? | return none
+  let rg ← fRegister p clientSelf t1 o1.included "app/f7"
+  let cf ← fConfigure p clientSelf t1 o1.included ySelf.peerId [gV ["app/f7"] ["*"] ["run"]]
+  -- as a peer operator: drop T1's issuance record
+  EntityCore.Store.unbind p.store (kdIssued p t1.hash)
+  pure (some (p, t1, o1.included, rg.1, cf.1))
+
+def fFloorOnly (t : Option Entity) : Bool :=
+  match fGrantsOf t with
+  | some g => fValEq g (.array EntityCore.Peer.discoveryFloor)
+  | none => false
+
+def fF7Cases : IO (List (String × Bool × Bool)) := do
+  let some (p, t1, inc1, rg, cf) ← fF78Setup | return [("F-7 antecedent: authenticate delivers a token", false, true)]
+  let (oQ, tQ?, _) ← fAuth p ySelf "f7-q"
+  let some tQ := tQ? | return [(s!"F-7 antecedent: Q authenticates (got {oQ.status})", false, true)]
+  let (d1, _) ← fSend p ySelf tQ oQ.included "app/f7" "run"
+  let (t1p, _) ← fSend p clientSelf t1 inc1 "system/validate/echo" "echo"
+  -- control: revoke T1, as the operator
+  let (oO, tO?, _) ← fAuth p aSelf "f7-o"
+  let some tO := tO? | return [(s!"F-7 antecedent: the operator authenticates (got {oO.status})", false, true)]
+  let rv ← fRevoke p aSelf tO oO.included t1.hash
+  let (d2, _) ← fSend p ySelf tQ oQ.included "app/f7" "run"
+  let (_, tQ2?, _) ← fAuth p ySelf "f7-q2"
+  pure [
+    (s!"F-7 antecedent: under T1, R registers a handler and configures Q's entry -> 200, 200 (got {rg}, {cf})",
+      rg == 200 && cf == 200, true),
+    (s!"F-7 T1's record dropped: Q authenticates and receives the entry's grants (got {oQ.status})",
+      oQ.status == 200 && !fFloorOnly tQ? && tQ?.isSome, true),
+    (s!"F-7 ... a dispatch through R's handler is SERVED -> 200 (got {d1})", d1.1 == 200, true),
+    (s!"F-7 ... T1 itself presented -> 403 capability_denied (§5.2 step 4b; got {t1p})", kdIs t1p 403 "capability_denied", true),
+    (s!"F-7 control: revoke T1 -> 200 (got {rv})", rv.1 == 200, true),
+    (s!"F-7 control: ... the dispatch through the handler -> 403 permission_denied (got {d2})", kdIs d2 403 "permission_denied", true),
+    ("F-7 control: ... Q authenticates and receives the floor only", fFloorOnly tQ2?, true) ]
+
+def fF8Cases : IO (List (String × Bool × Bool)) := do
+  let some (p, t1, _, rg, cf) ← fF78Setup | return [("F-8 antecedent: authenticate delivers a token", false, true)]
+  let (oQ, tQ?, _) ← fAuth p ySelf "f8-q"
+  let some tQ := tQ? | return [(s!"F-8 antecedent: Q authenticates (got {oQ.status})", false, true)]
+  let (d0, _) ← fSend p ySelf tQ oQ.included "app/f7" "run"
+  -- the withdrawal of R: the policy write (R's entry empty), then `revoke` of every root the
+  -- peer names for R (F3, its exposure: `issuedRootsFor`)
+  let (oO, tO?, _) ← fAuth p aSelf "f8-o"
+  let some tO := tO? | return [(s!"F-8 antecedent: the operator authenticates (got {oO.status})", false, true)]
+  let wr ← fConfigure p aSelf tO oO.included clientSelf.peerId []
+  let named ← EntityCore.Peer.issuedRootsFor p clientSelf.identityHash (← EntityCore.Net.nowMs ())
+  let roots := match named with | .ok l => l | .error _ => []
+  let mut allRevoked := true
+  for r in roots do
+    let a ← fRevoke p aSelf tO oO.included r.hash
+    if a.1 != 200 then allRevoked := false
+  let (d1, _) ← fSend p ySelf tQ oQ.included "app/f7" "run"
+  let (_, tQ2?, _) ← fAuth p ySelf "f8-q2"
+  let (_, tR?, _) ← fAuth p clientSelf "f8-r2"
+  pure [
+    (s!"F-8 antecedent: F-7's setup and drop; the handler serves before the withdrawal -> 200 (got {rg}, {cf}, {d0})",
+      rg == 200 && cf == 200 && d0.1 == 200, true),
+    (s!"F-8 the policy write: R's entry empty -> 200 (got {wr})", wr.1 == 200, true),
+    ("F-8 the peer names T1 for R though its record is gone", fNames named t1.hash, true),
+    (s!"F-8 ... and every root named is revoked -> 200 each ({roots.length} named)", allRevoked && !roots.isEmpty, true),
+    (s!"F-8 the dispatch through R's handler -> 403 permission_denied (got {d1})", kdIs d1 403 "permission_denied", true),
+    ("F-8 Q authenticates and receives the floor only", fFloorOnly tQ2?, true),
+    ("F-8 control: a later authenticate by R delivers the floor only", fFloorOnly tR?, true) ]
+
+/-- -E E2a/E2b, E3, E7 and -A R8. -/
+def fRoundCases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  -- E2a: each equal to the oracle's render of the spec's §3.7 block (the go pilot's pins).
+  let hH := r12TypeHash "system/handler"
+  let hM := r12TypeHash "system/handler/manifest"
+  -- E2b: the published system/handler interface declares unregister's input primitive/any.
+  let iface ← EntityCore.Store.getAt p.store (localAbs p "system/handler/system/handler")
+  let unregIn := (iface.bind (fun e => field e "operations")).bind (fun ops => mapGet ops "unregister")
+    |>.bind (fun s => mapGet s "input_type")
+  let (o, t?, _) ← fAuth p clientSelf "fr-a"
+  let some t := t? | return [("E antecedent: authenticate delivers a token", false, true)]
+  let inc := o.included
+  -- E3: a deletion marker put at a path is an ordinary binding, and a listing shows it.
+  let (pm, _) ← kdPut p t inc "app/e3/gone" (some (make "system/deletion-marker" (.map [])))
+  let (ph, _) ← kdPut p t inc "app/e3/here" (some (make "app/note" (.map [])))
+  let (lg, lr) ← kdGet p t inc "app/e3/"
+  let listed := match lr with | some r => p41Entries r | none => []
+  -- E7: put / register / unregister at a single target ending in `/`.
+  let note := make "app/note" (.map [(.text "n", .uint 7)])
+  let (p7, _) ← kdPut p t inc "app/e7/" (some note)
+  let b7 ← m11Bound p "app/e7"
+  let (p7c, _) ← kdPut p t inc "app/e7" (some note)
+  let (g7, _) ← kdGet p t inc "app/"
+  let reg := make "system/handler/register-request" (.map [(.text "manifest", .map
+    [(.text "name", .text "app/e7h"), (.text "operations", .map [])])])
+  let (r7, _) ← fSend p clientSelf t inc "system/handler" "register" reg (some (targetsV ["system/handler/app/e7h/"]))
+  let (u7, _) ← fSend p clientSelf t inc "system/handler" "unregister" (make "primitive/any" (.map []))
+    (some (targetsV ["system/handler/app/e7h/"]))
+  -- R8: request with ttl_ms 0 is an empty interval: 403 capability_expired, nothing recorded.
+  let n0 ← fRecCount p
+  let params := make "system/capability/request" (.map
+    [(.text "grants", .array [gV ["system/validate/echo"] [] ["echo"]]), (.text "ttl_ms", .uint 0)])
+  let (r8, r8r) ← fSend p clientSelf t inc "system/capability" "request" params
+  let n1 ← fRecCount p
+  let r8tok := match r8r with
+    | some e => e.included.any (fun kv => kv.2.typ == "system/capability/token")
+    | none => false
+  let params2 := make "system/capability/request" (.map
+    [(.text "grants", .array [gV ["system/validate/echo"] [] ["echo"]]), (.text "ttl_ms", .uint 60000)])
+  let (r8c, _) ← fSend p clientSelf t inc "system/capability" "request" params2
+  pure [
+    (s!"E2a system/handler is §3.7's block: ff85b74c… (got {hH})",
+      hH == "00ff85b74c69279650e303b920b324fc3828e54ac0594ec58341e60a6884641719", true),
+    (s!"E2a system/handler/manifest is §3.7's block: c4b837b7… (got {hM})",
+      hM == "00c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9", true),
+    ("E2a the manifest type declares no extends",
+      ((EntityCore.TypeDefs.coreTypes.lookup "system/handler/manifest").bind (fun d => mapGet d "extends")).isNone, true),
+    ("E2b system/handler's interface: unregister's input_type is primitive/any",
+      (match unregIn with | some (.text "primitive/any") => true | _ => false), true),
+    (s!"E3 antecedent: put a deletion marker and a control -> 200, 200 (got {pm}, {ph})", pm.1 == 200 && ph.1 == 200, true),
+    (s!"E3 the listing shows the marker-bound path (got {lg} {listed})", lg.1 == 200 && listed.contains "gone", true),
+    ("E3 control: ... and the ordinary binding", listed.contains "here", true),
+    (s!"E7 put at a trailing / -> 400 malformed_resource (got {p7})", kdIs p7 400 "malformed_resource", true),
+    ("E7 ... and nothing is bound", b7, false),
+    (s!"E7 control: put at the concrete path -> 200 (got {p7c})", p7c.1 == 200, true),
+    (s!"E7 control: tree:get at a trailing / is still a listing -> 200 (got {g7})", g7.1 == 200, true),
+    (s!"E7 register at a trailing / -> 400 malformed_resource (got {r7})", kdIs r7 400 "malformed_resource", true),
+    (s!"E7 unregister at a trailing / -> 400 malformed_resource (got {u7})", kdIs u7 400 "malformed_resource", true),
+    (s!"R8 request ttl_ms 0 -> 403 capability_expired (got {r8})", kdIs r8 403 "capability_expired", true),
+    (s!"R8 ... no token delivered and nothing recorded (records {n0} -> {n1})", !r8tok && n0 == n1, true),
+    (s!"R8 control: request ttl_ms 60000 -> 200 (got {r8c})", r8c.1 == 200, true) ]
+
+def fCases : IO (List (String × Bool × Bool)) := do
+  pure ((← fF1Cases) ++ (← fF3Cases) ++ (← fF3ClosedCases) ++ (← fF3WCases) ++ (← fF7Cases)
+    ++ (← fF8Cases) ++ (← fRoundCases))
+
+
 def main : IO Unit := do
   let peer ← tCreate (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -12675,7 +13102,7 @@ def main : IO Unit := do
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
     ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← p4Cases) ++ (← d5Cases) ++ (← d6Cases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases) ++ (← x2Cases) ++ (← x12Cases) ++ (← kdCases)
-    ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases)
+    ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases) ++ (← fCases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

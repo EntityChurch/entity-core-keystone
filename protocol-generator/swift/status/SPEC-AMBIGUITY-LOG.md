@@ -619,3 +619,26 @@ holds, so even the `CLOSE` write was unbounded in practice.
   the transport is shut under it or 6 s): DD1 stalled refusal, DD2 stalled `CLOSE`. Red before (DD1 ~7.0 s, DD2
   ~6.0 s, limit 2.5 s); green after (~1 s). Plants in the file header, both run red.
 - CLOSE-first, the closed list of drain ends, P7-a: unchanged (`Draft6Tests`, `HoldAndDrainTests` green).
+
+## 2026-12-07 — core `-F` DRAFT 1 + Amendment 1, `-E` DRAFT 2 Am. 2, `-A` R8 (not yet folded): built to the go pilot
+
+Built from the proposal text and the pilot (go `7f51b4f3`); run-s2 640 · 0 failures. F1 (`mintGrant` writes no
+marker, drops no record; `handshakeLive` and `IssuanceError.markerWriteFailed` gone), F6 (`storedAuthorityHolds`, the
+one predicate `validateOwnGrant` and `entryIsLive` call; the root's record is not read), F3 widened
+(`issuedRootsFor`), E2a, E3, E7, R8. Readings taken, each ours to state:
+
+- **F3 widened, which stored entries count.** §10.2's text names a root *"as a link of a chain a stored entry carrying
+  `minted_under` persisted"* and does not say whether the entry must still be live. Keystone's decided reading: an
+  entry `storedAuthorityHolds` refuses (its own interval or marker, a link expired, revoked or unresolvable) is
+  skipped, since dispatch and resolution already refuse it. A root it would have named that is unexpired, unrevoked and
+  unrecorded is refused when presented (§5.2 step 4b), so the skip leaves nothing honoured.
+- **F3 widened names roots, so a withdrawal does not reach a delegated link.** When Y stores authority under a chain
+  `local → X (root) → Y (L)`, the root is named for X, its grantee, and L is named for no one. A withdrawal of Y
+  (policy write, then `revoke` of every root named for Y) leaves Y's handler and entry under L live until L or the
+  root ends. -F §10.5's property (*"nothing minted under a root of that identity"*) is consistent with this, but
+  §10.2's motivation (*"a complete withdrawal of R leaves what R built under T1 live"*) recurs for a delegated T1.
+  Built as written; reported (`testF3Widened…` pins the reading).
+- **E2b: no change here.** This peer's built-in interfaces declare no `input_type` on any operation (an empty
+  operation-spec), and `unregister` reads no params, so `primitive/any` changes nothing on the wire.
+- **R8 at `request` only**, as the pilot reads the rule; `authenticate`/`renew` with an entry `ttl_ms: 0` still mint
+  an already-expired handshake token (Rev12Tests C3, unchanged), and `delegate` is unchanged.

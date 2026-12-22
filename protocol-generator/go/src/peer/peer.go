@@ -45,14 +45,6 @@ type Peer struct {
 
 	netOnce sync.Once
 	netSt   *netState // the sessions' shared bounds and records (transport.go)
-
-	// handshakeLive is §4.2's "at most one live handshake token per remote identity"
-	// (0.8.3.38, -P): the last token a handshake mint delivered to each remote, keyed by
-	// the hex of its identity hash. mintHandshakeToken revokes the entry a fresh mint
-	// replaces. handshakeMu serializes the mint, its record and that revocation, so two
-	// handshakes from one remote cannot each keep a live token.
-	handshakeMu   sync.Mutex
-	handshakeLive map[string]Entity
 }
 
 // Identity returns the peer's identity.
@@ -332,7 +324,8 @@ func (p *Peer) seedEntryGrants(e Entity) (cbor.Value, bool) {
 // policyEntryLive is §6.2 *Mints at a caller's request* rule 3 at the reader (0.8.3.26):
 // a policy entry is live unless it is expired or its `parent` walk is expired, revoked
 // or unresolvable (storedAuthorityVerdict — validity and is_revoked, never §5.5
-// linkage). A dead entry still matches; it grants nothing and contributes no lifetime
+// linkage, and never the root's issuance record: -F Am. 1 F6, §5.1). It is the one
+// predicate dispatch's validateOwnGrantCode runs too. A dead entry still matches; it grants nothing and contributes no lifetime
 // term. Only a policy-entry carries `expires_at`/`parent`; a token-shaped seed entry is
 // read by seedEntryGrants' own signature check.
 func (p *Peer) policyEntryLive(e Entity) bool {

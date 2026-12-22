@@ -393,11 +393,12 @@ checkMode addr = do
                 Left why -> Left why
             _ -> pure (Left "no verified response")
           expect "renew_response_signed" ((== 200) . fst) (fst <$> rr)
-          -- 0.8.3.38 §4.2: a granter that mints fresh at renew revokes the token it
-          -- replaces, so every later row presents the token renew delivered (CHECKS.md
-          -- row 3), taken as the dial takes authenticate's. BEFORE (until 2026-11-27):
-          -- every row kept the authenticate token, and a -P peer answered 403
-          -- capability_revoked.
+          -- Every later row presents the token renew delivered (CHECKS.md row 3), taken
+          -- as the dial takes authenticate's: it is the current grant (§4.2). Since core
+          -- -F (2026-12-07) a mint revokes nothing, so this is a choice, not a necessity.
+          -- BEFORE (until 2026-12-07): under 0.8.3.38 §4.2 a granter that minted fresh
+          -- at renew revoked the token it replaced; before 2026-11-27 every row kept the
+          -- authenticate token.
           let dR = case rr of
                 Right ((200, _), e)
                   | Just g <- field (envRoot e) "result" >>= either (const Nothing) Just . entityOfCbor ->
@@ -475,9 +476,10 @@ checkMode addr = do
               -- 16 once_false_is_absent (§3.2; §5.2)
               rid' "chk-once-false" >>= \rid -> exchange (authoredGet aud credA credA rid (future ++ [(VText "once", VBool False)])) >>= expect "once_false_is_absent" ((== 200) . fst)
           -- 17 renew_once_ignored (§4.7 step 4 no longer refuses `once`, 0.8.3.40; §2.10).
-          -- It mints, so it revokes the token row 3 delivered (§4.2, 0.8.3.41); no later
-          -- row here presents the session grant (18–19 are unsigned, 20–21 renew for
-          -- themselves, 22–24 dial sessions of their own), so nothing is adopted from it.
+          -- No later row here presents the session grant (18–19 are unsigned, 20–21
+          -- renew for themselves, 22–24 dial sessions of their own), so nothing is
+          -- adopted from it. (Until core -F, 2026-12-07, this mint also revoked the
+          -- token row 3 delivered; a mint now revokes nothing, §4.2.)
           freshRid "chk-renew-once" >>= \rid -> exchange (renewEnv rid [(VText "once", VBool True)]) >>= expect "renew_once_ignored" ((== 200) . fst)
           -- 18 member_types_before_address / 19 address_gate_invalid_path (§5.2's
           -- order; §4.7's address table): `/foo/...` fails validate_absolute_path (its

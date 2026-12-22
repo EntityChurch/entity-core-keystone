@@ -28,6 +28,13 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 633 -> 640 (2026-12-07, core -F DRAFT 1 + Amendment 1, -E DRAFT 2 Am. 2, -A R8, ported from the
+# go pilot): FoldFTests, 10 cases — F1 x2 (a mint revokes nothing; the inversions of Fold0838Tests' .38/.41
+# rows, which are REMOVED: -3), F3 x2 (every root named; fail closed), F3 widened (the roots stored
+# authority rests on, the record dropped), F6 (both minted_under readers agree), F-7, F-8, E3, E7.
+# Changed in place: Release41Tests.testF9… (inverted: a dropped record leaves the handler served),
+# Rev11Tests.testF1EntryTTLCaps… (R8: ttl_ms 0 → 403 capability_expired, nothing recorded),
+# TypeRegistryTests (E2a: system/handler ff85b74c…, system/handler/manifest c4b837b7…).
 # RAISED 631 -> 633 (2026-12-02, K-02d-1, keystone's reading of -42-A DRAFT 6 §4.2: the drain deadline
 # runs from the decision): DrainFromDecisionTests, 2 cases — DD1/DD2, a stalled refusal / CLOSE write ends
 # within the drain deadline measured from the refused authenticate (every binding).
@@ -394,7 +401,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-633}"
+FLOOR="${SWIFT_TEST_FLOOR:-640}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

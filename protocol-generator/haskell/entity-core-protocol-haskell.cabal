@@ -186,6 +186,8 @@ test-suite conformance
     PipelinedAuthSpec
     Draft5P4Spec
     Draft6Spec
+    FoldFSpec
+    RoundESpec
   -- TEST ONLY: the session with EC_TEST_SEEDS, every name renamed ec_* -> ects_*,
   -- for the known-answer replay. Never linked into the library or the host.
   c-sources:        test/cbits/ec_session_seeded.c

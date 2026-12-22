@@ -567,3 +567,26 @@ DRAFT 6 (§2's §4.0, §4.2, §4.10(f)/(g) edits; §2a's three binding rows), on
   first frame: the responder writes it before reading anything, so it is not an answer to the `CLOSE`. (2) On ecs the
   codec will not seal an unknown type or a `CLOSE` with a body, so those drain ends are driven on tls13 and plain only;
   on ecs an opened message reaches the same `pullMessage` type arms (`.failed`), which are not driven separately there.
+
+## 2026-12-07 — core `-F` DRAFT 1 + Amendment 1, `-E` DRAFT 2 Am. 2, `-A` R8 (not yet folded): the go pilot's round, plus F6 and F3 widened
+
+**Built to** `PROPOSAL-POST-0.8.4-F-A-MINT-REVOKES-NOTHING-AND-A-WITHDRAWAL-REVOKES-EVERY-ROOT-ISSUED-TO-THE-IDENTITY`
+(§4 F1/F3, §10 Amendment 1), ported from the go pilot (`7f51b4f3`) site by site.
+
+- **F1:** `currentGrant` writes no marker and drops no record; `Peer.handshakeLive`, its mutex and
+  `revokeReplacedHandshake` are gone. One function still serves authenticate, renew and the dialer's
+  reciprocal grant. This peer mints FRESH at every handshake (reuses nothing), so the earlier token stays
+  live beside the new one. A-LEAN-41-1 above is moot: there is no marker write left to fail.
+- **F6:** `storedAuthorityVerdict` is the one predicate both `minted_under` readers call (`validateOwnGrantAt` at
+  dispatch, `policyEntryLive` at authenticate/renew/request); the root's issuance-record re-read is gone from it.
+- **F3 widened:** `issuedRootsFor` = the union, by root hash, of the records' roots and the roots of every stored
+  handler grant / policy entry carrying `minted_under` (legacy `parent` on a grant), fail-closed.
+- **E2a/E2b, E3, E7, R8:** as the pilot (type hashes `ff85b74c…`, `c4b837b7…`).
+
+### A-LEAN-F-1 — a root held as a link of a stored chain whose OTHER link is dead → **NOTE (built: not named)**
+§10.2's F3 names every unexpired, unrevoked root *"which it holds … as a link of a chain a stored entry carrying
+`minted_under` persisted"*. Read literally, a root whose stored chain has an expired or revoked interior link is still
+*held as a link* and is itself unexpired and unrevoked, so it would be named. **Built (the keystone's decided reading):**
+an entry the shared predicate refuses is skipped, so its root is not named through it. Nothing stays live by this:
+the entry is already refused at every reader, and the root, if its record was dropped, is refused when presented.
+The text could say whether *"holds"* means any persisted chain or a chain that still grants.

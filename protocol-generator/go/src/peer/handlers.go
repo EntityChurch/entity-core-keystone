@@ -338,58 +338,20 @@ func (h connectHandler) renew(ctx *dispatchCtx) outcome {
 // token. Nothing here reuses an earlier token (every exchange mints), so §4.2's reuse
 // clause ("only if ... its issuance record is held") has no reuse path to gate.
 //
-// -P (0.8.3.38 §4.2, [MUST]): a token a fresh mint replaces is revoked. When this mint is
-// recorded, the token the last handshake delivered to the same remote identity — if it is
-// unexpired and unrevoked — gets a marker (§5.1), so the granter holds at most one live
-// handshake token per remote. One function serves both ends (authenticate and renew here;
-// the dialer's reciprocal grant in transport.go), so both ends revoke by the one rule. A
-// marker that does not land fails the mint (§5.1: 500 storage_error), and the new token
-// is not delivered.
+// -F F1 (§4.2, [MUST]): a mint revokes nothing. A token minted for an identity, at
+// authenticate or renew, at either end (the dialer's reciprocal grant in transport.go
+// comes through here too), leaves every earlier token of that identity as it was: no
+// marker is written and no record is dropped because this mint happened. An earlier
+// token ends when it expires, is revoked, or its record is dropped for the peer's own
+// bound; a withdrawal names every one (IssuedRootsFor, -F F3).
 // Since 0.8.3.34 every token carries a fresh `nonce`, so the created_at step-back below
 // can no longer find a byte-identical revoked mint; it is kept as a no-op guard.
-// BEFORE (until 2026-11-26): the replaced token stayed live until it expired.
-// B1 (0.8.3.41 §4.2): the revocation is keyed on the RECORD — "every handshake token it
-// has recorded for that identity", delivered or not — and record and revocation are one
-// step: handshakeLive is set at the record, and a marker that does not land unbinds the
-// fresh record (below).
+// BEFORE (until 2026-12-07): -P (0.8.3.38) and B1 (0.8.3.41) — a fresh mint wrote a
+// marker on every live handshake token recorded for the identity (a per-identity
+// handshakeLive slot under handshakeMu), so a renew on one session revoked the token in
+// use on every other, and what was registered or configured under it ended with it
+// (-F §1 C1–C3). Withdrawn by core -F with -E E1.
 func (p *Peer) mintHandshakeToken(remotePeer Entity, remotePeerID string) (Entity, Entity, error) {
-	p.handshakeMu.Lock()
-	defer p.handshakeMu.Unlock()
-	token, sig, err := p.mintHandshakeTokenLocked(remotePeer, remotePeerID)
-	if err != nil {
-		return Entity{}, Entity{}, err
-	}
-	key := hexOf(remotePeer.Hash)
-	if prev, ok := p.handshakeLive[key]; ok && !bytesEqual(prev.Hash, token.Hash) {
-		live := !revocationMarkerExists(p.localPeer, p.store, prev.Hash)
-		if ex, ok := prev.Uint("expires_at"); ok && nowMillis() >= ex+VALIDITY_SKEW_MS {
-			live = false
-		}
-		if live {
-			marker := mustEntity("system/capability/revocation", cbor.NewMap(
-				cbor.Entry("token", cbor.Bytes(prev.Hash)),
-				cbor.Entry("revoked_at", cbor.Uint(nowMillis())),
-			))
-			if err := p.store.BindChecked(revocationMarkerPath(p.localPeer, prev.Hash), marker); err != nil {
-				// B1 (0.8.3.41 §4.2): recording the fresh token and revoking the ones it
-				// replaces are ONE step, both or neither. The marker did not land, so the
-				// fresh record is unbound: no recorded, undelivered token stays live beside
-				// the one it should have replaced (the revocation is keyed on the record,
-				// not on delivery). Dropping a record only narrows, and this store's unbind
-				// cannot fail. BEFORE (until 2026-12-01): the fresh record was left bound.
-				p.store.Unbind(issuedPath(p.localPeer, token.Hash))
-				return Entity{}, Entity{}, err
-			}
-		}
-	}
-	if p.handshakeLive == nil {
-		p.handshakeLive = map[string]Entity{}
-	}
-	p.handshakeLive[key] = token
-	return token, sig, nil
-}
-
-func (p *Peer) mintHandshakeTokenLocked(remotePeer Entity, remotePeerID string) (Entity, Entity, error) {
 	entry, matched := p.matchedPolicyEntry(remotePeer, remotePeerID)
 	grants := p.deriveSeedGrants(remotePeer, remotePeerID)
 	createdAt := nowMillis()
@@ -482,15 +444,6 @@ func pathFlexOK(target string) bool {
 	return true
 }
 
-func (h treeHandler) isDeletionMarker(hexHash string) bool {
-	raw, err := decodeHex(hexHash)
-	if err != nil {
-		return false
-	}
-	e, ok := h.p.store.GetByHash(raw)
-	return ok && e.Type == "system/deletion-marker"
-}
-
 // buildListing renders a directory listing, FILTERED per §6.3 (0.8.2.21/.22).
 //
 // "When any handler returns a multi-entry result whose entries are tree paths,
@@ -516,6 +469,11 @@ func (h treeHandler) isDeletionMarker(hexHash string) bool {
 // field's default; a null is absent (§1.3, Z3); any other type is 400 invalid_params
 // (§5.2: params.data is the handler's to judge). BEFORE (until 2026-12-01): neither was
 // read, so `limit: 0` listed everything and `offset` was always 0.
+//
+// -E E3: the live tree is type-blind — a `system/deletion-marker` put at a path is an
+// ordinary binding, listed like any other (live deletion is put with entity null).
+// BEFORE (until 2026-12-07): a leaf bound to a deletion marker was omitted from listings,
+// so get and the listing disagreed about the same path.
 func (h treeHandler) buildListing(ctx *dispatchCtx, path string) outcome {
 	var limit, offset uint64
 	hasLimit := false
@@ -541,9 +499,6 @@ func (h treeHandler) buildListing(ctx *dispatchCtx, path string) outcome {
 	entries := make([]cbor.Pair, 0, len(rows))
 	count := 0
 	for _, row := range rows {
-		if row.Hash != "" && !row.HasChildren && h.isDeletionMarker(row.Hash) {
-			continue
-		}
 		if !h.entryVisible(ctx, path, row.Segment) {
 			continue
 		}
@@ -832,7 +787,10 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	if !pathFlexOK(target) {
 		return errOutcome(400, "invalid_path", target)
 	}
-	if isPatternPath(target) {
+	// §3.3's concrete-path clause, -E E7: a single target that is a pattern, or ends in `/`
+	// (which names a listing, never a binding, §1.4), is 400 malformed_resource.
+	// BEFORE (until 2026-12-07): a trailing `/` was written as if it named a binding.
+	if isPatternPath(target) || (target != "" && target[len(target)-1] == '/') {
 		return errOutcome(400, "malformed_resource", target)
 	}
 	path, _ := canonicalize(p.localPeer, target)
@@ -1096,6 +1054,15 @@ func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, 
 		entryExpiry,                // absolute
 		term(durationTerm(createdAt, params, "ttl_ms")), // duration -> absolute
 	)
+	// -A R8 (§6.2 *Mints at a caller's request* rule 2, which binds `request` too): a root
+	// whose expires_at would not be later than its created_at — ttl_ms: 0, or a presented
+	// capability already past — is refused 403 capability_expired, and nothing is stored;
+	// a peer never stores a grant that is already empty. `delegate` (parent != nil) is
+	// §5.5's attenuation of an unrecorded child and is not named by the rule.
+	// BEFORE (until 2026-12-07): `request` minted and recorded the empty root, 200.
+	if parent == nil && hasExpiry && expiresAt <= createdAt {
+		return errOutcome(403, "capability_expired", "request: the minted interval is empty")
+	}
 	var expiryPtr *uint64
 	if hasExpiry {
 		expiryPtr = &expiresAt
@@ -1420,7 +1387,9 @@ func registerPattern(localPeer string, exec Entity) (string, outcome, bool) {
 		return "", errOutcome(400, "path_required", "register/unregister require a resource target"), false
 	case len(eff) > 1:
 		return "", errOutcome(400, "ambiguous_resource", "register/unregister require exactly one resource target"), false
-	case isPatternPath(eff[0]):
+	case isPatternPath(eff[0]), eff[0] != "" && eff[0][len(eff[0])-1] == '/':
+		// -E E7: a trailing `/` names a listing, never a binding (§3.3, §1.4).
+		// BEFORE (until 2026-12-07): only the pattern case was refused.
 		return "", errOutcome(400, "malformed_resource", eff[0]), false
 	}
 	prefix := "/" + localPeer + "/system/handler/"

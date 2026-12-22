@@ -265,53 +265,18 @@ extension Peer {
     /// hands back a previously minted token (every handshake mints fresh), so there is no reuse
     /// path to gate on a held record.
     ///
-    /// -P (0.8.3.38 §4.2, `[MUST]`): "A token a fresh mint replaces is revoked." When this mint
-    /// is recorded, the token the last handshake delivered to the same remote identity — if it is
-    /// unexpired and unrevoked — gets a marker (§5.1), so this granter holds at most one live
-    /// handshake token per remote. One function serves both ends (authenticate and renew here,
-    /// the dialer's `authenticate.grant` in `PeerClient`), so both revoke by the one rule. A
-    /// marker that does not land fails the mint (`IssuanceError.markerWriteFailed` → `500
-    /// storage_error`), and the new token is not delivered. The swap of `handshakeLive` happens
-    /// with no suspension point between its read and its write (actor reentrancy), so two
-    /// handshakes from one remote cannot each keep a live token.
-    /// BEFORE (until 2026-11-27): the replaced token stayed live until it expired.
+    /// -F F1 (§4.2, `[MUST]`): a mint revokes nothing. A token minted for an identity, at
+    /// `authenticate` or `renew`, at either end (the dialer's `authenticate.grant` in `PeerClient`
+    /// comes through here too), leaves every earlier token of that identity as it was: no marker
+    /// is written and no record is dropped because this mint happened. An earlier token ends when
+    /// it expires, is revoked, or its record is dropped for the peer's own bound (the sweep); a
+    /// withdrawal names every one (`issuedRootsFor`, -F F3).
+    /// BEFORE (until 2026-12-07): -P (0.8.3.38) and B1 (0.8.3.41) — a fresh mint wrote a marker
+    /// on the token the last handshake delivered to the same remote (a per-identity
+    /// `handshakeLive` slot), a marker that did not land failed the mint and unbound the fresh
+    /// record, so a `renew` on one session revoked the token in use on every other and what was
+    /// registered or configured under it ended with it (-F §1 C1–C3). Withdrawn by core -F.
     func mintGrant(remoteIdentityHash: [UInt8], remotePeerID: String) async throws(IssuanceError)
-        -> (token: BuiltEntity, granter: BuiltEntity, signature: BuiltEntity)? {
-        guard let m = try await mintGrantUnreplaced(remoteIdentityHash: remoteIdentityHash,
-                                                    remotePeerID: remotePeerID) else { return nil }
-        let key = HashKey(remoteIdentityHash)
-        let prev = handshakeLive[key]
-        handshakeLive[key] = m.token
-        if let prev, !prev.hash.elementsEqual(m.token.hash) {
-            var live = !(await revocationMarkerExists(prev.hash))
-            if let ex = prev.entity.data.uintAt("expires_at"),
-               Capability.validity(start: nil, end: ex, f: nowMillis()) == .expired { live = false }
-            if live {
-                let marker = try? Model.make(type: "system/capability/revocation", data: .textMap([
-                    ("token", .bytes(prev.hash)), ("revoked_at", .uint(nowMillis())),
-                ]))
-                let landed: Bool
-                if let marker, case .committed = await store.bindIfAbsentReporting(
-                    path: revocationMarkerPath(prev.hash), marker.entity) { landed = true } else { landed = false }
-                if !landed {
-                    // The previous token is still live and still this remote's; the new one is
-                    // delivered to no one.
-                    if let cur = handshakeLive[key], cur.hash.elementsEqual(m.token.hash) { handshakeLive[key] = prev }
-                    // B1 (0.8.3.41 §4.2): recording the fresh token and revoking the ones it
-                    // replaces are ONE step, both or neither. A marker that does not land unbinds
-                    // the fresh record, so no recorded, undelivered token stays live beside the one
-                    // it should have replaced. Dropping a record only narrows (the sweep does the
-                    // same), so a failed unbind leaves the refusal standing.
-                    // BEFORE (until 2026-12-01): the fresh record was left bound.
-                    _ = await store.unbind(path: issuanceRecordPath(m.token.hash))
-                    throw .markerWriteFailed
-                }
-            }
-        }
-        return m
-    }
-
-    private func mintGrantUnreplaced(remoteIdentityHash: [UInt8], remotePeerID: String) async throws(IssuanceError)
         -> (token: BuiltEntity, granter: BuiltEntity, signature: BuiltEntity)? {
         let matched = await matchedPolicyEntry(identityHashHex: Hex.encode(remoteIdentityHash), peerID: remotePeerID)
         var grantValues = SeedPolicy.discoveryFloor.map { $0.toValue() }
@@ -375,10 +340,12 @@ extension Peer {
     }
 
     /// An entry is live unless its own `expires_at` has passed (S-8's predicate, no start),
-    /// or its `parent` — the token of the caller whose `configure` wrote it — does not resolve
-    /// in durable state, is not valid now (S-8), or is revoked (S-7's `is_revoked`, which walks
-    /// the parent's own chain). S-15 rule 3 checks the link's validity and revocation; no §5.5
-    /// linkage is run across it. An entry the peer wrote itself carries neither field.
+    /// or its `minted_under` — the token of the caller whose `configure` wrote it — does not
+    /// resolve in durable state, or a link of its persisted chain is not valid now (S-8) or is
+    /// revoked (S-7's `is_revoked`): `storedAuthorityHolds`, the predicate the handler-grant
+    /// reader shares (-F F6). S-15 rule 3 checks the link's validity and revocation; no §5.5
+    /// linkage is run across it, and the root's issuance record is not read (§5.1). An entry
+    /// the peer wrote itself carries neither field.
     ///
     /// §6.9a.1 *Seed-cap signatures*: an entry in the detached-signature shape — a
     /// `system/capability/token`, which is how this peer materializes its seed policy — is
@@ -396,11 +363,14 @@ extension Peer {
                   await store.signatureFoundAtPointer(signer: identity.peerEntity.entity, target: h) else { return false }
         }
         let now = nowMillis()
-        if Capability.validity(start: nil, end: e.data.uintAt("expires_at"), f: now) != .valid { return false }
-        guard let ph = e.data.bytesAt("minted_under") else { return true }  // B C-10
-        guard let parent = await store.getByHash(ph) else { return false }
-        if Capability.linkValidity(parent, now: now) != .valid { return false }
-        return !(await isRevoked(cap: parent, capHash: ph, snapshot: [:]))
+        guard let ph = e.data.bytesAt("minted_under") else {  // B C-10
+            return Capability.validity(start: nil, end: e.data.uintAt("expires_at"), f: now) == .valid
+        }
+        // -F F6: the one stored-authority predicate `validateOwnGrant` also calls — every link's
+        // validity and revocation, the chain still held, and NOT the root's issuance record.
+        // BEFORE (until 2026-12-07): this reader walked its own way (the first link's validity
+        // and `is_revoked`), apart from the handler-grant reader, which also read the record.
+        return await storedAuthorityHolds(e, mintedUnder: ph, now: now)
     }
 
     // MARK: - Tree handler (§6.3)
@@ -560,7 +530,10 @@ extension Peer {
             guard pathFlexOK(target) else {
                 return try errorResponse(requestID: requestID, status: 400, code: "invalid_path")
             }
-            if isPatternPath(target) {
+            // §3.3's concrete-path clause, -E E7: a single target that is a pattern, or ends in `/`
+            // (which names a listing, never a binding, §1.4), is 400 malformed_resource.
+            // BEFORE (until 2026-12-07): a trailing `/` was written as if it named a binding.
+            if isPatternPath(target) || target.hasSuffix("/") {
                 return try errorResponse(requestID: requestID, status: 400, code: "malformed_resource")
             }
             let canon = Capability.canonicalize(target, frame: localPeerID)
@@ -763,9 +736,10 @@ extension Peer {
         var entryPairs: [(key: CBORValue, value: CBORValue)] = []
         var count: UInt64 = 0
         for e in raw {
-            // omit a leaf bound to a deletion marker.
-            if !e.hasChildren, let h = e.hash, let bound = await store.getByHash(h),
-               bound.type == "system/deletion-marker" { continue }
+            // -E E3: the live tree is type-blind — a `system/deletion-marker` put at a path is an
+            // ordinary binding, listed like any other (live deletion is put with entity null).
+            // BEFORE (until 2026-12-07): a leaf bound to a deletion marker was omitted, so get and
+            // the listing disagreed about the same path.
             // §6.3's per-entry check. The subject is `dir + segment`, never the
             // directory. Two filters, both 0.8.3.1:
             //  * §5.4 — a listing EXPANDS a prefix, so a child the request's OWN

@@ -531,10 +531,20 @@ final class Rev11Tests: XCTestCase {
         r = try await request(peer, by: y, cap: cap.hash, included: inc, grants: [get], ttl: 1_000, rid: "r11-req2")
         XCTAssertEqual(r.token?.data.uintAt("expires_at"), r.token?.data.uintAt("created_at").map { $0 + 1_000 },
                        "the request's shorter ttl_ms wins")
+        // -A R8 (§6.2 rule 2 binds `request`): an entry ttl_ms of 0 bounds the root at created_at,
+        // an empty interval, so the mint is refused 403 capability_expired and nothing is
+        // recorded. BEFORE (until 2026-12-07): 200 with expires_at == created_at.
         await peer.store.bind(path: policyPath(y.peerID), try entry([get], ttl: 0))
+        let issued = "/" + local.peerID + "/system/capability/issued/"
+        let before = await peer.store.listing(prefix: issued).count
         r = try await request(peer, by: y, cap: cap.hash, included: inc, grants: [get], rid: "r11-req3")
-        XCTAssertNotNil(r.token?.data.uintAt("expires_at"))
-        XCTAssertEqual(r.token?.data.uintAt("expires_at"), r.token?.data.uintAt("created_at"), "ttl_ms 0: expire immediately")
+        XCTAssertEqual(r.status, 403, "R8: an entry ttl_ms 0 is an empty interval")
+        XCTAssertEqual(r.code, "capability_expired")
+        XCTAssertNil(r.token, "R8: nothing delivered")
+        let after = await peer.store.listing(prefix: issued).count
+        XCTAssertEqual(after, before, "R8: the refused mint recorded nothing")
+        r = try await request(peer, by: y, cap: cap.hash, included: inc, grants: [get], ttl: 0, rid: "r11-req3b")
+        XCTAssertEqual(r.code, "capability_expired", "R8: a request ttl_ms 0 is an empty interval too")
         await peer.store.bind(path: policyPath(y.peerID), try entry([get], ttl: UInt64.max))
         r = try await request(peer, by: y, cap: cap.hash, included: inc, grants: [get], rid: "r11-req4")
         XCTAssertEqual(r.status, 200)

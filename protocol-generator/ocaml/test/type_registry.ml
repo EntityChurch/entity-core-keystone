@@ -105,7 +105,14 @@ let overrides =
        system/signature (corpus a15f82c8... -> 7f2fdbed...). Hand method, Python cbor2
        canonical, outside this codec: the corpus data bytes decoded (reproducing a15f82c8...
        first), `algorithm` deleted, re-encoded and hashed as {data, type: "system/type"}. *)
-    ("system/signature", "7f2fdbed6e49e3fc43fa9081f8305fa9245028d769a5fba629b514d9d262001c") ]
+    ("system/signature", "7f2fdbed6e49e3fc43fa9081f8305fa9245028d769a5fba629b514d9d262001c");
+    (* -E E2a (2026-12-07; §3.7's blocks are the home): + `constraint_keys` (array of
+       primitive/string, optional) on system/handler, and the manifest as its block states
+       it -- no `extends`, `pattern` optional, + `constraint_keys`. Each equal to the go
+       pilot's pin, the oracle's render of the spec's block at go 92d8350d (the shared corpus
+       still carries dd2302c2...9935 and cae7ff32...e2e7). *)
+    ("system/handler", "ff85b74c69279650e303b920b324fc3828e54ac0594ec58341e60a6884641719");
+    ("system/handler/manifest", "c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9") ]
 
 let () =
   let diag = Sys.argv.(1) in

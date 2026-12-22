@@ -366,7 +366,14 @@ run() {
 #         takes up the six examples added since 1140 without a raise.
 #   1153 = 2026-12-02, K-02d-1 (keystone's reading of -42-A DRAFT 6 §4.2: the drain deadline
 #         runs from the decision), +6 Draft6Spec (K-02d-1 a/b per binding; red x6 before).
-FLOOR="${HS_TEST_FLOOR:-1153}"
+#   1215 = 2026-12-07, core -F DRAFT 1 + Amendment 1, -E DRAFT 2 Am. 2, -A R8 (the go pilot
+#         7f51b4f3 ported, plus F6 at both minted_under readers and F3 widened), net +9 on
+#         the 1206 the suite held: + FoldFSpec 10 (F1a-F1d, F3a-F3c, F6, F-7, F-8), +
+#         RoundESpec 4 (E3, E7a, E7b, E2b); - Fold0838Spec P1-P5 (-P's rule, withdrawn;
+#         inverted as F1a-F1d). Inverted in place: Rev15Spec (F9r), M1Rev11Spec's ttl_ms 0
+#         row (R8); re-pointed: KDraft2Spec (W3); TypeRegistrySpec pins system/handler and
+#         system/handler/manifest ahead of the corpus (E2a).
+FLOOR="${HS_TEST_FLOOR:-1215}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

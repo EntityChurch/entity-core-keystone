@@ -96,3 +96,155 @@ func (p *Peer) SweepIssuanceRecords(now uint64) int {
 	}
 	return dropped
 }
+
+// IssuedRootsFor is -F F3 as Amendment 1 §10.2 widens it (§6.2 *Withdrawal reaches live
+// connections*, [MUST] to be able to, SHOULD expose): every unexpired, unrevoked root whose
+// grantee is identityHash and which this peer HOLDS, through either of two branches, the
+// union deduplicated by root hash:
+//
+//	(a) its issuance record (§5.1) — the tokens authenticate and renew delivered and
+//	    those request minted alike, since every root is recorded at mint and a mint
+//	    revokes nothing (§4.2, F1);
+//	(b) as the root of a chain a stored entry carrying `minted_under` persisted (§6.2
+//	    *Mints at a caller's request* rule 3; §6.5 *a handler that stores authority for
+//	    later*): every handler grant under /{local}/system/capability/grants/ and every
+//	    policy entry under /{local}/system/capability/policy/ carrying `minted_under`
+//	    (or the pre-rename `parent`, the reading storedAuthorityVerdict gives it), walked
+//	    as storedAuthorityVerdict walks it (storedHop, resolved from durable state) to the
+//	    link carrying neither.
+//
+// Branch (b) is what F6 makes necessary: a stored entry does not read its root's record
+// (§5.1), so a handler R registered under T1 outlives T1's dropped record, and a naming
+// through the records alone could not name T1 — a complete withdrawal of R would leave
+// what R built live. A complete withdrawal is the policy write, then `revoke` of every
+// root this names. An entry storedAuthorityVerdict already refuses is skipped: dispatch
+// and policy resolution refuse it, so no root of it needs naming. No issuer test is
+// asked of a (b) root: §5.5 *Root trust* admitted every link when the chain was persisted.
+//
+// It FAILS CLOSED: a record or stored entry that is listed but cannot be read, a record
+// that does not bind the root its path names, a root (from either branch) that names no
+// grantee, or an admitted entry's chain that no longer resolves, is an error, never a
+// skip — a withdrawal that silently missed one would leave a token live without saying
+// so. Expiry is §5.5's end test: at or past expires_at + S is expired.
+// BEFORE (-F DRAFT 1, 2026-12-07): branch (a) only.
+func (p *Peer) IssuedRootsFor(identityHash []byte, now uint64) ([]Entity, error) {
+	var roots []Entity
+	seen := map[string]bool{}
+	name := func(root Entity, where string) error {
+		grantee, ok := root.Bytes("grantee")
+		if !ok {
+			return errors.New("issued roots: the root at " + where + " names no grantee")
+		}
+		if !bytesEqual(grantee, identityHash) || revocationMarkerExists(p.localPeer, p.store, root.Hash) {
+			return nil
+		}
+		if ex, ok := root.Uint("expires_at"); ok && now >= ex+VALIDITY_SKEW_MS {
+			return nil
+		}
+		if k := hexOf(root.Hash); !seen[k] {
+			seen[k] = true
+			roots = append(roots, root)
+		}
+		return nil
+	}
+
+	// (a) the issuance records.
+	prefix := "/" + p.localPeer + "/system/capability/issued/"
+	for _, row := range p.store.Listing(prefix) {
+		if row.Hash == "" {
+			continue
+		}
+		path := prefix + row.Segment
+		e, ok := p.store.GetAt(path)
+		if !ok {
+			return nil, errors.New("issued roots: record unreadable at " + path)
+		}
+		if hexOf(e.Hash) != row.Segment {
+			return nil, errors.New("issued roots: record at " + path + " binds another root")
+		}
+		if err := name(e, path); err != nil {
+			return nil, err
+		}
+	}
+
+	// (b) the roots stored `minted_under` entries rest on.
+	for _, base := range []string{"system/capability/grants/", "system/capability/policy/"} {
+		entries, err := p.boundUnder("/" + p.localPeer + "/" + base)
+		if err != nil {
+			return nil, err
+		}
+		for _, se := range entries {
+			if base == "system/capability/policy/" && se.e.Type != "system/capability/policy-entry" {
+				continue // a token-shaped seed entry: read by its signature, minted under nothing
+			}
+			if _, ok := storedHop(se.e); !ok {
+				continue // minted by the peer's own act: a root, recorded (branch a) if presentable
+			}
+			if p.storedAuthorityVerdict(se.e) != VerdictAllow {
+				continue // refused at every reader already
+			}
+			root, err := p.storedChainRoot(se.e, se.path)
+			if err != nil {
+				return nil, err
+			}
+			if err := name(root, se.path+" (its persisted chain)"); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return roots, nil
+}
+
+type boundEntry struct {
+	path string
+	e    Entity
+}
+
+// boundUnder is every entity bound under prefix at any depth (a handler grant's pattern
+// has segments). A path the listing names whose entity cannot be read is an error.
+func (p *Peer) boundUnder(prefix string) ([]boundEntry, error) {
+	var out []boundEntry
+	for _, row := range p.store.Listing(prefix) {
+		path := prefix + row.Segment
+		if row.Hash != "" {
+			e, ok := p.store.GetAt(path)
+			if !ok {
+				return nil, errors.New("issued roots: stored entry unreadable at " + path)
+			}
+			out = append(out, boundEntry{path: path, e: e})
+		}
+		if row.HasChildren {
+			deeper, err := p.boundUnder(path + "/")
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, deeper...)
+		}
+	}
+	return out, nil
+}
+
+// storedChainRoot walks e's persisted chain (storedHop, resolved from durable state as
+// storedAuthorityVerdict resolves it) to the link carrying neither `minted_under` nor
+// `parent`. An unresolvable link or a cycle is an error: the caller asks it only of an
+// entry storedAuthorityVerdict admitted, whose chain resolved a moment ago.
+func (p *Peer) storedChainRoot(e Entity, where string) (Entity, error) {
+	resolve := capResolve(nil, p.store)
+	visited := map[string]bool{}
+	current := e
+	for {
+		if visited[hexOf(current.Hash)] {
+			return Entity{}, errors.New("issued roots: the chain of " + where + " cycles")
+		}
+		visited[hexOf(current.Hash)] = true
+		h, ok := storedHop(current)
+		if !ok {
+			return current, nil
+		}
+		next, ok := resolve(h)
+		if !ok {
+			return Entity{}, errors.New("issued roots: the chain of " + where + " does not resolve")
+		}
+		current = next
+	}
+}

@@ -64,13 +64,9 @@ type t = {
   handshakes : limiter;    (* §4.10(h) *)
   conn_lock : Mutex.t;     (* §3.13 / C-2: serializes a session's connection-entry write and unbind *)
   mutable last_sweep : float;  (* core -K DRAFT 2: when [sweep_issued] last ran (Unix time, s) *)
-  (* §4.2's "at most one live handshake token per remote identity" (core 0.8.3.38, -P): the
-     last token a handshake mint delivered to each remote, keyed by the hex of its identity
-     hash. [mint_session_grant] revokes the entry a fresh mint replaces; [hs_lock]
-     serializes the mint, its record and that revocation, so two handshakes from one remote
-     cannot each keep a live token. *)
-  hs_lock : Mutex.t;
-  hs_live : (string, Model.entity) Hashtbl.t;
+  (* BEFORE (until 2026-12-07): [hs_lock] / [hs_live], §4.2's "at most one live handshake
+     token per remote identity" (0.8.3.38, -P). Withdrawn by core -F F1: a mint revokes
+     nothing, so there is no per-identity slot to keep. *)
 }
 
 (* An in-process session has no key exchange; its binding is a fixed test value. The
@@ -237,7 +233,9 @@ let bootstrap_handlers =
   [ ("system/tree", "Tree", [ ("get", (None, None)); ("put", (None, None)) ]);
     ("system/handler", "Handlers",
      [ ("register", (Some "system/handler/register-request", Some "system/handler/register-result"));
-       ("unregister", (Some "system/handler/unregister-request", None)) ]);
+       (* -E E2b (§6.2's manifest, matching §3.12): unregister's params are primitive/any.
+          BEFORE (until 2026-12-07): system/handler/unregister-request, a type no home defines. *)
+       ("unregister", (Some "primitive/any", None)) ]);
     ("system/type", "Types",
      [ ("validate", (Some "system/type/validate-request", Some "system/type/validate-result")) ]);
     ("system/capability", "Capability",
@@ -326,40 +324,63 @@ let seed_entry_grants (t : t) (e : Model.entity) : Cbor.t list =
   else if String.equal e.typ "system/capability/policy-entry" then grants_of ()
   else []
 
-(* §6.2 "Mints at a caller's request" rule 3 at the reader (0.8.3.26): an entry is LIVE
-   when it is valid now by §5.6's predicate (its interval has no start; its end is the
-   expires_at configure set) and, when it carries `minted_under` (B C-10: S-15's link,
-   renamed from `parent`, which keeps §5.5's meaning only), that link resolves from
-   DURABLE state (configure persisted it), is itself valid now, and §5.1's is_revoked is
-   clean over the entry AND over the token it names. The rename takes the link out of
-   is_revoked's `parent` walk, so the token is walked explicitly. An unresolvable link is
-   revoked. *)
-let minted_under_live (t : t) (e : Model.entity) : bool =
+(* The link a piece of stored authority rests on: its `minted_under` (B C-10: S-15's link,
+   renamed from `parent`, which keeps §5.5's meaning only), or -- on a stored HANDLER GRANT
+   only ([~legacy_parent]) -- the `parent` S-15 wrote there before the rename. A policy
+   entry is never read through `parent` (configure strips it; a seed-shaped token at
+   policy/ is §6.9a.0's, not stored authority). A present link that is not bytes is
+   [`Malformed]: the entry is refused, never read as unlinked. *)
+let stored_link ?(legacy_parent = false) (e : Model.entity) : [ `None | `Link of string | `Malformed ] =
   match Model.field e "minted_under" with
-  | None -> true
-  | Some (Cbor.Bytes mh) -> (
+  | Some (Cbor.Bytes mh) -> `Link mh
+  | Some _ -> `Malformed
+  | None -> (
+      if not legacy_parent then `None
+      else
+        match Model.field e "parent" with
+        | Some (Cbor.Bytes ph) -> `Link ph
+        | Some _ -> `Malformed
+        | None -> `None)
+
+(* [minted_under_live] is THE stored-authority predicate (§6.2 "Mints at a caller's
+   request" rule 3 at the reader, 0.8.3.26), the ONE function every reader of a stored
+   entry carrying `minted_under` calls: the handler-grant dispatch ([own_grant_verdict],
+   with [~legacy_parent:true]) and policy-entry resolution ([entry_usable]: configure's
+   entries, read at authenticate, renew and request), and -F F3's naming
+   ([issued_roots_for]) to skip what dispatch already refuses. An entry with no link is
+   live here (its own validity is its reader's). An entry with a link is LIVE when the link
+   resolves from DURABLE state (register and configure persisted every link,
+   [retain_authority]), and the chain it heads -- the one the minting peer KEPT -- is re-read
+   for the facts that can change after the mint: that it is still HELD (every link resolves),
+   every link's VALIDITY interval now, and §5.1's is_revoked clean over the entry AND over the
+   token it names (the rename takes the link out of is_revoked's `parent` walk, so the token
+   is walked explicitly). Signatures and linkage were verified when it was persisted and
+   cannot change. An unresolvable link is revoked. Any failure: 403 permission_denied at
+   dispatch; at resolution, the entry "still matches and grants nothing".
+   -F F6 (Amendment 1 §10.1; §5.1 *A stored entry carrying `minted_under` does not read its
+   root's record*; §6.8 item 5 as amended): the ROOT'S ISSUANCE RECORD IS NOT READ here. A
+   dropped record ends the root's presentation at this peer (403 capability_denied, §5.2 step
+   4b), and nothing built under it; `revoke` ends both.
+   BEFORE (2026-12-01 to 2026-12-07): -41-C F9 -- the root's record was re-read here
+   ([Capability.holds_root_record]), so a dropped record ended every handler and policy entry
+   built under that root. PLANT (measured 2026-12-07): the record read put back at either
+   reader alone -> m1_roundf's "F6 ... they agree" and an F-7 row red (m1_roundf's header).
+   PLANT P-F9 (per-link validity back to the named token's own interval) -> m1_d41's
+   "F9 ... PARENT expired" row red. *)
+let minted_under_live ?(legacy_parent = false) (t : t) (e : Model.entity) : bool =
+  match stored_link ~legacy_parent e with
+  | `None -> true
+  | `Malformed -> false
+  | `Link mh -> (
       match Store.get_by_hash t.store mh with
       | None -> false
       | Some under -> (
-          (* -41-C F9 (DRAFT 3/5): the chain is the one the minting peer KEPT (register
-             and configure persist every link, [retain_authority]), re-read for the facts
-             that can change after the mint -- that it is still HELD (every link resolves
-             from durable state), every link's VALIDITY interval, every link's
-             REVOCATION, and the root's ISSUANCE RECORD (§5.5 root trust). Signatures and
-             linkage were verified when it was persisted and cannot change. A chain no
-             longer held is not valid. Any failure: 403 permission_denied at dispatch.
-             BEFORE (until 2026-12-01): only the named token's own interval and the
-             revocation walk; an expired ancestor or a dropped root record was not read.
-             PLANTS: P-F9 (per-link validity back to the named token's own interval) and
-             P-F9R (the record read dropped) -> m1_d41's two "F9" refusal rows red. *)
           match Capability.collect_chain under ~resolve_fn:(Capability.resolve [] t.store) with
           | Error _ -> false
           | Ok chain ->
               List.for_all (fun l -> Capability.temporal_now l = `Valid) chain
               && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store e [])
-              && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store under [])
-              && Capability.holds_root_record ~local_peer:t.local_peer ~store:t.store under []))
-  | Some _ -> false
+              && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store under [])))
 
 let entry_usable (t : t) (e : Model.entity) : bool =
   Capability.temporal_now e = `Valid && minted_under_live t e
@@ -464,6 +485,113 @@ let maybe_sweep_issued (t : t) : unit =
     t.last_sweep <- now;
     ignore (sweep_issued t)
   end
+
+(* ── -F F3, §6.2 *Withdrawal reaches live connections*, widened by Amendment 1 §10.2 ──
+
+   [issued_roots_for t ~identity ()] names every unexpired, unrevoked root whose grantee is
+   [identity] (a system/peer content hash) and which this peer holds, "through its issuance
+   record or as a link of a chain a stored entry carrying `minted_under` persisted" ([MUST]
+   be able to; exposed here, SHOULD). A complete withdrawal is the policy write, then
+   `revoke` of every root this names. Since F1 a mint revokes nothing, so an identity holds
+   several: the tokens authenticate and renew delivered and those request minted alike.
+
+   The union, deduplicated by root hash, of
+     (a) every record under system/capability/issued/ whose root names [identity];
+     (b) for every stored handler grant (under system/capability/grants/, at any depth) and every stored
+         policy entry (under system/capability/policy/) carrying `minted_under` (or, on a grant,
+         the legacy `parent`): the persisted chain walked from that link through each
+         token's `parent` to its root (the link with neither), named when its grantee is
+         [identity], it is unexpired and it is unrevoked. This is what reaches a root whose
+         record was DROPPED (F6: what was built under it outlives the record).
+   An entry the shared stored-authority predicate ([minted_under_live]) refuses -- expired,
+   revoked, an unresolvable or malformed link -- is skipped: dispatch already refuses it.
+   No issuer check (§5.5 *Root trust* admitted every stored root at its mint).
+   Expiry is §5.5's end test: at or past expires_at + S is expired ([Capability.request_expired]).
+
+   FAILS CLOSED: a path that is listed but unreadable (a store read that raises, or a binding
+   whose entity is not held), a record that does not bind the root its path names, a root
+   with no grantee, and a chain the predicate admitted that then does not reach a root are
+   each an [Error], never a skip -- a withdrawal that silently missed one would leave a token
+   live without saying so.
+   PLANT (measured 2026-12-07): drop (b) -> 9 m1_roundf rows red (F3W, F-8; its header). *)
+let issued_roots_for ?now (t : t) ~(identity : string) () : (Model.entity list, string) result =
+  let now = match now with Some n -> n | None -> now_ms () in
+  let exception Unjudgeable of string in
+  let fail fmt = Printf.ksprintf (fun m -> raise (Unjudgeable m)) fmt in
+  let failed = function Store.Storage_error _ | Store.Storage_full _ -> true | _ -> false in
+  let listing prefix =
+    match Store.listing t.store ~prefix with
+    | exception e when failed e -> fail "issued roots: listing %s unreadable" prefix
+    | l -> l
+  in
+  let read path =
+    match Store.get_at t.store ~path with
+    | exception e when failed e -> fail "issued roots: %s unreadable" path
+    | None -> fail "issued roots: %s is listed and holds no entity" path
+    | Some e -> e
+  in
+  (* every bound path under [prefix], at any depth, with its entity *)
+  let rec walk ?(deep = true) prefix acc =
+    List.fold_left
+      (fun acc (seg, hash, deeper) ->
+        let path = prefix ^ seg in
+        let acc = match hash with Some _ -> (path, read path) :: acc | None -> acc in
+        if deep && deeper then walk (path ^ "/") acc else acc)
+      acc (listing prefix)
+  in
+  let live_root (r : Model.entity) =
+    (not (Capability.revocation_marker_exists ~local_peer:t.local_peer ~store:t.store r.Model.hash))
+    && match Model.uint_field r "expires_at" with Some ex -> not (Capability.request_expired ~now ex) | None -> true
+  in
+  let grantee_of what (r : Model.entity) =
+    match Model.bytes_field r "grantee" with Some g -> g | None -> fail "issued roots: %s names no grantee" what
+  in
+  let named = Hashtbl.create 16 in
+  let out = ref [] in
+  let name (r : Model.entity) =
+    if not (Hashtbl.mem named r.Model.hash) then begin
+      Hashtbl.replace named r.Model.hash ();
+      out := r :: !out
+    end
+  in
+  try
+    (* (a) through the issuance records *)
+    List.iter
+      (fun (path, (r : Model.entity)) ->
+        let seg = String.sub path (String.length (issued_prefix t)) (String.length path - String.length (issued_prefix t)) in
+        if not (String.equal (Model.hex r.Model.hash) seg) then fail "issued roots: the record at %s binds another root" path;
+        if String.equal (grantee_of path r) identity && live_root r then name r)
+      (* a record is bound at issued/{hex(h)}, one segment; a deeper path is no record *)
+      (walk ~deep:false (issued_prefix t) []);
+    (* (b) through the chains stored entries carrying `minted_under` persisted *)
+    let stored ~legacy_parent prefix =
+      List.iter
+        (fun (path, (e : Model.entity)) ->
+          match stored_link ~legacy_parent e with
+          | `None -> ()
+          | (`Malformed | `Link _) when not (minted_under_live ~legacy_parent t e) -> ()
+          | `Malformed -> ()
+          | `Link lh -> (
+              let under =
+                match Store.get_by_hash t.store lh with
+                | exception e when failed e -> fail "issued roots: the link of %s unreadable" path
+                | None -> fail "issued roots: the link of %s does not resolve" path
+                | Some u -> u
+              in
+              match Capability.collect_chain under ~resolve_fn:(Capability.resolve [] t.store) with
+              | exception e when failed e -> fail "issued roots: the chain of %s unreadable" path
+              | Error why -> fail "issued roots: the chain of %s: %s" path why
+              | Ok chain ->
+                  let root = List.nth chain (List.length chain - 1) in
+                  if Model.field root "minted_under" <> None then
+                    fail "issued roots: the chain of %s ends at a link carrying minted_under" path;
+                  if String.equal (grantee_of (path ^ "'s root") root) identity && live_root root then name root))
+        (walk prefix [])
+    in
+    stored ~legacy_parent:true ("/" ^ t.local_peer ^ "/system/capability/grants/");
+    stored ~legacy_parent:false ("/" ^ t.local_peer ^ "/system/capability/policy/");
+    Ok (List.rev !out)
+  with Unjudgeable m -> Error m
 
 (* Mint a root capability token granted by us to [grantee_hash]. Signs it and
    returns (token, signature). *)
@@ -701,63 +829,26 @@ let proof_signed ~(target : string) ~(signer : Model.entity) included : bool =
    policy entry for that identity", with the matched entry's lifetime. One mint for
    authenticate, renew and the initiator's `grant`. Returns the
    system/capability/grant result and what is carried beside it. *)
-(* -P (core 0.8.3.38 §4.2, [MUST]): a token a fresh mint replaces is revoked. When this
-   mint is recorded, the token the last handshake delivered to the same remote identity --
-   if it is unexpired and unrevoked -- gets a marker (§5.1), so the granter holds at most
-   one live handshake token per remote. This one function serves authenticate, renew and
-   the dialer's reciprocal `grant` (transport.ml [dial]), so both ends revoke by the one
-   rule. A marker that does not land fails the mint ([Store.Storage_error] /
-   [Store.Storage_full] raised through: 500 storage_error / 507 storage_full at dispatch),
-   and the new token is not delivered.
-   BEFORE (until 2026-11-27): the replaced token stayed live until it expired.
-   PLANTS (measured 2026-11-27): skip the marker -> 8 m1_fold39 "P" rows red; swallow its
-   failure -> the 4 "P failed marker" rows red. *)
+(* -F F1 (§4.2, [MUST]): a mint revokes nothing. A token minted for an identity, at
+   authenticate or renew, at either end (the dialer's reciprocal `grant` in transport.ml
+   [dial] comes through here too), leaves every earlier token of that identity as it was:
+   no marker is written and no record is dropped because this mint happened. An earlier
+   token ends when it expires, is revoked, or its record is dropped for the peer's own
+   bound; a withdrawal names every one ([issued_roots_for], -F F3). Every exchange mints
+   fresh (the token's `nonce`, [mint_token]); nothing here reuses an earlier token.
+   BEFORE (until 2026-12-07): -P (0.8.3.38) and B1 (0.8.3.41) -- a fresh mint wrote a marker
+   on the last live handshake token recorded for the identity (a per-identity [hs_live] slot
+   under [hs_lock]), and a marker that did not land unbound the fresh record and failed the
+   mint; so a renew on one session revoked the token in use on every other, and what was
+   registered or configured under it ended with it (-F §1 C1-C3). Withdrawn by core -F.
+   PLANT (measured 2026-12-07): put the marker back -> m1_fold39's "F1" rows and m1_roundf's
+   F3 / F-7 rows red (m1_roundf's header). *)
 let mint_session_grant (t : t) ~(remote_peer : Model.entity) ~(remote_peer_id : string)
     : Model.entity * (string * Model.entity) list =
-  Mutex.lock t.hs_lock;
-  Fun.protect ~finally:(fun () -> Mutex.unlock t.hs_lock) @@ fun () ->
   let grants, ttl, entry_exp = derive_seed_grants t ~remote_peer ~remote_peer_id in
   let created = now_ms () in
   let expires_at = Capability.min_defined [ Option.bind ttl (Capability.add_ttl created); entry_exp ] in
   let token, sgn = mint_token t ~grantee_hash:remote_peer.Model.hash ~created_at:created ?expires_at ~grants () in
-  let key = Model.hex remote_peer.Model.hash in
-  (match Hashtbl.find_opt t.hs_live key with
-   | Some (prev : Model.entity) when not (String.equal prev.Model.hash token.Model.hash) ->
-       let expired =
-         match Model.uint_field prev "expires_at" with
-         | Some ex -> Capability.request_expired ~now:(now_ms ()) ex
-         | None -> false
-       in
-       if (not expired)
-          && not (Capability.revocation_marker_exists ~local_peer:t.local_peer ~store:t.store prev.Model.hash)
-       then begin
-         let marker =
-           Model.make ~typ:"system/capability/revocation"
-             (Cbor.Map [ (Cbor.Text "token", Cbor.Bytes prev.Model.hash); (Cbor.Text "revoked_at", Cbor.Uint (now_ms ())) ])
-         in
-         let is_marker (e : Model.entity) =
-           String.equal e.Model.typ "system/capability/revocation" && Model.bytes_field e "token" = Some prev.Model.hash
-         in
-         (* B1 (core 0.8.3.41 §4.2): recording the fresh token and revoking the one it
-            replaces are ONE step, both or neither -- the rule is keyed on the RECORD, not
-            on delivery. A marker that does not land unbinds the fresh token's issuance
-            record (bound in [mint_token] above), so no recorded, undelivered token stays
-            live beside the one it should have replaced; then the failure propagates (500 /
-            507) as before. Dropping a record only narrows, so a failed unbind leaves the
-            refusal standing. BEFORE (until 2026-12-01): the fresh record was left bound.
-            PLANT P-B1: drop the unbind -> m1_fold39 "P B1 failed marker: the fresh token's
-            issuance record is unbound" rows red. *)
-         try
-           ignore
-             (Store.bind_unless t.store ~keep:is_marker
-                ~path:(Capability.revocation_marker_path ~local_peer:t.local_peer prev.Model.hash) marker)
-         with e ->
-           (try Store.unbind t.store ~path:(Capability.issuance_record_path ~local_peer:t.local_peer token.Model.hash)
-            with _ -> ());
-           raise e
-       end
-   | _ -> ());
-  Hashtbl.replace t.hs_live key token;
   ( Model.make ~typ:"system/capability/grant" (Cbor.Map [ (Cbor.Text "token", Cbor.Bytes token.Model.hash) ]),
     [ (token.Model.hash, token); (t.identity.identity_hash, t.identity.peer_entity); (sgn.Model.hash, sgn) ] )
 
@@ -1122,11 +1213,6 @@ let path_flex_ok ?(first_segment = true) (target : string) : bool =
       let body = match List.rev body with "" :: rest -> List.rev rest | _ -> body in
       List.for_all (fun s -> not (String.equal s "") && not (String.equal s ".") && not (String.equal s "..")) body
 
-let is_deletion_marker (t : t) (h : string) : bool =
-  match Store.get_by_hash t.store h with
-  | Some e -> String.equal e.Model.typ "system/deletion-marker"
-  | None -> false
-
 (* [caller_path_allowed] is §6.8 ROW 1 at a tree access: §6.3's check_caller_path
    (0.8.3.1; ceiling 0.8.3.2) against the verified caller capability AND this
    handler's serve bound, one frame.
@@ -1175,9 +1261,13 @@ let entry_visible (t : t) ~(included : (string * Model.entity) list) ~(caller_ca
   if Capability.covered_by_caller_exclude ~local_peer:t.local_peer child exclude then false
   else caller_path_allowed t ~included ~caller_cap ~pattern ~operation:"get" child
 
-(* Build a system/tree/listing (§3.9), omitting deletion-marker-bound leaves
-   (CORE-TREE-DELETE-1 / §6.3 filter), and FILTERED PER-ENTRY against the caller's
-   own capability (§6.3, 0.8.2.21/.22):
+(* Build a system/tree/listing (§3.9), FILTERED PER-ENTRY against the caller's own
+   capability (§6.3, 0.8.2.21/.22). -E E3: the live tree is type-blind -- a
+   `system/deletion-marker` put at a path is an ordinary binding, listed like any other
+   (live deletion is put with entity null). BEFORE (until 2026-12-07): a leaf bound to a
+   deletion marker was omitted (CORE-TREE-DELETE-1), so get and the listing disagreed about
+   the same path. PLANT: restore the filter -> m1_roundf "E3" row red.
+
 
      "When any handler returns a multi-entry result whose entries are tree paths,
       each entry MUST be individually checked using check_path_permission. Entries
@@ -1206,12 +1296,6 @@ let entry_visible (t : t) ~(included : (string * Model.entity) list) ~(caller_ca
 let build_listing (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(pattern : string)
     ?(exclude = []) ?limit ?(offset = 0L) ~(path : string) () : outcome =
   let entries = Store.listing t.store ~prefix:path in
-  let entries =
-    List.filter
-      (fun (_, hash, has_children) ->
-        match hash with Some h when (not has_children) && is_deletion_marker t h -> false | _ -> true)
-      entries
-  in
   let entries =
     List.filter (fun (seg, _, _) -> entry_visible t ~included ~caller_cap ~pattern ~exclude ~dir:path ~segment:seg) entries
   in
@@ -1476,7 +1560,12 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
       else
         let target = List.hd eff in
         if not (path_flex_ok target) then err 400 "invalid_path" ~message:target
-        else if is_pattern_path target then err 400 "malformed_resource" ~message:target
+        (* §3.3's concrete-path clause, -E E7: a single target that is a pattern, or ends in
+           `/` (which names a listing, never a binding, §1.4), is 400 malformed_resource.
+           BEFORE (until 2026-12-07): a trailing `/` was written as if it named a binding.
+           PLANT: drop the trailing-/ arm -> m1_roundf "E7 put" rows red. *)
+        else if is_pattern_path target || (target <> "" && target.[String.length target - 1] = '/') then
+          err 400 "malformed_resource" ~message:target
         else
           let path = Capability.canonicalize ~local_peer:t.local_peer target in
           if not (path_permitted "put" path) then err 403 "capability_denied" ~message:path
@@ -1615,7 +1704,7 @@ let own_grant_verdict (t : t) (pattern : string) : (Model.entity, outcome) resul
           ~path:("/" ^ t.local_peer ^ "/system/signature/" ^ Model.hex g.Model.hash)
           ~target:g.Model.hash ~signer_id:t.identity.identity_hash ~signer:t.identity.peer_entity
       in
-      let parent_ok () = minted_under_live t g in
+      let parent_ok () = minted_under_live ~legacy_parent:true t g in
       if authority && signature && Capability.temporal_fields_representable g
          && Capability.temporal_now g = `Valid && parent_ok ()
       then Ok g
@@ -1986,6 +2075,17 @@ let mint_bounded (t : t) ?(included = []) ?(policy : (Cbor.t list * int64 option
        absolute bound configure set from the entry's caller. *)
     let entry_bound = Option.bind policy (fun (_, _, e) -> e) in
     let expires_at = Capability.min_defined [ parent_expiry; caller_expiry; entry_expiry; entry_bound; req_expiry ] in
+    (* -A R8 (§6.2 *Mints at a caller's request* rule 2, which binds `request` too): a root
+       whose expires_at would not be later than its created_at -- ttl_ms 0, or a presented
+       capability already past -- is refused 403 capability_expired, and nothing is stored;
+       a peer never stores a grant that is already empty. `delegate` (a [?parent]) is
+       §5.5's attenuation of an unrecorded child and is not named by the rule.
+       BEFORE (until 2026-12-07): `request` minted and recorded the empty root, 200.
+       PLANT: drop this arm -> m1_roundf "R8" rows red. *)
+    match expires_at with
+    | Some e when parent = None && Int64.unsigned_compare e created <= 0 ->
+        err 403 "capability_expired" ~message:"request: the minted interval is empty"
+    | _ ->
     let token, sgn = mint_token t ~grantee_hash ?parent ~created_at:created ?expires_at ~grants:req_grants () in
     let grant_result =
       Model.make ~typ:"system/capability/grant" (Cbor.Map [ (Cbor.Text "token", Cbor.Bytes token.hash) ])
@@ -2234,7 +2334,10 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
 let register_pattern ~(local_peer : string) (exec : Model.entity) : (string, outcome) result =
   match Capability.effective_targets ~local_peer exec with
   | [], _ | _, false -> Error (err 400 "path_required" ~message:"register/unregister require a resource target")
-  | [ target ], true when is_pattern_path target -> Error (err 400 "malformed_resource" ~message:target)
+  | [ target ], true when is_pattern_path target || (target <> "" && target.[String.length target - 1] = '/') ->
+      (* -E E7: a trailing `/` names a listing, never a binding (§3.3, §1.4).
+         BEFORE (until 2026-12-07): only the pattern case was refused. *)
+      Error (err 400 "malformed_resource" ~message:target)
   | [ target ], true ->
       let prefix = "/" ^ local_peer ^ "/system/handler/" in
       let target = Capability.canonicalize ~local_peer target in
@@ -3380,7 +3483,7 @@ let create ~(seed : string) ~(open_grants : bool) ?(conformance = false) () : t 
     { identity; store; local_peer; open_grants; conformance;
       handshakes = { lock = Mutex.create (); window = 0.; count = 0; per_second = handshakes_per_second };
       conn_lock = Mutex.create (); last_sweep = Unix.gettimeofday ();
-      hs_lock = Mutex.create (); hs_live = Hashtbl.create 16 }
+      }
   in
   (* local identity entity is in the store (root-granter resolution) *)
   Store.put_entity store identity.peer_entity;

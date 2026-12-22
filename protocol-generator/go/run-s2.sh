@@ -290,7 +290,11 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #  438 = K-02d-1 (2026-12-02, keystone's reading of -42-A DRAFT 6 §4.2): + TestD6DrainDeadlineRunsFromTheDecision
 #        (p4_draft6_test.go: the drain deadline runs from the decision, one budget for the refusal's write,
 #        the CLOSE and the drain), red before on all three bindings.
-FLOOR="${GO_TEST_FLOOR:-438}"
+#  446 = core -F Amendment 1 (2026-12-07): + five in fold_f_test.go — F3 widened (names the
+#        root a stored `minted_under` entry rests on; fails closed on stored entries), F6 (both
+#        minted_under readers agree on a dropped root record), F-7, F-8 — each planted red.
+#        The floor was not raised with core -F DRAFT 1's four (441 at that tip, by subtraction).
+FLOOR="${GO_TEST_FLOOR:-446}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

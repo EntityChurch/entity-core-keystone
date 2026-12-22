@@ -21,6 +21,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A SPIKE BUILT TO A DRAFT'S END STATE ENFORCES WHAT THE DRAFT PHASES IN — CARRYING IT TO `dev` UNCHANGED CUTS OFF EVERY SEAT STILL MID-PHASE
 
 - A BUILDER BRIEF'S EXAMPLE IS A CLAIM ABOUT THE TEXT — AND WHEN IT IS WRONG, THE SPLIT IT CAUSES READS EXACTLY LIKE ONE THE TEXT CAUSED
+- RATIFIED, SECOND OCCURRENCE — A BRIEF THAT DICTATES A MECHANISM ACROSS TWO CODE SITES SPLITS EACH PEER FROM ITSELF; BRIEF THE INVARIANT THAT TIES THE SITES
 - A FUNCTION THE SPEC GIVES AS PSEUDOCODE DRIFTS IN EVERY GENERATED PEER AT ONCE, AND A 0F CENSUS CANNOT SEE IT — the oracle's rows drive the inputs its author pictured, and the handler's re-check masks the rest
 
 - **A FUNCTION THE SPEC GIVES AS PSEUDOCODE DRIFTS IN EVERY GENERATED PEER AT ONCE, AND A 0F CENSUS CANNOT SEE IT — the oracle's rows drive the inputs its author pictured, and the handler's re-check masks the rest.** CANDIDATE 2026-10-20 (first occurrence). **What happened:** the K-34 probe split one input,
@@ -361,6 +362,21 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   example (or says "not ruled — record what you do"), and each such input gets a probe row, so a wrong example shows
   up as a split rather than as a silent cohort choice. F157 is the routed half.
 
+- **RATIFIED, SECOND OCCURRENCE — A BRIEF THAT DICTATES A MECHANISM ACROSS TWO CODE SITES SPLITS EACH PEER FROM ITSELF
+  WHEREVER THE MECHANISM AND THAT PEER'S OTHER SITE DISAGREE; BRIEF THE INVARIANT THAT TIES THE SITES.** (2026-12-07,
+  `-F` Am. 1, F3 widened.) The brief fixed F3's walk as *"`minted_under` (or legacy `parent` on a stored grant)"*.
+  F3 and the dispatch/policy readers are two sites that must agree — a root the readers walk to is one a withdrawal
+  must name, and a root they do not walk to is one a `revoke` cannot end there — and the five peers' readers already
+  differed on legacy `parent`. So the brief produced three within-peer mismatches: haskell's reader followed `parent`
+  on policy entries and its F3 did not (an admitted entry unnameable); lean's and swift's F3 followed `parent` on
+  grants and their readers did not (a named root whose revoke ends nothing). Go's builder departed from the brief and
+  was the only one consistent. No row sees it (no current path writes `parent`); only a lead-side grep of each
+  peer's two sites found it, before measuring. **The first occurrence** (above, 2026-10-18) was an example; this one
+  is a mechanism. **Mechanism:** the brief is the one input every builder shares, and a mechanism stated in it
+  overrides the builder's view of its own code. **Enforcement point:** a brief that dictates an implementation
+  touching more than one site states the invariant binding the sites (here: *the naming follows exactly the hop its
+  own readers follow*) and leaves the mechanism to it; the lead greps each peer's sites against the invariant before
+  the census. Promotion owed: an in-process test per peer that an entry its reader admits is one F3 names.
 - **AN ISOLATED AGENT WORKTREE STARTS AT THE RELEASE CUT, NOT AT `dev` (2026-11-12).** Five M1 build agents, each
   given `isolation: worktree`, all found their branch at `548f703b` (`release: cut 0.8.3`), 470 commits behind
   `dev`, with no `v0.8.3.32` snapshot. All five noticed because the brief named a snapshot path, and fast-forwarded

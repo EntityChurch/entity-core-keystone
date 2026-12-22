@@ -383,24 +383,31 @@ allTypes =
       ]
 
     -- handler machinery (6)
+    -- -E E2a (core PROPOSAL-POST-0.8.4-E §2): §3.7's blocks are the home, and a block
+    -- determines its published entity. + `constraint_keys` on both; the manifest as its
+    -- block states it (no `extends`, `pattern` optional).
+    -- BEFORE (until 2026-12-07): neither carried constraint_keys, and the manifest
+    -- extended system/handler/interface with a required pattern.
   , def "system/handler" `withFields`
       [ ("interface", fref "system/tree/path")
       , ("expression_path", opt (fref "system/tree/path"))
       , ("internal_scope", opt (farray spGrantEntry))
       , ("max_scope", opt (farray spGrantEntry))
+      , ("constraint_keys", opt (farray (fref "primitive/string")))
       ]
   , def "system/handler/interface" `withFields`
       [ ("name", fref "primitive/string")
       , ("operations", fmapOf Nothing spOpSpec)
       , ("pattern", fref "system/tree/path")
       ]
-  , (def "system/handler/manifest" `withExtends` "system/handler/interface") `withFields`
-      [ ("name", fref "primitive/string")
+  , def "system/handler/manifest" `withFields`
+      [ ("pattern", opt (fref "system/tree/path"))
+      , ("name", fref "primitive/string")
       , ("operations", fmapOf Nothing spOpSpec)
-      , ("pattern", fref "system/tree/path")
-      , ("expression_path", opt (fref "system/tree/path"))
-      , ("internal_scope", opt (farray spGrantEntry))
       , ("max_scope", opt (farray spGrantEntry))
+      , ("internal_scope", opt (farray spGrantEntry))
+      , ("constraint_keys", opt (farray (fref "primitive/string")))
+      , ("expression_path", opt (fref "system/tree/path"))
       ]
   , def "system/handler/operation-spec" `withFields`
       [ ("input_type", opt (fref "system/type/name"))

@@ -137,6 +137,16 @@ func (p *Peer) validateOwnGrantCode(pattern string) (Entity, string) {
 	return g, ""
 }
 
+// storedHop is the next link up a stored entry's persisted chain: `minted_under` (S-15's
+// link, B C-10), else `parent` (a grant stored before the 2026-10-15 rename, and every hop
+// after the first, which is a §5.5 token's own `parent`). ok == false: a root.
+func storedHop(e Entity) ([]byte, bool) {
+	if h, ok := e.Bytes("minted_under"); ok {
+		return h, true
+	}
+	return e.Bytes("parent")
+}
+
 // storedAuthorityVerdict is S-15 rule 3's reader check over a piece of stored authority
 // the peer minted at a caller's request — a handler grant or a policy entry: S-8's
 // validity of it and of every link up its `parent` walk, then S-7's is_revoked over
@@ -162,11 +172,8 @@ func (p *Peer) storedAuthorityVerdict(e Entity) Verdict {
 		}
 		// The first hop is S-15's `minted_under` (B C-10; `parent` until 2026-10-15,
 		// still read for a grant stored before the rename); every hop after it is the
-		// presented token's own §5.5 `parent`.
-		ph, ok := current.Bytes("minted_under")
-		if !ok {
-			ph, ok = current.Bytes("parent")
-		}
+		// presented token's own §5.5 `parent` (storedHop — shared with IssuedRootsFor).
+		ph, ok := storedHop(current)
 		if !ok {
 			break
 		}
@@ -185,18 +192,21 @@ func (p *Peer) storedAuthorityVerdict(e Entity) Verdict {
 			return VerdictRevoked
 		}
 	}
-	// -41-C F9 (DRAFT 5): the facts about the minted-under chain that can change after
-	// the mint are re-read — still held (resolve, above), every link's revocation and
-	// validity (above), and the ROOT's issuance record (§5.5 *Root trust*). A walk that
-	// left the stored authority (it carries `minted_under`) ends at the presented chain's
-	// root, which this peer signed and must still hold the record of. Signatures and
-	// linkage were verified when the chain was persisted and cannot change.
-	// BEFORE (until 2026-12-01): the record was not re-read, so a root whose record the
-	// peer dropped kept a registered handler dispatching.
-	if len(walk) > 1 {
-		if root := walk[len(walk)-1]; !holdsIssuanceRecord(p.localPeer, p.store, root.Hash) {
-			return VerdictNoIssuanceRecord
-		}
-	}
+	// §5.1 (*A stored entry carrying `minted_under` does not read its root's record*), as
+	// core -F Am. 1 F6 rules it (§6.8 *Dispatch-time grant validation* item 5 now ends
+	// "The root's issuance record is not among them (§5.1)"): what this walk re-reads
+	// after the mint is that the chain is still held (resolve, above) and every link's
+	// revocation and validity (above). A dropped record ends the root's PRESENTATION at
+	// this peer (§5.2 step 4b, 403 capability_denied) and nothing built under it; a
+	// `revoke` ends the root and what was minted under it. Signatures and linkage were
+	// verified when the chain was persisted and cannot change. This is the ONE predicate
+	// for every reader of a stored `minted_under` entry — dispatch (validateOwnGrantCode)
+	// and policy resolution at authenticate, renew and request (policyEntryLive) — so the
+	// two cannot split (py did, at exactly those two sites).
+	// Withdrawal reaches what a dropped record leaves through IssuedRootsFor, which walks
+	// the same persisted chains (-F Am. 1 §10.2, F3 widened).
+	// BEFORE (2026-12-01 to 2026-12-07): -41-C F9 (§6.8 item 5's "the root's issuance
+	// record", struck by -F Am. 1 F6) — the root's record was re-read here, so a dropped
+	// record ended every handler and policy entry built under that root.
 	return VerdictAllow
 }

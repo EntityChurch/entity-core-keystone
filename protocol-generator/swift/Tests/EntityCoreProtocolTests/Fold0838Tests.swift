@@ -14,10 +14,10 @@
 //   in scope, valid, unrevoked, unrecorded → 403 capability_denied last  testFold34RecordStepAnswersDeniedLast
 //   every runtime mint carries a fresh 16-byte nonce                     testFold34EveryMintCarriesAFreshNonce
 //   a revoke whose marker does not land → 500 storage_error, not revoked testFold34FailedMarkerIsStorageError
-//   a fresh authenticate / renew mint revokes the token it replaces      testFold38FreshHandshakeRevokesTheTokenItReplaces
-//   a replacement marker that does not land fails the mint               testFold38FailedReplacementMarkerFailsTheMint
+//   a fresh authenticate / renew mint revokes the token it replaces      withdrawn by core -F: FoldFTests.testF1…
+//   a replacement marker that does not land fails the mint               withdrawn by core -F: FoldFTests.testF1…
 //   patterns_overlap with after_peer                                     testFold36PatternsOverlap
-//   .41 B1: a failed replacement marker unbinds the fresh record         testFold41FailedReplacementMarkerUnbindsTheFreshRecord
+//   .41 B1: a failed replacement marker unbinds the fresh record         withdrawn by core -F: FoldFTests.testF1…
 //
 // PLANTS (2026-11-27), each restored byte-for-byte and checked with `git diff`; full suite each time:
 //   P1 the record read back at the chain step (Peer.verifyRequestBody: `return .authzDeny(code:
@@ -191,86 +191,11 @@ final class Fold0838Tests: XCTestCase {
                "the token a failed revoke named is not revoked")
     }
 
-    // MARK: - .38 §4.2 (-P): a fresh handshake mint revokes the token it replaces
-
-    func testFold38FreshHandshakeRevokesTheTokenItReplaces() async throws {
-        let p = try await peer()
-        let (a, t1) = try await authenticate(p, conn: 1)
-        let old = try XCTUnwrap(t1)
-        let (b, t2) = try await authenticate(p, conn: 2)
-        let fresh = try XCTUnwrap(t2)
-        XCTAssertNotEqual(old.hash, fresh.hash, "the second handshake returned the first token")
-        let marked = await p.revocationMarkerExists(old.hash)
-        XCTAssertTrue(marked, "the replaced token carries a marker")
-        expect(try await present(p, conn: 2, old, chain: a.included, rid: "f38-a"), 403, "capability_revoked",
-               "the replaced handshake token")
-        expect(try await present(p, conn: 2, fresh, chain: b.included, rid: "f38-b"), 200, nil, "the fresh handshake token")
-
-        // Another remote's handshake does not revoke this remote's token.
-        let (o, _) = try await authenticate(p, conn: 3, as: other)
-        expect(o, 200, nil, "another remote's authenticate")
-        let freshMarked = await p.revocationMarkerExists(fresh.hash)
-        XCTAssertFalse(freshMarked, "a handshake with a different remote revoked this remote's token")
-
-        // `renew` is a fresh mint too (§4.4): it revokes the token it replaces.
-        let renew = try Wire.encodeEnvelope(root: try Wire.buildExecute(
-            requestID: "f38-renew", uri: "system/protocol/connect", operation: "renew", params: try Model.emptyParams()))
-        let rn = answer(await p.dispatch(try Wire.decodeEnvelope(renew), connID: 2, outbound: nil))
-        expect(rn, 200, nil, "renew")
-        let renewed = try XCTUnwrap(rn.included.first { $0.type == "system/capability/token" })
-        XCTAssertNotEqual(renewed.hash, fresh.hash)
-        expect(try await present(p, conn: 2, fresh, chain: b.included, rid: "f38-c"), 403, "capability_revoked",
-               "the token `renew` replaced")
-        expect(try await present(p, conn: 2, renewed, chain: rn.included, rid: "f38-d"), 200, nil, "the renewed token")
-    }
-
-    func testFold38FailedReplacementMarkerFailsTheMint() async throws {
-        let p = try await peer()
-        let (a, t1) = try await authenticate(p, conn: 1)
-        let first = try XCTUnwrap(t1)
-        await p.store.injectWriteFault(prefix: lp + "system/capability/revocations/")
-        let (b, t2) = try await authenticate(p, conn: 2)
-        expect(b, 500, "storage_error", "the replaced token's marker does not land")
-        XCTAssertNil(t2, "no token delivered")
-        do {
-            _ = try await p.mintGrant(remoteIdentityHash: client.identityHash, remotePeerID: client.peerID)
-            XCTFail("the dialer's mint (`mintGrant`) delivered a token whose replacement marker failed")
-        } catch {}
-        await p.store.clearWriteFaults()
-        expect(try await present(p, conn: 1, first, chain: a.included, rid: "f38f"), 200, nil,
-               "the token a failed replacement named is still live")
-    }
-
-    // MARK: - .41 §4.2 (B1): record and revocation are one step
-
-    /// 0.8.3.41 §4.2: the granter revokes the tokens a fresh handshake token replaces "when it
-    /// records" it, "in the same step". So a replacement marker that does not land leaves NO
-    /// fresh record bound: the set of issuance records after the failed mint (authenticate, and
-    /// the dialer's `mintGrant`) is the set before it. BEFORE (until 2026-12-01): the fresh token's
-    /// record stayed bound — a recorded, undelivered root beside the one it should have replaced.
-    func testFold41FailedReplacementMarkerUnbindsTheFreshRecord() async throws {
-        let p = try await peer()
-        let (_, t1) = try await authenticate(p, conn: 1)
-        let first = try XCTUnwrap(t1)
-        func records() async -> Set<String> {
-            Set(await p.store.listing(prefix: lp + "system/capability/issued/").map { $0.segment })
-        }
-        let before = await records()
-        XCTAssertTrue(before.contains(Hex.encode(first.hash)), "antecedent: the first token is recorded")
-        await p.store.injectWriteFault(prefix: lp + "system/capability/revocations/")
-        let (b, t2) = try await authenticate(p, conn: 2)
-        expect(b, 500, "storage_error", "the replaced token's marker does not land")
-        XCTAssertNil(t2, "no token delivered")
-        var after = await records()
-        XCTAssertEqual(after, before, "authenticate: a failed replacement left its fresh record bound")
-        do {
-            _ = try await p.mintGrant(remoteIdentityHash: client.identityHash, remotePeerID: client.peerID)
-            XCTFail("the dialer's mint delivered a token whose replacement marker failed")
-        } catch {}
-        after = await records()
-        XCTAssertEqual(after, before, "mintGrant: a failed replacement left its fresh record bound")
-        await p.store.clearWriteFaults()
-    }
+    // MARK: - .38 §4.2 (-P) and .41 §4.2 (B1): withdrawn by core -F (2026-12-07)
+    //
+    // testFold38FreshHandshakeRevokesTheTokenItReplaces, testFold38FailedReplacementMarkerFailsTheMint
+    // and testFold41FailedReplacementMarkerUnbindsTheFreshRecord asserted the rule -F F1 withdraws
+    // (a mint revokes nothing). They are inverted in FoldFTests.swift (testF1…), not deleted.
 
     // MARK: - .36 §5.2 (-M): patterns_overlap
 

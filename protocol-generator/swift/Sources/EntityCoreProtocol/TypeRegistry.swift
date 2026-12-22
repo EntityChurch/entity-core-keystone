@@ -327,24 +327,29 @@ public enum TypeRegistry {
         ]),
 
         // handler machinery (6)
+        // -E E2a: §3.7's blocks are the home, and a block determines its published entity.
+        // BEFORE (until 2026-12-07): both omitted `constraint_keys`, and the manifest extended
+        // system/handler/interface with a required `pattern`.
         TypeDef(name: "system/handler", fields: [
             ("interface", ref("system/tree/path")),
             ("expression_path", opt(ref("system/tree/path"))),
             ("internal_scope", opt(arrayOf(spGrantEntry))),
             ("max_scope", opt(arrayOf(spGrantEntry))),
+            ("constraint_keys", opt(arrayOf(ref("primitive/string")))),
         ]),
         TypeDef(name: "system/handler/interface", fields: [
             ("name", ref("primitive/string")),
             ("operations", mapOf(spOpSpec)),
             ("pattern", ref("system/tree/path")),
         ]),
-        TypeDef(name: "system/handler/manifest", ext: "system/handler/interface", fields: [
+        TypeDef(name: "system/handler/manifest", fields: [
+            ("pattern", opt(ref("system/tree/path"))),
             ("name", ref("primitive/string")),
             ("operations", mapOf(spOpSpec)),
-            ("pattern", ref("system/tree/path")),
-            ("expression_path", opt(ref("system/tree/path"))),
-            ("internal_scope", opt(arrayOf(spGrantEntry))),
             ("max_scope", opt(arrayOf(spGrantEntry))),
+            ("internal_scope", opt(arrayOf(spGrantEntry))),
+            ("constraint_keys", opt(arrayOf(ref("primitive/string")))),
+            ("expression_path", opt(ref("system/tree/path"))),
         ]),
         TypeDef(name: "system/handler/operation-spec", fields: [
             ("input_type", opt(ref("system/type/name"))),

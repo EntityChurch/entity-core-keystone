@@ -543,7 +543,20 @@
 #         the first frame is read, per binding). RED FIRST: the (f) rows, 3 fail (plant F = the
 #         re-arm after the write). PLANTED: C1 later framing counted -> 2; C2 raw drain to the
 #         transport's end -> 12; C3 (e) slot left before the drain -> 3.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2523}"
+#   2588 = 2523 + 65 (2026-12-07, core -F DRAFT 1 + Amendment 1, -E DRAFT 2 Am. 2, -A R8, ported
+#         from the go pilot, `fCases`): F1 10 (a fresh mint at authenticate and renew revokes
+#         nothing, drops no record; with every marker write faulted it still mints) · F3 8 (every
+#         root of the identity by its record, nothing else) · F3 fail-closed 8 · F3 widened + F6 9
+#         (a dropped root record leaves T1 named through the stored chains; both minted_under
+#         readers agree) · F-7 7 · F-8 7 · E2a/E2b/E3/E7/R8 16. INVERTED in place, not counted:
+#         KD-B1 x2, F38-P1 x3, F38-P2 x3 (-P/B1 withdrawn), -41-C F9's record row (F6), fxF1's
+#         entry-ttl_ms-0 row (R8). PLANTED red, one at a time (2026-12-07):
+#         (i-a) the root-record re-read put back at the dispatch reader only -> 3 (F6-r, F-7's
+#         served row, F-8's antecedent); (i-b) at the policy reader only -> 6 (F6-r, F-7 x4,
+#         F-8 x2); (ii) F3's stored-entry walk removed -> 9 (F3-c x3, F3-w x2, F-8 x4);
+#         (iii) B1's replace-revoke put back in currentGrant -> 28 (KD-B1→F1 x2, F38-P x5,
+#         F1-a/b x7, F3-a's antecedent, and 13 rows elsewhere that re-authenticate).
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2588}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

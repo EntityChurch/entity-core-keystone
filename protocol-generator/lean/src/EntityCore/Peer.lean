@@ -77,11 +77,9 @@ structure Peer where
   openGrants : Bool
   conformance : Bool
   limits : Limits
-  /-- §4.2's "at most one live handshake token per remote identity" (0.8.3.38, -P): the last
-  token a handshake mint delivered to each remote, keyed by the hex of its identity hash.
-  `currentGrant` revokes the entry a fresh mint replaces; the mutex serializes the mint, its
-  record and that revocation, so two handshakes from one remote cannot each keep a live token. -/
-  handshakeLive : Std.Mutex (Std.HashMap String Entity)
+  -- (Until 2026-12-07 a `handshakeLive` mutex-guarded map held -P's "at most one live
+  -- handshake token per remote identity" (0.8.3.38): the last token a handshake mint delivered
+  -- to each remote, revoked by the next mint. Core -F F1 withdrew the rule; the slot is gone.)
 
 /-- How ONE outbound request on the §6.11 seam ended. `timedOut` is its OWN
 per-request deadline expiring (§6.11(c), GUIDE-CONFORMANCE §7a.1b) — a different fact
@@ -282,7 +280,9 @@ def bootstrapHandlers : List (String × String × List (String × Option String 
   [ ("system/tree", "Tree", [("get", none, none), ("put", none, none)]),
     ("system/handler", "Handlers",
      [("register", some "system/handler/register-request", some "system/handler/register-result"),
-      ("unregister", some "system/handler/unregister-request", none)]),
+      -- -E E2b (§6.2's manifest, matching §3.12): unregister's params are primitive/any.
+      -- BEFORE (until 2026-12-07): system/handler/unregister-request, a type no home defines.
+      ("unregister", some "primitive/any", none)]),
     ("system/type", "Types",
      [("validate", some "system/type/validate-request", some "system/type/validate-result")]),
     ("system/capability", "Capability",
@@ -716,37 +716,138 @@ def ownWriteOk (peer : Peer) (pattern path : String) : IO Bool := do
 def ownWriteRefusal (path : String) : Outcome :=
   err 403 "capability_denied" (some s!"the handler's own grant does not cover {path}")
 
-/-- §6.2 0.8.3.26 *Mints at a caller's request* rule 3 at a READER: `parent` (a presented
-capability's content hash, recorded by `register` or `configure`) is resolved through DURABLE
-state and checked for validity (§5.1) and revocation (§5.5: `isRevoked` walks every link above
-it; an unresolvable link is revoked). "`parent` here is not a §5.5 chain link: no linkage is
-checked across it." `true` = the link is valid and unrevoked. The reader decides what a failure
-means: dispatch treats the grant as missing (§6.8, 403 `permission_denied`); a mint treats the
-entry as matching and granting nothing (§6.2 `configure`). -/
-def parentValid (peer : Peer) (ph : ByteArray) (now : UInt64) : IO Bool := do
+/-- The ONE stored-authority predicate: what every reader of a stored entry carrying
+`minted_under` asks (§6.2 0.8.3.26 *Mints at a caller's request* rule 3) — a handler grant at
+dispatch (`validateOwnGrantAt`) and a policy entry wherever it is resolved (`policyEntryLive`:
+`authenticate`, `renew`, `request`), and the withdrawal's naming (`issuedRootsFor`) to skip
+what both already refuse. One function, so the readers cannot split (-F F6).
+
+`ph` (the entry's `minted_under`: the presented capability's content hash, recorded by
+`register` or `configure`) is resolved through DURABLE state, then the chain the minting peer
+KEPT (`retainAuthority`) is walked by `parent` to its root. What is re-read after the mint: that
+the chain is still held (a link no longer held → `refused`), every link's validity interval, and
+every link's revocation (`isRevokedE`). Signatures and linkage were verified when the chain was
+persisted and cannot change. `parent` here is not a §5.5 chain link: no linkage is checked across
+the `minted_under` hop.
+
+§5.1 (*"A stored entry carrying `minted_under` does not read its root's record"*), as core -F
+Amendment 1 F6 rules it (§6.8 item 5 now says so and points at §5.1): the ROOT's issuance record
+is NOT re-read. A dropped record ends the root's presentation at this peer (§5.2 step 4b,
+`issuanceRecordStep`), and nothing built under it; a `revoke` ends both.
+BEFORE (2026-12-01 to 2026-12-07): -41-C F9 (§6.8 item 5's *"and the root's issuance record"*) —
+the root's record was re-read here, so a dropped record ended every handler and policy entry
+built under that root.
+
+`live chain` (leaf first, root last) = valid; `refused` = expired, revoked, or a link that does
+not resolve; `readError` = a marker read failed (a reader that only decides whether to refuse
+fails closed on it). -/
+inductive StoredAuthority
+  | live (chain : List Entity)
+  | refused
+  | readError (why : String)
+
+def storedAuthorityVerdict (peer : Peer) (ph : ByteArray) (now : UInt64) : IO StoredAuthority := do
   match ← EntityCore.Store.getByHash peer.store ph with
-  | none => pure false
+  | none => pure .refused
   | some p =>
-    -- -41-C F9 (DRAFT 3 / DRAFT 5): the chain is the one the minting peer KEPT (`register` /
-    -- `configure` retain every link, `retainAuthority`), and the check re-reads the facts
-    -- about it that can change after the mint: that it is still held (a link no longer held
-    -- → not valid), every link's validity interval, every link's revocation (`isRevoked`)
-    -- and the root's issuance record (§5.5 *Root trust*). Signatures and linkage were
-    -- verified when it was persisted and cannot change. A read failure fails closed.
-    -- BEFORE (until 2026-12-01): only the named link's interval and the chain's markers.
     match ← collectChain peer durableEnv p with
-    | .error _ => pure false
+    | .error _ => pure .refused
     | .ok chain =>
       let linkOk (l : Entity) : Bool :=
         EntityCore.Capability.temporalFieldsRepresentable l
         && (match EntityCore.Capability.linkValidity l now with | .valid => true | _ => false)
-      if !chain.all linkOk then return false
-      if ← isRevoked peer durableEnv p then return false
-      match chain.getLast? with
-      | none => pure false
-      | some root => match ← holdsIssuanceRecord peer root.hash with
-        | .ok true => pure true
-        | _ => pure false
+      if !chain.all linkOk then return .refused
+      match ← isRevokedE peer durableEnv p with
+      | .error c => pure (.readError c)
+      | .ok true => pure .refused
+      | .ok false => pure (.live chain)
+
+/-- `storedAuthorityVerdict` as a reader that only decides whether to refuse asks it: `true` =
+the link is valid and unrevoked. A failed read is `false` (fail closed). The reader decides what
+a failure means: dispatch treats the grant as missing (§6.8, 403 `permission_denied`); a mint
+treats the entry as matching and granting nothing (§6.2 `configure`). -/
+def parentValid (peer : Peer) (ph : ByteArray) (now : UInt64) : IO Bool := do
+  match ← storedAuthorityVerdict peer ph now with
+  | .live _ => pure true
+  | _ => pure false
+
+/-- -F F3 (§6.2 *Withdrawal reaches live connections through `revoke`*, [MUST] to be able to,
+SHOULD expose), as Amendment 1 §10.2 widens it: every unexpired, unrevoked root whose grantee is
+`identityHash` and which this peer holds —
+
+  (a) through its issuance record (`system/capability/issued/{hex(h)}`): the tokens
+      `authenticate` and `renew` delivered and those `request` minted alike, since every root is
+      recorded at mint (§5.1) and a mint revokes nothing (§4.2, F1); and
+  (b) as a link of a chain a stored entry carrying `minted_under` persisted (*Mints at a caller's
+      request* rule 3; §6.5): every handler grant at `system/capability/grants/…` and every
+      policy entry at `system/capability/policy/…` that carries `minted_under` (or, on a stored
+      grant, a legacy `parent`) is walked — the `minted_under` hop, then each token's `parent` —
+      to its root, the link with neither, and that root is named if its grantee is the identity.
+      This is what reaches a root whose record was dropped (§5.1) while what was built under it
+      stays live (F6): without it a complete withdrawal leaves that authority standing.
+
+the union, deduplicated by root hash. A complete withdrawal is the policy write, then `revoke` of
+every root this names. No issuer check: root trust admitted every stored root when it was
+persisted (§5.5 *Root trust*).
+
+It FAILS CLOSED (`.error`): a record or stored entry that is listed and cannot be read, a record
+that does not bind the root its path names, a root with no grantee, a marker read that fails —
+never a skip, since a withdrawal that silently missed one would leave a token live without saying
+so. A stored entry the shared predicate (`storedAuthorityVerdict`) already refuses — expired,
+revoked, a link that does not resolve — is skipped: dispatch and policy resolution already refuse
+it. Expiry is §5.5's end test: at or past `expires_at + S` is expired. -/
+def issuedRootsFor (peer : Peer) (identityHash : ByteArray) (now : UInt64) :
+    IO (Except String (List Entity)) := do
+  let base := "/" ++ peer.localPeer ++ "/system/capability/"
+  let issuedPfx := base ++ "issued/"
+  let grantsPfx := base ++ "grants/"
+  let policyPfx := base ++ "policy/"
+  let expired (e : Entity) : Bool := match uintField e "expires_at" with
+    | some x => decide (x.toNat + EntityCore.Capability.SKEW_S_MS ≤ now.toNat)
+    | none => false
+  let mut roots : List Entity := []
+  let add (acc : List Entity) (r : Entity) : List Entity :=
+    if acc.any (fun x => baEq x.hash r.hash) then acc else acc ++ [r]
+  for (path, h) in (← EntityCore.Store.treeSnapshot peer.store) do
+    -- (a) the issuance records
+    if path.startsWith issuedPfx then
+      let seg := (path.drop issuedPfx.length).toString
+      match ← EntityCore.Store.tryEntryAt peer.store path h with
+      | .error c => return .error s!"issued roots: record unreadable at {path} ({c})"
+      | .ok none => return .error s!"issued roots: record unreadable at {path}"
+      | .ok (some e) =>
+        if hex e.hash != seg then return .error s!"issued roots: the record at {path} binds another root"
+        let some grantee := bytesField e "grantee"
+          | return .error s!"issued roots: the record at {path} names no grantee"
+        if !baEq grantee identityHash || expired e then continue
+        match ← revocationMarkerExistsE peer e.hash with
+        | .error c => return .error s!"issued roots: marker read failed for {path} ({c})"
+        | .ok true => continue
+        | .ok false => roots := add roots e
+    -- (b) the stored entries carrying `minted_under` (§10.2)
+    else if path.startsWith grantsPfx || path.startsWith policyPfx then
+      match ← EntityCore.Store.tryEntryAt peer.store path h with
+      | .error c => return .error s!"issued roots: stored entry unreadable at {path} ({c})"
+      | .ok none => return .error s!"issued roots: stored entry unreadable at {path}"
+      | .ok (some e) =>
+        -- The hop the readers follow, and only it: `validateOwnGrantAt` and `policyEntryLive`
+        -- read `minted_under` alone, so a root reached through a legacy `parent` is one a
+        -- `revoke` would not end there, and naming it would claim a withdrawal that is not.
+        let some ph := bytesField e "minted_under" | continue
+        match ← storedAuthorityVerdict peer ph now with
+        | .refused => continue
+        | .readError c => return .error s!"issued roots: the chain under {path} could not be read ({c})"
+        | .live chain =>
+          let some root := chain.getLast?
+            | return .error s!"issued roots: the chain under {path} has no root"
+          let some grantee := bytesField root "grantee"
+            | return .error s!"issued roots: the root under {path} names no grantee"
+          if !baEq grantee identityHash || expired root then continue
+          match ← revocationMarkerExistsE peer root.hash with
+          | .error c => return .error s!"issued roots: marker read failed for the root under {path} ({c})"
+          | .ok true => continue
+          | .ok false => roots := add roots root
+  pure (.ok roots)
 
 /-- `keep`'s identity, key-type and bytes checks (b–d below), in that order, shared by the
 peer's own keep (`keepCore`) and a remote caller's (`signatureHandler`, 0.8.3.32). Answers the
@@ -1035,8 +1136,8 @@ peer's record of having signed it (the same path, keyed by the root's hash).
 
 Only THIS site reads a record. The §1.4 PD-2 presented-authority arm
 (`targetMintedPeersRelaxation`) verifies a root the TARGET signed and cannot hold its record; a
-stored entry carrying `minted_under` (`parentValid`) reads its link, not the root's record
-(§3.2); a handler's own grant is §6.8's validation, not this walk.
+stored entry carrying `minted_under` (`storedAuthorityVerdict`) reads its chain's links, not
+the root's record (§5.1, -F F6); a handler's own grant is §6.8's validation, not this walk.
 
 BEFORE (2026-11-19 → 11-27, -K DRAFT 2 K2): `rootTrustRecord`, read in root trust's branch
 after the granter test and AHEAD of scope, validity and revocation; with no record it answered
@@ -1420,65 +1521,33 @@ def handshakeMint (peer : Peer) (granteeHash : ByteArray) (grants : List Value)
     (ttl : Option UInt64) (entryExpiry : Option UInt64 := none) : IO (Entity × Entity) := do
   handshakeMintAt peer (← EntityCore.Net.nowMs ()) granteeHash grants ttl entryExpiry
 
-/-- -P (0.8.3.38 §4.2, [MUST]): revoke, by marker (§5.1), the handshake token `prev` that a
-fresh mint replaces — if it is still live (unexpired at `expires_at + S` and unmarked). `none`
-= done (or nothing to do); `some refusal` = the marker did not land (`500 storage_error`, `507
-storage_full`), and the mint fails. A marker already bound is never overwritten. -/
-def revokeReplacedHandshake (peer : Peer) (prev : Entity) : IO (Option Outcome) := do
-  let now ← EntityCore.Net.nowMs ()
-  let expired := match uintField prev "expires_at" with
-    | some x => decide (x.toNat + EntityCore.Capability.SKEW_S_MS ≤ now.toNat)
-    | none => false
-  if expired then return none
-  if ← revocationMarkerExists peer prev.hash then return none
-  let marker := make "system/capability/revocation"
-    (.map [(.text "token", .bytes prev.hash), (.text "revoked_at", .uint now)])
-  match ← EntityCore.Store.tryBindIfAbsent peer.store (revocationMarkerPath peer.localPeer prev.hash) marker with
-  | .error "storage_full" =>
-    pure (some (err 507 "storage_full" (some "the replaced handshake token's marker could not be written: nothing was minted")))
-  | .error _ =>
-    pure (some (err 500 "storage_error" (some "the replaced handshake token's marker could not be written: nothing was minted")))
-  | .ok _ => pure none
-
 /-- The grant the granter delivers to `remotePeer` now (§4.2, §4.4): floor ∪ the matched
 policy entry, minted with that entry's lifetime — one function for `authenticate`, `renew`
 and the dialer's reciprocal grant (`Transport`), so the three cannot drift.
 
--P (0.8.3.38 §4.2, [MUST]): a token a fresh mint replaces is revoked. When this mint is
-recorded, the token the last handshake delivered to the same remote identity
-(`Peer.handshakeLive`) — if it is unexpired and unrevoked — gets a marker, so the granter holds
-at most one live handshake token per remote. Because this one function serves every handshake
-mint, both ends revoke by the one rule. A marker that does not land fails the mint, and the new
-token is not delivered. The whole step runs under `handshakeLive`'s mutex.
-BEFORE (until 2026-11-27): the replaced token stayed live until it expired.
-B1 (0.8.3.41): the revocation is keyed on the RECORD, and record and revocation are one step:
-a marker that does not land unbinds the fresh record (see the step below). -/
-def currentGrant (peer : Peer) (remotePeer : Entity) (remotePeerId : String) : IO Outcome :=
-  peer.handshakeLive.atomically do
+-F F1 (§4.2, [MUST]): a mint revokes nothing. A token minted for an identity, at
+`authenticate` or `renew`, at either end (the dialer's reciprocal grant comes through here
+too), leaves every earlier token of that identity as it was: no marker is written and no record
+is dropped because this mint happened. An earlier token ends when it expires, is revoked, or its
+record is dropped for the peer's own bound (`sweepIssuanceRecords`, below); a withdrawal names
+every one (`issuedRootsFor`, -F F3).
+BEFORE (until 2026-12-07): -P (0.8.3.38) and B1 (0.8.3.41) — a fresh mint wrote a marker on the
+live handshake token last recorded for the identity (`Peer.handshakeLive`, under its mutex), a
+marker that did not land failed the mint and unbound the fresh record, so a renew on one session
+revoked the token in use on every other, and what was registered or configured under it ended
+with it (-F §1 C1–C3). Withdrawn by core -F with -E E1. -/
+def currentGrant (peer : Peer) (remotePeer : Entity) (remotePeerId : String) : IO Outcome := do
   let (grants, ttl, entryExp) ← deriveSeedGrantsTtl peer remotePeer remotePeerId
   -- §5.1's record sweep (SHOULD) rides the handshake: each authenticate/renew may add a record,
-  -- so this is where expired ones are dropped.
+  -- so this is where expired ones are dropped. It drops only records past their root's end —
+  -- the peer's own bound, never a drop *because this mint happened* (F1).
   let _ ← sweepIssuanceRecords peer (← EntityCore.Net.nowMs ())
   let (token, sgn) ← handshakeMint peer remotePeer.hash grants ttl entryExp
   -- -K K3 (§4.2): *"The token it mints, at `authenticate` or `renew`, is recorded before the
   -- response is sent."* A failed record write fails the mint: `500 storage_error` / `507`, no
   -- token delivered. This peer reuses no token (`handshakeMintAt` mints fresh every time), so
   -- §4.2's reuse clause — *"its issuance record is held"* — has no road here.
-  -- B1 (0.8.3.41 §4.2): recording the fresh token revokes, in the same step, every handshake
-  -- token RECORDED for this identity, delivered or not. One step means both or neither: a
-  -- record that fails revokes nothing (the remote keeps its token), and a marker that fails
-  -- UNBINDS the fresh record, so no recorded, undelivered token stays live beside the one it
-  -- should have replaced. Until 2026-11-29 that record was left bound. Dropping a record only
-  -- narrows (the sweep does the same). `handshakeLive` holds every token this step recorded and
-  -- has the store's lifetime (both in memory: after a restart a token has no record, refused).
   if let .error refusal ← recordIssuance peer token then return refusal
-  let key := hex remotePeer.hash
-  if let some prev := (← get).get? key then
-    if !baEq prev.hash token.hash then
-      if let some refusal ← revokeReplacedHandshake peer prev then
-        let _ ← EntityCore.Store.tryUnbindReport peer.store (issuanceRecordPath peer.localPeer token.hash)
-        return refusal
-  modify (·.insert key token)
   let grantResult := make "system/capability/grant" (.map [(.text "token", .bytes token.hash)])
   pure (ok grantResult [ (token.hash, token),
                          (peer.identity.identityHash, peer.identity.peerEntity),
@@ -1844,7 +1913,10 @@ but not the node above them, which is the ordinary shape of a narrowed grant. -/
 def buildListing (peer : Peer) (ctx : DispatchCtx) (path : String) : IO Outcome := do
   let snap ← EntityCore.Store.treeSnapshot peer.store
   let entries0 := treeListing snap path
-  -- filter deletion-marker-bound leaves (CORE-TREE-DELETE-1). -K §11.1 (§3.3's `500` row,
+  -- -E E3: the live tree is type-blind — a `system/deletion-marker` put at a path is an
+  -- ordinary binding, listed like any other (live deletion is put with entity null).
+  -- BEFORE (until 2026-12-07): a leaf bound to a deletion marker was omitted (CORE-TREE-DELETE-1),
+  -- so get and the listing disagreed about the same path. -K §11.1 (§3.3's `500` row,
   -- *"never a listing missing what the store could not read"*): the snapshot is ONE atomic read
   -- of an in-memory map (`Store.treeSnapshot`) and cannot fail partway in production; each
   -- entry's own read goes through the fault seam (`Store.tryEntryAt`), and a failure there
@@ -1857,9 +1929,7 @@ def buildListing (peer : Peer) (ctx : DispatchCtx) (path : String) : IO Outcome 
     | some h =>
       match ← EntityCore.Store.tryEntryAt peer.store (dir ++ seg) h with
       | .error c => return err 500 c (some (dir ++ seg))
-      | .ok e =>
-        let marker := match e with | some x => x.typ == "system/deletion-marker" | none => false
-        if !(!hasChildren && marker) then entries1 := entries1 ++ [ent]
+      | .ok _ => entries1 := entries1 ++ [ent]
     | none => entries1 := entries1 ++ [ent]
   let visible ← entries1.filterM (fun (seg, _, _) => entryVisible peer ctx path seg)
   -- §6.3 pagination, applied to the FILTERED set (`treeListing` orders it by segment):
@@ -2082,7 +2152,10 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
   | [target0] =>
     let target := EntityCore.Capability.normalizeUri target0   -- D-15
     if !pathFlexOk target then pure (err 400 "invalid_path" (some target))
-    else if isPatternPath target then
+    -- §3.3's concrete-path clause, -E E7: a single target that is a pattern, or ends in `/`
+    -- (which names a listing, never a binding, §1.4), is 400 malformed_resource.
+    -- BEFORE (until 2026-12-07): a trailing `/` was written as if it named a binding.
+    else if isPatternPath target || target.endsWith "/" then
       pure (err 400 "malformed_resource" (some target))
     else do
       let path := canonPath peer.localPeer target
@@ -2358,6 +2431,16 @@ def mintBounded (peer : Peer) (callerCap : Option Entity) (reqGrants : List Valu
     -- (set by `configure` from its caller's token; absent on an entry the peer wrote).
     let entryEnd := policy.bind (fun e => uintField e "expires_at")
     let expiresAt := EntityCore.Capability.minDefined [parentExpiry, callerExpiry, reqExpiry, entryExpiry, entryEnd]
+    -- -A R8 (§6.2 *Mints at a caller's request* rule 2, which binds `request` too): a root
+    -- whose expires_at would not be later than its created_at — ttl_ms: 0, or a presented
+    -- capability already past — is refused 403 capability_expired, and nothing is stored;
+    -- a peer never stores a grant that is already empty. `delegate` (parent set) is §5.5's
+    -- attenuation of an unrecorded child and is not named by the rule.
+    -- BEFORE (until 2026-12-07): `request` minted and recorded the empty root, 200.
+    if parent.isNone then
+      if let some x := expiresAt then
+        if x ≤ createdAt then
+          return err 403 "capability_expired" (some "request: the minted interval is empty")
     let (token, sgn) := mintTokenAt peer createdAt granteeHash parent expiresAt reqGrants
                           (nonce := some (← mintNonce))
     -- -K K3 (§6.2 `request` step 4): a ROOT (`parent` none — `request`) is recorded before it
@@ -2590,7 +2673,9 @@ def registerPattern (localPeer : String) (exec : Entity) : Except Outcome String
   match EntityCore.Capability.effectiveTargets localPeer exec with
   | ([], _) | (_, false) => .error (err 400 "path_required" (some "register/unregister require a resource target"))
   | ([target0], _) =>
-    if isPatternPath target0 then .error (err 400 "malformed_resource" (some target0)) else
+    -- -E E7: a trailing `/` names a listing, never a binding (§3.3, §1.4).
+    -- BEFORE (until 2026-12-07): only the pattern case was refused.
+    if isPatternPath target0 || target0.endsWith "/" then .error (err 400 "malformed_resource" (some target0)) else
     -- survivors are normalized, not canonical (as in `treePut`); `canonicalizePath`
     -- normalizes (D-15) and roots a peer-relative target at the local peer.
     let target := EntityCore.Capability.canonicalizePath localPeer target0
@@ -3553,7 +3638,7 @@ def create (openGrants : Bool) (conformance : Bool) (seed : Option ByteArray := 
     | none => EntityCore.Identity.generate
   let store ← EntityCore.Store.create
   let peer : Peer := { identity, store, localPeer := identity.peerId, openGrants, conformance,
-                       limits := ← Limits.new, handshakeLive := ← Std.Mutex.new ∅ }
+                       limits := ← Limits.new }
   -- local identity entity in the store (root-granter resolution)
   EntityCore.Store.putEntity store identity.peerEntity
   -- publish the 54 core types (§9.5), and beside them the Signature Handler's two op types

@@ -343,7 +343,7 @@ spec = describe "M1 round (revision-11 analysis): S-15 mints, handshake lifetime
       h <- newH False
       stc <$> requestMint h [echoGrant] Nothing `shouldReturn` (403, Just "scope_exceeds_authority")
 
-    it "[RED] the entry's ttl_ms caps the minted lifetime (MIN_DEFINED with the request's ttl_ms); ttl_ms 0 mints an already-expired token" $ do
+    it "[RED] the entry's ttl_ms caps the minted lifetime (MIN_DEFINED with the request's ttl_ms); ttl_ms 0 (entry or request) is -A R8's empty interval: 403 capability_expired, nothing recorded" $ do
       h <- newH False
       configureF1 h (policyEntry (hexPP h) [echoGrant] (Just 60000)) `shouldReturn` (200, Nothing)
       (st, _, Just t) <- requestMint h [echoGrant] (Just 120000)
@@ -353,9 +353,19 @@ spec = describe "M1 round (revision-11 analysis): S-15 mints, handshake lifetime
       lifetime t' `shouldBe` Just 30000
       (_, _, Just t'') <- requestMint h [echoGrant] Nothing
       lifetime t'' `shouldBe` Just 60000
+      -- -A R8 (§6.2 rule 2 binds `request`): an empty interval is refused 403
+      -- capability_expired and nothing is recorded. BEFORE (until 2026-12-07): 200, a
+      -- token with expires_at == created_at, recorded.
+      let issued = "/" <> peerLocal (hPeer h) <> "/system/capability/issued/"
+          nRecords = length <$> Store.bindingsUnder (peerStore (hPeer h)) issued
+      n0 <- nRecords
+      reqZero <- stc <$> requestMint h [echoGrant] (Just 0)
+      n1 <- nRecords
       configureF1 h (policyEntry (hexPP h) [echoGrant] (Just 0)) `shouldReturn` (200, Nothing)
-      (_, _, Just t0) <- requestMint h [echoGrant] Nothing
-      lifetime t0 `shouldBe` Just 0
+      entryZero <- stc <$> requestMint h [echoGrant] Nothing
+      n2 <- nRecords
+      (reqZero, entryZero, n1 - n0, n2 - n0)
+        `shouldBe` ((403, Just "capability_expired"), (403, Just "capability_expired"), 0, 0)
 
     it "an entry's ttl_ms that overflows created_at + ttl_ms drops the term (no expires_at)" $ do
       h <- newH False

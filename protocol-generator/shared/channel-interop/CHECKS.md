@@ -88,7 +88,7 @@ Expected answers are `status code`. **Where the column for a binding is blank it
 |---|---|---|---|---|---|---|
 | 1 | `k1k2_responder_proof` | the responder's first frame: its session proof | `channel` = the dialed binding's name, `declarations` = the content hash of the `hello` it arrived with | | | §4.7; §4.6; §3.8 |
 | 2 | `authenticate_response_signed` | the `authenticate` exchange | the response is signed over its root and names the `authenticate` envelope | | | §3.3; §4.6 |
-| 3 | `renew_response_signed` | `connect:renew` (no author) | `200`, signed and named; **the client then presents the token renew delivered, in every later row** | | | §3.3; §4.4; §4.2 (`0.8.3.38`: a fresh mint revokes the token it replaces) |
+| 3 | `renew_response_signed` | `connect:renew` (no author) | `200`, signed and named; **the client then presents the token renew delivered, in every later row** | | | §3.3; §4.4; §4.2 (what renew delivers is the current grant; core `-F`: the earlier token stays live, so adopting is the client's choice, kept so every later row presents one token) |
 | 4 | `own_no_expiry` | *get*, no `expires_at` | `200` | `200` | `400 invalid_request` | §4.2a (an own request on a secure binding needs none; every authored request on `plain` is unprotected) |
 | 5 | `own_with_expiry` | *get*, `expires_at` = later | `200` | | | §4.2a; §3.2 |
 | 6 | `expired` | *get*, `expires_at` = past | `403 request_expired` | | | §3.2; §5.2 (the author's deadline) |
@@ -102,7 +102,7 @@ Expected answers are `status code`. **Where the column for a binding is blank it
 | 14 | `once_unimplemented_operation` | `system/tree:frobnicate`, `once: true`, `expires_at` = later, `request_id` = R | `501 unsupported_operation` | | | §6.5 (operation-existence); §2.10 (`once` changes nothing) |
 | 15 | `once_ignored_same_request_id` | *get*, `once: true`, `expires_at` = later, the same author and `request_id` R as 14 | `200`, and never `409 duplicate_request_id` | | | §2.10; §3.3 (`409 duplicate_request_id` is not a core code since `0.8.3.40`) |
 | 16 | `once_false_is_absent` | *get*, `expires_at` = later, `once: false` | `200` | | | §2.10 |
-| 17 | `renew_once_ignored` | `connect:renew` with `once: true` (no author) | `200`, signed and named; **the client then presents the token this renew delivered, in every later row** | | | §4.7 step 4 (`0.8.3.40`: no longer refuses `once`); §2.10; §4.2 (`0.8.3.41`: the fresh token's record revokes the one it replaces) |
+| 17 | `renew_once_ignored` | `connect:renew` with `once: true` (no author) | `200`, signed and named; **the client then presents the token this renew delivered, in every later row** | | | §4.7 step 4 (`0.8.3.40`: no longer refuses `once`); §2.10; §4.2 (the current grant, as row 3) |
 | 18 | `member_types_before_address` | unsigned EXECUTE, `uri` = `/foo/system/tree` (fails `validate_absolute_path`), `operation` `get`, `audience` = the integer `1` | `400 invalid_request` | | | §5.2's order (member types before the address); §4.7's address table |
 | 19 | `address_gate_invalid_path` | as 18 with `audience` = the responder's peer id (well-typed) | `400 invalid_path` | | | §4.7's address table; §6.5 (row 18's control) |
 | 20 | `response_not_answered` | an `EXECUTE_RESPONSE`, signed by the client over its root, answering a `request_id` the responder never sent; then `renew`, whose token the client then presents (row 3) | no frame back within 1.5 s; `renew` `200` | | | §3.3 (*A response is never answered*); §4.11; §6.5 |
@@ -162,3 +162,12 @@ The spike's host carried rows 1–12. At the fold:
   (`501`, §6.5) and `once_false_is_absent` (`200`). §2.1's once arm is retired.
 - **Row 17 now mints.** A served `renew` delivers a fresh token, and recording it revokes the one it
   replaces (§4.2, `0.8.3.41`), so a client adopts row 17's token exactly as it adopts row 3's.
+
+## 5. Changes at core `-F` (`PROPOSAL-POST-0.8.4-F` DRAFT 1, 2026-12-07)
+
+- **No row moves.** `0.8.3.38`'s replace-revoke, which rows 3 and 17 cited as the reason a client
+  adopts the token `renew` delivered, is withdrawn: a mint revokes nothing (§4.2, F1), so the earlier
+  token stays live until it expires or is revoked. The client still adopts the delivered token, because
+  it is the current grant and every later row then presents one token, and a responder that still
+  revoked at the mint would pass every row: **this list does not detect the withdrawn rule.** The
+  conformance oracle's `-F` rows do.

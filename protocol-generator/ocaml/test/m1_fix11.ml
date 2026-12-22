@@ -117,8 +117,15 @@ let f1 ~check =
   check "F1 entry ttl_ms 5000, no request ttl -> expires_at = created_at + 5000" (req [ tget ] = (ok200, `Life 5_000L));
   check "F1 ... request ttl_ms 1000 < entry's -> 1000" (req ~ttl:1_000L [ tget ] = (ok200, `Life 1_000L));
   check "F1 ... request ttl_ms 60000 > entry's -> clamped to 5000, still 200" (req ~ttl:60_000L [ tget ] = (ok200, `Life 5_000L));
+  (* -A R8 (2026-12-07; §6.2 *Mints at a caller's request* rule 2 binds `request`): an entry
+     ttl_ms of 0 bounds the root at created_at, an empty interval, so the mint is refused
+     403 capability_expired and nothing is recorded. BEFORE (until 2026-12-07): 200 with
+     expires_at = created_at (§5.6 rule 2, expire immediately). *)
   put_entry "default" (entry ~ttl:0L "default" [ tget ]);
-  check "F1 entry ttl_ms 0 -> expires_at = created_at (rule 2: expire immediately)" (req [ tget ] = (ok200, `Life 0L));
+  let issued () = List.length (Store.listing p.Peer.store ~prefix:(abs p "system/capability/issued/")) in
+  let before = issued () in
+  check "F1 entry ttl_ms 0 -> R8: an empty interval, 403 capability_expired, nothing recorded"
+    (fst (req [ tget ]) = (403, "capability_expired") && issued () = before);
   put_entry "default" (entry ~ttl:(-2L) "default" [ tget ]);
   check "F1 entry ttl_ms 2^64-2 overflows created_at + ttl -> the term is DROPPED (rule 3): no expires_at" (req [ tget ] = (ok200, `None));
   put_entry chex (entry ~ttl:9_000L chex [ tget ]);

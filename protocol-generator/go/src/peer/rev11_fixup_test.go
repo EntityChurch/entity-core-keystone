@@ -89,9 +89,15 @@ func TestRev11FixupRequestAppliesTheMatchedPolicyEntry(t *testing.T) {
 	if cr, ex, ok := expiry("ttl 60 s"); !ok || ex != cr+60_000 {
 		t.Errorf("entry ttl_ms 60 s: expires_at %d (present %v), want created_at+60000 = %d", ex, ok, cr+60_000)
 	}
+	// -A R8 (§6.2 rule 2 binds `request`): an entry ttl_ms of 0 bounds the root at
+	// created_at, an empty interval, so the mint is refused 403 capability_expired and
+	// nothing is recorded. BEFORE (until 2026-12-07): 200 with expires_at == created_at.
 	fxPolicy(p, k.PeerID(), []cbor.Value{both}, cbor.Entry("ttl_ms", cbor.Uint(0)))
-	if cr, ex, ok := expiry("ttl 0"); !ok || ex != cr {
-		t.Errorf("entry ttl_ms 0: expires_at %d (present %v), want created_at %d", ex, ok, cr)
+	issued := "/" + p.localPeer + "/system/capability/issued/"
+	before := len(p.store.Listing(issued))
+	r4Expect(t, fxRequest(p, k, callerCap, get), 403, "capability_expired", "entry ttl_ms 0: an empty interval")
+	if after := len(p.store.Listing(issued)); after != before {
+		t.Errorf("entry ttl_ms 0: %d issuance records after the refusal, want %d (nothing stored)", after, before)
 	}
 	fxPolicy(p, k.PeerID(), []cbor.Value{both}, cbor.Entry("ttl_ms", cbor.Uint(^uint64(0))))
 	if _, _, ok := expiry("ttl overflow"); ok {

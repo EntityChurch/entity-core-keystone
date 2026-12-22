@@ -371,7 +371,9 @@ extension Peer {
             return .refused(400, "path_required")
         }
         guard eff.count == 1 else { return .refused(400, "ambiguous_resource") }
-        if isPatternPath(eff[0]) { return .refused(400, "malformed_resource") }
+        // -E E7: a trailing `/` names a listing, never a binding (§3.3, §1.4).
+        // BEFORE (until 2026-12-07): only the pattern case was refused.
+        if isPatternPath(eff[0]) || eff[0].hasSuffix("/") { return .refused(400, "malformed_resource") }
         let prefix = "/" + localPeerID + "/system/handler/"
         let target = Capability.canonicalize(eff[0], frame: localPeerID)
         guard target.hasPrefix(prefix), target.count > prefix.count else {
@@ -484,6 +486,15 @@ extension Peer {
             ("created_at", .uint(createdAt)),
             ("nonce", Peer.mintNonce()),  // 0.8.3.34 §3.6
         ]
+        // -A R8 (§6.2 *Mints at a caller's request* rule 2, which binds `request` too): a root
+        // whose `expires_at` would not be later than its `created_at` — an entry's `ttl_ms: 0`, a
+        // request's, or a presented capability already past — is refused 403 capability_expired,
+        // and nothing is recorded: a peer never stores a grant that is already empty. `delegate`
+        // is §5.5's attenuation of an unrecorded child and is not named by the rule.
+        // BEFORE (until 2026-12-07): `request` minted and recorded the empty root, 200.
+        if let e = expiresAt, e <= createdAt {
+            return try errorResponse(requestID: requestID, status: 403, code: "capability_expired")
+        }
         if let e = expiresAt { tokenFields.append(("expires_at", .uint(e))) }
         let token = try Model.make(type: "system/capability/token", data: .textMap(tokenFields))
         let tokenSig = try identity.signatureEntity(target: token.hash)

@@ -16,8 +16,8 @@
             storage_full), and the token it named is not revoked.
      M      .36 -M: patterns_overlap with after_peer (go's eleven-row table).
      P      .38 -P §4.2: a fresh authenticate / renew / dialer mint revokes, by marker, the
-            handshake token it replaces; at most one live per remote; a failed marker fails
-            the mint and delivers nothing.
+            handshake token it replaces -- WITHDRAWN by core -F F1 (2026-12-07); its rows are
+            inverted in place ("F1": a mint revokes nothing).
      37A    .39 -37-A §1.4 + §5.7: at the SENDER of a target-minted credential the bytes'
             checks are kept and the clock's dropped -- max_delegation_ttl is the link's own
             expires_at - created_at. The TARGET still measures from min(C, now + S).
@@ -189,35 +189,43 @@ let m_overlap ~check =
     (Capability.check_resource_scope ~local_peer:lp ~granter_peer:lp
        (m [ ("targets", Cbor.Array [ Cbor.Text "secret/*" ]); ("exclude", Cbor.Array [ Cbor.Text "secret/*" ]) ]) sc)
 
-(* ── P: .38 -P §4.2, revoke-on-replace ──────────────────────────────────────── *)
-(* PLANTS (measured 2026-11-27): skip the marker in mint_session_grant -> the four
-   "P replaced" rows and the four "P failed marker" rows red; swallow its failure -> the
-   four "P failed marker" rows red. *)
+(* ── P: .38 -P §4.2, revoke-on-replace -- WITHDRAWN by core -F F1 (2026-12-07) ──────
+   "A mint revokes nothing [MUST]. A token minted for an identity, at authenticate or renew,
+   leaves every earlier token of that identity as it was: the granter neither revokes one
+   nor drops its record because it minted another. This holds at both ends of a handshake."
+   Every row below is the INVERSION of the -P / B1 row it replaces, in place (as the go
+   pilot's fold_f_test.go inverts fold .38's and .41's): the earlier token keeps no marker,
+   keeps its record and still serves; with every marker write faulted, the mint still lands.
+   BEFORE (2026-11-27 to 2026-12-07): "P replaced: ... carries a marker" / "-> 403
+   capability_revoked", "P failed marker: -> 500 storage_error / 507 storage_full", and
+   "P B1 failed marker: the fresh token's issuance record is unbound".
+   PLANT (2026-12-07): put the marker back in mint_session_grant -> the "F1" rows below red. *)
 let p_replace ~check =
   let p = fresh '\xa8' in
   let x = Identity.of_seed (String.make 32 '\xa9') in
   let conn1, t1 = handshake p x in
-  row ~check "P ANTECEDENT: the first handshake token serves" (echo p conn1 ~by:x t1) ok200;
+  row ~check "F1 ANTECEDENT: the first handshake token serves" (echo p conn1 ~by:x t1) ok200;
   let conn2, t2 = handshake p x in
-  rowb ~check "P precondition: the second handshake minted a different token"
+  rowb ~check "F1 precondition: the second handshake minted a different token (a fresh mint)"
     (not (String.equal (fst t1).Model.hash (fst t2).Model.hash));
-  rowb ~check "P replaced: the first token carries a marker" (marked p (fst t1));
-  row ~check "P replaced: the first token, after a fresh authenticate" (echo p conn2 ~by:x t1) revoked;
-  row ~check "P the fresh token serves" (echo p conn2 ~by:x t2) ok200;
-  (* another remote's token is not this remote's to replace *)
+  rowb ~check "F1 a fresh authenticate wrote no marker on the first token" (not (marked p (fst t1)));
+  rowb ~check "F1 ... and kept the first token's issuance record" (recorded p (fst t1));
+  row ~check "F1 the first token, after a fresh authenticate, still serves" (echo p conn2 ~by:x t1) ok200;
+  row ~check "F1 the fresh token serves" (echo p conn2 ~by:x t2) ok200;
+  (* another remote's mint touches nothing of X's either *)
   let y = Identity.of_seed (String.make 32 '\xaa') in
   let _, ty = handshake p y in
-  rowb ~check "P a handshake by a different remote revoked nothing of X's" (not (marked p (fst t2)));
-  (* renew replaces too *)
+  rowb ~check "F1 a handshake by a different remote revoked nothing of X's" (not (marked p (fst t2)));
+  (* renew mints fresh and revokes nothing *)
   let r =
     Peer.connect_handler p conn2 (Sess.connect_exec ~rid:"rn" "renew" Wire.empty_params) ~included:[]
   in
   (match M1_k2.delivered r.Peer.result r.Peer.included with
    | Some (t3, b3) ->
-       rowb ~check "P renew minted a different token" (not (String.equal t3.Model.hash (fst t2).Model.hash));
-       row ~check "P replaced: the token renew replaced" (echo p conn2 ~by:x t2) revoked;
-       row ~check "P the renewed token serves" (echo p conn2 ~by:x (t3, b3)) ok200
-   | None -> rowb ~check "P renew delivered a token" false);
+       rowb ~check "F1 renew minted a different token" (not (String.equal t3.Model.hash (fst t2).Model.hash));
+       row ~check "F1 the token renew superseded still serves" (echo p conn2 ~by:x t2) ok200;
+       row ~check "F1 the renewed token serves" (echo p conn2 ~by:x (t3, b3)) ok200
+   | None -> rowb ~check "F1 renew delivered a token" false);
   (* the dialer's reciprocal grant is the same function: two mints for one remote *)
   let z = Identity.of_seed (String.make 32 '\xab') in
   let tok_of (res, carried) =
@@ -225,12 +233,13 @@ let p_replace ~check =
   in
   let d1 = tok_of (Peer.mint_session_grant p ~remote_peer:z.Identity.peer_entity ~remote_peer_id:z.Identity.peer_id) in
   let d2 = tok_of (Peer.mint_session_grant p ~remote_peer:z.Identity.peer_entity ~remote_peer_id:z.Identity.peer_id) in
-  rowb ~check "P replaced: the dialer's mint (mint_session_grant) revokes the grant it replaces"
-    (marked p d1 && not (marked p d2));
-  rowb ~check "P ... and Y's token is still unrevoked" (not (marked p (fst ty)));
-  (* a failed replacement marker fails the mint *)
+  rowb ~check "F1 the dialer's mint (mint_session_grant) revokes nothing: both grants unmarked and recorded"
+    ((not (marked p d1)) && (not (marked p d2)) && recorded p d1 && recorded p d2
+     && not (String.equal d1.Model.hash d2.Model.hash));
+  rowb ~check "F1 ... and Y's token is still unrevoked" (not (marked p (fst ty)));
+  (* the mint writes nothing under revocations/: with every marker write faulted, it lands *)
   List.iter
-    (fun (e, want, what) ->
+    (fun (e, what) ->
       let issued_before = M1_k2.issued_count p in
       fail_at p [ `Bind ] "/system/capability/revocations/" e;
       let conn3 = Peer.new_conn () in
@@ -241,19 +250,16 @@ let p_replace ~check =
             included = Sess.proof_inc ~channel:conn3.Peer.channel y ~declared:params ~binding:conn3.Peer.binding }
       in
       heal p;
-      row ~check ("P failed marker: authenticate when the replaced token's marker fails (" ^ what ^ ")") (status_code r) want;
-      rowb ~check ("P failed marker: ... no token is delivered and no session established (" ^ what ^ ")")
+      row ~check ("F1 authenticate with every marker write faulted (" ^ what ^ ")") (status_code r) ok200;
+      rowb ~check ("F1 ... a token is delivered and the session established (" ^ what ^ ")")
         ((match r with
-          | Some env -> not (List.exists (fun (_, (e : Model.entity)) -> e.Model.typ = "system/capability/token") env.Model.included)
+          | Some env -> List.exists (fun (_, (e : Model.entity)) -> e.Model.typ = "system/capability/token") env.Model.included
           | None -> false)
-         && not conn3.Peer.established);
-      (* B1 (core 0.8.3.41 §4.2): record and revocation are one step. The fresh token was
-         recorded before its replacement marker failed; it must not stay recorded (live and
-         undelivered). Plant P-B1 (drop the unbind) turns exactly these two rows red. *)
-      rowb ~check ("P B1 failed marker: the fresh token's issuance record is unbound (" ^ what ^ ")")
-        (M1_k2.issued_count p = issued_before))
-    [ (Store.Storage_error "injected", storage_error, "storage_error"); (Store.Storage_full "injected", (507, "storage_full"), "storage_full") ];
-  rowb ~check "P failed marker: the token it would have replaced is still unrevoked" (not (marked p (fst ty)))
+         && conn3.Peer.established);
+      rowb ~check ("F1 ... the fresh token is recorded and no earlier record dropped (" ^ what ^ ")")
+        (M1_k2.issued_count p = issued_before + 1))
+    [ (Store.Storage_error "injected", "storage_error"); (Store.Storage_full "injected", "storage_full") ];
+  rowb ~check "F1 every earlier token of Y is still unrevoked and recorded" (not (marked p (fst ty)) && recorded p (fst ty))
 
 (* ── 37A: .39 -37-A at the sender ───────────────────────────────────────────── *)
 let f39_cap = 600_000L   (* the root's max_delegation_ttl, 10 min *)

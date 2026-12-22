@@ -3,7 +3,7 @@ package peer
 // fold_0838_test.go — the five core folds 0.8.3.34–.38 (spec-data v0.8.3.38), where this
 // build changed what the peer does: -K's record step moved after revocation (.34), the
 // token `nonce` (.34), a failed marker is 500 (.34), -M's patterns_overlap (.36), and -P's
-// revoke-on-replace (.38). -L (.35) and -I (.37) changed no code here: tree:put binds only
+// revoke-on-replace (.38, withdrawn by core -F: see fold_f_test.go). -L (.35) and -I (.37) changed no code here: tree:put binds only
 // the entity its params carry, and the PD-2 sender rows were built at -I DRAFT 1.
 
 import (
@@ -87,48 +87,8 @@ func TestFold34FailedMarkerIsStorageError(t *testing.T) {
 	})
 }
 
-// ── .38 §4.2 (-P): a fresh handshake mint revokes the token it replaces ────────────
-
-func TestFold38FreshHandshakeRevokesTheTokenItReplaces(t *testing.T) {
-	withoutFixtureRecords(func() {
-		f := newKFix(t, 0xCA)
-		old := f.tok
-		_, o := establishIn(t, f.p, f.x)
-		fresh := o.included[0]
-		if bytesEqual(fresh.Hash, old.Hash) {
-			t.Fatal("the second handshake returned the first token")
-		}
-		if !revocationMarkerExists(f.p.localPeer, f.p.store, old.Hash) {
-			t.Error("the replaced token carries no marker")
-		}
-		r4Expect(t, f.get(old.Hash, f.inc), 403, "capability_revoked", "the replaced handshake token")
-		f.served(f.get(fresh.Hash, kInc(o.included...)), "the fresh handshake token")
-
-		// Another remote's token is not this remote's to replace.
-		y, _ := MakeIdentity(fixedSeed(0xCB + 0x10))
-		_, oy := establishIn(t, f.p, y)
-		if revocationMarkerExists(f.p.localPeer, f.p.store, fresh.Hash) {
-			t.Error("a handshake with a different remote revoked X's token")
-		}
-		_ = oy
-	})
-}
-
-func TestFold38FailedReplacementMarkerFailsTheMint(t *testing.T) {
-	withoutFixtureRecords(func() {
-		f := newKFix(t, 0xCC)
-		f.p.store.SetFault(func(op, path string) error {
-			if indexOf(path, "/system/capability/revocations/") >= 0 {
-				return ErrStorage
-			}
-			return nil
-		})
-		xid, _ := peerIDOf(f.x.PeerEntity())
-		if _, _, err := f.p.mintHandshakeToken(f.x.PeerEntity(), xid); err == nil {
-			t.Error("the replaced token's marker failed and the mint still delivered a token")
-		}
-	})
-}
+// ── .38 §4.2 (-P) was withdrawn by core -F (2026-12-07): its two tests are inverted in
+// fold_f_test.go (TestF1…), not deleted. ─────────────────────────────────────────────
 
 // ── .36 §5.2 (-M): patterns_overlap ────────────────────────────────────────────────
 

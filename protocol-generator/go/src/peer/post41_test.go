@@ -15,8 +15,8 @@ import (
 //
 //	-C F4    a present manifest.pattern differing by bytes → 400
 //	         manifest_pattern_mismatch, nothing installed      → TestPost41F4ManifestPattern
-//	-C F9    dispatch-time provenance re-reads the root's issuance record
-//	                                                            → TestPost41F9RootRecordReread
+//	-C F9    dispatch-time provenance re-read the root's issuance record; superseded by
+//	         §5.1 as core -F §5 rules it (the record is not read) → TestPost41F9RootRecordReread
 //	-A Z6    a listing's `offset` and `limit` window, and their typing; `mode` outside
 //	         {"entity","hash"} beyond ""                         → TestPost41ListingWindow,
 //	                                                              TestPost41ModeOutsideItsSet
@@ -77,9 +77,10 @@ func TestPost41F4ManifestPattern(t *testing.T) {
 	}
 }
 
-// -C F9 (DRAFT 5): a handler grant minted under a caller's token re-reads, at dispatch,
-// the facts about that chain that can change after the mint — the root's issuance record
-// among them. Dropped → 403 permission_denied.
+// §5.1 (core -F §5, arch -07-a §6): a handler grant minted under a caller's token does
+// not read its root's issuance record at dispatch. A dropped record leaves the handler
+// served; a `revoke` of the root ends it (403 permission_denied).
+// BEFORE (2026-12-01 to 2026-12-07): -C F9 — a dropped record answered 403 permission_denied.
 func TestPost41F9RootRecordReread(t *testing.T) {
 	f := newRG(t)
 	p := f.p
@@ -96,7 +97,10 @@ func TestPost41F9RootRecordReread(t *testing.T) {
 	}
 	r4Expect(t, r14Call(p, f.x, other.Hash, "h", call), 501, "unsupported_operation", "antecedent: the grant validates (no body)")
 	p.store.Unbind(issuedPath(p.localPeer, reg.Hash))
-	r4Expect(t, r14Call(p, f.x, other.Hash, "h", call), 403, "permission_denied", "F9: the registrant's root record dropped")
+	r4Expect(t, r14Call(p, f.x, other.Hash, "h", call), 501, "unsupported_operation", "§5.1: the registrant's root record dropped, the handler still served")
+	p.store.Bind(revocationMarkerPath(p.localPeer, reg.Hash), mustEntity("system/capability/revocation",
+		cbor.NewMap(cbor.Entry("token", cbor.Bytes(reg.Hash)), cbor.Entry("revoked_at", cbor.Uint(nowMillis())))))
+	r4Expect(t, r14Call(p, f.x, other.Hash, "h", call), 403, "permission_denied", "control: the registrant's root revoked")
 }
 
 // -A Z6 at a listing: entries in segment order, `offset` skipped, at most `limit`

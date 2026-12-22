@@ -19,6 +19,7 @@ import Data.ByteString (ByteString)
 import Data.IORef (readIORef)
 import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.Text (Text)
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import qualified Data.Text as T
 import Test.Hspec
 
@@ -422,17 +423,28 @@ spec = describe "core post-0.8.3.33 -K DRAFT 2 (+ §11.1): issuance records, the
       _ <- mintRead h
       Store.setFaults (peerStore (hPeer h)) Store.noFaults
       Store.hashAt (peerStore (hPeer h)) (relPath h (issuedRel old)) `shouldReturn` Just (entHash old)
+    -- RE-POINTED 2026-12-07 (-A R8: `request` now refuses an empty interval, 403
+    -- capability_expired, nothing recorded): the expired root is signed and recorded
+    -- off-protocol (-K §3.2's road) with created_at == expires_at == now, instead of
+    -- minted by `request` with ttl_ms 0. The subject — the sweep keeps a record expired
+    -- by less than S_MAX — is unchanged.
     it "(W3) a root expired by less than S_MAX keeps its record, so it still answers capability_expired, not capability_denied" $ do
       h <- fresh
-      let wcap = capFor h [wide]
-      recordSignedRoots (hPeer h) [fst wcap]
-      -- ttl_ms 0: expires_at == created_at, an empty interval, expired at once
-      (st, _, inc) <- present h wcap [] "system/capability" "request" (makeEntity "system/capability/request" (VMap [(VText "grants", VArray [treeGet]), (VText "ttl_ms", VUInt 0)])) Nothing
-      Just tok <- pure (listToMaybe [e | (_, e) <- inc, entType e == "system/capability/token"])
-      Just sg <- pure (listToMaybe [e | (_, e) <- inc, entType e == "system/signature", bytesField e "target" == Just (entHash tok)])
+      now <- round . (* 1000) <$> getPOSIXTime
+      let tok =
+            makeEntity "system/capability/token" $
+              VMap
+                [ (VText "granter", VBytes (idIdentityHash (hOwner h)))
+                , (VText "grantee", VBytes (idIdentityHash (hClient h)))
+                , (VText "grants", VArray [treeGet])
+                , (VText "created_at", VUInt now)
+                , (VText "expires_at", VUInt now)
+                ]
+          sg = signEntity (hOwner h) tok
+      recordSignedRoots (hPeer h) [tok]
       _ <- mintRead h -- a second mint runs the sweep
       held' <- isJust <$> Store.hashAt (peerStore (hPeer h)) (relPath h (issuedRel tok))
-      (st, held') `shouldBe` (200, True)
+      held' `shouldBe` True
       -- with created_at == expires_at the interval is empty: expired at every instant
       readX h (tok, sg) `shouldReturn` (403, Just "capability_expired")
 

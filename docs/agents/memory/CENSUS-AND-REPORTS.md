@@ -87,9 +87,15 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   ⭐ **That guard is the good half of this entry and it is worth copying: the failure it prevents is
   a clean-looking run whose artifact is the PREVIOUS run's file.** An exit code of 0 plus a report on
   disk is indistinguishable from a measurement, and the two differ only in a timestamp nobody reads.
-  ⇒ **Orchestration rule: when work is farmed out in parallel, the workers get SOURCE EDITS and
-  nothing that mounts the repo in a container; every compile, probe and census is serialized by the
-  coordinator.** `CENSUS_IGNORE_HOLDERS=1` exists and is the wrong instrument here — it overrides the
+  ⇒ **Orchestration rule: when work is farmed out in parallel, the workers get SOURCE EDITS and their own
+  compile/test runs under `--security-opt label=disable` with NO `:Z`/`:z` on any mount (they relabel nothing);
+  every `run-s*.sh`, probe and census — each mounts `:Z` — is serialized by the coordinator.** *(Was: "nothing
+  that mounts the repo in a container". 2026-12-07: five `-F` builders ran `label=disable` builds concurrently with
+  no relabel loss; the serial `run-s2`/`run-s3` passes after them were the counts of record.)* **Recurrence
+  2026-12-07, at the brief:** the lead's first brief told five builders to run `run-s2.sh`/`run-s3.sh` themselves;
+  caught minutes after launch, all five stopped before any container ran, relaunched. The rule was in memory and
+  not in the brief template. Enforcement point still owed: `run-s2.sh`/`run-s3.sh` carry no holder check (the
+  census's *REFUSING TO START* guard was never ported to them). `CENSUS_IGNORE_HOLDERS=1` exists and is the wrong instrument here — it overrides the
   detector, not the race.
 
   *2026-10-16, the same race in another shape, not bitten:* a coordinator and its build agent ran containers over one

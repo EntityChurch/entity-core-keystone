@@ -74,6 +74,7 @@ final class TypeRegistryTests: XCTestCase {
         "system/protocol/execute", "system/protocol/execute/response",
         "system/signature",
         "system/peer", "system/delivery-spec", "system/protocol/error",
+        "system/handler", "system/handler/manifest",
     ]
 
     /// arch -27-a §3.2 (2026-11-27): the three core blocks this peer used to publish wrong, each
@@ -87,6 +88,12 @@ final class TypeRegistryTests: XCTestCase {
         // core §3.3's `{code, message?}`; with EXTENSION-CONTINUATION's `rejected_marker` it was
         // 5b20c13a…9e5e (corpus).
         "system/protocol/error": "9d4fd215bfd959da470a072326125e9ce90211a39ecaf4c0adfdf63349c1d5a7",
+        // -E E2a (2026-12-07, §3.7's blocks are the home): + `constraint_keys` on system/handler,
+        // and the manifest as its block states it (no `extends`, `pattern` optional,
+        // + `constraint_keys`); each equal to the oracle's render of the spec's block at go
+        // 92d8350d and to the pilot's (go 7f51b4f3). Was dd2302c2…9935 (the corpus) and f52dfc24…7fd1.
+        "system/handler": "ff85b74c69279650e303b920b324fc3828e54ac0594ec58341e60a6884641719",
+        "system/handler/manifest": "c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9",
     ]
 
     func testCoreBlocksAreTheSpecBlocks() throws {

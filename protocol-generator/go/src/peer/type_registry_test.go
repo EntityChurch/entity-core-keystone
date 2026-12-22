@@ -87,9 +87,13 @@ var floorTypeHashes = map[string]string{
 	// The landed-0.8.3.25 vector again (revision 12 withdrew `audience`; with it, revisions
 	// 6–11, this peer rendered 71a893c9a1a72e6af0279dcbca60f0d4a392f136ad87f12ecb6adead23a77ac6).
 	"system/capability/multi-granter": "3b9cd006790e7ed5d8188c4382855e7e02712c7354afcc7da84f1a90c8304079",
-	"system/handler":                  "dd2302c241b75a2f412b6208b0140782dcc1443280a27c27a5baa4d6c0919935",
+	// -E E2a (§3.7's blocks are the home): + `constraint_keys` on system/handler, and the
+	// manifest as its block states it (no `extends`, `pattern` optional, + `constraint_keys`);
+	// each equal to the oracle's render of the spec's block at go 92d8350d (was dd2302c2…9935
+	// and cae7ff32…e2e7).
+	"system/handler":                  "ff85b74c69279650e303b920b324fc3828e54ac0594ec58341e60a6884641719",
 	"system/handler/interface":        "a8b9f03f9692f9b39a1040dd2139afcf8a49b3746719ae5681a1dbd32f7e621a",
-	"system/handler/manifest":         "cae7ff32dada03996aaf05682ef7413746606e7c31ba47e025e9c26d63f1e2e7",
+	"system/handler/manifest":         "c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9",
 	"system/handler/operation-spec":   "60c6ae4d8e3291c0eba09b50a14c4679d6ed6204893fbedc4b6b0127a74dc32d",
 	"system/handler/register-request": "6384eb7c00d06bd22a75191a65a2a0cd539990e1490603595ddb85a7f8ea913e",
 	"system/handler/register-result":  "f4e20788e43753f356539ffbddb17da196717f35d04f15505b1c398b77607b85",

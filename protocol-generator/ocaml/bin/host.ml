@@ -282,10 +282,12 @@ module Check = struct
                 [ (Cbor.Text "uri", Cbor.Text "system/protocol/connect"); (Cbor.Text "operation", Cbor.Text "renew");
                   (Cbor.Text "params", Model.to_cbor Wire.empty_params) ]
             in
-            (* 0.8.3.38 §4.2: a granter that mints fresh at renew revokes the token it replaces,
-               so every later row presents the token renew delivered (CHECKS.md row 3), as the
-               dialer takes authenticate's (Transport.dial). BEFORE (until 2026-11-27): every row
-               kept the authenticate token, and a -P peer answered them 403 capability_revoked. *)
+            (* Every later row presents the token renew delivered: it is the current grant
+               (§4.2, CHECKS.md row 3), as the dialer takes authenticate's (Transport.dial).
+               Since core -F a mint revokes nothing, so this is a choice, not a necessity.
+               BEFORE (until 2026-12-07): under 0.8.3.38 §4.2 a granter that minted fresh at
+               renew revoked the token it replaced; before 2026-11-27 every row kept the
+               authenticate token. *)
             let adopt renew r =
               if fst (status_code r) = 200 && verifies ~responder renew r then
                 match Model.field r.Model.root "result" with
@@ -400,7 +402,7 @@ module Check = struct
                 row "once_false_is_absent" (s = 200 && v) (Printf.sprintf "%d %s (want 200)" s c);
                 (* renew_once_ignored (§4.7 step 4, 0.8.3.40: no longer refuses `once`;
                    §2.10): 200, signed and named -- and the token it delivered is presented in
-                   every later row (§4.2, 0.8.3.41: its record revokes the one it replaces). *)
+                   every later row, as row 3. *)
                 let env =
                   unsigned_exec
                     [ (Cbor.Text "uri", Cbor.Text "system/protocol/connect"); (Cbor.Text "operation", Cbor.Text "renew");

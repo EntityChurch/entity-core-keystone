@@ -4,10 +4,10 @@
   "result": "GREEN",
   "rc": 0,
   "seconds": 45,
-  "oracle_commit": "4d8a5999f024bbbd44dfa049a9d9611cea383b86",
-  "tree_digest": "f88a1a44d013e139d19970e80eb037f8db4663c085279bc8505bdd9613f57d4c",
-  "taken_at": "2026-12-03T00:03:52Z",
+  "oracle_commit": "f02f9a4c0a12e016fc45776cd04a9aa9cc32dad0",
+  "tree_digest": "05bb2a065245ecb0d902d5453493203033d3226aafe6443663986bdb5468d83b",
+  "taken_at": "2026-12-07T17:48:08Z",
   "log_tail": [
-    "selftest: all 2918 uncovered-range checks PASS"
+    "selftest: all 3000 uncovered-range checks PASS"
   ]
 }

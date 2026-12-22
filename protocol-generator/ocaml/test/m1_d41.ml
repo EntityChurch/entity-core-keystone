@@ -22,8 +22,9 @@
             F2-a revoke on its marker path.
      F4     -C F4: a present manifest.pattern differing by bytes -> 400
             manifest_pattern_mismatch, nothing installed.
-     F9     -C F9: dispatch-time provenance re-reads the kept chain -- the root's issuance
-            record and every link's validity -> 403 permission_denied.
+     F9     -C F9: dispatch-time provenance re-reads the kept chain -- every link's validity
+            -> 403 permission_denied. Its root-record arm is SUPERSEDED by core -F F6
+            (2026-12-07): the record is not read; a revoke of the root ends the handler.
 
    Read, not driven here (each already holds; see the commit): F3 (requested_scope read
    from the request), F6-a (an added allowances key, m1_sweep23 R-CA), G2 (a non-text
@@ -45,7 +46,8 @@
      P-F4   the manifest.pattern comparison dropped                 -> the 3 "F4" mismatch rows
      P-F9   minted_under_live's per-link validity back to the
             named token's own interval                              -> the "F9 ... PARENT expired" row
-     P-F9R  its issuance-record read dropped                        -> the "F9 T's issuance record" row
+     P-F9R  RETIRED 2026-12-07 with the read it planted (-F F6); the inverse plant -- the
+            record read put back -- turns the "F9->F6 ... still served" row red
    Each turned exactly the rows named, and nothing else, of 2802.
      P-G14  the old bound put back: per-read SO_RCVTIMEO/SO_SNDTIMEO
             set to the time left, arm_bound's watchdog disarmed     -> both G14 rows: "drips" on
@@ -317,7 +319,13 @@ let f9 ~check =
   row ~check "F9 ANTECEDENT: register under T -> 200" s ok200;
   row ~check "F9 ANTECEDENT: the handler runs" (call p cc ~by:c "app/d41/f9r") ok200;
   M1_k2.drop_record p k;
-  row ~check "F9 T's issuance record no longer held -> permission_denied" (call p cc ~by:c "app/d41/f9r") pd;
+  (* -F F6 (Amendment 1 §10.1, 2026-12-07; §5.1 governs): a stored entry carrying
+     `minted_under` does not read its root's issuance record, so a dropped record ends
+     nothing built under T; a `revoke` of T ends it. BEFORE (2026-12-01 to 2026-12-07):
+     -C F9, "T's issuance record no longer held -> permission_denied". *)
+  row ~check "F9->F6 T's issuance record dropped: the handler is still served" (call p cc ~by:c "app/d41/f9r") ok200;
+  row ~check "F9->F6 control: revoke T (its record still dropped)" (revoke p k.Model.hash) ok200;
+  row ~check "F9->F6 control: ... the handler, its root revoked -> permission_denied" (call p cc ~by:c "app/d41/f9r") pd;
   let s, _ = reg "app/d41/f9e" in
   row ~check "F9 ANTECEDENT: register app/d41/f9e -> 200" s ok200;
   let te, _ = M1_rev15.stale_token p (h c) in

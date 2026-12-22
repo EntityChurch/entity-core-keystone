@@ -159,8 +159,8 @@ func runCheck(address string) int {
 	if resp, ok, _ := cc.SendWithin(renew, 10*time.Second); ok {
 		s, _ := statusCode(resp)
 		r.row("renew_response_signed", s == 200 && cc.ResponseVerifies(resp, renew.Name()), fmt.Sprintf("status=%d", s))
-		// 0.8.3.38 §4.2: a granter that mints fresh revokes the authenticate token, so every
-		// later row presents the token renew delivered (CHECKS.md row 3).
+		// Every later row presents the token renew delivered: it is the current grant (§4.2,
+		// CHECKS.md row 3). Since core -F a mint revokes nothing, so this is a choice.
 		if s == 200 && cc.ResponseVerifies(resp, renew.Name()) {
 			cc.AdoptDeliveredGrant(resp)
 		}
@@ -284,8 +284,7 @@ func runCheck(address string) int {
 	r.row("once_false_is_absent", s == 200 && v, fmt.Sprintf("%d %s (want 200)", s, c))
 
 	// renew_once_ignored (row 17; §4.7 step 4 no longer refuses `once`, 0.8.3.40; §2.10):
-	// 200, signed and named, and the client adopts the token it delivered, as row 3 —
-	// recording it revoked the one it replaces (§4.2, 0.8.3.41).
+	// 200, signed and named, and the client adopts the token it delivered, as row 3.
 	// BEFORE (until 2026-12-01): renew_once_no_author, 400 invalid_request (D-7).
 	if e, err := peer.MakeEntity("system/protocol/execute", cbor.NewMap(
 		cbor.Entry("request_id", cbor.Text(randomID("renew-once"))),

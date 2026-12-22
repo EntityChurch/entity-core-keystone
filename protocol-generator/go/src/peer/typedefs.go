@@ -369,24 +369,29 @@ func coreTypeDefs() []typeDef {
 		),
 
 		// handler machinery (6)
+		// -E E2a: §3.7's blocks are the home, and a block determines its published entity.
+		// BEFORE (until 2026-12-07): both omitted constraint_keys, and the manifest extended
+		// system/handler/interface with a required pattern (two type_system WARNs).
 		def("system/handler").withFields(
 			f("interface", fref("system/tree/path")),
 			f("expression_path", opt(fref("system/tree/path"))),
 			f("internal_scope", opt(farray(spGrantEntry))),
 			f("max_scope", opt(farray(spGrantEntry))),
+			f("constraint_keys", opt(farray(fref("primitive/string")))),
 		),
 		def("system/handler/interface").withFields(
 			f("name", fref("primitive/string")),
 			f("operations", fmapOf("", spOpSpec)),
 			f("pattern", fref("system/tree/path")),
 		),
-		def("system/handler/manifest").withExtends("system/handler/interface").withFields(
+		def("system/handler/manifest").withFields(
+			f("pattern", opt(fref("system/tree/path"))),
 			f("name", fref("primitive/string")),
 			f("operations", fmapOf("", spOpSpec)),
-			f("pattern", fref("system/tree/path")),
-			f("expression_path", opt(fref("system/tree/path"))),
-			f("internal_scope", opt(farray(spGrantEntry))),
 			f("max_scope", opt(farray(spGrantEntry))),
+			f("internal_scope", opt(farray(spGrantEntry))),
+			f("constraint_keys", opt(farray(fref("primitive/string")))),
+			f("expression_path", opt(fref("system/tree/path"))),
 		),
 		def("system/handler/operation-spec").withFields(
 			f("input_type", opt(fref("system/type/name"))),

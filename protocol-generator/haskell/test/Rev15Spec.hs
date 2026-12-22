@@ -183,16 +183,21 @@ spec = describe "0.8.3.26: mints at a caller's request, and what reads them" $ d
       bindAt h "system/capability/grants/app/r2p" g
       bindAt h ("system/signature/" <> hexOf (entHash g)) (signEntity o g)
       Store.putEntity (peerStore (hPeer h)) pt
-      -- -41-C F9 re-reads the root's issuance record; a minted pt has one (-K K3), so
-      -- the fixture writes it as the mint would, and the expiry is what this isolates.
+      -- A minted pt has an issuance record (-K K3), so the fixture writes it as the mint
+      -- would; since -F F6 the grant's reader does not read it, and the expiry is what
+      -- this isolates.
       bindAt h ("system/capability/issued/" <> hexOf (entHash pt)) pt
       let code = either Just (const Nothing)
       (code <$> ownGrantVerdict (hPeer h) now "app/r2p") `shouldReturn` Nothing
       (code <$> ownGrantVerdict (hPeer h) (now + hour + Cap.skewS) "app/r2p") `shouldReturn` Just "permission_denied"
 
-    -- -41-C F9 (§6.8 item 5): the root's issuance record is re-read at dispatch.
-    -- PLANT (drop recordHeld from validateOwnGrant's parentOk): (F9r) goes red.
-    it "(F9r) -41-C F9: a handler grant whose minted_under root has no issuance record -> permission_denied" $ do
+    -- §5.1 as core -F Amendment 1 (F6) rules it: a handler grant minted under a caller's
+    -- token does not read its root's issuance record at dispatch. A missing record
+    -- leaves the grant valid; a `revoke` of the root ends it (403 permission_denied).
+    -- BEFORE (2026-12-01 to 2026-12-07): -41-C F9 (§6.8 item 5) — no record answered
+    -- permission_denied. INVERTED in place; FoldFSpec (F6) / (F-7) drive the same
+    -- question through both readers.
+    it "(F9r) -F F6: a handler grant whose minted_under root has no issuance record is still valid; its root revoked -> permission_denied" $ do
       h <- newH False
       now <- nowMsIO
       let pt = fst (clientTok h [registerGrant] [(VText "expires_at", VUInt (now + hour))])
@@ -203,9 +208,10 @@ spec = describe "0.8.3.26: mints at a caller's request, and what reads them" $ d
       bindAt h ("system/signature/" <> hexOf (entHash g)) (signEntity o g)
       Store.putEntity (peerStore (hPeer h)) pt
       let code = either Just (const Nothing)
-      (code <$> ownGrantVerdict (hPeer h) now "app/f9r") `shouldReturn` Just "permission_denied"
-      bindAt h ("system/capability/issued/" <> hexOf (entHash pt)) pt
       (code <$> ownGrantVerdict (hPeer h) now "app/f9r") `shouldReturn` Nothing
+      bindAt h ("system/capability/revocations/" <> hexOf (entHash pt))
+        (makeEntity "system/capability/revocation" (VMap [(VText "token", VBytes (entHash pt)), (VText "revoked_at", VUInt now)]))
+      (code <$> ownGrantVerdict (hPeer h) now "app/f9r") `shouldReturn` Just "permission_denied"
 
   -- -41-B G4: an `author` or `capability` that does not decode is member types' 400.
   describe "-41-B G4: member types judges a system/hash by whether it decodes" $
