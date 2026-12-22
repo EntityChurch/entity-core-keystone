@@ -564,8 +564,9 @@ final class SignatureKeepTests: XCTestCase {
     }
 
     /// §6.3: "When `entity` is absent or null: removes the binding at the path. The entity remains
-    /// in the content store." 200 `system/tree/put-result {removed: true}`; an unbound path → 404
-    /// not_found (A-K41-1, the reference's reading). PLANT: the pre-2026-10-26 refusal.
+    /// in the content store." 200 and a `system/hash` ZERO_HASH (0.8.4.20 §6.3, -M; `system/tree/
+    /// put-result {removed: true}` until 2026-12-22); an unbound path → 404 not_found.
+    /// PLANT: the pre-2026-10-26 refusal.
     func testTreePutWithoutEntityRemovesTheBinding() async throws {
         let peer = try await Peer(seed: localSeed)
         let t = try target("tree-remove")
@@ -577,8 +578,8 @@ final class SignatureKeepTests: XCTestCase {
             var r = try await dispatch(peer, uri: "system/tree", op: "put", params: params, cap: putCap,
                                        targets: [path], rid: "tr-\(name)")
             XCTAssertEqual(r.status, 200, "remove with entity \(name) (got \(r.code ?? ""))")
-            XCTAssertEqual(r.result?.mapValue("type")?.textValue, "system/tree/put-result", name)
-            XCTAssertEqual(r.result?.mapValue("data")?.mapValue("removed"), .bool(true), name)
+            XCTAssertEqual(r.result?.mapValue("type")?.textValue, "system/hash", name)
+            XCTAssertEqual(r.result?.mapValue("data")?.bytesValue, [UInt8](repeating: 0, count: 33), name)
             let b = await peer.store.isBound(path: path); XCTAssertFalse(b, "entity \(name): the binding is still there")
             let kept = await peer.store.getByHash(t.hash); XCTAssertNotNil(kept, "entity \(name): t left the content store")
             r = try await dispatch(peer, uri: "system/tree", op: "put", params: params, cap: putCap,

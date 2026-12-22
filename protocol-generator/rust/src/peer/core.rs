@@ -1102,6 +1102,17 @@ impl Peer {
             .is_some()
     }
 
+    /// §6.1: a handler whose body is an expression the peer evaluates — its entity names an
+    /// `expression_path` and no language-native body is installed for it.
+    fn is_entity_native(&self, pattern: &str) -> bool {
+        let rel = self.strip_local(pattern);
+        !self.native_handlers.read().unwrap().contains_key(&rel)
+            && self
+                .store
+                .get_at(&format!("/{}/{rel}", self.local_peer))
+                .is_some_and(|h| h.text_field("expression_path").is_some())
+    }
+
     /// §6.3's serve bound: the handler entity's `max_scope`, else its own grant's
     /// `grants`; `None` when neither exists.
     pub(crate) fn serve_bound(&self, pattern: &str) -> Option<Vec<cap::GrantRec>> {
@@ -1131,7 +1142,11 @@ impl Peer {
                 Some("local dispatch depth exceeds the peer's bound"),
             );
         }
-        let capability = match req.capability.or_else(|| parent.caller_capability.cloned()) {
+        // core 0.8.4.20 §6.2 / §5.2 state (b) / §6.8 (-C row 64): the sub-dispatch's authority is
+        // the capability the dispatching handler supplied, else its own grant — never the
+        // propagated caller capability. No grant and nothing supplied is state (c): 403.
+        // BEFORE (until 2026-12-21): nothing supplied fell back to the caller's capability.
+        let capability = match req.capability.or_else(|| parent.handler_grant.clone()) {
             Some(c) => c,
             None => {
                 return err_out(403, "capability_denied", Some("no capability for local dispatch"))
@@ -1161,6 +1176,38 @@ impl Peer {
                 "invalid_request",
                 Some("the connect handler serves a connection, not a local dispatch"),
             );
+        }
+
+        // core 0.8.4.20 §6.1, §6.8 row 1 (-C row 70): an entity-native handler acting on its
+        // caller's behalf (it supplied the caller's capability) is ceilinged by ITS serve bound —
+        // `max_scope` when declared, else its own grant — on every path the act names, in the
+        // local frame, never type-tested (row 65). The caller's capability is checked by the
+        // dispatch itself. BEFORE (until 2026-12-21): only the caller's capability bounded it.
+        if parent.caller_capability.is_some_and(|cc| cc.hash == capability.hash)
+            && self.is_entity_native(&parent.pattern)
+        {
+            let Some(bound) = self.serve_bound(&parent.pattern) else {
+                return err_out(403, "capability_denied", Some("the handler has no serve bound"));
+            };
+            let target_pattern = self.resolve_handler(&path).map(|p| self.strip_local(&p)).unwrap_or_default();
+            let mut paths: Vec<String> = match req.resource.as_ref().and_then(|r| model::map_get(r, "targets")) {
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .filter_map(|t| match t {
+                        Value::Text(t) => Some(t.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => vec![],
+            };
+            if paths.is_empty() {
+                paths.push(path.clone());
+            }
+            if !paths.iter().all(|t| {
+                cap::check_path_permission_grants(&req.operation, t, &bound, &target_pattern, &self.local_peer, None)
+            }) {
+                return err_out(403, "capability_denied", Some("outside the handler's serve bound"));
+            }
         }
 
         let n = self.local_dispatch_counter.fetch_add(1, Ordering::Relaxed);

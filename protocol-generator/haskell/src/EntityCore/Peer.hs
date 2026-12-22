@@ -2151,7 +2151,10 @@ treePut p ctx = do
       r <- Store.tryUnbindIfBound (peerStore p) path
       pure $ case r of
         Left fault -> storageFault fault
-        Right (True, []) -> ok (makeEntity "system/tree/put-result" (VMap [(VText "removed", VBool True)]))
+        -- core 0.8.4.20 §6.3 *put's result* (-M): a removal answers the hash now bound there,
+        -- ZERO_HASH (§1.2), as a system/hash. BEFORE (until 2026-12-21):
+        -- system/tree/put-result {removed: true}.
+        Right (True, []) -> ok (makeEntity "system/hash" (VBytes (BS.replicate 33 0)))
         Right (True, halted) -> partial Nothing halted
         Right (False, _) -> errMsg 404 "not_found" path
     -- §3.3's 207 row names SYSTEM-COMPOSITION §2.7A's system/tree/partial-result,

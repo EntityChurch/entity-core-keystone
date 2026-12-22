@@ -304,14 +304,16 @@ pub fn read_loop(peer: Arc<Peer>, conn: Arc<Conn>, io: Arc<Io>, mut reader: EcsR
             RESPONSE => io.route_response(env),
             EXECUTE => {
                 if let Some(code) = member_types::member_types_refusal(&env.root) {
-                    io.refuse(&rid, 400, code, "member types", Some(&name));
+                    let mut resp = wire::response_envelope(&rid, 400, &wire::error_result(code, Some("member types")));
+                    add_responder_identity(&mut resp, &env.root, conn.remote_peer.as_ref(), &peer.identity.peer_entity);
+                    let _ = io.write_response(&resp, Some(&name));
                     continue;
                 }
                 io.admit();
                 let (peer, conn, io) = (peer.clone(), conn.clone(), io.clone());
                 thread::spawn(move || {
                     // per-request isolation (§4.9 no-crash; every EXECUTE gets a response).
-                    let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         peer.dispatch(&conn, &env)
                     }))
                     .unwrap_or_else(|_| {
@@ -321,6 +323,7 @@ pub fn read_loop(peer: Arc<Peer>, conn: Arc<Conn>, io: Arc<Io>, mut reader: EcsR
                             &wire::error_result("internal_error", None),
                         )
                     });
+                    add_responder_identity(&mut resp, &env.root, conn.remote_peer.as_ref(), &peer.identity.peer_entity);
                     let _ = io.write_response(&resp, Some(&name));
                     io.answered();
                 });
@@ -910,3 +913,19 @@ fn find_signature(env: &Envelope, target: &[u8]) -> Option<Entity> {
 
 #[cfg(test)]
 mod tests;
+
+/// core 0.8.4.20 §3.3 *The responder's identity* (`-M`): a response that carries `request` and answers
+/// a request whose `author` is not the session's peer carries the responder's identity entity in
+/// `included` — the `202`, and every refusal from member types on. A refusal judged before member
+/// types is the session peer's own and is not bound. The responder decides from its own state: a
+/// request with no readable `author`, or a session with no peer yet, is not another author's.
+pub(crate) fn add_responder_identity(resp: &mut Envelope, root: &Entity, session_peer: Option<&Entity>, me: &Entity) {
+    let foreign = match (root.bytes_field("author"), session_peer) {
+        (Some(a), Some(s)) => a != s.hash.as_slice(),
+        _ => false,
+    };
+    if foreign {
+        resp.included.insert(me.hash.clone(), me.clone());
+    }
+}
+

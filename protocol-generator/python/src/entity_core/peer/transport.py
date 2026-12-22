@@ -176,15 +176,19 @@ class TransportIO:
         return peek_frame(payload)[0] == "system/protocol/execute/response"
 
     def _refuse_pre_admission(self, request_id: str, status: int, code: str, message: str,
-                              req_name: bytes | None = None) -> None:
+                              req_name: bytes | None = None, root: "Entity | None" = None) -> None:
         """§4.11's coded, signed refusal: naming the envelope only when it passed the
-        receive boundary; otherwise no ``request`` (the best-effort form)."""
+        receive boundary; otherwise no ``request`` (the best-effort form). ``root`` is the
+        request, given from member types on (§3.3 *The responder's identity*)."""
         from .model import Envelope
         from .wire import error_result, make_response
 
         try:
-            self.write_response(Envelope.of(make_response(request_id, status, error_result(code, message))),
-                                req_name)
+            resp = Envelope.of(make_response(request_id, status, error_result(code, message)))
+            if root is not None and self.signer is not None:
+                remote = self._remote_peer_of() if self._remote_peer_of is not None else None
+                add_responder_identity(resp, root, remote, self.signer.peer_entity)
+            self.write_response(resp, req_name)
         except Exception:  # noqa: BLE001 — a dead socket, not a protocol decision
             return
 
@@ -244,7 +248,7 @@ class TransportIO:
                 if code is not None:
                     rid = env.root.field("request_id")
                     self._refuse_pre_admission(rid if isinstance(rid, str) else "", 400,
-                                               code, "member types", env.name())
+                                               code, "member types", env.name(), root=env.root)
                     continue
                 with self._cond:
                     self.inflight += 1
@@ -472,14 +476,17 @@ class Listener:
             try:
                 resp = self.peer.dispatch(cn, env)
                 if resp is not None:
+                    add_responder_identity(resp, env.root, cn.remote_peer, self.peer.identity.peer_entity)
                     tio.write_response(resp, name)
             except Exception:
                 from .wire import error_result
 
                 rid = env.root.field("request_id")
                 try:
-                    tio.write_response(Envelope.of(make_response(
-                        rid if isinstance(rid, str) else "", 500, error_result("internal_error"))), name)
+                    resp = Envelope.of(make_response(
+                        rid if isinstance(rid, str) else "", 500, error_result("internal_error")))
+                    add_responder_identity(resp, env.root, cn.remote_peer, self.peer.identity.peer_entity)
+                    tio.write_response(resp, name)
                 except OSError:
                     pass
 
@@ -719,3 +726,15 @@ def dial(host: str, port: int, peer_id: str | None = None) -> ClientConnection:
     identity (§4.7); without it the dial is a discovery dial and the caller accepts the
     received ``peer_id``."""
     return ClientConnection(host, port, peer_id)
+
+
+def add_responder_identity(resp, root, session_peer, me) -> None:
+    """core 0.8.4.20 §3.3 *The responder's identity* (``-M``): a response that carries ``request`` and
+    answers a request whose ``author`` is not the session's peer carries the responder's identity
+    entity in ``included`` — the ``202``, and every refusal from member types on. A refusal judged
+    before member types is the session peer's own. The responder decides from its own state: a
+    request with no readable ``author``, or a session with no peer yet, is not another author's."""
+    author = root.field("author")
+    if isinstance(author, (bytes, bytearray)) and session_peer is not None and bytes(author) != bytes(session_peer.hash):
+        resp.included.add(me)
+

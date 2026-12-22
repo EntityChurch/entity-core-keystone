@@ -659,10 +659,10 @@ class TreeHandler:
             if current == "":
                 return Outcome.err(404, "not_found", path)
             p.store.unbind(path, ctx.exec_context())
-            return Outcome.ok(Entity.make("system/tree/put-result", {"removed": True}))
+            return Outcome.ok(_put_result(ZERO_HASH_BYTES))
         assert entity is not None
         p.store.bind(path, entity, ctx.exec_context())
-        return Outcome.ok(Entity.make("system/hash", {"hash": bytes(entity.hash)}))
+        return Outcome.ok(_put_result(bytes(entity.hash)))
 
 
 # ── capability handler (§6.2) ─────────────────────────────────────────────────
@@ -1302,3 +1302,16 @@ class DispatchOutboundHandler:
                 or (status >= 400 and not code_ok):
             return Outcome.err(502, "protocol_error", "the reentry response is malformed")
         return Outcome.ok(Entity.make("primitive/any", {"status": status, "result": result_cbor}))
+
+
+#: core 0.8.4.20 §1.2: 0x00 followed by 32 bytes of 0x00.
+ZERO_HASH_BYTES = bytes(33)
+
+
+def _put_result(bound: bytes) -> Entity:
+    """core 0.8.4.20 §6.3 *put's result* (``-M``): a ``put`` that succeeds answers a ``system/hash``
+    whose ``data`` IS the hash now bound at the path (a byte string, never a map carrying it): the
+    written entity's ``content_hash``, or ``ZERO_HASH`` after a removal. BEFORE (until 2026-12-21):
+    ``{hash: h}`` for a write and ``system/tree/put-result {removed: True}`` for a removal."""
+    return Entity.make("system/hash", bound)
+

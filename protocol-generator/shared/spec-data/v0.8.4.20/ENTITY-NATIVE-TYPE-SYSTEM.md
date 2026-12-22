@@ -1,6 +1,6 @@
 # Entity-Native Type System Specification
 
-**Version**: 4.15
+**Version**: 4.17
 
 **Status**: Active
 **Depends:** ENTITY-CORE-PROTOCOL.md
@@ -610,14 +610,14 @@ A type MUST extend at most one parent. Multiple inheritance is not supported.
 ### 5.4 Composition Examples
 
 ```cbor
-; core/envelope defines the base structure
+; core/envelope's published form; its home is ENTITY-CORE-PROTOCOL.md §3.1
 {
   "type": "system/type",
   "data": {
     "name": "core/envelope",
     "fields": {
-      "root": {"type_ref": "primitive/any"},
-      "included": {"map_of": {"type_ref": "primitive/any"}, "optional": true}
+      "root": {"type_ref": "core/entity"},
+      "included": {"map_of": {"type_ref": "core/entity"}, "key_type": "system/hash", "optional": true}
     }
   }
 }
@@ -914,7 +914,7 @@ Validates a single value against a field-spec:
 ```
 validate_value(value, field_spec):
   if field_spec has type_ref:
-    validate_primitive(value, field_spec.type_ref)
+    validate_type_ref(value, field_spec.type_ref)   ; a primitive, an extended primitive (§5.5.2), or a named type's record (§2.8): below
 
   else if field_spec has array_of:
     if value is not array:
@@ -941,7 +941,7 @@ validate_value(value, field_spec):
     report_error("Unresolved type parameter: " + field_spec.type_param)
 ```
 
-Primitive validation checks the CBOR encoding type per ENTITY-CBOR-ENCODING.md (type-to-encoding mapping). For non-primitive type references (e.g., `type_ref: "file/metadata"`), the referenced value is expected to be a nested object whose structure matches the referenced type. Implementations MAY recursively validate nested objects against their declared types.
+Primitive validation checks the CBOR encoding type per ENTITY-CBOR-ENCODING.md (type-to-encoding mapping). For a non-primitive `type_ref` the value is validated against the referenced type, to every depth `[MUST]`. A type that extends a primitive validates as that primitive (§5.5.2). Any other named type's slot holds a bare record (§2.8), so a value that is not a map does not satisfy it, whether or not the type declares fields, and each of its members is validated by this algorithm. A `type_ref` naming a type the validator does not resolve is not satisfied. Descent is bounded by §15.3: resolution depth, and cycle detection (§6.2).
 
 ### 7.3.1 Union Validation
 
@@ -1496,6 +1496,8 @@ Open types (§2.4) preserve unknown fields. An attacker could include fields not
 ### 15.3 Denial of Service
 
 Deeply nested extends chains or recursive type references could cause excessive computation. Implementations SHOULD limit resolution depth to a RECOMMENDED maximum of 64 levels. Implementations MUST detect cycles (§6.2) to prevent infinite loops.
+
+**`validate` (`ENTITY-CORE-PROTOCOL.md` §3.10) uses exactly 64 `[MUST]`.** A level is one step of resolution or descent: an `extends` link followed, or a `type_ref` followed into a nested value. Levels are counted along one path, from the entity's own type: its own `extends` links, then each `type_ref` descended and each `extends` link of the type it reaches, in the order the walk takes them. A value whose validation needs more is not satisfied: `valid` is `false`, and `field` is the top-level member it was under.
 
 ---
 

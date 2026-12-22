@@ -154,11 +154,26 @@ public actor Connection {
     /// refusal made AFTER the receive boundary (`503 session_closing`, a mistyped EXECUTE, a
     /// third root type), and `nil` for one made at or before it, which names nothing and ends
     /// nothing at the caller (DRAFT 6/7); it MAY still carry a salvaged `request_id`.
-    private func refusePreAdmission(requestID: String, status: UInt64, code: String, request: [UInt8]?) async {
+    private func refusePreAdmission(requestID: String, status: UInt64, code: String, request: [UInt8]?,
+                                    included: [BuiltEntity] = []) async {
         guard let err = try? Wire.errorEntity(code: code, message: nil),
               let root = try? Wire.buildResponse(requestID: requestID, status: status, result: err),
-              let bytes = seal(root, request: request) else { return }
+              let bytes = seal(root, included: included, request: request) else { return }
         await send(bytes)
+    }
+
+    /// core 0.8.4.20 §3.3 *The responder's identity* (-M): a response that carries `request` and
+    /// answers a request whose `author` is not the session's peer carries the responder's identity
+    /// entity (`system/peer`) in `included` — the answer, and every refusal from member types on.
+    /// A refusal judged before member types (the drain's `503 session_closing`) is the session
+    /// peer's own and is not given it. The responder decides from its own state: a request with
+    /// no readable `author`, or a session with no peer yet, is not another author's.
+    private func withResponderIdentity(_ env: Envelope, _ included: [BuiltEntity]) -> [BuiltEntity] {
+        guard let author = env.root.data.bytesAt("author"), let remote = remoteKey,
+              author != remote.identityHash else { return included }
+        let me = peer.identity.peerEntity
+        if included.contains(where: { $0.hash == me.hash }) { return included }
+        return included + [me]
     }
 
     private func readLoop() async {
@@ -393,7 +408,8 @@ public actor Connection {
             // member is well-typed, is `400 unsupported_content_hash_format` here — `connect:renew`
             // included (§4.7 step 1a).
             if let code = Wire.memberTypesRefusal(env.root) {
-                await refusePreAdmission(requestID: reqID, status: 400, code: code, request: env.name)
+                await refusePreAdmission(requestID: reqID, status: 400, code: code, request: env.name,
+                                         included: withResponderIdentity(env, []))
                 return
             }
             let connID = self.connID
@@ -402,7 +418,8 @@ public actor Connection {
             Task { [weak self, peer] in
                 let result = await peer.dispatch(env, connID: connID, outbound: outbound)
                 guard let self else { return }
-                if let bytes = await self.seal(result.response, included: result.included, request: env.name) {
+                let included = await self.withResponderIdentity(env, result.included)
+                if let bytes = await self.seal(result.response, included: included, request: env.name) {
                     await self.send(bytes)
                 }
                 await self.requestAnswered()

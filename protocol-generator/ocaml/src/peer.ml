@@ -2081,17 +2081,18 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
             else (
               match admitted with
               (* §6.3: "When `entity` is absent or null: removes the binding at the path. The
-                 entity remains in the content store." The result shape and an unbound path
-                 are not stated in core; built to the reference's reading (404 not_found;
-                 system/tree/put-result {removed: true}) and logged (SPEC-AMBIGUITY-LOG,
-                 A-K41-1). [Store.unbind] fires the tree "deleted" event.
+                 entity remains in the content store." An unbound path is 404 not_found and the
+                 result is core 0.8.4.20 §6.3's *put's result* (-M): the hash now bound there,
+                 ZERO_HASH (§1.2), as a system/hash. BEFORE (until 2026-12-22): the reference's
+                 system/tree/put-result {removed: true}, logged (SPEC-AMBIGUITY-LOG, A-K41-1)
+                 while core did not state it. [Store.unbind] fires the tree "deleted" event.
                  BEFORE (v0.8.0 -> 2026-10-26): 400 unexpected_params "put: missing entity"
                  -- every removal refused. *)
               | None ->
                   if current = None then err 404 "not_found" ~message:path
                   else (
                     Store.unbind t.store ~path;
-                    ok (Model.make ~typ:"system/tree/put-result" (Cbor.Map [ (Cbor.Text "removed", Cbor.Bool true) ])))
+                    ok (Model.make ~typ:"system/hash" (Cbor.Bytes (String.make 33 '\x00'))))
               | Some e ->
                   (* Core proposal C DRAFT 2 items 1 and 6: a write under
                      system/signature/ is an ordinary write, governed by the caller's
@@ -3710,6 +3711,22 @@ let internal_error_response (env : Model.envelope) : Model.envelope option =
   Some
     { Model.root = Wire.make_response ~request_id ~status:500 ~result:(Wire.error_result "internal_error");
       included = [] }
+
+(* core 0.8.4.20 §3.3 *The responder's identity* (-M): a response that carries [request] and
+   answers a request whose [author] is not the session's peer carries the responder's identity
+   entity (system/peer) in [included] -- the answer, the 500 fallback, and every refusal from
+   member types on. The transport applies it to what [dispatch] returns, which is everything
+   from member types on: the drain's 503 session_closing is the transport's own, judged before
+   member types, and is not given it. The responder decides from its own state: a request with
+   no readable [author], or a session with no peer yet, is not another author's. *)
+let with_responder_identity (t : t) (conn : conn) (exec : Model.entity) (env : Model.envelope) : Model.envelope =
+  let me = t.identity.Identity.peer_entity in
+  match Model.bytes_field exec "author", conn.remote_peer with
+  | Some a, Some r
+    when (not (String.equal a r.Model.hash))
+         && not (List.exists (fun (h, _) -> String.equal h me.Model.hash) env.Model.included) ->
+      { env with Model.included = env.Model.included @ [ (me.Model.hash, me) ] }
+  | _ -> env
 
 (* Amendment DRAFT 2 F128: §6.5's "Admit resource targets (§5.4): canonicalize each entry
    of execute.resource.targets; any yielding NEVER_MATCH -> 400 invalid_path". Member types

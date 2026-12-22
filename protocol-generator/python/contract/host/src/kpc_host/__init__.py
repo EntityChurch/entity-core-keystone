@@ -210,7 +210,12 @@ def install_fixtures(peer: Peer) -> None:
     def dispatch(ctx: HandlerContext) -> Outcome:
         n = _param(ctx, "n")
         marker = Entity.make("contract/event-marker", {"n": n if n is not None else 0})
-        out = ctx.dispatch_execute("system/tree", "put", _put_request(marker), target="app/contract/events/sub")
+        # FIXTURE-HOST §2.7: the caller's capability, SUPPLIED (core 0.8.4.20 -C row 64: a
+        # sub-dispatch that supplies nothing runs under the handler's grant).
+        out = ctx.dispatch_execute(
+            "system/tree", "put", _put_request(marker), target="app/contract/events/sub",
+            capability=ctx.caller_capability,
+        )
         return _status_code(out)
 
     peer.register_handler(HandlerSpec("app/contract/dispatch", "dispatch", operations=["put_as_caller"]), dispatch)

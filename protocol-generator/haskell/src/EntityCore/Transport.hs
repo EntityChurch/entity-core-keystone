@@ -102,7 +102,8 @@ import System.IO.Unsafe (unsafePerformIO)
 import System.Timeout (timeout)
 
 import EntityCore.Codec.Error (CodecError (TooDeep))
-import EntityCore.Model (Entity (..), Envelope (..), entityOfCbor, envelopeName, field, textField, uintField)
+import EntityCore.Identity (Identity (..))
+import EntityCore.Model (Entity (..), Envelope (..), bytesField, entityOfCbor, envelopeName, field, textField, uintField)
 import EntityCore.Peer
   ( ChannelKind (..)
   , Conn (..)
@@ -454,6 +455,32 @@ refusePreAdmission cio mreq requestId status code = do
   env <- signResponseEnv (ioPeer cio) mreq (Envelope (makeResponse requestId status (errorResult Nothing code)) [])
   void (writeEnvelope cio env)
 
+-- | A member-types refusal: 'refusePreAdmission' with the responder's identity added for a
+-- request another author wrote (§3.3, below).
+refuseMemberTypes :: ConnIO -> Envelope -> Text -> Int -> Text -> IO ()
+refuseMemberTypes cio req requestId status code = do
+  base <- withResponderIdentity (ioPeer cio) (ioConn cio) (envRoot req)
+            (Envelope (makeResponse requestId status (errorResult Nothing code)) [])
+  env <- signResponseEnv (ioPeer cio) (Just (envelopeName req)) base
+  void (writeEnvelope cio env)
+
+-- | core 0.8.4.20 §3.3 /The responder's identity/ (-M): a response that carries @request@ and
+-- answers a request whose @author@ is not the session's peer carries the responder's identity
+-- entity in @included@ — the 202, and every refusal from member types on. A refusal judged before
+-- member types (the drain's 503 session_closing) is the session peer's own. The responder decides
+-- from its own state: a request with no readable @author@, or a session with no peer yet, is not
+-- another author's.
+withResponderIdentity :: Peer -> Conn -> Entity -> Envelope -> IO Envelope
+withResponderIdentity peer conn root env = do
+  remote <- readIORef (connRemote conn)
+  let me = idPeerEntity (peerIdentity peer)
+  pure $ case (bytesField root "author", remote) of
+    (Just a, Just r)
+      | a /= remoteIdentity r
+      , entHash me `notElem` map fst (envIncluded env) ->
+          env {envIncluded = envIncluded env ++ [(entHash me, me)]}
+    _ -> env
+
 -- ── close (§4.0) ─────────────────────────────────────────────────────────────
 
 -- | Stop admitting; send CLOSE once nothing admitted is unanswered (bounded by
@@ -562,7 +589,8 @@ readLoop cio onExecute = loop
             let rid = fromMaybe "" (textField (envRoot env) "request_id")
             case admission sent closing (envRoot env) of
               AdmitDiscard -> dbg "EXECUTE after this side's CLOSE: discarded, not admitted"
-              AdmitRefuse status code -> refusePreAdmission cio (Just (envelopeName env)) rid status code
+              AdmitRefuse 503 code -> refusePreAdmission cio (Just (envelopeName env)) rid 503 code
+              AdmitRefuse status code -> refuseMemberTypes cio env rid status code
               Admit -> do
                 atomically $ modifyTVar' (ioInflight cio) (+ 1)
                 void (forkIO (onExecute env `finally` atomically (modifyTVar' (ioInflight cio) (subtract 1))))
@@ -604,7 +632,10 @@ decideExecute peer conn cio env = do
         Right r -> r
         Left _ -> internalErrorResponse env
   pure $ case out of
-    Just r -> signResponseEnv peer (Just (envelopeName env)) r >>= void . writeEnvelope cio
+    Just r ->
+      withResponderIdentity peer conn (envRoot env) r
+        >>= signResponseEnv peer (Just (envelopeName env))
+        >>= void . writeEnvelope cio
     Nothing -> pure ()
 
 -- | Run an established session to its end, then release the socket. A close in

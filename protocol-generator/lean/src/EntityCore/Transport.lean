@@ -20,7 +20,7 @@ namespace EntityCore.Transport
 
 open EntityCore.Model
 open EntityCore.Session (SessionIO)
-open EntityCore.Peer (Peer Conn dispatch internalErrorResponse OutboundResult)
+open EntityCore.Peer (Peer Conn dispatch internalErrorResponse withResponderIdentity OutboundResult)
 
 /-- The declared drain deadline (§4.0 Close: RECOMMENDED 30 s): how long a closing end
 waits for what it admitted to be answered before it sends `CLOSE` regardless. -/
@@ -302,7 +302,10 @@ partial def readLoop (cio : ConnIO) (onExecute : Envelope → IO Unit) : IO Loop
 /-- Answer one inbound EXECUTE through the peer's dispatch (§4.8): per-request
 isolation — an exception on one request must not tear the session down. -/
 def answerExecute (peer : Peer) (conn : Conn) (cio : ConnIO) (env : Envelope) : IO Unit := do
-  let resp ← try dispatch peer conn env catch _ => pure (internalErrorResponse env)
+  let resp ← try dispatch peer conn env catch _ => do
+    -- §3.3 *The responder's identity* (-M): the 500 fallback is from member types on.
+    let remote ← conn.remotePeer.get
+    pure ((internalErrorResponse env).map (withResponderIdentity peer remote env.root))
   match resp with
   -- §3.3: `env` passed the whole receive boundary (it decoded), so every response to it —
   -- a result, a refusal, `503 session_closing`, a third root type's 400 — is NAMED.

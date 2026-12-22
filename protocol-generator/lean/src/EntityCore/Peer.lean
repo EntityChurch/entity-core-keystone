@@ -2775,9 +2775,8 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
       else match write with
            -- §6.3: "When `entity` is absent or null: removes the binding at the path. The
            -- entity remains in the content store." The result shape and an unbound path are
-           -- not stated in core; this follows the reference (404 not_found;
-           -- system/tree/put-result {removed: true}) and is logged (SPEC-AMBIGUITY-LOG,
-           -- A-K41-1). `Store.unbind` emits the tree `deleted` event.
+           -- stated in core since 0.8.4.20 (§6.3: 404 not_found; a system/hash ZERO_HASH);
+           -- it was not before, and was logged (SPEC-AMBIGUITY-LOG, A-K41-1). `Store.unbind` emits the tree `deleted` event.
            -- BEFORE (v0.8.0 → 2026-10-26): 400 unexpected_params "put: missing entity" —
            -- every removal refused.
            -- -K K8: a FAILED unbind is `500 storage_error` (the binding stays), never `404`;
@@ -2786,7 +2785,10 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
              if current.isNone then pure (err 404 "not_found" (some path))
              else match ← EntityCore.Store.tryUnbindReport peer.store path with
                | .error c => pure (err 500 c (some path))
-               | .ok [] => pure (ok (make "system/tree/put-result" (.map [(.text "removed", .bool true)])))
+               -- core 0.8.4.20 §6.3 *put's result* (-M): a removal answers the hash now bound
+               -- there, ZERO_HASH (§1.2), as a system/hash. BEFORE (until 2026-12-22):
+               -- system/tree/put-result {removed: true}.
+               | .ok [] => pure (ok (make "system/hash" (.bytes zeroHash)))
                | .ok halted => pure (partialResult none halted)
            -- post-0.8.3.30 C DRAFT 2 (§2 items 1, 3, 6): a write under `system/signature/`
            -- is an ordinary write, governed by the caller's capability (checked above,
@@ -4187,6 +4189,21 @@ def recordedExpressionRefusal (peer : Peer) (pattern : String) : IO (Option Outc
         | some (.bytes recorded) => pure (if baEq recorded bound then none else refuse)
         | _ => pure refuse
 
+/-- core 0.8.4.20 §3.3 *The responder's identity* (-M): a response that carries `request` and
+answers a request whose `author` is not the session's peer carries the responder's identity
+entity (`system/peer`) in `included` — the answer, the 500 fallback, and every refusal from
+member types on. A refusal judged before member types (the drain's `503 session_closing`) is
+the session peer's own and is not given it. The responder decides from its own state: a
+request with no readable `author`, or a session with no peer yet, is not another author's. -/
+def withResponderIdentity (peer : Peer) (remote : Option Entity) (exec : Entity) (env : Envelope) : Envelope :=
+  let me := peer.identity.peerEntity
+  match bytesField exec "author", remote with
+  | some a, some r =>
+    if !baEq a r.hash && !(env.included.any (fun kv => baEq kv.1 me.hash)) then
+      { env with included := env.included ++ [(me.hash, me)] }
+    else env
+  | _, _ => env
+
 def internalErrorResponse (env : Envelope) : Option Envelope :=
   let requestId := (textField env.root "request_id").getD ""
   some { root := EntityCore.Wire.makeResponse requestId 500 (EntityCore.Wire.errorResult "internal_error"),
@@ -4223,8 +4240,11 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
   else do
     let requestId := (textField exec "request_id").getD ""
     let uri := (textField exec "uri").getD ""
-    let respond (o : Outcome) : Option Envelope :=
+    let remote ← conn.remotePeer.get
+    let respondOwn (o : Outcome) : Option Envelope :=
       some { root := EntityCore.Wire.makeResponse requestId o.status o.result, included := o.included }
+    let respond (o : Outcome) : Option Envelope :=
+      (respondOwn o).map (withResponderIdentity peer remote exec)
     -- §4.2 (0.8.3.26): before establishment the responder accepts only `authenticate`
     -- and what is pipelined behind it; anything else ends the session with NO frame.
     -- (The transport ends it; pipelined frames are read only after authenticate.)
@@ -4250,7 +4270,7 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
     -- §4.0 Close (1): a peer that intends to close stops admitting — a later EXECUTE is
     -- refused `503 session_closing` (not admitted; the caller MAY send it elsewhere).
     if ← conn.closing.get then
-      return respond (err 503 "session_closing")
+      return respondOwn (err 503 "session_closing")
     -- §5.2's member-types step (0.8.3.27; F110, F114, F126): an EXECUTE whose fields do not type passed
     -- the receive boundary, so its 400 is NAMED (the transport names every response to a
     -- decoded envelope). Structure needs no signature to judge.

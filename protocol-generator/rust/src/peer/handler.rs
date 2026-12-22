@@ -429,9 +429,10 @@ pub struct LocalExecute {
     /// The §3.2 `resource` target. `None` sends no resource: a sub-dispatch inherits
     /// nothing from the parent request's resource.
     pub resource: Option<Value>,
-    /// The capability the sub-dispatch is authorized under. `None` means the caller's
-    /// verified capability. See [`HandlerContext::dispatch_execute`] for which
-    /// capabilities are admissible.
+    /// The capability the sub-dispatch is authorized under. `None` means this handler's
+    /// own grant (§5.2 state (b)), never the caller's: a handler acting for its caller
+    /// supplies the caller's verified capability here. See
+    /// [`HandlerContext::dispatch_execute`] for which capabilities are admissible.
     pub capability: Option<Entity>,
 }
 
@@ -599,9 +600,11 @@ impl<'a> HandlerContext<'a> {
     /// no connection, it does not re-sign under the handler's authority, and it does
     /// not depend on the reader task.
     ///
-    /// **Authority.** The capability is a parameter because §4.1's F2 dual check
-    /// narrows the caller's grant, and a seam that substituted the handler's own grant
-    /// would be the escalation §6.8 forbids. Admissible capabilities are exactly:
+    /// **Authority** (core 0.8.4.20 §6.2, §5.2 state (b), §6.8; `-C` row 64). The
+    /// capability is a parameter; when none is supplied the sub-dispatch runs under this
+    /// handler's own grant, never the propagated caller capability (the confused-deputy
+    /// door), and with no grant it answers `403 capability_denied`. A handler serving its
+    /// caller supplies the caller's verified capability. Admissible capabilities are exactly:
     /// the capability this request was authorized under; this handler's own grant; or
     /// a token this peer issued (granter = the local identity, signature verifiable at
     /// the §3.5 pointer), unexpired and unrevoked. Anything else — including a token

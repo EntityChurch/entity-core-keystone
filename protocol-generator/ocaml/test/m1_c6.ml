@@ -7,8 +7,9 @@
                 in the content store (§6.3: removal leaves the entity there). Control: T
                 bound at a second path as well -> 200.
      C6-REMOVE  core §6.3: "When `entity` is absent or null: removes the binding at the
-                path. The entity remains in the content store." -> 200
-                system/tree/put-result {removed: true}, the binding gone, the entity still
+                path. The entity remains in the content store." -> 200 and a system/hash
+                ZERO_HASH (0.8.4.20 §6.3, -M; system/tree/put-result {removed: true}
+                until 2026-12-22), the binding gone, the entity still
                 in the content store, a tree "deleted" event; an unbound path -> 404
                 not_found (A-K41-1, the reference's reading). Controls: CAS
                 (expected_hash) and the caller-path check still come first.
@@ -78,7 +79,7 @@ let put_req (p : Peer.t) (c : Identity.t) conn (cap, capsig) path members =
     match env with
     | Some e -> (
         match Option.map Model.of_cbor (Model.field e.Model.root "result") with
-        | Some r when r.Model.typ = "system/tree/put-result" -> Model.field r "removed" = Some (Cbor.Bool true)
+        | Some r when r.Model.typ = "system/hash" -> r.Model.data = Cbor.Bytes (String.make 33 '\000')
         | _ -> false
         | exception _ -> false)
     | None -> false
@@ -98,7 +99,7 @@ let c6_remove ~check =
       deleted := [];
       let ans, removed = put_req p c conn (cap, capsig) path members in
       row ~check ("C6-REMOVE put with entity " ^ name ^ " at a bound path") ans (200, "");
-      check ("C6-REMOVE ... answers system/tree/put-result {removed: true} (entity " ^ name ^ ")") removed;
+      check ("C6-REMOVE ... answers a system/hash ZERO_HASH (entity " ^ name ^ ")") removed;
       check ("C6-REMOVE ... the binding is gone (entity " ^ name ^ ")") (Store.hash_at st ~path = None);
       check ("C6-REMOVE ... the entity remains in the content store (entity " ^ name ^ ")")
         (Store.get_by_hash st t.Model.hash <> None);

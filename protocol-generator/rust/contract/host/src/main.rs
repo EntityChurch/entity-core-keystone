@@ -293,9 +293,14 @@ fn install_fixtures(peer: &Arc<Peer>) -> Result<(), String> {
         |ctx: &HandlerContext<'_>| {
             let n = ctx.params().and_then(|p| p.field("n").cloned()).unwrap_or(Value::UInt(0));
             let marker = Entity::make("contract/event-marker", model::map(vec![("n", n)]));
-            let r = ctx.dispatch_execute(
-                LocalExecute::new("system/tree", "put", put_request(&marker)).with_target("app/contract/events/sub"),
-            );
+            // FIXTURE-HOST §2.7: the caller's capability, SUPPLIED (core 0.8.4.20 -C row 64:
+            // a sub-dispatch that supplies nothing runs under the handler's grant).
+            let mut req =
+                LocalExecute::new("system/tree", "put", put_request(&marker)).with_target("app/contract/events/sub");
+            if let Some(c) = ctx.caller_capability() {
+                req = req.with_capability(c.clone());
+            }
+            let r = ctx.dispatch_execute(req);
             HandlerResult::ok(status_code(&r))
         },
     )

@@ -783,14 +783,16 @@ spec = describe "post-0.8.3.30 C DRAFT 7: a signature means what its math says; 
   -- §6.3: "When `entity` is absent or null: removes the binding at the path. The
   -- entity remains in the content store." An unbound path -> 404 not_found
   -- (A-K41-1, the reference's reading). PLANT: the v0.8.0 400 unexpected_params.
+  -- core 0.8.4.20 §6.3 *put's result* (-M): a removal answers system/hash ZERO_HASH
+  -- (33 x 0x00). BEFORE (until 2026-12-21): system/tree/put-result {removed: true}.
   describe "TR (§6.3): tree:put with entity absent or null removes the binding" $
-    it "(TR1) entity absent and entity null: 200 removed:true, unbound, T still in the content store; again on the unbound path -> 404 not_found" $ do
+    it "(TR1) entity absent and entity null: 200 system/hash ZERO_HASH, unbound, T still in the content store; again on the unbound path -> 404 not_found" $ do
       h <- newH False
       let t = targetE "tr1"
           rel = "test/remove/" <> hexOf (entHash t)
           putParams prm = do
             r <- callAs h (capFor h covering) [] "system/tree" "put" prm (Just (treeGetResource [relPath h rel] []))
-            pure (rStatus r, rCode r, rResult r >>= \e -> if entType e == "system/tree/put-result" then field e "removed" else Nothing)
+            pure (rStatus r, rCode r, rResult r >>= \e -> if entType e == "system/hash" then Just (entData e) else Nothing)
           run prm = do
             bindAt h rel t
             a <- putParams prm
@@ -799,4 +801,4 @@ spec = describe "post-0.8.3.30 C DRAFT 7: a signature means what its math says; 
             b <- putParams prm
             pure (a, bound, inStore, b)
       rs <- mapM run [makeEntity "primitive/any" (VMap []), makeEntity "primitive/any" (VMap [(VText "entity", VNull)])]
-      rs `shouldBe` replicate 2 ((200, Nothing, Just (VBool True)), Nothing, True, (404, Just "not_found", Nothing))
+      rs `shouldBe` replicate 2 ((200, Nothing, Just (VBytes (BS.replicate 33 0))), Nothing, True, (404, Just "not_found", Nothing))

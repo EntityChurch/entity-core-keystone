@@ -1454,6 +1454,20 @@ static void tree_get(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
     outcome_ok(out, e);
 }
 
+/* core 0.8.4.20 §6.3 *`put`'s result* (`-M`): a `put` that succeeds answers a `system/hash` whose
+ * `data` IS the hash now bound at the path (a byte string, never a map carrying it): the written
+ * entity's content_hash, or ZERO_HASH (§1.2) after a removal. BEFORE (until 2026-12-21): `{hash: h}`
+ * for a write and `system/tree/put-result {removed: true}` for a removal. */
+static void put_result(ec_outcome *out, const uint8_t bound[33])
+{
+    ec_entity *r = NULL;
+    if (ec_entity_make_owning("system/hash", ec_bytes(bound, 33), &r) == EC_OK) {
+        outcome_ok(out, r);
+    } else {
+        outcome_err(out, 500, "internal_error", NULL);
+    }
+}
+
 static void tree_put(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
 {
     bool absent = false;
@@ -1522,23 +1536,12 @@ static void tree_put(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
             outcome_err(out, 404, "not_found", path);
         } else {
             ec_store_unbind(p->store, path);
-            ec_value *m = ec_map();
-            ec_entity *r = NULL;
-            if (kv(m, "removed", ec_bool(true)) && ec_entity_make_owning("system/tree/put-result", m, &r) == EC_OK) {
-                outcome_ok(out, r);
-            } else {
-                outcome_err(out, 500, "internal_error", NULL);
-            }
+            static const uint8_t zero_hash[33] = {0};
+            put_result(out, zero_hash);
         }
     } else {
         ec_store_bind(p->store, path, entity);
-        ec_value *m = ec_map();
-        ec_entity *r = NULL;
-        if (kv(m, "hash", ec_bytes(entity->hash, 33)) && ec_entity_make_owning("system/hash", m, &r) == EC_OK) {
-            outcome_ok(out, r);
-        } else {
-            outcome_err(out, 500, "internal_error", NULL);
-        }
+        put_result(out, entity->hash);
     }
     ec_entity_unref(entity);
     free(current);

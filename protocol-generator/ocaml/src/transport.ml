@@ -493,7 +493,8 @@ let serve_established (peer : Peer.t) (io : io) (conn : Peer.conn) ~(address : s
   Peer.record_connection peer conn ~session:(session_id conn) ~address ~status:"active";
   live_add io conn;
   let on_execute env =
-    let resp = try Peer.dispatch peer conn env with _ -> Peer.internal_error_response env in
+    let resp = Option.map (Peer.with_responder_identity peer conn env.Model.root)
+      (try Peer.dispatch peer conn env with _ -> Peer.internal_error_response env) in
     match resp with Some resp -> (try respond io ~request:(Model.envelope_name env) resp with _ -> ()) | None -> ()
   in
   let on_other env =
@@ -633,7 +634,8 @@ let serve_connection (peer : Peer.t) ?(binding = Session.Ecs) ?(address = "") (f
                       (Option.value ~default:"-" (Model.text_field env.Model.root "operation"));
                     ended ()
                 | env ->
-                    let resp = try Peer.dispatch peer conn env with _ -> Peer.internal_error_response env in
+                    let resp = Option.map (Peer.with_responder_identity peer conn env.Model.root)
+      (try Peer.dispatch peer conn env with _ -> Peer.internal_error_response env) in
                     decided ~accepted:conn.Peer.established;
                     (match resp with
                      | Some r -> (try respond io ~request:(Model.envelope_name env) r with _ -> ())
@@ -857,7 +859,8 @@ let dial ?(binding = Session.Ecs) (peer : Peer.t) ~(port : int) ?(host = Unix.in
       let on_execute env =
         if not conn.Peer.established then Session.close_transport s
         else
-          let resp = try Peer.dispatch peer conn env with _ -> Peer.internal_error_response env in
+          let resp = Option.map (Peer.with_responder_identity peer conn env.Model.root)
+      (try Peer.dispatch peer conn env with _ -> Peer.internal_error_response env) in
           match resp with Some r -> (try respond io ~request:(Model.envelope_name env) r with _ -> ()) | None -> ()
       in
       let on_other env =

@@ -5,8 +5,8 @@
   "rc": 0,
   "seconds": 45,
   "oracle_commit": "97833e33746c99320ecc70fa96667b4ff09697d4",
-  "tree_digest": "d385f3d16939af0d86e4bef8dd3f3d7c73d98b497c4e924deb97bf199b7dee0f",
-  "taken_at": "2026-12-22T00:18:54Z",
+  "tree_digest": "f7e83b2369c75780a74d5f1267d3d1172de2cb08219b7802390870bc368e8041",
+  "taken_at": "2026-12-22T12:05:02Z",
   "log_tail": [
     "selftest: all 3503 uncovered-range checks PASS"
   ]

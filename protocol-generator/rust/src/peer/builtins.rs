@@ -125,6 +125,15 @@ fn admit_put(v: &Value) -> Result<Entity, Outcome> {
     Ok(Entity { typ, data, hash: carried })
 }
 
+/// core 0.8.4.20 §6.3 *`put`'s result* (`-M`): a `put` that succeeds answers a `system/hash` whose
+/// `data` IS the hash now bound at the path (a byte string, never a map carrying it): the written
+/// entity's `content_hash`, or `ZERO_HASH` (§1.2) after a removal. It is the value a following
+/// conditional `put` names in `expected_hash`. BEFORE (until 2026-12-21): `{hash: h}` for a write and
+/// `system/tree/put-result {removed: true}` for a removal.
+fn put_result(bound: &[u8]) -> Entity {
+    Entity::make("system/hash", Value::Bytes(bound.to_vec()))
+}
+
 // ── §6.3 the tree handler ─────────────────────────────────────────────────────
 
 /// §6.3 `check_caller_path`: the principal's capability (its patterns in its granter's
@@ -368,11 +377,11 @@ impl Peer {
                     return err_out(404, "not_found", Some(&path));
                 }
                 self.store.unbind_with_context(&path, ec);
-                ok(Entity::make("system/tree/put-result", model::map(vec![("removed", Value::Bool(true))])))
+                ok(put_result(&[0u8; 33]))
             }
             Some(e) => {
                 self.store.bind_with_context(&path, &e, ec);
-                ok(Entity::make("system/hash", model::map(vec![("hash", Value::Bytes(e.hash))])))
+                ok(put_result(&e.hash))
             }
         }
     }

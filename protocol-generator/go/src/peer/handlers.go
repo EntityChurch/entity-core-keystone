@@ -968,7 +968,7 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 			return errOutcome(404, "not_found", path)
 		}
 		halted := p.store.UnbindReport(path)
-		return haltAware(okOutcome(mustEntity("system/tree/put-result", cbor.NewMap(cbor.Entry("removed", cbor.Bool(true))))), halted)
+		return haltAware(okOutcome(putResult(make([]byte, 33))), halted)
 	}
 	// (Revision 12: a `put` under system/peer/… — the former S-9 revocations/ and deny/
 	// subtrees — is an ordinary authorized write of an entity with no type-specific
@@ -984,7 +984,7 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	// the content store so the slot check could resolve it, and bindCarriedSignatures
 	// bound every verifying signature `included` carried over the put entity.
 	halted := p.store.BindReport(path, entity)
-	return haltAware(okOutcome(mustEntity("system/hash", cbor.NewMap(cbor.Entry("hash", cbor.Bytes(entity.Hash))))), halted)
+	return haltAware(okOutcome(putResult(entity.Hash)), halted)
 }
 
 // haltAware is -K DRAFT 2 K7 (§6.10): a registered Phase 1 consumer that fails after the
@@ -2167,4 +2167,13 @@ func allHexLower(s string) bool {
 		}
 	}
 	return true
+}
+
+
+// putResult is core 0.8.4.20 §6.3 *put's result* (-M): a `put` that succeeds answers a `system/hash`
+// whose `data` IS the hash now bound at the path (a byte string, never a map carrying it): the
+// written entity's content_hash, or ZERO_HASH (§1.2) after a removal. BEFORE (until 2026-12-21):
+// `{hash: h}` for a write and `system/tree/put-result {removed: true}` for a removal.
+func putResult(bound []byte) Entity {
+	return mustEntity("system/hash", cbor.Bytes(bound))
 }

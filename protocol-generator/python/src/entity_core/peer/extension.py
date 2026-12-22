@@ -336,7 +336,10 @@ class HandlerContext:
         """Dispatch a LOCAL EXECUTE in-process through the same §6.6 resolution, §5.2
         ``check_permission`` and body selection a wire EXECUTE takes.
 
-        ``capability`` defaults to the caller's.  Admissible: the caller's capability, this
+        ``capability`` defaults to this handler's own grant (core 0.8.4.20 §6.2, §5.2 state (b),
+        ``-C`` row 64), never the caller's: a handler acting for its caller supplies the caller's
+        verified capability; with no grant and none supplied the answer is
+        ``403 capability_denied``.  Admissible: the caller's capability, this
         handler's grant, or a token this peer issued (signature at the §3.5 pointer,
         in bounds, unrevoked); anything else answers ``403 capability_denied``.  Nothing is
         escalated past the capability used.  ``target`` is shorthand for

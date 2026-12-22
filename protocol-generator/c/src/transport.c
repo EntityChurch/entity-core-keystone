@@ -569,6 +569,9 @@ typedef struct dispatch_job {
     conn_inflight *busy;         /* NULL on a client session (no reaper frees it) */
 } dispatch_job;
 
+static void add_responder_identity(ec_envelope *resp, const ec_entity *root, const ec_entity *session_peer,
+                                   ec_entity *me);
+
 static void *dispatch_thread(void *arg)
 {
     dispatch_job *j = arg;
@@ -579,6 +582,7 @@ static void *dispatch_thread(void *arg)
     uint8_t name[33];
     bool named = ec_env_name(j->env, name) == EC_OK;
     if (ec_peer_dispatch(j->peer, j->conn, j->env, &resp) == EC_OK && resp) {
+        add_responder_identity(resp, j->env->root, j->conn->remote_peer, ec_peer_identity(j->peer)->peer_entity);
         write_response(j->io, resp, named ? name : NULL);
         ec_env_free(resp);
     }
@@ -639,7 +643,24 @@ static void refuse_pre_admission(ec_io *io, const char *request_id, ec_status ca
 
 /* A coded 400 refusal (`code`) for a frame that PASSED the boundary: it names the envelope
  * by `request` (§4.11). */
-static void refuse_named(ec_io *io, const ec_envelope *env, const char *code, const char *message)
+/* core 0.8.4.20 §3.3 *The responder's identity* (`-M`): a response that carries `request` and
+ * answers a request whose `author` is not the session's peer carries the responder's identity
+ * entity in `included` — the `202`, and every refusal from member types on. A refusal judged
+ * before member types is the session peer's own. The responder decides from its own state: a
+ * request with no readable `author`, or a session with no peer yet, is not another author's. */
+static void add_responder_identity(ec_envelope *resp, const ec_entity *root, const ec_entity *session_peer,
+                                   ec_entity *me)
+{
+    size_t n = 0;
+    const uint8_t *a = ec_ent_bytes(root, "author", &n);
+    if (resp && a && n == 33 && session_peer && me && memcmp(a, session_peer->hash, 33) != 0) {
+        (void)ec_env_add(resp, me);
+    }
+}
+
+/* `session_peer`/`me` are given from member types on (§3.3 *The responder's identity*); NULL before. */
+static void refuse_named(ec_io *io, const ec_envelope *env, const char *code, const char *message,
+                         const ec_entity *session_peer, ec_entity *me)
 {
     uint8_t name[33];
     const char *rid = ec_text_of(ec_ent_field(env->root, "request_id"));
@@ -647,6 +668,7 @@ static void refuse_named(ec_io *io, const ec_envelope *env, const char *code, co
     ec_envelope *out = NULL;
     if (ec_env_name(env, name) == EC_OK && ec_error_result(code, message, &err) == EC_OK &&
         ec_make_response(rid ? rid : "", 400, err, &root) == EC_OK && ec_env_new(root, &out) == EC_OK) {
+        add_responder_identity(out, env->root, session_peer, me);
         write_response(io, out, name);
     }
     ec_env_free(out);
@@ -714,10 +736,12 @@ static bool established_loop(reader_args *ra)
         if (strcmp(env->root->type, "system/protocol/execute/response") == 0) {
             demux_route(ra->io, env);   /* takes ownership */
         } else if (strcmp(env->root->type, "system/protocol/execute") != 0) {
-            refuse_named(ra->io, env, "invalid_request", "root entity is neither EXECUTE nor EXECUTE_RESPONSE");
+            refuse_named(ra->io, env, "invalid_request", "root entity is neither EXECUTE nor EXECUTE_RESPONSE",
+                         NULL, NULL);
             ec_env_free(env);
         } else if ((mt_code = ec_member_types_refusal(env->root)) != NULL) {
-            refuse_named(ra->io, env, mt_code, "member types");   /* §5.2 step 1a */
+            refuse_named(ra->io, env, mt_code, "member types",   /* §5.2 step 1a */
+                         ra->conn->remote_peer, ec_peer_identity(ra->peer)->peer_entity);
             ec_env_free(env);
         } else {
             /* §4.8: dispatch the inbound EXECUTE on its OWN thread so the reader keeps

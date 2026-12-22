@@ -132,7 +132,8 @@ Name `context`; operations `echo`, `budget`.
 ### 2.7 `app/contract/dispatch` — `context.dispatch`, `event.context`
 
 Name `dispatch`; operation `put_as_caller`. A local dispatch of `system/tree` `put` under **the
-caller's** capability (the default) of `{type: "contract/event-marker", data: {n: params.n}}` at
+caller's** capability, **supplied explicitly** by the body (core 0.8.4.20 §6.2, §5.2 state (b): a
+local dispatch that supplies none runs under the handler's own grant, never the caller's), of `{type: "contract/event-marker", data: {n: params.n}}` at
 target `app/contract/events/sub`. Result `{status, code}` of the sub-dispatch.
 
 ### 2.8 `app/contract/authz` — `authority.path_permission`

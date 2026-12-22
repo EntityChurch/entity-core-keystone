@@ -43,7 +43,7 @@ copies rather than of the upstream corpora.
 | `type-registry/type-registry-vectors.diag` | `1b0ddf3a91cdeec3e085da195497904c32d775d49201940dbaf13ff09883a880` |
 | `type-registry/type-registry-shapes.json` | `15cc691705373e63198b4f6fd6a72d27ae46339f21ea67e35987c483ca481b29` |
 | `type-registry/type-registry-core-vectors.cbor` | `baa0324ffee685c9256a8a514f4707dc740128bff091b3b3f0598799ac89e60b` |
-| `type-registry/type-registry-core-vectors.diag` | `6442ea14aba9d37792fa6076e3350c13208fcc307cccaaa1e4b5c70534a6bced` |
+| `type-registry/type-registry-core-vectors.diag` | `bbf59b90216c02a2640a7f6a2208d1f40f076ccb697ee56faeeb43a854590e24` |
 | `type-registry/type-registry-core-shapes.json` | `0f012f8c6ae1d1c0a168f55987e33ef4eeb28162e01f462dfa2d460973f3e043` |
 | `session/session-vectors.json` | `f1e144462ce69a75a719180fb3fe8ed9b5761ce8d1da368afd1f143ec081ad32` |
 

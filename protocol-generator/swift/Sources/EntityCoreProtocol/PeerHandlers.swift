@@ -724,9 +724,11 @@ extension Peer {
                     return try errorResponse(requestID: requestID, status: 409, code: "hash_mismatch")
                 }
             }
-            // The removal (§6.3). The result shape and an unbound path are not stated in core;
-            // this follows the reference (404 not_found; `system/tree/put-result {removed: true}`)
-            // and is logged (SPEC-AMBIGUITY-LOG, A-K41-1). `unbind` fires the tree "deleted" event.
+            // The removal (§6.3): an unbound path is `404 not_found`; the result is core 0.8.4.20
+            // §6.3's *put's result* (-M), the hash now bound there, ZERO_HASH (§1.2), as a
+            // `system/hash`. BEFORE (until 2026-12-22): the reference's `system/tree/put-result
+            // {removed: true}`, logged (SPEC-AMBIGUITY-LOG, A-K41-1) while core did not state it.
+            // `unbind` fires the tree "deleted" event.
             guard let entity = admitted else {
                 guard await store.isBound(path: canon) else {
                     return try errorResponse(requestID: requestID, status: 404, code: "not_found")
@@ -735,7 +737,7 @@ extension Peer {
                 // read failed … never an answer of absence (`404`)"): a failed unbind is `500
                 // storage_error`, and the binding stays. K7: a Phase 1 consumer that halts after
                 // the commit makes it `207`, the binding removed.
-                let removedResult = try Model.make(type: "system/tree/put-result", fields: [("removed", .bool(true))])
+                let removedResult = try Model.make(type: "system/hash", data: .bytes([UInt8](repeating: 0, count: 33)))
                 switch await store.unbind(path: canon) {
                 case .failed:
                     return try errorResponse(requestID: requestID, status: 500, code: "storage_error")

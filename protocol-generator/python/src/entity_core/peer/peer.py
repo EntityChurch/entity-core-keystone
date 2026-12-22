@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import capability as capmod
+from .capability import check_path_permission as _check_path_permission
 from .capability import (
     ALLOW,
     AUTHN_FAIL,
@@ -996,7 +997,11 @@ class Peer:
         depth = parent._depth + 1
         if depth > MAX_LOCAL_DISPATCH_DEPTH:
             return Outcome.err(429, "bounds_exceeded", "local dispatch depth exceeds the peer's bound")
-        cap = capability if capability is not None else parent.caller_capability
+        # core 0.8.4.20 §6.2 / §5.2 state (b) / §6.8 (-C row 64): the sub-dispatch's authority is
+        # the capability the dispatching handler supplied, else its own grant -- never the
+        # propagated caller capability. No grant and nothing supplied is state (c): 403.
+        # BEFORE (until 2026-12-21): nothing supplied fell back to the caller's capability.
+        cap = capability if capability is not None else parent.handler_grant
         if cap is None:
             return Outcome.err(403, "capability_denied", "no capability for local dispatch")
         if not self._local_capability_admissible(parent, cap):
@@ -1015,6 +1020,21 @@ class Peer:
             )
         if self._strip_local(path) == "system/protocol/connect":
             return Outcome.err(400, "invalid_request", "the connect handler serves a connection, not a local dispatch")
+        # core 0.8.4.20 §6.1, §6.8 row 1 (-C row 70): an entity-native handler acting on its
+        # caller's behalf (it supplied the caller's capability) is ceilinged by ITS serve bound --
+        # max_scope when declared, else its own grant -- on every path the act names, in the
+        # local frame, never type-tested (row 65). BEFORE (until 2026-12-21): only the caller's
+        # capability bounded it.
+        cc = parent.caller_capability
+        if cc is not None and cc.hash == cap.hash and self._is_entity_native(parent.pattern):
+            bound = self.serve_bound(parent.pattern)
+            if bound is None:
+                return Outcome.err(403, "capability_denied", "the handler has no serve bound")
+            target_pattern = self._strip_local(self._resolve_handler(path) or "")
+            targets = resource.get("targets") if isinstance(resource, dict) else None
+            paths = [t for t in targets if isinstance(t, str)] if isinstance(targets, list) else []
+            if not all(grants_allow(operation, t, bound, target_pattern, self.local_peer) for t in paths or [path]):
+                return Outcome.err(403, "capability_denied", "outside the handler's serve bound")
         request_id = f"{parent.request_id}/local-{next(self._local_counter)}"
         author = parent.author if parent.author is not None else self.identity.identity_hash
         exec_e = make_execute(
@@ -1270,6 +1290,15 @@ class Peer:
         self.store.bind("/" + local + "/system/capability/grants/" + pattern, token)
         self.store.bind("/" + local + "/system/signature/" + token.hash.hex(), sig)
 
+    def _is_entity_native(self, pattern: str) -> bool:
+        """§6.1: a handler whose body is an expression the peer evaluates -- its entity names
+        an ``expression_path`` and no language-native body is installed for it."""
+        rel = self._strip_local(pattern)
+        if rel in self.handlers or rel in self._registrations:
+            return False
+        he = self.store.get_at("/" + self.local_peer + "/" + rel)
+        return he is not None and he.field("expression_path") is not None
+
     def serve_bound(self, pattern: str) -> list | None:
         """§6.3's serve bound: the handler entity's ``max_scope``, else its own grant's
         ``grants``; ``None`` when neither exists."""
@@ -1367,3 +1396,9 @@ def _stored_entry_decodes(e: Entity) -> bool:
     if e.type == "system/capability/token":
         return opt("minted_under", (bytes, bytearray))
     return False
+
+
+def grants_allow(operation: str, path: str, grants: list, handler_pattern: str, local_peer: str) -> bool:
+    """§6.3 ``grants_allow`` (row 65): ``grants`` matched in the local frame, never type-tested."""
+    return _check_path_permission(operation, path, Entity.make("system/capability/token", {"grants": grants}),
+                                  handler_pattern, local_peer)

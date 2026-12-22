@@ -422,6 +422,71 @@ fn wire_register_entity_native(rig: &mut Rig, pattern: &str, body_path: &str, bo
     assert_eq!(status(&r), 200, "register: {:?}", r.root);
 }
 
+/// core 0.8.4.20 -C row 70: an evaluator whose body puts, on its caller's behalf (the caller's
+/// capability supplied), at the expression's `target`. Answers the sub-dispatch's status.
+struct PutAsCaller;
+
+impl ExpressionEvaluator for PutAsCaller {
+    fn evaluate(&self, req: &ExpressionRequest<'_>, ctx: &HandlerContext<'_>) -> Option<HandlerResult> {
+        if req.expression.typ != "test/put-as-caller" {
+            return None;
+        }
+        let at = req.expression.text_field("target")?.to_string();
+        let body = any(vec![("v", Value::UInt(1))]);
+        let put = Entity::make("system/tree/put-request", model::map(vec![("entity", body.to_cbor())]));
+        let mut l = LocalExecute::new("system/tree", "put", put).with_target(&at);
+        if let Some(c) = ctx.caller_capability() {
+            l = l.with_capability(c.clone());
+        }
+        let r = ctx.dispatch_execute(l);
+        Some(HandlerResult::ok(any(vec![("status", Value::UInt(r.status))])))
+    }
+}
+
+fn register_scoped_entity_native(rig: &mut Rig, pattern: &str, target_path: &str, max_scope: bool) {
+    let body_path = format!("app/bodies/{}", pattern.replace('/', "-"));
+    let body = Entity::make("test/put-as-caller", model::map(vec![("target", model::text(target_path))]));
+    let put = Entity::make("system/tree/put-request", model::map(vec![("entity", body.to_cbor())]));
+    assert_eq!(status(&rig.exec("system/tree", "put", put, Some(target(&body_path)))), 200);
+    let g = seed_policy::grant(&["system/tree"], &["app/g/*"], &["put"], None);
+    let m = seed_policy::grant(&["system/tree"], &["app/m/*"], &["put"], None);
+    let mut manifest = vec![
+        ("name", model::text(pattern)),
+        ("expression_path", model::text(&body_path)),
+        ("internal_scope", Value::Array(vec![g])),
+    ];
+    if max_scope {
+        manifest.push(("max_scope", Value::Array(vec![m])));
+    }
+    let req = Entity::make("system/handler/register-request", model::map(vec![("manifest", model::map(manifest))]));
+    let r = rig.exec("system/handler", "register", req, Some(target(&format!("system/handler/{pattern}"))));
+    assert_eq!(status(&r), 200, "register: {:?}", r.root);
+}
+
+#[test]
+fn row70_an_entity_native_handlers_caller_behalf_act_is_ceilinged_by_its_serve_bound() {
+    // core 0.8.4.20 §6.1, §6.8 row 1 (-C row 70, with row 65). Own grant G = app/g/*,
+    // max_scope M = app/m/*, the caller's capability covers everything.
+    // (1) a caller-behalf put inside M and outside G -> admitted (the ceiling is M, untyped);
+    // (2) control: a path the caller covers and M does not -> refused;
+    // (3) control: the same handler with no max_scope, inside M -> refused (the ceiling is G).
+    // PLANT: without the ceiling, (2) and (3) answer 200.
+    let responder = open_peer(162);
+    responder.set_expression_evaluator(Some(Arc::new(PutAsCaller)));
+    let mut rig = connect(responder.clone(), 163);
+    register_scoped_entity_native(&mut rig, "app/r70in", "app/m/x", true);
+    register_scoped_entity_native(&mut rig, "app/r70out", "app/c/x", true);
+    register_scoped_entity_native(&mut rig, "app/r70nomax", "app/m/y", false);
+    let sub = |rig: &mut Rig, h: &str| result(&rig.exec(h, "run", any(vec![]), None)).uint_field("status");
+    assert_eq!(sub(&mut rig, "app/r70in"), Some(200));
+    assert_eq!(sub(&mut rig, "app/r70out"), Some(403));
+    assert_eq!(sub(&mut rig, "app/r70nomax"), Some(403));
+    let l = &responder.local_peer;
+    assert!(responder.store.get_at(&format!("/{l}/app/m/x")).is_some());
+    assert!(responder.store.get_at(&format!("/{l}/app/c/x")).is_none());
+    assert!(responder.store.get_at(&format!("/{l}/app/m/y")).is_none());
+}
+
 #[test]
 fn h7_the_built_in_floor_answers_first_and_the_evaluator_takes_the_fallback() {
     let responder = open_peer(46);
@@ -533,6 +598,7 @@ fn inner(env: &Envelope) -> (u64, String) {
 
 #[test]
 fn local_dispatch_runs_the_normal_path_under_the_callers_capability() {
+    // The handler supplies its verified caller's capability (core 0.8.4.20 -C row 64 arm (b)).
     let responder = open_peer(50);
     let seen: Arc<Mutex<Vec<Option<Vec<u8>>>>> = Arc::new(Mutex::new(vec![]));
     let sink = seen.clone();
@@ -541,7 +607,7 @@ fn local_dispatch_runs_the_normal_path_under_the_callers_capability() {
             sink.lock().unwrap().push(ev.context.as_ref().and_then(|c| c.author.clone()));
         }
     });
-    responder.install_handler(tree_put_handler(|_| None)).unwrap();
+    responder.install_handler(tree_put_handler(|ctx| ctx.caller_capability().cloned())).unwrap();
     let mut rig = connect(responder.clone(), 51);
     let r = rig.exec("app/apply", "store", any(vec![]), None);
     assert_eq!(status(&r), 200);
@@ -558,8 +624,8 @@ fn local_dispatch_runs_the_normal_path_under_the_callers_capability() {
 #[test]
 fn local_dispatch_does_not_escalate_past_the_callers_grant() {
     // The caller may reach app/apply but holds no tree:put. The handler's sub-dispatch
-    // runs under the caller's capability, so it is refused — the §6.8 rule that a
-    // handler cannot launder the caller into authority the caller lacks.
+    // runs under the caller's capability, which it supplies, so it is refused — the §6.8
+    // rule that a handler cannot launder the caller into authority the caller lacks.
     let named = |peer: &Peer| SeedPolicyEntry {
         key: hex(&peer.identity.identity_hash),
         grants: vec![seed_policy::grant(&["app/apply"], &["*"], &["store"], None)],
@@ -570,10 +636,30 @@ fn local_dispatch_does_not_escalate_past_the_callers_grant() {
     });
     let policy = SeedPolicy::of(seed_policy::discovery_floor(), vec![named(&initiator_identity)]);
     let responder = peer_with(52, PeerConfig::default().seed_policy(policy));
-    responder.install_handler(tree_put_handler(|_| None)).unwrap();
+    responder.install_handler(tree_put_handler(|ctx| ctx.caller_capability().cloned())).unwrap();
     let mut rig = connect(responder.clone(), 53);
     let r = rig.exec("app/apply", "store", any(vec![]), None);
     assert_eq!(status(&r), 200, "the caller may reach the handler: {:?}", r.root);
+    assert_eq!(inner(&r), (403, "capability_denied".into()));
+    assert!(responder
+        .store
+        .get_at(&format!("/{}/app/out/x", responder.local_peer))
+        .is_none());
+}
+
+#[test]
+fn local_dispatch_supplying_nothing_runs_under_the_handlers_grant_never_the_callers() {
+    // core 0.8.4.20 §6.2, §5.2 state (b), §6.8 (-C row 64 arm (a)): the caller's capability
+    // covers the put and the handler holds no grant. A sub-dispatch that supplies nothing
+    // runs under the handler's grant (none: state (c)), never the propagated caller
+    // capability, so it is refused and nothing is written. Control: arm (b), the same
+    // handler supplying the caller's capability, is admitted (the test above).
+    // PLANT: the pre-0.8.4.20 fallback to the caller's capability turns this 200.
+    let responder = open_peer(158);
+    responder.install_handler(tree_put_handler(|_| None)).unwrap();
+    let mut rig = connect(responder.clone(), 159);
+    let r = rig.exec("app/apply", "store", any(vec![]), None);
+    assert_eq!(status(&r), 200);
     assert_eq!(inner(&r), (403, "capability_denied".into()));
     assert!(responder
         .store
@@ -618,7 +704,12 @@ fn local_dispatch_bounds_depth_and_refuses_foreign_and_connect() {
             vec![OperationSpec::named("go")],
             move |ctx: &HandlerContext<'_>| {
                 d.fetch_add(1, Ordering::SeqCst);
-                ctx.dispatch_execute(LocalExecute::new("app/loop", "go", any(vec![])))
+                // The caller's capability, supplied (-C row 64: nothing supplied is the handler's grant).
+                let mut req = LocalExecute::new("app/loop", "go", any(vec![]));
+                if let Some(c) = ctx.caller_capability() {
+                    req = req.with_capability(c.clone());
+                }
+                ctx.dispatch_execute(req)
             },
         )))
         .unwrap();
@@ -629,12 +720,16 @@ fn local_dispatch_bounds_depth_and_refuses_foreign_and_connect() {
             "edges",
             vec![OperationSpec::named("go")],
             move |ctx: &HandlerContext<'_>| {
-                let f = ctx.dispatch_execute(LocalExecute::new(&foreign_tree, "get", any(vec![])));
-                let c = ctx.dispatch_execute(LocalExecute::new(
+                let as_caller = |req: LocalExecute| match ctx.caller_capability() {
+                    Some(c) => req.with_capability(c.clone()),
+                    None => req,
+                };
+                let f = ctx.dispatch_execute(as_caller(LocalExecute::new(&foreign_tree, "get", any(vec![]))));
+                let c = ctx.dispatch_execute(as_caller(LocalExecute::new(
                     "system/protocol/connect",
                     "hello",
                     any(vec![]),
-                ));
+                )));
                 HandlerResult::ok(any(vec![
                     ("foreign", Value::UInt(f.status)),
                     ("connect", Value::UInt(c.status)),

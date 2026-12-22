@@ -11416,8 +11416,8 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
 --   PCh  bind T, unbind, keep → 404 target_not_held while T is still in the content store;
 --        control: bound at a second path as well → 200. PLANT: `Store.held` reading the
 --        content store.
---   TPr  tree:put with `entity` absent and null removes the binding (200 put-result
---        {removed: true}; the entity stays in the content store; a `deleted` tree event);
+--   TPr  tree:put with `entity` absent and null removes the binding (200 system/hash
+--        ZERO_HASH, -M; put-result {removed: true} until 2026-12-22; the entity stays in the content store; a `deleted` tree event);
 --        an unbound path → 404 not_found (A-K41-1, the reference's reading); CAS still
 --        gates it. PLANT: the v0.8.0 `400 unexpected_params "put: missing entity"`.
 -- ════════════════════════════════════════════════════════════════════════════════
@@ -11461,15 +11461,17 @@ def c67Cases : IO (List (String × Bool × Bool)) := do
     EntityCore.Store.bind q.store (localAbs q rel) R
     events.set []
     let r ← r56Tree q "put" rel params
-    let removed := r.2.2.any (fun e => e.typ == "system/tree/put-result"
-      && (match field e "removed" with | some (.bool true) => true | _ => false))
+    -- core 0.8.4.20 §6.3 *put's result* (-M): a system/hash ZERO_HASH. BEFORE (until
+    -- 2026-12-22): system/tree/put-result {removed: true}.
+    let removed := r.2.2.any (fun e => e.typ == "system/hash"
+      && (match e.data with | .bytes b => baEq b zeroHash | _ => false))
     let gone := (← EntityCore.Store.hashAt q.store (localAbs q rel)).isNone
     let kept := (← EntityCore.Store.getByHash q.store R.hash).isSome
     let evs ← events.get
     let r2 ← r56Tree q "put" rel params
     let gone2 := (← EntityCore.Store.hashAt q.store (localAbs q rel)).isNone
     rows := rows ++ [
-      (s!"TPr put with entity {name} at a bound path -> 200 system/tree/put-result {"{"}removed: true{"}"} (got {r.1} {r.2.1})",
+      (s!"TPr put with entity {name} at a bound path -> 200 system/hash ZERO_HASH (got {r.1} {r.2.1})",
         r.1 == 200 && removed, true),
       (s!"TPr ... (entity {name}) the binding is gone", gone, true),
       (s!"TPr ... (entity {name}) the entity remains in the content store", kept, true),

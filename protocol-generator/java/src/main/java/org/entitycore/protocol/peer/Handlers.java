@@ -279,7 +279,11 @@ final class Handlers {
                 return Outcome.err(404, "not_found");
             }
             Store.Write w = peer.store().unbind(path, ctx);
-            return w == Store.Write.HALTED ? Outcome.status(207, Outcome.empty()) : Outcome.ok(Outcome.empty());
+            // core 0.8.4.20 §6.3 *put's result* (-M): a removal answers the hash now bound there,
+            // ZERO_HASH (§1.2: 0x00 then 32 bytes of 0x00), as a system/hash. BEFORE (until
+            // 2026-12-21): an empty primitive/any.
+            Entity zero = Entity.make("system/hash", V.b(new byte[33]));
+            return w == Store.Write.HALTED ? Outcome.status(207, zero) : Outcome.ok(zero);
         }
     }
 

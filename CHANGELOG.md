@@ -23,9 +23,22 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - **`protocol-generator/shared/spec-data/v0.8.4.15/` is removed; the vendored text is `v0.8.4.18/`.** Anything that
   pinned a file under `v0.8.4.15/` must read `v0.8.4.18/` instead (only `ENTITY-CORE-PROTOCOL.md` differs), or take the
   `0.8.4.15` text from the specification's own repository. `.release-removals` records its digest.
-- **Nine peers are built to `0.8.4.18`: tier M1's five (`go`, `haskell`, `lean`, `ocaml`, `swift`) and `python`, `c`,
+- **`protocol-generator/shared/spec-data/v0.8.4.18/` is removed; the vendored text is `v0.8.4.20/`.** Anything that
+  pinned a file under `v0.8.4.18/` must read `v0.8.4.20/` instead (only `ENTITY-CORE-PROTOCOL.md` differs), or take the
+  `0.8.4.18` text from the specification's own repository. `.release-removals` records its digest.
+- **Nine peers are built to `0.8.4.20`: tier M1's five (`go`, `haskell`, `lean`, `ocaml`, `swift`) and `python`, `c`,
   `rust` and `java`.** Each refuses a mint its caller's capability forbids, and the tokens it mints carry the delegation
   depth that remains. The other 37 remain at `0.8.2.31`, and `CONFORMANCE-MATRIX.md` says so for each.
+- **A `put` that removes a binding answers a `system/hash` of `ZERO_HASH` at all nine**, the value a following
+  conditional `put` names in `expected_hash`, as a write answers the hash it bound. Before, a removal answered
+  `system/tree/put-result {removed: true}`. A caller that read `removed` reads the type instead.
+- **A response to a request another identity authored carries the responder's `system/peer` in `included` at all
+  nine**, for the answer and for every refusal from member types on, so a caller can verify a carried request's answer
+  under the key its `audience` names. A request the session's peer authored is answered as before.
+- **At `rust` and `python`, an in-process sub-dispatch that supplies no capability runs under the dispatching
+  handler's own grant**, and is refused `403` when it has none; before, it ran under the capability of the request that
+  reached the handler. A handler acting for its caller supplies that capability explicitly, and an entity-native
+  handler doing so is also bounded by its own `max_scope` (its grant when it declares none).
 - **`python`, `c`, `rust` and `java` refuse a malformed `deliver_token` `400 invalid_request` before the signature is
   read**, as tier M1 already did; before, `java` ignored it and the other three answered `401`.
 - **The generated Java peer's API changed when it was rebuilt from the `0.8.4.15` text.** Its codec and crypto
@@ -54,6 +67,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
   newest first. Every value is derived from the peers' committed reports, the file is recomputed and compared on every
   lint, and `CONFORMANCE-MATRIX.md` stays the prose companion and wins on any disagreement. Its `schema` field changes
   if its shape ever breaks.
+- **`protocol-generator/shared/spec-data/v0.8.4.20/`: the specification text frozen for the next cut.** Core
+  `0.8.4.20` and `ENTITY-NATIVE-TYPE-SYSTEM` `4.17`, which fold the response-identity, `put`-answer, `validate` and
+  `renew` rules and fourteen corrections to the dispatch-authority rules. Its `MANIFEST.md` lists what each obliges a
+  peer to change. `v0.8.4.18/` is retained while peers are still built to it.
 - **`protocol-generator/shared/spec-data/v0.8.4.18/`: the specification text with the delegated-mint rule folded.**
   `0.8.4.18` is `0.8.4.15` with three core amendments: which grant entry authorizes an access (no change a core-only
   peer can observe), wording on key pairs (no change), and the rule that a capability's delegation limits bind every

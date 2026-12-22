@@ -15,6 +15,7 @@ package peer
 // the channel's order (§6.11 (a′)). TCP_NODELAY is set on every connection (§7b).
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
@@ -543,7 +544,11 @@ func (io *transportIO) readLoop(onExecute func(Envelope)) {
 			// (DRAFT 6 §3a) as well as carrying its request_id.
 			if code := executeMemberTypesCode(env.Root); code != "" {
 				requestID, _ := env.Root.Text("request_id")
-				io.refusePreAdmission(requestID, env.Name(), 400, code)
+				resp := NewEnvelope(MakeResponse(requestID, 400, ErrorResult(code, "")))
+				if io.c != nil && io.signer != nil {
+					addResponderIdentity(&resp, env.Root, io.c.remotePeer, io.signer.peerEntity)
+				}
+				_ = io.writeResponse(resp, env.Name())
 				continue
 			}
 			io.inflight.Add(1)
@@ -565,11 +570,14 @@ func executeServer(p *Peer, c *conn, tio *transportIO) func(Envelope) {
 		defer func() {
 			if r := recover(); r != nil {
 				requestID, _ := env.Root.Text("request_id")
-				_ = tio.writeResponse(NewEnvelope(MakeResponse(requestID, 500, ErrorResult("internal_error", ""))), env.Name())
+				resp := NewEnvelope(MakeResponse(requestID, 500, ErrorResult("internal_error", "")))
+				addResponderIdentity(&resp, env.Root, c.remotePeer, p.identity.peerEntity)
+				_ = tio.writeResponse(resp, env.Name())
 			}
 		}()
 		resp, ok := p.dispatch(c, env)
 		if ok {
+			addResponderIdentity(&resp, env.Root, c.remotePeer, p.identity.peerEntity)
 			_ = tio.writeResponse(resp, env.Name())
 		}
 	}
@@ -1824,3 +1832,20 @@ func (cc *ClientConnection) Grant() (token Entity, chain []Entity) {
 
 // Send sends a prepared request envelope and awaits its response (no deadline).
 func (cc *ClientConnection) Send(req Envelope) (Envelope, bool) { return cc.send(req) }
+
+// addResponderIdentity is core 0.8.4.20 §3.3 *The responder's identity* (-M): a response that carries
+// `request` and answers a request whose `author` is not the session's peer carries the responder's
+// identity entity in `included` — the 202, and every refusal from member types on. A refusal judged
+// before member types is the session peer's own. The responder decides from its own state: a request
+// with no readable `author`, or a session with no peer yet, is not another author's.
+func addResponderIdentity(resp *Envelope, root Entity, sessionPeer Entity, me Entity) {
+	author, ok := root.Bytes("author")
+	if !ok || sessionPeer.Hash == nil || bytes.Equal(author, sessionPeer.Hash) {
+		return
+	}
+	if resp.Included == nil {
+		resp.Included = Included{}
+	}
+	resp.Included.Add(me)
+}
+
