@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """containers-gate.py — the offline invariants that keep every image buildable.
 
-An image nobody can rebuild is not a recipe, it is a local accident. Four properties
-decide whether a clean pull can build this tree, and all four are checkable without
+An image nobody can rebuild is not a recipe, it is a local accident. Five properties
+decide whether a clean pull can build this tree, and all five are checkable without
 touching the network, so they run in `make lint` rather than waiting for a release:
 
   1. NO ROLLING dnf NVR PINS. Fedora's repos keep only the current build of a package;
@@ -25,6 +25,12 @@ touching the network, so they run in `make lint` rather than waiting for a relea
      killer takes cc1plus. apl-toolchain failed exactly this way. Note the inversion:
      it gets WORSE on a bigger machine, so it is precisely the class an author does not
      hit and an adopter does.
+
+  5. THE C CODEC IS COPIED WITH ITS SIBLING spec/. entity-core-codec-ffi-c's CMakeLists reads
+     the DRAFT session header in place from ../spec, so a recipe that copies the codec source
+     alone stops compiling the day a source file includes that header. It broke two images
+     the same way (datalog-toolchain, then sqlite-toolchain at images-cold 2026-12-21), each
+     time only visible to a cold build. Keyed on the CMakeLists actually reading ../spec.
 
 What this gate CANNOT see: whether the pins still resolve, whether a pin group carries
 its version-locked siblings, and whether the thing actually builds. Those need the
@@ -109,6 +115,25 @@ def check(root: Path, quiet: bool = False) -> int:
                     f"\n    starts one compiler per HOST core inside --memory=4g and the OOM"
                     f"\n    killer takes cc1plus. Use `-j\"${{BUILD_JOBS}}\"` with ARG BUILD_JOBS=4.")
 
+    # 5 -- the C codec copied without the sibling spec/ its build reads in place
+    codec_cmake = root / "ffi-generator/c-abi/entity-core-codec-ffi-c/CMakeLists.txt"
+    if codec_cmake.exists() and "/../spec" in codec_cmake.read_text():
+        for cf in cfs:
+            copies = {}
+            for line in kp.logical_lines(cf.read_text()):
+                m = re.match(r"^\s*COPY\s+(?:--\S+\s+)*(\S+)\s+(\S+)\s*$", line)
+                if m:
+                    copies[m.group(1).rstrip("/")] = m.group(2).rstrip("/")
+            dest = copies.get("ffi-generator/c-abi/entity-core-codec-ffi-c")
+            if dest is None:
+                continue
+            want = dest.rsplit("/", 1)[0] + "/spec"
+            if copies.get("ffi-generator/c-abi/spec") != want:
+                fails.append(
+                    f"{cf.parent.name}: copies the C codec to {dest} without its sibling spec/"
+                    f"\n    the codec's CMakeLists reads entitycore_session_draft.h from ../spec;"
+                    f"\n    add `COPY ffi-generator/c-abi/spec {want}`")
+
     if fails:
         print(f"containers-gate: {len(fails)} problem(s)\n")
         for f in fails:
@@ -118,7 +143,7 @@ def check(root: Path, quiet: bool = False) -> int:
     if not quiet:
         print(f"containers-gate: OK -- {len(cfs)} images, "
               f"0 rolling pins, all bases digest-pinned, all downloads verified, "
-              f"parallelism bounded")
+              f"parallelism bounded, the C codec copied with its spec/")
     return 0
 
 

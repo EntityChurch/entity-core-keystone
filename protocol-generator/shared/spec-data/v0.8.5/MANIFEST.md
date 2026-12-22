@@ -1,13 +1,13 @@
-# spec-data v0.8.4.20 — Snapshot Manifest
+# spec-data v0.8.5 — Snapshot Manifest
 
-**Spec version:** Entity Core Protocol **0.8.4.20**: `0.8.4.18` with core `-M` folded at `0.8.4.19` (with Am. 1–5) and
-core `-C` rows 57–70 folded at `0.8.4.20` (with Am. 5–10). The fourth component marks moved text, not a release; the
-source states this text frozen for its cut, expected to be numbered `0.8.5`. Each version below was read from this
-snapshot, not assumed:
+**Spec version:** Entity Core Protocol **0.8.5**, the release cut of `0.8.4.20`: `0.8.4.18` with core `-M` folded at
+`0.8.4.19` (with Am. 1–5) and core `-C` rows 57–70 folded at `0.8.4.20` (with Am. 5–10). The cut strips the fourth
+component from the header and changes no other line of the text. Each version below was read from this snapshot, not
+assumed:
 
 | Document | Version |
 |---|---|
-| `ENTITY-CORE-PROTOCOL.md` | `0.8.4.20` |
+| `ENTITY-CORE-PROTOCOL.md` | `0.8.5` |
 | `ENTITY-CORE-CONFORMANCE-SUITE.md` | `1.4` |
 | `ENTITY-CBOR-ENCODING.md` | `1.18` |
 | `ENTITY-NATIVE-TYPE-SYSTEM.md` | `4.17` |
@@ -15,15 +15,13 @@ snapshot, not assumed:
 | `channels/ENTITY-CHANNEL-TLS13.md` | `1.3` |
 | `channels/ENTITY-CHANNEL-PLAIN.md` | `1.7` |
 
-**Snapshot type:** a verbatim, byte-for-byte copy. Each file was written with `git show 9be9b29:specs/<file>`, and the
+**Snapshot type:** a verbatim, byte-for-byte copy. Each file was written with `git show c063e09:specs/<file>`, and the
 written copy was hashed and compared against the source blob there before acceptance. All seven matched.
 
-**Five of seven are byte-identical to `v0.8.4.18`'s copies.** The core and the type system moved. **Diff by digest,
-never by header.**
+**Six of seven are byte-identical to `v0.8.4.20`'s copies.** The core file differs from it in its `**Version**` line
+alone. **Diff by digest, never by header.**
 
-**Supersedes:** `v0.8.4.18/` as the newest text. `v0.8.4.18/` is retained while peers are still built to it: the five
-M1 peers and `python`, `java`, `c` and `rust` (`tools/spec-pin-gate.py` RETAINED). It is deleted when the last of them
-moves.
+**Supersedes:** `v0.8.4.20/`, removed in the same change: every peer built to it is built to this text.
 
 ## Provenance
 
@@ -31,29 +29,31 @@ moves.
 |---|---|
 | Source repo | `entity-core-protocol` (sibling) |
 | Source path | `specs/` (and `specs/channels/`) |
-| Source ref | **`dev` @ `9be9b29`** (read 2026-12-21; `specs/` last changed at `23d6443`). Not on `master`; **no tag** |
-| Source subject | `readiness block current (…): core 0.8.4.20 and NTS 4.17 frozen for the cut, expected number 0.8.5` |
-| Read at | 2026-12-21 |
+| Source ref | **`dev` @ `c063e09`** (read 2026-12-22; `specs/` last changed there). Not on `master`; **no tag** yet |
+| Source subject | `release: cut 0.8.5 — the fourth component stripped from the spec header, and the CHANGELOG heading` |
+| Read at | 2026-12-22 |
 
 **A `dev` SHA is a convenience. The digests below identify this text.**
 
 ## Files
 
-| File | SHA-256 | vs `v0.8.4.18` |
+| File | SHA-256 | vs `v0.8.4.20` |
 |---|---|---|
-| `ENTITY-CORE-PROTOCOL.md` | `304338e21ae8ac10051eaf24795e2472bd8a990a153fff8063476438c4e582d0` | moved (`968d25c5…`): `0.8.4.18 → 0.8.4.20` |
+| `ENTITY-CORE-PROTOCOL.md` | `f911496a78353d2ee9efa97b37ddbf361c045704706eedafbdb6181a73cf0cfc` | moved (`304338e2…`): the version line only, `0.8.4.20 → 0.8.5` |
 | `ENTITY-CORE-CONFORMANCE-SUITE.md` | `002d6fe1e14eebc144bc75251fadc4e063fa5d1f85a153f7de4b970dcba544ef` | unchanged |
 | `ENTITY-CBOR-ENCODING.md` | `16107fd79dd7c21f47f81e729f38cd18a9add171d2ebe83a9001983f99c05f0b` | unchanged |
-| `ENTITY-NATIVE-TYPE-SYSTEM.md` | `1cdb6b36adf2285cae7febf5f20aba9b5abbed2f51dbbe1e8e442d8f3f65317b` | moved (`e91e96a0…`): `4.15 → 4.17` |
+| `ENTITY-NATIVE-TYPE-SYSTEM.md` | `1cdb6b36adf2285cae7febf5f20aba9b5abbed2f51dbbe1e8e442d8f3f65317b` | unchanged |
 | `channels/ENTITY-CHANNEL-ECS.md` | `19fb5db2fa7f2343c8dc5c017eacdc2d69f077325c1e9d2f3f59a65d1e07a647` | unchanged |
 | `channels/ENTITY-CHANNEL-TLS13.md` | `3b2cf07b5215aa664338ce8249a1b71d6f2197e263244a863e4c6075286c1e7f` | unchanged |
 | `channels/ENTITY-CHANNEL-PLAIN.md` | `c60f2588e514ffe2c47286019067d5abd2fa99ad0d4879f7bae41585346d7224` | unchanged |
 
 ## What this text obliges a generated peer to change
 
-Against `0.8.4.18`, which the nine `0.8.4.18` peers were built to. Each row says who depends on the obligation or who is
-protected by it (the `Counterparty` column is checked by `tools/verdict-gate.py` check 4). The rows follow the source's
-own list of what changes an answer on the wire; the text, not this table, is what a peer is built from.
+**Against `0.8.4.20`, nothing:** the two texts differ in their version line only. The rows below are what `0.8.5`
+obliges beyond `0.8.4.18`, kept so a peer arriving from `0.8.4.18` has the list; the nine peers built to `0.8.4.20`
+already carry every one. Each row says who depends on the obligation or who is protected by it (the `Counterparty`
+column is checked by `tools/verdict-gate.py` check 4). The rows follow the source's own list of what changes an answer
+on the wire; the text, not this table, is what a peer is built from.
 
 | where | obligation | Counterparty |
 |---|---|---|

@@ -26,6 +26,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - `tools/run-cohort-census.sh` reuses on-disk build artifacts by design (`NOBUILD=1` / build-only-if-missing) — invalid the moment source changes were verified inside an ISOLATED WORKTREE rather than the primary tree
 - Pin dnf packages to Koji, not just an exact NVR
 - AN IMAGE NOBODY REBUILDS FROM SCRATCH IS NOT A RECIPE, IT IS A LOCAL ACCIDENT — and the layer cache is what hides that from the machine that authored it
+- `short-name resolution enforced but cannot prompt without a TTY` MEANS THE LOCAL IMAGE IS GONE, NOT THAT A NAME IS WRONG
 
 ---
 
@@ -502,8 +503,18 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
     `.so` is absent.
 
   The common mechanism: the artifact or input survives locally, so nothing goes red until a FRESH tree builds.
-  ⇒ Candidate checks, not yet written: every lockfile a recipe passes `--locked` against must be a tracked file;
-  any `COPY` of a codec directory must carry `c-abi/spec` to the matching sibling path; and a peer's
+  ⇒ **(a) is GATED since 2026-12-22**: `containers-gate` check 5 refuses a recipe that copies the C codec without
+  `c-abi/spec` at the sibling path. It bit a second time first: `sqlite-toolchain` failed `images-cold` batch 2
+  (2026-12-21) exactly as `datalog` had. *Until then this read: "Candidate checks, not yet written: … any `COPY` of a
+  codec directory must carry `c-abi/spec` to the matching sibling path".* Still candidates: every lockfile a recipe
+  passes `--locked` against must be a tracked file; and a peer's
   `profile.toml` interpreter version must agree with its Containerfile `ARG` (`apl`'s docs claimed GNU APL 1.9 for
   two months after the image moved to 2.0).
-
+- **`Error: short-name resolution enforced but cannot prompt without a TTY` MEANS THE LOCAL IMAGE IS GONE, NOT THAT
+  A NAME IS WRONG (2026-12-22).** The harnesses name images `entity-core-keystone/<x>:latest` with no registry, so
+  when `localhost/entity-core-keystone/<x>` is absent podman tries to resolve the short name, cannot ask, and exits
+  `125`. The census reports it as `rc=125 STALE JSON — this run wrote NO report`, and `run-s2.sh` fails AFTER the
+  suite printed its pass line when only a SECOND image is missing (ocaml's KAT step needs `c-toolchain`). Measured
+  2026-12-22: every `localhost/entity-core-keystone/*` image had been removed from the host between sessions, by
+  nothing this repo ran. ⇒ `podman images | grep entity-core-keystone` before a measurement session; `make <image>`
+  rebuilds one (1–4 min each from the named caches, which survived). Never prune to "clean up"; it is not ours to do.

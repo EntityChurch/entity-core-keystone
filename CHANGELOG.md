@@ -23,10 +23,12 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - **`protocol-generator/shared/spec-data/v0.8.4.15/` is removed; the vendored text is `v0.8.4.18/`.** Anything that
   pinned a file under `v0.8.4.15/` must read `v0.8.4.18/` instead (only `ENTITY-CORE-PROTOCOL.md` differs), or take the
   `0.8.4.15` text from the specification's own repository. `.release-removals` records its digest.
-- **`protocol-generator/shared/spec-data/v0.8.4.18/` is removed; the vendored text is `v0.8.4.20/`.** Anything that
-  pinned a file under `v0.8.4.18/` must read `v0.8.4.20/` instead (only `ENTITY-CORE-PROTOCOL.md` differs), or take the
-  `0.8.4.18` text from the specification's own repository. `.release-removals` records its digest.
-- **Nine peers are built to `0.8.4.20`: tier M1's five (`go`, `haskell`, `lean`, `ocaml`, `swift`) and `python`, `c`,
+- **`protocol-generator/shared/spec-data/v0.8.4.18/` is removed; the vendored text is `v0.8.5/`.** Anything that
+  pinned a file under `v0.8.4.18/` must read `v0.8.5/` instead (only `ENTITY-CORE-PROTOCOL.md` and
+  `ENTITY-NATIVE-TYPE-SYSTEM.md` differ), or take the `0.8.4.18` text from the specification's own repository.
+  `.release-removals` records its digest. (`v0.8.4.20/`, the same text as `0.8.5` under its development number, existed
+  on the development branch only, and is removed with it.)
+- **Nine peers are built to `0.8.5`: tier M1's five (`go`, `haskell`, `lean`, `ocaml`, `swift`) and `python`, `c`,
   `rust` and `java`.** Each refuses a mint its caller's capability forbids, and the tokens it mints carry the delegation
   depth that remains. The other 37 remain at `0.8.2.31`, and `CONFORMANCE-MATRIX.md` says so for each.
 - **A `put` that removes a binding answers a `system/hash` of `ZERO_HASH` at all nine**, the value a following
@@ -67,10 +69,9 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
   newest first. Every value is derived from the peers' committed reports, the file is recomputed and compared on every
   lint, and `CONFORMANCE-MATRIX.md` stays the prose companion and wins on any disagreement. Its `schema` field changes
   if its shape ever breaks.
-- **`protocol-generator/shared/spec-data/v0.8.4.20/`: the specification text frozen for the next cut.** Core
-  `0.8.4.20` and `ENTITY-NATIVE-TYPE-SYSTEM` `4.17`, which fold the response-identity, `put`-answer, `validate` and
-  `renew` rules and fourteen corrections to the dispatch-authority rules. Its `MANIFEST.md` lists what each obliges a
-  peer to change. `v0.8.4.18/` is retained while peers are still built to it.
+- **`protocol-generator/shared/spec-data/v0.8.5/`: the released specification text.** Core `0.8.5` and
+  `ENTITY-NATIVE-TYPE-SYSTEM` `4.17`, which fold the response-identity, `put`-answer, `validate` and `renew` rules and
+  fourteen corrections to the dispatch-authority rules. Its `MANIFEST.md` lists what each obliges a peer to change.
 - **`protocol-generator/shared/spec-data/v0.8.4.18/`: the specification text with the delegated-mint rule folded.**
   `0.8.4.18` is `0.8.4.15` with three core amendments: which grant entry authorizes an access (no change a core-only
   peer can observe), wording on key pairs (no change), and the rule that a capability's delegation limits bind every

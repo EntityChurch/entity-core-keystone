@@ -480,17 +480,17 @@
       "run_exit": 0
     },
     {
-      "name": "local-dispatch-escalates-to-peer-authority",
+      "name": "local-dispatch-falls-back-to-caller-capability",
       "applied": true,
       "caught": true,
-      "expect_fail": [
-        "context.dispatch/no-escalation-refused"
+      "expect_fail": [],
+      "expect_local_fail": [
+        "test_row64_a_supplying_nothing_runs_under_the_handlers_grant_never_the_callers"
       ],
-      "expect_local_fail": [],
-      "red_cases": [
-        "context.dispatch/no-escalation-refused"
+      "red_cases": [],
+      "red_local_tests": [
+        "test_row64_a_supplying_nothing_runs_under_the_handlers_grant_never_the_callers"
       ],
-      "red_local_tests": [],
       "run_exit": 0
     },
     {
@@ -578,7 +578,9 @@
         "context_authority_chain__accepts_an_identity_in_the_chain",
         "context_authority_chain__denies_an_identity_not_in_the_chain",
         "context_unforgeable__control_the_type_is_usable_outside_the_peer",
-        "embed_create__two_peers_in_one_process_are_independent"
+        "embed_create__two_peers_in_one_process_are_independent",
+        "test_row64_a_control_the_handlers_grant_covers_it",
+        "test_row64_b_a_supplied_caller_capability_is_the_sub_dispatchs_authority"
       ],
       "run_exit": 0
     }

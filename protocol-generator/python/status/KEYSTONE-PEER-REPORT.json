@@ -1,22 +1,22 @@
 {
   "contract": "keystone-peer-contract",
   "contract_version": "2.0-draft.1",
-  "contract_digest": "b5162f20d1e378381006ceefccb037d7b3548acbb6928021a7efdb2c35fe5306",
+  "contract_digest": "f6d6be55f8723223b47701bd0e2555355fdff77811a1ac7ab1c0ae96b04d5459",
   "peer": "python",
   "generated_by": "tools/peer-contract/report.py",
-  "measured_at": "2026-12-22T00:01:40Z",
+  "measured_at": "2026-12-22T12:35:46Z",
   "verdict": "certified",
   "core_conformance": {
     "report": "protocol-generator/python/status/CONFORMANCE-REPORT.json",
-    "report_sha256": "23e6c0ebbb9ef5def65f064682010afb49d572a182c02414890e29960ddbdafd",
+    "report_sha256": "298f1f1671868c040898baaa425d4c12b1488517f72f71b15bcabafeda6fb364",
     "executed_check_set_digest": "80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
     "pinned_check_set_digest": "80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
     "total": 1077,
-    "passed": 605,
+    "passed": 609,
     "warned": 335,
-    "failed": 4,
+    "failed": 0,
     "skipped": 133,
-    "failed_declared_draft": 4,
+    "failed_declared_draft": 0,
     "failed_undeclared": 0,
     "skips_note": "core-profile carve-out skips; every one is explained by tools/skip-provenance-gate.py",
     "starved_categories": [],
@@ -99,7 +99,7 @@
           "id": "run.serve/bind-flag-honored",
           "pass": true,
           "control": true,
-          "observed": "addr=0.0.0.0:36621"
+          "observed": "addr=0.0.0.0:35763"
         }
       ],
       "verdict": "pass",
@@ -247,13 +247,13 @@
           "id": "embed.data/put-hash-is-content-hash",
           "pass": true,
           "control": false,
-          "observed": "200  hash=0038bc320b3aab35d35bb443d737042db792b1526ae94e8839a1d6f30cc7d2f215 accepted=true"
+          "observed": "200  hash=002ebe32deaf2424dbe1031c0cf91b9f4aea5ef3115057372f25db899df5109ddb accepted=true"
         },
         {
           "id": "embed.data/get-by-hash",
           "pass": true,
           "control": false,
-          "observed": "200  found=true type=contract/data-item marker=put-nda4b50339bc6"
+          "observed": "200  found=true type=contract/data-item marker=put-ne9c42a695de8"
         },
         {
           "id": "embed.data/get-absent-not-found",
@@ -265,13 +265,13 @@
           "id": "embed.data/bind-visible-on-wire",
           "pass": true,
           "control": false,
-          "observed": "bind 200  accepted=true; wire get 200  type=contract/data-item marker=bind-nda4b50339bc6"
+          "observed": "bind 200  accepted=true; wire get 200  type=contract/data-item marker=bind-ne9c42a695de8"
         },
         {
           "id": "embed.data/wire-write-visible-in-process",
           "pass": true,
           "control": false,
-          "observed": "put err=<nil>; get_at 200  found=true hash=000dad016b4f22a18c689d5d1af800cacc712c0901caa69fe8da4069e02c20c690 marker=wire-nda4b50339bc6"
+          "observed": "put err=<nil>; get_at 200  found=true hash=00bca0f460ab85540edb72d6a30f2a3bd5c990ea6878e4f31ff7d20e5ae60efd6b marker=wire-ne9c42a695de8"
         },
         {
           "id": "embed.data/bind-carries-context",
@@ -314,7 +314,7 @@
           "id": "install.handler/witness",
           "pass": true,
           "control": false,
-          "observed": "200  witness=nda4b50339bc6:app/contract/witness:e-nda4b50339bc6"
+          "observed": "200  witness=ne9c42a695de8:app/contract/witness:e-ne9c42a695de8"
         },
         {
           "id": "install.handler/uninstalled-404",
@@ -470,7 +470,7 @@
           "id": "install.evaluator/fallback-answers",
           "pass": true,
           "control": false,
-          "observed": "200  evaluated_by=\"contract-evaluator\" value=\"v-nda4b50339bc6\""
+          "observed": "200  evaluated_by=\"contract-evaluator\" value=\"v-ne9c42a695de8\""
         },
         {
           "id": "install.evaluator/literal-floor-first",
@@ -646,7 +646,7 @@
     },
     "setup_error": null,
     "ready_record": {
-      "addr": "0.0.0.0:36621",
+      "addr": "0.0.0.0:35763",
       "contract_host": {
         "depends_on": "entity-core-protocol-python",
         "package": "entity-core-protocol-python-contract-host"
@@ -664,21 +664,21 @@
     }
   },
   "delivery": {
-    "commit": "5444dbf4334cb13c35af323c88626a45cccb33b1",
+    "commit": "c919ef91fd6da150072c1e7390651a2c63e0461e",
     "tree_dirty": false,
     "artifacts": {
       "peer_wheel": {
         "path": "protocol-generator/python/output/contract/entity_core_protocol_python-0.1.0-py3-none-any.whl",
-        "sha256": "e32555ac2538068a39dcbd0152ff5a23c8ead944427229244915e0e50e9d55f5"
+        "sha256": "dd7fdfd86f1bc3caa848e4773c4ece77f533691f54e098675770f48f1eaa5ff9"
       },
       "contract_host_wheel": {
         "path": "protocol-generator/python/output/contract/entity_core_protocol_python_contract_host-0.1.0-py3-none-any.whl",
-        "sha256": "7150b906e3d2f09d1aadbf2334d36627fc4bacbcb9cf3d0526d10d0490d43dd4"
+        "sha256": "a0baf580f08dc1751f5c3ea4d5d901ef1b15f3f07da3563a3389434f1ea0c177"
       }
     },
     "toolchain_image": {
       "name": "entity-core-keystone/python-toolchain:latest",
-      "id": "7f863b4a5b62b56e34e616b9de74d381f062569040f83ef68e24411755e1b958"
+      "id": "84d83a159c1019d5ecb8565455ec4c50eefcd0c42457d91b0f00bfdd27b892d9"
     },
     "oracle_provenance_sha256": "ea3b1683d203514a2ae0656e5abcaa03c4434e32eb0a78a1e02cd9ef4ecdb72b"
   },

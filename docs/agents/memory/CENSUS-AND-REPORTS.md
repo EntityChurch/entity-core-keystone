@@ -77,6 +77,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   complete run at a larger stated budget is a better measurement, an incomplete one at any budget is a
   floor. **State the budget with the number, always.**
 
+  **Again 2026-12-22, a different shape (a selftest row, not a census row):** lean's S3 went RED on one row, `R-j: …
+  the stream resynchronizes: a later request is answered`, the morning `-M` landed at lean, while the load average
+  was 24 from other seats. It writes a 16 MB oversize frame and gives the reply 3 s. **Discriminator: the row's server
+  is a stub (`rjServe`) that calls none of the code that moved**, and the same suite had passed twice in S2 an hour
+  earlier. GREEN on a quiet re-run. ⇒ Before tracing a red that lands with a change, ask whether the failing row can
+  reach the changed code at all; if it cannot, re-run with `uptime` recorded before reading it as a regression.
 - **PARALLEL WORKERS AND A CENSUS DO NOT MIX FOR A REASON THAT IS NOT PORTS — ANY CONTAINER
   MOUNTING THE REPO `:Z` RACES THE REPORT WRITE.** Found 2026-09-27 while running four concurrent
   sweep workers, one peer each, under an instruction that forbade binding a port or running a census

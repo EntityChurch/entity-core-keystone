@@ -1,6 +1,6 @@
 # Entity Core Protocol — Normative Specification
 
-**Version**: 0.8.4.20
+**Version**: 0.8.5
 
 **Status**: Active
 **Supersedes**: ENTITY-CORE-PROTOCOL-V4.md

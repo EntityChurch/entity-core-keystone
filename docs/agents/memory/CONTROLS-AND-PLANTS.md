@@ -10,6 +10,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
+- A FIXTURE THAT STOPS REACHING A BRANCH TAKES THAT BRANCH'S PLANT WITH IT, AND THE PLANT READS AS MISSED, NOT AS MOVED
 - A CERTIFICATE IS A MEASUREMENT OF ONE COMMIT AT ONE PIN — and a check that recomputes it from its own rows cannot see either move
 - A PLANT HARNESS THAT RESTORES WITH copy2 KEEPS THE PLANT COMPILED IN — an incremental build trusts mtimes
 - A BLIND CONTROL GIVEN A FILE LIST INSTEAD OF THE SNAPSHOT MEASURES THE LIST — GIVE IT THE DIRECTORY THE MANIFEST ENUMERATES, AND CHECK THE MANIFEST AGAINST WHAT IT READ
@@ -859,3 +860,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   out and the helper reported `GotEof`. Rewritten in place as *413, body skipped, then a new request answers 200*, which
   a stall fails. ⬜ **The helper still conflates the two**, so any other "it closed" row in LiveSpec has the same blind
   spot until `readFrameW` returns a distinct timeout.
+- **A FIXTURE THAT STOPS REACHING A BRANCH TAKES THAT BRANCH'S PLANT WITH IT, AND THE PLANT READS AS MISSED, NOT AS
+  MOVED (2026-12-22, python's peer contract).** Core row 64 changed FIXTURE-HOST §2.7 so the contract host supplies the
+  caller's capability to its sub-dispatch explicitly. python's plant `local-dispatch-escalates-to-peer-authority`
+  planted the "nothing supplied" branch, and its only witness was the wire case `context.dispatch/no-escalation-refused`,
+  which since the fixture change never takes that branch. First symptom: `NOT APPLIED` (the anchor line was rewritten
+  with the fix), which the harness counts as not caught, so 34/35 and rc 1. Re-anchored, it went `MISSED`: the branch
+  is unreachable from the wire, and in process the planted token was refused by a second check
+  (`_local_capability_admissible`), so it planted nothing reachable. ⇒ When a fixture changes what it supplies, list
+  the plants on the branch it no longer reaches, and point each at the local test that does reach it
+  (`expect_local_fail`; `plant.py` runs local tests only for a plant that declares one). Re-pointed: the plant is now
+  the pre-0.8.4.20 caller-capability fallback, caught by `test_row64_a_supplying_nothing…`, 35/35.

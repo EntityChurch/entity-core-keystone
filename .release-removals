@@ -264,3 +264,13 @@ protocol-generator/shared/spec-data/v0.8.4.15/
 # remains in the specification's own repository; the removed manifest named its source revision,
 # and its core file's SHA-256 was 968d25c567ac1678facc657031c5e717407d0a5534a27803a2c4d727b3c96cb2.
 protocol-generator/shared/spec-data/v0.8.4.18/
+
+# ── 2026-12-22 — the vendored specification text moves to `v0.8.5` ──────────────
+#
+# `0.8.4.20` is replaced by `0.8.5`, its release cut: the same text with the version line changed
+# and nothing else. The block above that says "look in `v0.8.4.20/`" is superseded by this one.
+#
+# WHERE TO LOOK INSTEAD: `protocol-generator/shared/spec-data/v0.8.5/`. The `0.8.4.20` text remains
+# in the specification's own repository; its core file's SHA-256 was
+# 304338e21ae8ac10051eaf24795e2472bd8a990a153fff8063476438c4e582d0.
+protocol-generator/shared/spec-data/v0.8.4.20/

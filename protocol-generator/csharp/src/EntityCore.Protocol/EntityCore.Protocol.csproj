@@ -17,7 +17,11 @@
 
   <ItemGroup>
     <!-- S11: exact pins, ≥30 days old at pin time; lockfile committed. -->
-    <PackageReference Include="System.Formats.Cbor" Version="9.0.0" />
+    <!-- 9.0.24 (published 2026-11-10): the first 9.x outside GHSA-vmv3-wvjp-wqpj (CVE-2026-118747,
+         .NET denial of service, moderate; >= 9.0.0, < 9.0.24). BEFORE (until 2026-12-22): 9.0.0, which
+         NuGet audit refuses as NU1902 under TreatWarningsAsErrors, so the dotnet9 image stopped
+         restoring (images-cold 2026-12-21). -->
+    <PackageReference Include="System.Formats.Cbor" Version="9.0.24" />
     <PackageReference Include="NSec.Cryptography" Version="25.4.0" />
     <!-- Ed448 provider (crypto-agility seam, v7.67). Independent crypto source from
          NSec/libsodium; pure-managed, keeps the peer native-first. See A-009. -->

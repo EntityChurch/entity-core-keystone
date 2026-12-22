@@ -101,6 +101,12 @@ RUN grep -q '"3.50.4"' "${SQLITE_PREFIX}/sqlite3.h" \
 # Self-contained image so the baked GO-gate KAT is genuine (not a runtime mount).
 # Same source + target the pd/tcl seams use: cmake over entity-core-codec-ffi-c.
 ENV CODEC_PREFIX=/opt/codec
+# The codec's CMakeLists reads the session prototypes (spec/entitycore_session_draft.h, ABI §4.7
+# DRAFT) in place from the SIBLING ../spec, never from include/, so the spec dir is copied beside
+# the source. BEFORE (until 2026-12-22): only the source was copied, and once src/session.c
+# included that header the cold build failed at compile (images-cold batch 2, 2026-12-21);
+# datalog-toolchain copies it the same way.
+COPY ffi-generator/c-abi/spec /tmp/spec
 COPY ffi-generator/c-abi/entity-core-codec-ffi-c /tmp/codec-src
 # Build out-of-source in a FRESH dir (the COPY may carry a stale host-side build/
 # cache whose CMakeCache.txt points at the host path — cmake refuses to reuse it).
@@ -116,7 +122,7 @@ RUN rm -rf /tmp/codec-src/build /tmp/codec-build \
     && mkdir -p "${CODEC_PREFIX}/lib" "${CODEC_PREFIX}/include" \
     && cp /tmp/codec-build/libentitycore_codec.so "${CODEC_PREFIX}/lib/" \
     && cp /tmp/codec-src/include/entitycore_codec.h "${CODEC_PREFIX}/include/" \
-    && rm -rf /tmp/codec-src /tmp/codec-build \
+    && rm -rf /tmp/codec-src /tmp/codec-build /tmp/spec \
     && echo "codec built: $(ls -la ${CODEC_PREFIX}/lib/libentitycore_codec.so)"
 
 # ── GO-GATE self-test: recursive CTE + ec_sha256-from-SQL + 8-bit-clean TCP ────

@@ -44,17 +44,17 @@ never a drop-list.
 
 ---
 
-## 2026-12-22 — the core set re-rendered from `ENTITY-CORE-PROTOCOL` 0.8.4.20; no type moved
+## 2026-12-22 — the core set re-rendered from `ENTITY-CORE-PROTOCOL` 0.8.5; no type moved
 
-Re-rendered when the last peers built to 0.8.4.18 moved to the 0.8.4.20 text (with `ENTITY-NATIVE-TYPE-SYSTEM.md`
-`4.17`). `type-registry-core-vectors.cbor` and `type-registry-core-shapes.json` are byte-identical to the 0.8.4.18
-render: 0.8.4.20 changes no core type block. The only change is the `Source:` lines of `type-registry-core-vectors.diag`,
-which now name `ENTITY-CORE-PROTOCOL.md` 0.8.4.20 and `ENTITY-NATIVE-TYPE-SYSTEM.md` 4.17 with their sha256. The harvest
-set is untouched.
+Re-rendered when the peers built to 0.8.4.18 moved to the 0.8.5 text (with `ENTITY-NATIVE-TYPE-SYSTEM.md` `4.17`).
+`type-registry-core-vectors.cbor` and `type-registry-core-shapes.json` are byte-identical to the 0.8.4.18 render:
+0.8.5 changes no core type block. The only change is the `Source:` lines of `type-registry-core-vectors.diag`, which now
+name `ENTITY-CORE-PROTOCOL.md` 0.8.5 and `ENTITY-NATIVE-TYPE-SYSTEM.md` 4.17 with their sha256. The harvest set is
+untouched.
 
 | Artifact | sha256 |
 |---|---|
-| `type-registry-core-vectors.diag` | `bbf59b90216c02a2640a7f6a2208d1f40f076ccb697ee56faeeb43a854590e24` |
+| `type-registry-core-vectors.diag` | `a0444924b2da29550e817b5f0ec0d343546c3bf3b769fa77fcdf59a5c40cd84f` |
 
 ---
 

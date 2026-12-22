@@ -260,12 +260,12 @@
    ]
   },
   {
-   "name": "local-dispatch-escalates-to-peer-authority",
+   "name": "local-dispatch-falls-back-to-caller-capability",
    "file": "src/entity_core/peer/peer.py",
-   "anchor": "        cap = capability if capability is not None else parent.caller_capability",
-   "replacement": "        cap = capability if capability is not None else self.store.get_at(\"/\" + self.local_peer + \"/system/capability/policy/\" + self.identity.identity_hash.hex())",
-   "expect_fail": [
-    "context.dispatch/no-escalation-refused"
+   "anchor": "        cap = capability if capability is not None else parent.handler_grant",
+   "replacement": "        cap = capability if capability is not None else parent.caller_capability",
+   "expect_local_fail": [
+    "test_row64_a_supplying_nothing_runs_under_the_handlers_grant_never_the_callers"
    ]
   },
   {

@@ -1,18 +1,18 @@
 # entity-core-keystone — status
 
-_Updated: 2026-12-22 · oracle pin: the 1095-check set `80f570c5…` (the 9 peers at `0.8.4.20`) · spec snapshot vendored: **`v0.8.4.20`** · spec snapshot implemented: **`0.8.4.20`** on 9 (the 5 M1 peers, `python`, `c`, `rust`, `java`), **`0.8.2.31`** on the other 37. Entries below this line are dated and record the state on their own date; `CONFORMANCE-MATRIX.md` is the current per-peer state._
+_Updated: 2026-12-22 · oracle pin: the 1095-check set `80f570c5…` (the 9 peers at `0.8.5`) · spec snapshot vendored: **`v0.8.5`** · spec snapshot implemented: **`0.8.5`** on 9 (the 5 M1 peers, `python`, `c`, `rust`, `java`), **`0.8.2.31`** on the other 37. Entries below this line are dated and record the state on their own date; `CONFORMANCE-MATRIX.md` is the current per-peer state._
 
 > **Two spec facts, deliberately apart.** The vendored snapshot is what peers are WRITTEN against; the ORACLE pin is what turns a row red, and it moves on its own schedule. One released text is vendored, pinned by digest, and moving the pin deletes the old copy (2026-12-03). `spec_pin` is gated per peer (`tools/spec-pin-gate.py`).
 >
 > ⚠ **A `0.8.2.31` pin means SWEPT to `.31`, not that every `.31` rule is implemented.** Six behaviour items are outstanding cohort-wide and **none of them is gated by the pinned 778-check set**, so a `0F` row is silent about all six: `resolve_peer_scope` (0 of 46 name it; not driven), §7a.1b's per-call `deadline_ms` `[MUST]` (**0 of 46** — a wire field, so the name IS the property), §4.6 step 3's binding-not-form test, §4.11's bounded close, tag policy at any nesting depth (`pa-probe` `D5`), and `501`-only-after-`check_permission` (a confidentiality property; the `go` vanguard passes the candidate oracle's check for it, cohort unknown until driven). Enumerated per item in `CONFORMANCE-MATRIX.md` footnote ¹⁴.
 
-## 2026-12-22: all nine current peers are built to `0.8.4.20`, and none fails a check
+## 2026-12-22: all nine current peers are built to `0.8.5`, and none fails a check
 
 **Where things stand.** Tier M1's `go`, `haskell`, `lean`, `ocaml` and `swift` and `java`, `python`, `c` and `rust` are
-built to the `0.8.4.20` text, the one the core is frozen at for the next release, and each is measured at the 1095-check
+built to the `0.8.5` text, the core's next release (the cut of `0.8.4.20`, whose text it repeats under the released number), and each is measured at the 1095-check
 set with no FAIL: `go` 628P/330W/0F/137S, `haskell` 633/325/0/137, `lean`, `ocaml` and `swift` 634/324/0/137; `java`
 616/328/0/133, `c` 615/329/0/133, `python` and `rust` 609/335/0/133 (these four execute 1077 of the 1095; they host no
-signature-keep handler). No check is declared as a draft. The `0.8.4.18` text is no longer vendored.
+signature-keep handler). No check is declared as a draft. The `0.8.4.18` and `0.8.4.20` texts are no longer vendored.
 
 **What the text changed.** A `put` that removes a binding answers a `system/hash` of the all-zero hash, as a write answers
 the hash it bound; it used to answer `{removed: true}`. A response to a request another identity authored carries the
@@ -22,6 +22,12 @@ authority have no oracle check, and were checked by reading each peer: only `rus
 dispatches to another in process, and both were changed on 2026-12-21; every peer matches a handler's serve bound on its
 grants in the local frame. The nine share one generation process: this is consistency across the cohort, not independent
 confirmation.
+
+**The keystone peer contract** is re-measured at `rust` and `python`, whose hosts changed with the new authority rules: both are certified, 23/23 required and 56/56 driver cases, and every planted defect is caught (19/19, 35/35).
+
+**Also fixed.** Two container recipes that no longer built from a clean pull: one copied the C codec without the header
+directory its build reads (now checked for every recipe), and the .NET peer pinned a CBOR library version with a published
+advisory (moved to the patched release).
 
 ## 2026-12-21 (night): the peer contract re-measured — `rust` and `python` certified, `typescript` not
 

@@ -2,7 +2,7 @@
   "schema": 1,
   "what": "The keystone-generated core-protocol peers: the spec text each is built to and its latest validate-peer --profile core measurement. Derived from the committed per-peer reports; CONFORMANCE-MATRIX.md is the prose companion and wins on any disagreement.",
   "basis": "Every peer here comes from one generation process. Agreement among them is cohort-consistent, not independent convergence. A skip counts as a failure; read P/W/F/S whole, never as a percentage. A FAIL counted in failed_declared_draft is a check for a proposal the current text has not yet folded; both FAIL splits are null for a peer measured at an older check set, where CONFORMANCE-MATRIX.md states what each FAIL is.",
-  "current_text": "0.8.4.20",
+  "current_text": "0.8.5",
   "current_check_set": {
     "executed_check_set_digest": "sha256:80f570c5ecee64eedae9d97fc4c9648400cee4d46fb3cee1a09e6bdd6cb09bdb",
     "core_gate_fingerprint": "sha256:03bf404b8a1b4c5f5009ce4e46975ce7747c81ea83d728d130fc33519df43cf5",
@@ -10,7 +10,7 @@
   },
   "texts": [
     {
-      "text": "0.8.4.20",
+      "text": "0.8.5",
       "current": true,
       "peers": 9
     },
@@ -21,13 +21,13 @@
     }
   ],
   "as_of": "2026-12-22",
-  "source_digest": "sha256:07bba9436ac988eee850b9d1969401861d48651f3ca348e61152fbd96d60e144",
+  "source_digest": "sha256:c90255b3fa2c5722bad79ec50a6b4c6f511e94946148eb6fd3519ecf01e3ae96",
   "peers": [
     {
       "peer": "go",
       "tier": "M1",
       "deployable": true,
-      "built_to_text": "0.8.4.20",
+      "built_to_text": "0.8.5",
       "at_current_text": true,
       "measured": {
         "date": "2026-12-22",
@@ -48,7 +48,7 @@
       "peer": "haskell",
       "tier": "M1",
       "deployable": true,
-      "built_to_text": "0.8.4.20",
+      "built_to_text": "0.8.5",
       "at_current_text": true,
       "measured": {
         "date": "2026-12-22",
@@ -69,7 +69,7 @@
       "peer": "lean",
       "tier": "M1",
       "deployable": true,
-      "built_to_text": "0.8.4.20",
+      "built_to_text": "0.8.5",
       "at_current_text": true,
       "measured": {
         "date": "2026-12-22",
@@ -90,7 +90,7 @@
       "peer": "ocaml",
       "tier": "M1",
       "deployable": true,
-      "built_to_text": "0.8.4.20",
+      "built_to_text": "0.8.5",
       "at_current_text": true,
       "measured": {
         "date": "2026-12-22",
@@ -111,7 +111,7 @@
       "peer": "swift",
       "tier": "M1",
       "deployable": true,
-      "built_to_text": "0.8.4.20",
+      "built_to_text": "0.8.5",
       "at_current_text": true,
       "measured": {
         "date": "2026-12-22",
@@ -195,7 +195,7 @@
       "peer": "java",
       "tier": "M2",
       "deployable": true,
-      "built_to_text": "0.8.4.20",
+      "built_to_text": "0.8.5",
       "at_current_text": true,
       "measured": {
         "date": "2026-12-22",
@@ -237,7 +237,7 @@
       "peer": "python",
       "tier": "M2",
       "deployable": true,
-      "built_to_text": "0.8.4.20",
+      "built_to_text": "0.8.5",
       "at_current_text": true,
       "measured": {
         "date": "2026-12-22",
@@ -258,7 +258,7 @@
       "peer": "rust",
       "tier": "M2",
       "deployable": true,
-      "built_to_text": "0.8.4.20",
+      "built_to_text": "0.8.5",
       "at_current_text": true,
       "measured": {
         "date": "2026-12-22",
@@ -321,7 +321,7 @@
       "peer": "c",
       "tier": "M3",
       "deployable": true,
-      "built_to_text": "0.8.4.20",
+      "built_to_text": "0.8.5",
       "at_current_text": true,
       "measured": {
         "date": "2026-12-22",

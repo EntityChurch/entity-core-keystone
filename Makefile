@@ -201,6 +201,9 @@ lint:
 	@# folded; operator 2026-12-10). Errors on an undeclared FAIL, on a declared row that stops failing, and on a
 	@# declared draft the pinned snapshot has folded. Regression suite: `python3 tools/draft-rows-gate.py --self-test`.
 	@python3 tools/draft-rows-gate.py --quiet
+	@# Every packet we send has a row in a counterpart tracker (2026-12-22: `-21-j` and `-21-k` had none).
+	@# Older unrowed packets are disclosed backlog. Regression suite: `python3 tools/sent-rows-gate.py --self-test`.
+	@python3 tools/sent-rows-gate.py --quiet
 	@# CONFORMANCE-SUMMARY.json is the generated tier for a renderer to read (papers, PA-1221d-2): derived from the
 	@# roster, the pin, the draft rows and the committed reports. A copy that is not what those give fails here.
 	@python3 tools/conformance-summary.py --check --quiet
@@ -372,6 +375,7 @@ lint:
 	@python3 tools/cost/harvest.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: cost-harvest — re-run: python3 tools/cost/harvest.py --self-test" >&2; exit 1; }
 	@python3 tools/watermark-scan.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: watermark-scan — re-run: python3 tools/watermark-scan.py --self-test" >&2; exit 1; }
 	@python3 tools/draft-rows-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: draft-rows-gate — re-run: python3 tools/draft-rows-gate.py --self-test" >&2; exit 1; }
+	@python3 tools/sent-rows-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: sent-rows-gate — re-run: python3 tools/sent-rows-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/kprobe-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: kprobe-gate — re-run: python3 tools/kprobe-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/s3-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: s3-gate — re-run: python3 tools/s3-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/vendor-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: vendor-gate — re-run: python3 tools/vendor-gate.py --self-test" >&2; exit 1; }

@@ -53,21 +53,21 @@
 #   the readers and says nothing about how they parse.
 #
 peer	tier	last_measured_pin	spec_pin	note
-go	M1	97833e33	0.8.4.20	clean-room; independence check on the generator
-haskell	M1	97833e33	0.8.4.20	STM substrate; cleanest conformance record
-lean	M1	97833e33	0.8.4.20	the proof vector — the only formal-methods discovery channel
-ocaml	M1	97833e33	0.8.4.20	the proven headline finder (A-OC-007)
-swift	M1	97833e33	0.8.4.20	sharpest string/grapheme instrument; adoption anchor
+go	M1	97833e33	0.8.5	clean-room; independence check on the generator
+haskell	M1	97833e33	0.8.5	STM substrate; cleanest conformance record
+lean	M1	97833e33	0.8.5	the proof vector — the only formal-methods discovery channel
+ocaml	M1	97833e33	0.8.5	the proven headline finder (A-OC-007)
+swift	M1	97833e33	0.8.5	sharpest string/grapheme instrument; adoption anchor
 common-lisp	M2	78db4a9	0.8.2.31	proven finder (A-CL-009); pure-language full crypto
 csharp	M2	78db4a9	0.8.2.31	major ecosystem
 elixir	M2	78db4a9	0.8.2.31	production BEAM; native agility
-java	M2	97833e33	0.8.4.20	major ecosystem; built from the 0.8.4.15 text alone (2026-12-10)
+java	M2	97833e33	0.8.5	major ecosystem; built from the 0.8.4.15 text alone (2026-12-10)
 kotlin	M2	78db4a9	0.8.2.31	JVM; sealed-Result + coroutines
-python	M2	97833e33	0.8.4.20	clean-room build; caught up 0.8.2.31 → 0.8.4.15 (ported from go and the text); large-ecosystem adoption
-rust	M2	97833e33	0.8.4.20	clean-room; compile-enforced store safety; caught up 0.8.2.31 → 0.8.4.15
+python	M2	97833e33	0.8.5	clean-room build; caught up 0.8.2.31 → 0.8.4.15 (ported from go and the text); large-ecosystem adoption
+rust	M2	97833e33	0.8.5	clean-room; compile-enforced store safety; caught up 0.8.2.31 → 0.8.4.15
 typescript	M2	78db4a9	0.8.2.31	major ecosystem
 ada	M3	78db4a9	0.8.2.31	structural store-safety via protected objects
-c	M3	97833e33	0.8.4.20	ubiquitous; found A-C-009; caught up 0.8.2.31 → 0.8.4.15
+c	M3	97833e33	0.8.5	ubiquitous; found A-C-009; caught up 0.8.2.31 → 0.8.4.15
 cobol	M3	78db4a9	0.8.2.31	FFI-hybrid; 756 · 0F
 cpp	M3	78db4a9	0.8.2.31	reach peer
 crystal	M3	78db4a9	0.8.2.31	CSP fibers; fixed-width int
