@@ -22,11 +22,14 @@ use crate::value::{Key, Value};
 
 /// Serve one connection on a background thread; return the port.
 fn serve_one(seed: u8) -> (Arc<Peer>, u16) {
-    let peer = Arc::new(Peer::create(CreateOptions {
+    serve_one_peer(Arc::new(Peer::create(CreateOptions {
         seed: [seed; 32],
         open_grants: true,
         conformance: false,
-    }));
+    })))
+}
+
+fn serve_one_peer(peer: Arc<Peer>) -> (Arc<Peer>, u16) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().unwrap().port();
     let p = peer.clone();
@@ -48,7 +51,10 @@ struct RawClient {
 impl RawClient {
     /// The channel, and the responder's first frame checked (§4.7).
     fn open(seed: u8) -> RawClient {
-        let (responder, port) = serve_one(seed);
+        RawClient::open_to(serve_one(seed))
+    }
+
+    fn open_to((responder, port): (Arc<Peer>, u16)) -> RawClient {
         let s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let est = ecs::connect(s).expect("ecs exchange");
@@ -97,7 +103,11 @@ impl RawClient {
 
     /// The whole handshake: returns the authenticate response.
     fn established(seed: u8) -> (RawClient, Envelope) {
-        let mut c = RawClient::open(seed);
+        RawClient::established_to(serve_one(seed), seed)
+    }
+
+    fn established_to(served: (Arc<Peer>, u16), seed: u8) -> (RawClient, Envelope) {
+        let mut c = RawClient::open_to(served);
         let local = Peer::create(CreateOptions { seed: [seed ^ 0xFF; 32], ..Default::default() });
         let env = c.authenticate_env(&local);
         c.send(&env.encode());
@@ -217,10 +227,10 @@ fn a_proof_for_another_binding_is_refused_401() {
     assert!(c.reader.close_received, "the refused session closes with CLOSE (§4.2)");
 }
 
-/// An oversize length prefix — §4.10(a). The body is never drained, so the framing is
-/// lost and the peer closes afterwards; the close is IN ADDITION TO the frame.
+/// An oversize length prefix — §4.10(a): answered `413` with no `request`, before any of
+/// the body is buffered. (What follows the refusal is the next test's.)
 #[test]
-fn oversize_prefix_is_answered_413_before_it_closes() {
+fn oversize_prefix_is_answered_413() {
     let (mut c, _) = RawClient::established(0x41);
     c.writer.send_data(&0x0200_0000u32.to_be_bytes()).expect("write prefix");
     let (status, code, rid, named) = c.read_refusal();
@@ -296,4 +306,220 @@ fn non_execute_root_is_answered_400_invalid_request() {
     c.send(&Envelope::new(root).encode());
     let (status, code, rid, named) = c.read_refusal();
     assert_eq!((status, code.as_str(), rid.as_str(), named), (400, "invalid_request", "x-1", true));
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// 0.8.4.11 §4.11 (2026-12-10): an oversize prefix on an ESTABLISHED session leaves the
+// stream synchronized — answer 413, discard exactly the declared body, keep serving.
+// Shown red with the fix removed (the session then ended after the 413).
+// ════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn oversize_prefix_is_answered_discarded_and_the_session_continues() {
+    let small = Arc::new(Peer::create_with(
+        CreateOptions { seed: [0x48; 32], open_grants: true, conformance: false },
+        crate::peer::PeerConfig::default().max_frame_bytes(2048),
+    ));
+    let (mut c, _) = RawClient::established_to(serve_one_peer(small), 0x48);
+    // A prefix declaring 8192 bytes (over the 2048 budget), then exactly those bytes.
+    c.writer.send_data(&8192u32.to_be_bytes()).expect("prefix");
+    let (status, code, _, named) = c.read_refusal();
+    assert_eq!((status, code.as_str(), named), (413, "payload_too_large", false));
+    for _ in 0..8 {
+        c.writer.send_data(&[0xA5; 1024]).expect("body");
+    }
+    // The next frame is read at the next boundary and answered: the session kept serving.
+    let root = Entity::make("primitive/any", Value::Map(vec![(Key::Text("request_id".into()), Value::Text("after".into()))]));
+    c.send(&Envelope::new(root).encode());
+    let (status, code, rid, named) = c.read_refusal();
+    assert_eq!((status, code.as_str(), rid.as_str(), named), (400, "invalid_request", "after", true));
+}
+
+#[test]
+fn discard_exact_reads_exactly_n_and_reports_a_stream_that_ends_early() {
+    let mut r = std::io::Cursor::new(vec![1u8; 100]);
+    assert!(wire::discard_exact(&mut r, 70));
+    assert_eq!(r.position(), 70, "exactly the declared body, not a byte more");
+    assert!(!wire::discard_exact(&mut r, 31), "the stream ended first");
+    // More than one chunk, ending mid-chunk: the next frame's bytes are left unread.
+    let mut big = std::io::Cursor::new(vec![0u8; 200 * 1024]);
+    assert!(wire::discard_exact(&mut big, 64 * 1024 + 10), "more than one chunk");
+    assert_eq!(big.position(), 64 * 1024 + 10, "the last chunk stops at the body's end");
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// 0.8.4.15 §4.7 (2026-12-10): `dispatch-outbound` whose target names a THIRD peer dials it
+// through its transport profiles, expecting that peer; an impostor is refused with no
+// byte; the dialer sends `grant` (§4.4); the dialed session is kept open; the outbound
+// EXECUTE carries no `resource`. Each shown red with its fix removed.
+// ════════════════════════════════════════════════════════════════════════════
+
+use crate::peer::model;
+
+fn profile(url: &str, extra: Vec<(&str, Value)>) -> Entity {
+    let mut f = vec![
+        ("peer_id", model::text("x")),
+        ("transport_type", model::text("tcp")),
+        ("endpoint", model::map(vec![("url", model::text(url))])),
+        ("supported_ops", model::text_array(&["EXECUTE"])),
+        ("freshness", model::text("live")),
+        ("nonce_required", Value::Bool(true)),
+        ("cap_flow", model::text("both")),
+    ];
+    for (k, v) in extra {
+        f.retain(|(n, _)| *n != k);
+        f.push((k, v));
+    }
+    Entity::make("system/peer/transport/tcp", model::map(f))
+}
+
+fn profile_base(on: &Peer, of: &Peer) -> String {
+    format!("/{}/system/peer/transport/{}", on.local_peer, model::hex(&of.identity.identity_hash))
+}
+
+#[test]
+fn transport_profiles_of_reads_orders_and_rejects() {
+    let a = Peer::create(CreateOptions { seed: [0x44; 32], ..Default::default() });
+    let b = Peer::create(CreateOptions { seed: [0x55; 32], ..Default::default() });
+    let base = profile_base(&a, &b);
+    let mismatch = profile("tcp://127.0.0.1:2", vec![("transport_type", model::text("ws"))]);
+    let rows = [
+        ("zz", profile("tcp://127.0.0.1:7", vec![("priority", Value::UInt(7))])),
+        ("primary", profile("tcp://127.0.0.1:1", vec![])),
+        ("b", profile("tcp://127.0.0.1:3", vec![])),
+        ("mismatch", mismatch),
+        ("plain", profile("tcp://127.0.0.1:9", vec![("channel", model::text("plain"))])),
+        ("no-cap-flow", Entity::make("system/peer/transport/tcp", {
+            let mut d = profile("tcp://127.0.0.1:4", vec![]).data;
+            if let Value::Map(kvs) = &mut d {
+                kvs.retain(|(k, _)| !matches!(k, Key::Text(t) if t == "cap_flow"));
+            }
+            d
+        })),
+        ("ws", Entity::make("system/peer/transport/websocket", profile("ws://h:1", vec![("transport_type", model::text("websocket"))]).data)),
+    ];
+    for (seg, e) in &rows {
+        a.store.bind(&format!("{base}/{seg}"), e);
+    }
+    let got: Vec<(String, u64, u16)> = a.transport_profiles_of(&b.local_peer).into_iter().map(|(s, p, _, port)| (s, p, port)).collect();
+    assert_eq!(
+        got,
+        vec![("primary".into(), 0, 1), ("zz".into(), 7, 7), ("b".into(), 100, 3)],
+        "priority ascending (primary defaults to 0, others 100), then profile-id; malformed rows rejected"
+    );
+    assert!(a.transport_profiles_of(&a.local_peer).is_empty(), "nothing on file for it");
+}
+
+/// Accept every connection, each served on its own thread; return the port.
+fn serve_forever(peer: Arc<Peer>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            let p = peer.clone();
+            thread::spawn(move || super::serve_connection(p, s));
+        }
+    });
+    port
+}
+
+fn conformance_peer(seed: u8) -> Arc<Peer> {
+    Arc::new(Peer::create(CreateOptions { seed: [seed; 32], open_grants: true, conformance: true }))
+}
+
+struct ThirdPeerRig {
+    a: Arc<Peer>,
+    c: Arc<Peer>,
+    session: super::Session,
+}
+
+impl ThirdPeerRig {
+    /// A serves; the caller B holds a session to A; C (the third peer) serves; an impostor
+    /// serves under another identity. `profiles` are bound on A for C: (segment, port-of).
+    fn new(seed: u8, profiles: &[(&str, bool, u64)]) -> ThirdPeerRig {
+        let a = conformance_peer(seed);
+        let c = conformance_peer(seed + 1);
+        let impostor = conformance_peer(seed + 2);
+        let b = Arc::new(Peer::create(CreateOptions { seed: [seed + 3; 32], ..Default::default() }));
+        let (a_port, c_port, i_port) = (serve_forever(a.clone()), serve_forever(c.clone()), serve_forever(impostor));
+        let base = profile_base(&a, &c);
+        for (seg, real, prio) in profiles {
+            let url = format!("tcp://127.0.0.1:{}", if *real { c_port } else { i_port });
+            a.store.bind(&format!("{base}/{seg}"), &profile(&url, vec![("priority", Value::UInt(*prio))]));
+        }
+        let session = super::dial(b, "127.0.0.1", a_port, Some(&a.local_peer)).expect("B reaches A");
+        ThirdPeerRig { a, c, session }
+    }
+
+    /// `dispatch-outbound` at A, target C's echo, under a credential C minted for A whose
+    /// `resources` do NOT cover `system/handler/...` — so a `resource` on the outbound
+    /// EXECUTE would be refused at C.
+    fn dispatch_to_c(&mut self) -> (u64, Option<String>, Option<u64>) {
+        let s = |v: &str| model::map(vec![("include", model::text_array(&[v]))]);
+        let grants = vec![model::map(vec![
+            ("handlers", s("system/validate/echo")),
+            ("operations", s("echo")),
+            ("resources", s("app/*")),
+        ])];
+        let minted = self.c.mint(&self.a.identity.identity_hash, grants, None, crate::peer::core::now_ms(), None, true);
+        let params = Entity::make(
+            "primitive/any",
+            model::map(vec![
+                ("target", model::text(&format!("/{}/system/validate/echo", self.c.local_peer))),
+                ("operation", model::text("echo")),
+                ("value", model::map(vec![("ping", Value::UInt(42))])),
+                ("reentry_capability", minted.token.to_cbor()),
+                ("reentry_granters", Value::Array(vec![self.c.identity.peer_entity.to_cbor()])),
+                ("reentry_cap_signatures", Value::Array(vec![minted.signature.to_cbor()])),
+            ]),
+        );
+        let uri = format!("/{}/system/validate/dispatch-outbound", self.a.local_peer);
+        let resp = self.session.execute(&uri, "dispatch", params, None).expect("A answers");
+        let status = resp.root.uint_field("status").unwrap_or(0);
+        let result = resp.root.entity_field("result");
+        let code = result.as_ref().and_then(|r| r.text_field("code").map(String::from));
+        let inner = result.as_ref().and_then(|r| r.uint_field("status"));
+        (status, code, inner)
+    }
+
+    /// The roots A issued whose grantee is C: the `grant` its `authenticate` carried (§4.4).
+    fn a_granted_c(&self) -> usize {
+        let prefix = format!("/{}/system/capability/issued", self.a.local_peer);
+        self.a
+            .store
+            .listing(&prefix)
+            .iter()
+            .filter_map(|r| self.a.store.get_at(&format!("{prefix}/{}", r.seg)))
+            .filter(|e| e.bytes_field("grantee") == Some(self.c.identity.identity_hash.as_slice()))
+            .count()
+    }
+}
+
+#[test]
+fn a_dial_that_names_a_third_peer_reaches_it_and_stays_open() {
+    let mut rig = ThirdPeerRig::new(0x60, &[("primary", true, 0)]);
+    let (status, code, inner) = rig.dispatch_to_c();
+    assert_eq!((status, code, inner), (200, None, Some(200)), "C answered A's dial, no resource on the EXECUTE");
+    assert_eq!(rig.a_granted_c(), 1, "the dialer's authenticate carried grant (4.4), recorded before it left");
+    assert_eq!(rig.a.dialed.lock().unwrap().len(), 1, "the dialed session is kept, not dropped");
+    let records = rig.c.store.listing(&format!("/{}/system/connection/{}", rig.c.local_peer, rig.a.local_peer));
+    assert_eq!(records.len(), 1, "C still holds the session open after the answer (3.13 record)");
+}
+
+#[test]
+fn a_dial_that_names_a_peer_refuses_a_listener_answering_as_another() {
+    let mut rig = ThirdPeerRig::new(0x70, &[("primary", false, 0)]);
+    let (status, code, _) = rig.dispatch_to_c();
+    assert_eq!((status, code.as_deref()), (503, Some("service_unavailable")));
+    assert!(rig.a.dialed.lock().unwrap().is_empty(), "no session with the impostor");
+    // In dial order the impostor (priority 0) is refused and the next profile is dialed.
+    let mut rig = ThirdPeerRig::new(0x78, &[("primary", false, 0), ("backup", true, 5)]);
+    assert_eq!(rig.dispatch_to_c(), (200, None, Some(200)));
+}
+
+#[test]
+fn a_third_peer_with_no_usable_profile_is_503() {
+    let mut rig = ThirdPeerRig::new(0x68, &[]);
+    let (status, code, _) = rig.dispatch_to_c();
+    assert_eq!((status, code.as_deref()), (503, Some("service_unavailable")));
 }

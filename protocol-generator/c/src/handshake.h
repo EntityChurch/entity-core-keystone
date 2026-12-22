@@ -28,6 +28,9 @@ ec_status ec_hs_responder_first_frame(const ec_identity *id, const uint8_t bindi
 
 /* The initiator's authenticate params entity (§3.8). +1 ref out. */
 ec_status ec_hs_authenticate_params(const ec_identity *id, ec_entity **out);
+/* The same, carrying `grant: {token}` (§4.4) when `grant_token` (33 bytes) is non-NULL. */
+ec_status ec_hs_authenticate_params_grant(const ec_identity *id, const uint8_t *grant_token,
+                                          ec_entity **out);
 
 /* The one session-proof in included, or NULL when there is not exactly one. Borrowed. */
 const ec_entity *ec_hs_single_proof(const ec_envelope *env);

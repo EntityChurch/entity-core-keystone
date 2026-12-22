@@ -23,14 +23,24 @@ pub fn encode(v: u64) -> Vec<u8> {
     out
 }
 
+/// §7.3: the longest varint a decoder accepts.
+pub const MAX_VARINT_BYTES: usize = 9;
+
 /// Decode a LEB128 varint from the front of `buf`, returning `(value,
 /// bytes_consumed)`. Rejects non-minimal encodings (a trailing 0x00
-/// continuation) and overlong (> 10-byte) sequences.
+/// continuation) and overlong (> 9-byte) sequences.
+///
+/// §7.3 *One encoding* (0.8.4.11): "A varint of more than one byte whose final byte is
+/// `0x00`, or of more than nine bytes, is malformed." BEFORE (until 2026-12-10): ten bytes
+/// were admitted, so a ten-byte format code ending in `0x01` decoded (to 2^63) and read as
+/// a format this peer does not run (`400 unsupported_content_hash_format`) where the text
+/// owes `400 invalid_request`. Nine bytes carry 63 bits, so `encode` of a value of 2^63 or
+/// more produces an encoding no decoder accepts; no protocol code is that large.
 pub fn decode(buf: &[u8]) -> Result<(u64, usize)> {
     let mut result: u64 = 0;
     let mut shift = 0u32;
     for (i, &b) in buf.iter().enumerate() {
-        if i == 10 {
+        if i == MAX_VARINT_BYTES {
             return Err(CodecError::Malformed);
         }
         let payload = (b & 0x7f) as u64;

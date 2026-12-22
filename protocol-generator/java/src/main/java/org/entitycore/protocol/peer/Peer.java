@@ -476,7 +476,9 @@ public final class Peer {
         if (authorId == null) {
             return Outcome.err(401, "authentication_failed", "author not in included");
         }
-        if (!PeerIds.verifiesKeyType(authorId.text("key_type"))) {
+        // §1.5 binds the 400 to "a key_type string" (the M1 reading, go A-GO-0815-1; F368): an
+        // identity naming no key_type string keeps the signature step's 401.
+        if (authorId.text("key_type") != null && !PeerIds.verifiesKeyType(authorId.text("key_type"))) {
             return Outcome.err(400, "unsupported_key_type", "author key_type");
         }
         if (!Identity.signatureVerifies(exec.rawHash(), author, authorId, included)) {

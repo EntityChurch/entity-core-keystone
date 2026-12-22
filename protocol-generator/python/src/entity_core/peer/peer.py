@@ -17,6 +17,8 @@ from .capability import (
     ALLOW,
     AUTHN_FAIL,
     AUTHOR_UNSUPPORTED_FORMAT,
+    UNSUPPORTED_KEY_TYPE,
+    AUTHOR_UNSUPPORTED_KEY_TYPE,
     AUTHZ_DENY,
     CHAIN_TOO_DEEP,
     EXPIRED,
@@ -163,6 +165,8 @@ class Peer:
         #: per connection and stamps it onto each :class:`Conn`, so the number a
         #: handler body reads back is the number actually in force.
         self.max_frame_bytes = max_frame_bytes
+        #: Sessions this peer dialed for dispatch-outbound (§4.7), kept open and served.
+        self._dialed: list = []
         self.handlers: dict[str, Any] = {}
         # ── keystone peer contract §4: the PRIVATE registration index behind
         # register_handler (pattern -> (generation, spec, body)), the evaluator seam, and the
@@ -520,6 +524,208 @@ class Peer:
             return None, "permission_denied"
         return g, ""
 
+    # ── §6.2 *Withdrawal*: naming every root granted to an identity ─────────────
+    def issued_roots_for(self, identity_hash: bytes) -> "RootsNaming":
+        """§6.2 *Withdrawal* (normative): "an implementation MUST be able to name every
+        unrevoked root whose grantee is a given remote identity and which it holds, through
+        its issuance record or as a link of a chain a stored entry carrying `minted_under`
+        persisted, whatever the state of that chain's other links". Ported from the M1
+        peers' naming (go `IssuedRootsFor`): roots deduplicated by hash, and every record or
+        stored entry it could not judge reported, so the naming is never read as complete
+        when it is not. No reader's verdict on a stored entry filters it; only the ROOT is
+        judged (its grantee, unrevoked)."""
+        from .capability import cap_resolve, revocation_marker_exists
+
+        n = RootsNaming()
+        seen: set[bytes] = set()
+
+        def name(root: Entity, where: str) -> None:
+            g = root.bytes_("grantee")
+            if g is None:
+                n.unjudged.append(where)
+                return
+            if bytes(g) != bytes(identity_hash) or revocation_marker_exists(self.local_peer, self.store, root.hash):
+                return
+            if bytes(root.hash) not in seen:
+                seen.add(bytes(root.hash))
+                n.roots.append(root)
+
+        # (a) the issuance records
+        prefix = "/" + self.local_peer + "/system/capability/issued/"
+        for row in self.store.listing(prefix):
+            if not row.hash:
+                continue
+            path = prefix + row.segment
+            e = self.store.get_at(path)
+            if e is None or bytes(e.hash).hex() != row.segment:
+                n.unjudged.append(path)  # bound and not held, or a record binding another root
+                continue
+            name(e, path)
+
+        # (b) the roots stored `minted_under` entries rest on
+        resolve = cap_resolve({}, self.store)
+        for base in ("system/capability/grants/", "system/capability/policy/"):
+            entries, unheld = self._bound_under("/" + self.local_peer + "/" + base)
+            n.unjudged.extend(unheld)
+            for path, e in entries:
+                decodes = _stored_entry_decodes(e)
+                if base == "system/capability/grants/":
+                    decodes = decodes and e.type == "system/capability/token"
+                hop, bad = _stored_hop(e)
+                if hop is None and not bad:
+                    if not decodes:
+                        n.unjudged.append(path)
+                    continue  # minted by the peer's own act: a root, named through (a)
+                root = self._stored_chain_root(e, resolve)
+                if root is None:
+                    n.unjudged.append(path)  # a hop that does not decode, unresolvable, cycles
+                    continue
+                if not decodes:
+                    n.unjudged.append(path)
+                name(root, path)
+        return n
+
+    def _bound_under(self, prefix: str) -> "tuple[list[tuple[str, Entity]], list[str]]":
+        out: list[tuple[str, Entity]] = []
+        unheld: list[str] = []
+        for row in self.store.listing(prefix):
+            path = prefix + row.segment
+            if row.hash:
+                e = self.store.get_at(path)
+                if e is None:
+                    unheld.append(path)
+                else:
+                    out.append((path, e))
+            if row.has_children:
+                deeper, du = self._bound_under(path + "/")
+                out.extend(deeper)
+                unheld.extend(du)
+        return out, unheld
+
+    @staticmethod
+    def _stored_chain_root(e: Entity, resolve) -> "Entity | None":
+        visited: set[bytes] = set()
+        current = e
+        while True:
+            if bytes(current.hash) in visited:
+                return None
+            visited.add(bytes(current.hash))
+            hop, bad = _stored_hop(current)
+            if bad:
+                return None
+            if hop is None:
+                return current
+            nxt = resolve(hop)
+            if nxt is None:
+                return None
+            current = nxt
+
+    # ── §4.7 a dial that names a peer: dispatch-outbound to a THIRD peer ─────────
+    # The contract the five M1 peers share (keystone, 2026-12-10; go's `-10-h` confirms the
+    # row means it): a target naming a peer P that is not the caller is reached by DIALING P
+    # through P's transport profiles in THIS peer's tree, system/peer/transport/{h}/ ({h}: hex
+    # of P's identity entity's content hash), ordered (priority asc, profile-id lex), each
+    # dialed expecting P until one establishes; §4.7's initiator checks run in the handshake.
+    # None usable, or none established: 503 service_unavailable. The dialed session is SERVED
+    # by this peer and stays open after the answer (the peer it reached renews down it).
+    _PROFILE_REQUIRED = ("peer_id", "transport_type", "endpoint", "supported_ops", "freshness",
+                         "nonce_required", "cap_flow")
+
+    def transport_profiles_of(self, peer_id: str) -> list[tuple[str, int, str, int]]:
+        """(profile-id, priority, host, port) for each `tcp` profile this peer can dial."""
+        from ..peer_id import parse_peer_id
+        from .identity import HASH_TYPE_IDENTITY, KEY_TYPE_ED25519, peer_entity_of_public_key
+
+        try:
+            parts = parse_peer_id(peer_id)
+        except Exception:  # noqa: BLE001
+            return []
+        if parts.key_type != KEY_TYPE_ED25519 or parts.hash_type != HASH_TYPE_IDENTITY or len(parts.digest) != 32:
+            return []
+        h = bytes(peer_entity_of_public_key(bytes(parts.digest)).hash).hex()
+        base = "/" + self.local_peer + "/system/peer/transport/" + h
+        out = []
+        for row in self.store.listing(base):
+            if not row.hash:
+                continue
+            e = self.store.get_at(base + "/" + row.segment)
+            if e is None or not e.type.startswith("system/peer/transport/"):
+                continue
+            d = e.data if isinstance(e.data, dict) else {}
+            suffix = e.type[len("system/peer/transport/"):]
+            if any(k not in d for k in self._PROFILE_REQUIRED) or d.get("transport_type") != suffix:
+                continue  # §6.5.1a D5: a transport_type that does not match its type is rejected
+            if suffix != "tcp" or d.get("channel", "ecs") != "ecs":
+                continue  # the one transport and binding this peer dials
+            ep = d.get("endpoint")
+            url = ep.get("url") if isinstance(ep, dict) else None
+            if not isinstance(url, str) or not url.startswith("tcp://"):
+                continue
+            host, _, port = url[len("tcp://"):].rpartition(":")
+            if not host or not port.isdigit():
+                continue
+            prio = d.get("priority", 0 if row.segment == "primary" else 100)
+            if not (isinstance(prio, int) and not isinstance(prio, bool) and prio >= 0):
+                continue
+            out.append((row.segment, prio, host, int(port)))
+        out.sort(key=lambda r: (r[1], r[0]))
+        return out
+
+    def dial_named_peer(self, peer_id: str) -> "tuple[Conn | None, str]":
+        """Establish a SERVED session with ``peer_id`` through its profiles, or say why not."""
+        from .transport import HandshakeError, dial
+        from .wire import make_response, error_result
+
+        profiles = self.transport_profiles_of(peer_id)
+        if not profiles:
+            return None, "no usable transport profile for " + peer_id + " under system/peer/transport/"
+        why = []
+        for pid_, _prio, host, port in profiles:
+            try:
+                cc = dial(host, port, peer_id)
+            except Exception as exc:  # noqa: BLE001 — refused, unreachable, §4.7 refusal: no byte
+                why.append(f"{pid_}: {exc}")
+                continue
+            try:
+                remote = cc.remote_peer
+                cc.handshake(self.identity, grant=self.mint_handshake_token(remote, peer_id))
+            except (HandshakeError, Exception) as exc:  # noqa: BLE001
+                why.append(f"{pid_}: {exc}")
+                try:
+                    cc.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            cn = Conn()
+            cn.established = True
+            cn.on_session = True
+            cn.binding = cc.binding
+            cn.channel = cc.channel.channel
+            cn.remote_peer_id = peer_id
+            cn.remote_peer = remote
+            cn.outbound = cc._io.outbound
+            cn.max_frame_bytes = self.max_frame_bytes
+            cc._io.signer = self.identity  # responses on a served session are signed (§3.3)
+
+            def serve(env: Envelope, cc=cc, cn=cn) -> None:
+                name = env.name()
+                try:
+                    resp = self.dispatch(cn, env)
+                    if resp is not None:
+                        cc._io.write_response(resp, name)
+                except Exception:  # noqa: BLE001 — §3.3: every EXECUTE gets a response
+                    rid = env.root.field("request_id")
+                    try:
+                        cc._io.write_response(Envelope.of(make_response(
+                            rid if isinstance(rid, str) else "", 500, error_result("internal_error"))), name)
+                    except OSError:
+                        pass
+
+            cc.serve = serve
+            self._dialed.append(cc)  # kept open after the answer; never pooled for reuse
+            return cn, ""
+        return None, "no session with " + peer_id + " established (" + "; ".join(why) + ")"
+
     # ── entity-native dispatch (§6.13(a)) ────────────────────────────────────
     def _entity_native_dispatch(self, handler_path: str, ctx: Any = None) -> Outcome:
         """§6.1 *No runnable body*: no expression_path, one naming nothing, or an
@@ -534,6 +740,11 @@ class Peer:
         expr = self.store.get_at(abs_path)
         if expr is None:
             return Outcome.err(501, "unsupported_operation", "expression_path names nothing")
+        # core -J (§6.1 step 2): run only the expression `register` recorded. Another hash
+        # bound there, or none recorded, is 403 permission_denied, the evaluator not invoked.
+        recorded = he.bytes_("expression")
+        if recorded is None or bytes(recorded) != bytes(expr.hash):
+            return Outcome.err(403, "permission_denied", "the expression bound is not the one register recorded")
         if expr.type == "compute/literal":
             if _has_field(expr, "value"):
                 return Outcome.ok(Entity.make("compute/result", {
@@ -614,6 +825,8 @@ class Peer:
             return Outcome.err(401, "authentication_failed")
         if verdict == AUTHOR_UNSUPPORTED_FORMAT:
             return Outcome.err(400, "unsupported_content_hash_format", "author")
+        if verdict == AUTHOR_UNSUPPORTED_KEY_TYPE:
+            return Outcome.err(400, "unsupported_key_type", "author")
         if expires_at is not None and capmod.now_millis() >= expires_at + VALIDITY_SKEW_MS:
             return Outcome.err(403, "request_expired")
         deferred: Outcome | None = None
@@ -625,6 +838,8 @@ class Peer:
             return Outcome.err(400, "chain_depth_exceeded")
         if verdict == UNSUPPORTED_FORMAT:
             return Outcome.err(400, "unsupported_content_hash_format")
+        if verdict == UNSUPPORTED_KEY_TYPE:
+            return Outcome.err(400, "unsupported_key_type", "a granter in the chain")
         if verdict == EXPIRED:
             deferred = Outcome.err(403, "capability_expired")
         elif verdict == NOT_YET_VALID:
@@ -1060,3 +1275,50 @@ class Peer:
             for pattern, name, ops, cls in self._CONFORMANCE_SPECS:
                 self.handlers[pattern] = cls(self)
                 self._bootstrap_handler_entities(pattern, name, ops)
+
+
+@dataclass
+class RootsNaming:
+    """§6.2 *Withdrawal*'s answer: the roots judged, and the paths it could not judge. A
+    withdrawal is complete only when ``complete`` and every root is revoked."""
+
+    roots: list = field(default_factory=list)
+    unjudged: list = field(default_factory=list)
+
+    @property
+    def complete(self) -> bool:
+        return not self.unjudged
+
+
+def _stored_hop(e: Entity) -> "tuple[bytes | None, bool]":
+    """(hop, bad): a stored entry's `minted_under`, else its `parent`. Present and not a
+    byte string names no entity and is not absence: bad. A present null is absent."""
+    d = e.data if isinstance(e.data, dict) else {}
+    for k in ("minted_under", "parent"):
+        v = d.get(k)
+        if v is None:
+            continue
+        if not isinstance(v, (bytes, bytearray)):
+            return None, True
+        return bytes(v), False
+    return None, False
+
+
+def _stored_entry_decodes(e: Entity) -> bool:
+    """A stored policy entry or grant decodes only if its `data` is a map with its shape."""
+    d = e.data
+    if not isinstance(d, dict):
+        return False
+
+    def opt(k, typ):
+        return d.get(k) is None or isinstance(d[k], typ)
+
+    def uint(v):
+        return v is None or (isinstance(v, int) and not isinstance(v, bool) and v >= 0)
+
+    if e.type == "system/capability/policy-entry":
+        return (isinstance(d.get("grants"), list) and isinstance(d.get("peer_pattern"), str)
+                and uint(d.get("expires_at")) and uint(d.get("ttl_ms")) and opt("minted_under", (bytes, bytearray)))
+    if e.type == "system/capability/token":
+        return opt("minted_under", (bytes, bytearray))
+    return False

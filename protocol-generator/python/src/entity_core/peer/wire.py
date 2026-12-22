@@ -42,8 +42,14 @@ MAX_FRAME = 16 * 1024 * 1024
 class FrameTooLargeError(Exception):
     """A length prefix exceeded the connection's frame bound (-> 413 payload_too_large).
 
-    Raised BEFORE the body is buffered (§4.10(a)).
+    Raised BEFORE the body is buffered (§4.10(a)). ``declared`` is the prefix's length: the
+    prefix completed, so the stream is still synchronized and the body can be discarded
+    (§4.11, :func:`discard_exact`).
     """
+
+    def __init__(self, msg: str, declared: int = 0) -> None:
+        super().__init__(msg)
+        self.declared = declared
 
 
 class TruncatedFrameError(Exception):
@@ -97,8 +103,21 @@ def read_frame(sock: socket.socket, max_frame: int = MAX_FRAME) -> bytes:
     hdr = _recv_exact(sock, 4, at_frame_boundary=True)
     (n,) = struct.unpack(">I", hdr)
     if n > max_frame:
-        raise FrameTooLargeError(f"{n} > {max_frame} (413 payload_too_large)")
+        raise FrameTooLargeError(f"{n} > {max_frame} (413 payload_too_large)", declared=n)
     return _recv_exact(sock, n)
+
+
+def discard_exact(sock: socket.socket, n: int) -> bool:
+    """Read and DISCARD ``n`` bytes of a refused frame's body, holding at most one chunk
+    (§4.10(a)'s allocation bound still binds a body already refused). ``False`` if the
+    stream ended first."""
+    left = n
+    while left > 0:
+        chunk = sock.recv(min(left, 65536))
+        if not chunk:
+            return False
+        left -= len(chunk)
+    return True
 
 
 # ── §4.11 the receive boundary, cause-major ──────────────────────────────────

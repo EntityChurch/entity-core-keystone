@@ -64,18 +64,26 @@ pub fn responder_first_frame(id: &Identity, binding: &[u8], channel: &str) -> En
 
 /// The initiator's `authenticate` params (§3.8).
 pub fn authenticate_params(id: &Identity) -> Entity {
-    Entity::make(
-        AUTH_TYPE,
-        model::map(vec![
-            ("peer_id", model::text(&id.peer_id)),
-            ("public_key", model::bytes(&id.public_key)),
-            ("key_type", model::text(KEY_TYPE)),
-            ("protocols", model::text_array(&[PROTOCOL])),
-            ("timestamp", Value::UInt(now_ms())),
-            ("hash_formats", model::text_array(&[HASH_FORMAT])),
-            ("key_types", model::text_array(&[KEY_TYPE])),
-        ]),
-    )
+    authenticate_params_granting(id, None)
+}
+
+/// [`authenticate_params`] carrying `grant` (§3.8, §4.4 *"A serving peer that dials sends
+/// `grant`"*): the hash of the token the dialer minted for the responder; the token and its
+/// signature ride in `included`.
+pub fn authenticate_params_granting(id: &Identity, grant_token: Option<&[u8]>) -> Entity {
+    let mut fields = vec![
+        ("peer_id", model::text(&id.peer_id)),
+        ("public_key", model::bytes(&id.public_key)),
+        ("key_type", model::text(KEY_TYPE)),
+        ("protocols", model::text_array(&[PROTOCOL])),
+        ("timestamp", Value::UInt(now_ms())),
+        ("hash_formats", model::text_array(&[HASH_FORMAT])),
+        ("key_types", model::text_array(&[KEY_TYPE])),
+    ];
+    if let Some(t) = grant_token {
+        fields.push(("grant", model::map(vec![("token", model::bytes(t))])));
+    }
+    Entity::make(AUTH_TYPE, model::map(fields))
 }
 
 pub fn proofs_in(env: &Envelope) -> Vec<&Entity> {

@@ -118,6 +118,12 @@ struct ec_peer {
     bool conformance;
     handler_row *handlers;
     size_t handlers_len, handlers_cap;
+    /* Sessions this peer dialed for dispatch-outbound (§4.7): SERVED (an EXECUTE arriving
+     * on one dispatches like any other) and kept open after the answer, never pooled for
+     * reuse; closed at ec_peer_free. */
+    ec_client **dialed;
+    size_t dialed_len, dialed_cap;
+    pthread_mutex_t dialed_lock;
 };
 
 const char *ec_peer_local(const ec_peer *p) { return p->local; }
@@ -524,6 +530,200 @@ static ec_status mint_handshake_token(ec_peer *p, const ec_entity *remote_peer,
     ec_entity_unref(entry);
     return mint_token_ex(p, remote_peer->hash, grants, NULL, NULL, created_at, have ? &exp : NULL,
                          true, token, sig);
+}
+
+/* Unit-gate seam (test/catchup_0815.c): authenticate's mint, recorded like any other. */
+ec_status ec_peer_mint_handshake_probe(ec_peer *p, const ec_entity *remote_peer, const char *remote_peer_id,
+                                       ec_entity **token, ec_entity **sig)
+{
+    return mint_handshake_token(p, remote_peer, remote_peer_id, token, sig);
+}
+
+/* ── §6.2 *Withdrawal*: naming every root granted to an identity ───────────────── */
+
+static bool naming_unjudged(ec_roots_naming *n, const char *path)
+{
+    char *c = strdup(path);
+    char **g = c ? realloc(n->unjudged, (n->unjudged_len + 1) * sizeof(*g)) : NULL;
+    if (!g) { free(c); n->oom = true; return false; }
+    n->unjudged = g;
+    n->unjudged[n->unjudged_len++] = c;
+    return true;
+}
+
+/* Judge a root: its grantee the identity and it unrevoked -> named once (by hash). A root
+ * whose grantee does not decode is reported at `where`. Borrows `root`. */
+static void naming_name(ec_peer *p, ec_roots_naming *n, const uint8_t identity_hash[33],
+                        ec_entity *root, const char *where)
+{
+    const ec_value *g = ec_ent_field(root, "grantee");
+    if (!g || g->kind != EC_BYTES) { naming_unjudged(n, where); return; }
+    if (g->as.bytes.len != 33 || memcmp(g->as.bytes.p, identity_hash, 33) != 0 ||
+        ec_cap_revocation_marker_exists(p->local, p->store, root->hash)) {
+        return;
+    }
+    for (size_t i = 0; i < n->roots_len; i++) {
+        if (memcmp(n->roots[i]->hash, root->hash, 33) == 0) { return; }
+    }
+    ec_entity **r = realloc(n->roots, (n->roots_len + 1) * sizeof(*r));
+    if (!r) { n->oom = true; return; }
+    n->roots = r;
+    n->roots[n->roots_len++] = ec_entity_ref(root);
+}
+
+/* Every entity bound under `prefix` (ending '/'), at any depth: appended to paths[] and ents[]
+ * (+1 refs); a path bound and not held is reported unjudged. */
+static void bound_under(ec_peer *p, const char *prefix, ec_roots_naming *n, char ***paths,
+                        ec_entity ***ents, size_t *len)
+{
+    ec_list_entry *rows = NULL;
+    size_t nrows = 0;
+    if (ec_store_listing(p->store, prefix, &rows, &nrows) != EC_OK) {
+        naming_unjudged(n, prefix);
+        return;
+    }
+    for (size_t i = 0; i < nrows; i++) {
+        size_t sz = strlen(prefix) + strlen(rows[i].segment) + 2;
+        char *path = malloc(sz);
+        if (!path) { n->oom = true; continue; }
+        snprintf(path, sz, "%s%s", prefix, rows[i].segment);
+        if (rows[i].hash_hex[0]) {
+            ec_entity *e = ec_store_get_at(p->store, path);
+            if (!e) {
+                naming_unjudged(n, path);
+            } else {
+                char **gp = realloc(*paths, (*len + 1) * sizeof(*gp));
+                if (gp) { *paths = gp; }
+                ec_entity **ge = gp ? realloc(*ents, (*len + 1) * sizeof(*ge)) : NULL;
+                if (ge) { *ents = ge; }
+                char *pc = ge ? strdup(path) : NULL;
+                if (!pc) { ec_entity_unref(e); n->oom = true; }
+                else { (*paths)[*len] = pc; (*ents)[*len] = e; (*len)++; }
+            }
+        }
+        if (rows[i].has_children) {
+            path[sz - 2] = '/';
+            path[sz - 1] = 0;
+            bound_under(p, path, n, paths, ents, len);
+        }
+        free(path);
+    }
+    ec_store_listing_free(rows, nrows);
+}
+
+/* The root a stored entry's minted_under / parent chain rests on (+1 ref), or NULL when a
+ * hop does not decode, does not resolve from the store, or cycles. */
+static ec_entity *stored_chain_root(ec_peer *p, const ec_entity *e)
+{
+    uint8_t (*visited)[33] = NULL;
+    size_t nv = 0;
+    ec_entity *current = ec_entity_ref((ec_entity *)e);
+    for (;;) {
+        bool seen = false;
+        for (size_t i = 0; i < nv && !seen; i++) { seen = memcmp(visited[i], current->hash, 33) == 0; }
+        uint8_t (*g)[33] = seen ? NULL : realloc(visited, (nv + 1) * sizeof(*g));
+        if (!g) { break; }
+        visited = g;
+        memcpy(visited[nv++], current->hash, 33);
+        bool bad = false;
+        const ec_value *hop = stored_hop(current, &bad);
+        if (bad) { break; }
+        if (!hop) { free(visited); return current; }
+        ec_entity *next = ec_cap_resolve(NULL, p->store, hop->as.bytes.p, hop->as.bytes.len);
+        ec_entity_unref(current);
+        current = next;
+        if (!current) { break; }
+    }
+    ec_entity_unref(current);
+    free(visited);
+    return NULL;
+}
+
+/* §6.2 *Withdrawal* (normative): "an implementation MUST be able to name every unrevoked
+ * root whose grantee is a given remote identity and which it holds, through its issuance
+ * record or as a link of a chain a stored entry carrying `minted_under` persisted, whatever
+ * the state of that chain's other links". Ported from the keystone python peer (itself the
+ * M1 peers' naming): roots deduplicated by hash, and every record or stored entry it could
+ * not judge reported, so the naming is never read as complete when it is not. No reader's
+ * verdict on a stored entry filters it; only the ROOT is judged (its grantee, unrevoked). */
+ec_status ec_peer_issued_roots_for(ec_peer *p, const uint8_t identity_hash[33], ec_roots_naming *out)
+{
+    memset(out, 0, sizeof *out);
+    /* (a) the issuance records */
+    char *prefix = abs_path(p, "system/capability/issued/");
+    ec_list_entry *rows = NULL;
+    size_t nrows = 0;
+    if (!prefix) { return EC_ERR_OOM; }
+    if (ec_store_listing(p->store, prefix, &rows, &nrows) != EC_OK) {
+        naming_unjudged(out, prefix);
+    }
+    for (size_t i = 0; i < nrows; i++) {
+        if (!rows[i].hash_hex[0]) { continue; }
+        size_t sz = strlen(prefix) + strlen(rows[i].segment) + 1;
+        char *path = malloc(sz);
+        if (!path) { out->oom = true; continue; }
+        snprintf(path, sz, "%s%s", prefix, rows[i].segment);
+        ec_entity *e = ec_store_get_at(p->store, path);
+        char *hex = e ? ec_hex(e->hash, 33) : NULL;
+        if (!hex || strcmp(hex, rows[i].segment) != 0) {
+            naming_unjudged(out, path);  /* bound and not held, or a record binding another root */
+        } else {
+            naming_name(p, out, identity_hash, e, path);
+        }
+        free(hex);
+        ec_entity_unref(e);
+        free(path);
+    }
+    ec_store_listing_free(rows, nrows);
+    free(prefix);
+
+    /* (b) the roots stored `minted_under` entries rest on */
+    static const char *const bases[2] = { "system/capability/grants/", "system/capability/policy/" };
+    for (int b = 0; b < 2; b++) {
+        char *base = abs_path(p, bases[b]);
+        if (!base) { out->oom = true; continue; }
+        char **paths = NULL;
+        ec_entity **ents = NULL;
+        size_t len = 0;
+        bound_under(p, base, out, &paths, &ents, &len);
+        for (size_t i = 0; i < len; i++) {
+            ec_entity *e = ents[i];
+            bool decodes = policy_entry_decodes(e) &&
+                           (b != 0 || strcmp(e->type, "system/capability/token") == 0);
+            bool bad = false;
+            const ec_value *hop = stored_hop(e, &bad);
+            if (!hop && !bad) {
+                /* minted by the peer's own act: a root, named through (a) */
+                if (!decodes) { naming_unjudged(out, paths[i]); }
+                continue;
+            }
+            ec_entity *root = stored_chain_root(p, e);
+            if (!root) {
+                naming_unjudged(out, paths[i]);  /* a hop that does not decode, unresolvable, cycles */
+                continue;
+            }
+            if (!decodes) { naming_unjudged(out, paths[i]); }
+            naming_name(p, out, identity_hash, root, paths[i]);
+            ec_entity_unref(root);
+        }
+        for (size_t i = 0; i < len; i++) {
+            free(paths[i]);
+            ec_entity_unref(ents[i]);
+        }
+        free(paths);
+        free(ents);
+        free(base);
+    }
+    return out->oom ? EC_ERR_OOM : EC_OK;
+}
+
+void ec_roots_naming_free(ec_roots_naming *n)
+{
+    for (size_t i = 0; i < n->roots_len; i++) { ec_entity_unref(n->roots[i]); }
+    for (size_t i = 0; i < n->unjudged_len; i++) { free(n->unjudged[i]); }
+    free(n->roots);
+    free(n->unjudged);
+    memset(n, 0, sizeof *n);
 }
 
 /* ── handler resolution (§6.6) backward tree-walk ────────────────────────────── */
@@ -1421,6 +1621,11 @@ static void mint_bounded(ec_peer *p, const ec_dctx *ctx, const ec_value *req_gra
                          ec_outcome *out)
 {
     if (mint_readability_refusal(req_grants, out) || mint_peers_refusal(req_grants, out)) { return; }
+    /* §5.4 (0.8.4.11): a grant pattern that canonicalizes to NEVER_MATCH makes the capability
+     * invalid at mint: 400 invalid_path, BEFORE the scope test. BEFORE (until 2026-12-10):
+     * the scope test ran first and answered 403 scope_exceeds_authority. */
+    const char *never = ec_cap_grants_never_match(p->local, req_grants);
+    if (never) { outcome_err(out, 400, "invalid_path", "a grant pattern canonicalizes to NEVER_MATCH"); return; }
     if (!ctx->has_cap || !within(p, ctx, req_grants, within_arg)) {
         outcome_err(out, 403, "scope_exceeds_authority", NULL);
         return;
@@ -1737,6 +1942,18 @@ static char *rel2(const char *dir, const char *rest)
     return s;
 }
 
+/* The entity bound at an expression_path, read as dispatch reads it (canonicalized, else
+ * as written). +1 ref or NULL. */
+static ec_entity *bound_expression(ec_peer *p, const char *expr_path)
+{
+    if (!expr_path) { return NULL; }
+    char *ap = NULL;
+    if (ec_canonicalize(p->local, expr_path, &ap) != EC_OK) { ap = strdup(expr_path); }
+    ec_entity *e = ap ? ec_store_get_at(p->store, ap) : NULL;
+    free(ap);
+    return e;
+}
+
 static void handlers_register(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
 {
     char *pattern = register_pattern(p, ctx, out);
@@ -1829,7 +2046,15 @@ static void handlers_register(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
     /* the handler entity */
     ec_value *hd = ec_map();
     bool hok = kv(hd, "interface", ec_text(interface_rel));
-    if (hok && expr_path && expr_path->kind == EC_TEXT) { hok = kv(hd, "expression_path", ec_value_clone(expr_path)); }
+    if (hok && expr_path && expr_path->kind == EC_TEXT) {
+        hok = kv(hd, "expression_path", ec_value_clone(expr_path));
+        /* core -J (0.8.4.13, §6.2 process_registration): `expression` is the hash of the
+         * expression bound at expression_path WHEN register ran; absent when none is bound.
+         * Dispatch runs only that one (§6.1 step 2, entity_native_dispatch). */
+        ec_entity *bound = hok ? bound_expression(p, ec_text_of(expr_path)) : NULL;
+        if (bound) { hok = kv(hd, "expression", ec_bytes(bound->hash, 33)); }
+        ec_entity_unref(bound);
+    }
     if (hok && internal_scope) { hok = kv(hd, "internal_scope", ec_value_clone(internal_scope)); }
     if (hok && max_scope && max_scope->kind == EC_ARRAY) { hok = kv(hd, "max_scope", ec_value_clone(max_scope)); }
     if (hok && ckeys && ckeys->kind == EC_ARRAY) { hok = kv(hd, "constraint_keys", ec_value_clone(ckeys)); }
@@ -2238,6 +2463,187 @@ static void entity_list_free(ec_entity **items, size_t n)
     free(items);
 }
 
+/* ── §4.7 a dial that names a peer: dispatch-outbound to a THIRD peer ───────────
+ * The contract the five M1 peers share (keystone, 2026-12-10), translated from the python
+ * peer's Peer.transport_profiles_of / dial_named_peer: a target naming a peer P that is
+ * neither this peer nor the caller is reached by DIALING P through P's transport profiles
+ * in THIS peer's tree, system/peer/transport/{h}/ ({h}: lowercase hex of P's identity
+ * entity's content hash, §3.13), ordered (priority asc — `primary` defaults to 0, any
+ * other profile-id to 100 — then profile-id), each dialed expecting P until one
+ * establishes; §4.7's initiator checks run in the handshake and refuse an impostor with
+ * no byte. The dialer sends `grant` (§4.4: a serving peer that dials). None usable, or
+ * none established: 503 service_unavailable. */
+
+static const char *const PROFILE_REQUIRED[] = {
+    "peer_id", "transport_type", "endpoint", "supported_ops", "freshness", "nonce_required", "cap_flow",
+};
+
+/* P's identity entity, from an identity-form Ed25519 peer_id in its canonical form; +1 ref
+ * or NULL. */
+static ec_entity *identity_entity_of(const char *peer_id)
+{
+    uint64_t kt = 0, ht = 0;
+    uint8_t *dig = NULL;
+    size_t dl = 0;
+    ec_entity *pe = NULL;
+    if (ec_peer_id_parse(peer_id, &kt, &ht, &dig, &dl) == EC_OK && kt == EC_KEY_TYPE_ED25519 &&
+        ht == EC_HASH_TYPE_IDENTITY && dl == 32) {
+        char *canon = NULL;
+        if (ec_peer_id_of_pubkey32(dig, &canon) == EC_OK && strcmp(canon, peer_id) == 0) {
+            (void)ec_peer_entity_of_pubkey(dig, &pe);
+        }
+        free(canon);
+    }
+    free(dig);
+    return pe;
+}
+
+static void transport_profiles_free(ec_tprofile *v, size_t n)
+{
+    for (size_t i = 0; i < n; i++) { free(v[i].segment); free(v[i].host); }
+    free(v);
+}
+
+ec_status ec_peer_transport_profiles(ec_peer *p, const char *peer_id, ec_tprofile **out, size_t *out_n)
+{
+    *out = NULL;
+    *out_n = 0;
+    ec_entity *pe = identity_entity_of(peer_id);
+    if (!pe) { return EC_OK; }
+    char *hex = ec_hex(pe->hash, 33);
+    ec_entity_unref(pe);
+    if (!hex) { return EC_ERR_OOM; }
+    size_t bl = strlen(p->local) + strlen(hex) + 32;
+    char *base = malloc(bl);
+    if (!base) { free(hex); return EC_ERR_OOM; }
+    snprintf(base, bl, "/%s/system/peer/transport/%s", p->local, hex);
+    free(hex);
+    ec_list_entry *rows = NULL;
+    size_t nrows = 0;
+    ec_tprofile *v = NULL;
+    size_t n = 0;
+    ec_status st = ec_store_listing(p->store, base, &rows, &nrows);
+    if (st != EC_OK) { free(base); return st; }
+    v = nrows ? calloc(nrows, sizeof(*v)) : NULL;
+    for (size_t i = 0; v && i < nrows; i++) {
+        if (!rows[i].hash_hex[0]) { continue; }
+        size_t pl = strlen(base) + strlen(rows[i].segment) + 2;
+        char *path = malloc(pl);
+        if (!path) { continue; }
+        snprintf(path, pl, "%s/%s", base, rows[i].segment);
+        ec_entity *e = ec_store_get_at(p->store, path);
+        free(path);
+        const char *pref = "system/peer/transport/";
+        bool ok = e && ec_startswith(pref, e->type) && e->data && e->data->kind == EC_MAP;
+        const char *suffix = ok ? e->type + strlen(pref) : NULL;
+        for (size_t k = 0; ok && k < sizeof PROFILE_REQUIRED / sizeof PROFILE_REQUIRED[0]; k++) {
+            ok = ec_ent_field(e, PROFILE_REQUIRED[k]) != NULL;
+        }
+        /* EXTENSION-NETWORK §6.5.1a D5: a transport_type that does not match its type is
+         * rejected; `tcp` over `ecs` is the one transport and binding this peer dials. */
+        const char *tt = ok ? ec_text_of(ec_ent_field(e, "transport_type")) : NULL;
+        ok = ok && tt && strcmp(tt, suffix) == 0 && strcmp(suffix, "tcp") == 0;
+        const ec_value *chv = ok ? ec_ent_field(e, "channel") : NULL;
+        ok = ok && (!chv || (ec_text_of(chv) && strcmp(ec_text_of(chv), "ecs") == 0));
+        const ec_value *ep = ok ? ec_ent_map_field(e, "endpoint") : NULL;
+        const char *url = ep ? ec_text_of(ec_map_get(ep, "url")) : NULL;
+        ok = ok && url && ec_startswith("tcp://", url);
+        const char *hp = ok ? url + 6 : NULL;
+        const char *colon = hp ? strrchr(hp, ':') : NULL;
+        long port = 0;
+        if (ok && colon && colon > hp && colon[1]) {
+            for (const char *c = colon + 1; *c && port <= 65535; c++) {
+                if (*c < '0' || *c > '9') { port = -1; break; }
+                port = port * 10 + (*c - '0');
+            }
+        } else {
+            ok = false;
+        }
+        ok = ok && port > 0 && port <= 65535;
+        uint64_t prio = strcmp(rows[i].segment, "primary") == 0 ? 0 : 100;
+        const ec_value *pv = ok ? ec_ent_field(e, "priority") : NULL;
+        if (pv) { ok = is_uint_v(pv); if (ok) { prio = pv->as.i.u; } }
+        if (ok) {
+            v[n].segment = strdup(rows[i].segment);
+            v[n].host = strndup(hp, (size_t)(colon - hp));
+            v[n].port = (int)port;
+            v[n].priority = prio;
+            if (v[n].segment && v[n].host) { n++; }
+            else { free(v[n].segment); free(v[n].host); v[n].segment = v[n].host = NULL; }
+        }
+        ec_entity_unref(e);
+    }
+    ec_store_listing_free(rows, nrows);
+    free(base);
+    /* (priority asc, profile-id) — insertion sort, small n */
+    for (size_t i = 1; i < n; i++) {
+        ec_tprofile t = v[i];
+        size_t j = i;
+        while (j > 0 && (v[j - 1].priority > t.priority ||
+                         (v[j - 1].priority == t.priority && strcmp(v[j - 1].segment, t.segment) > 0))) {
+            v[j] = v[j - 1];
+            j--;
+        }
+        v[j] = t;
+    }
+    if (n == 0) { free(v); v = NULL; }
+    *out = v;
+    *out_n = n;
+    return EC_OK;
+}
+
+void ec_peer_transport_profiles_free(ec_tprofile *v, size_t n) { transport_profiles_free(v, n); }
+
+/* Establish a SERVED session with `peer_id` through its profiles, or NULL and *why. The
+ * client is kept in p->dialed (closed at ec_peer_free). */
+static ec_client *dial_named_peer(ec_peer *p, const char *peer_id, const char **why)
+{
+    ec_tprofile *prof = NULL;
+    size_t np = 0;
+    if (ec_peer_transport_profiles(p, peer_id, &prof, &np) != EC_OK || np == 0) {
+        *why = "no usable transport profile for the target peer under system/peer/transport/";
+        transport_profiles_free(prof, np);
+        return NULL;
+    }
+    ec_entity *remote = identity_entity_of(peer_id);
+    ec_entity *tok = NULL, *sig = NULL;
+    ec_client *cl = NULL;
+    /* §4.4: the grant this serving dialer sends — floor ∪ its policy entry for P. */
+    if (!remote || mint_handshake_token(p, remote, peer_id, &tok, &sig) != EC_OK) {
+        *why = "could not mint the dialer's grant";
+    } else {
+        for (size_t i = 0; i < np && !cl; i++) {
+            if (ec_client_dial_named(p, prof[i].host, prof[i].port, peer_id, tok, sig, &cl) != EC_OK) {
+                cl = NULL;
+            }
+        }
+        if (!cl) { *why = "no session with the target peer established through its profiles"; }
+    }
+    ec_entity_unref(remote);
+    ec_entity_unref(tok);
+    ec_entity_unref(sig);
+    transport_profiles_free(prof, np);
+    if (cl) {
+        pthread_mutex_lock(&p->dialed_lock);
+        bool kept = false;
+        if (p->dialed_len == p->dialed_cap) {
+            size_t nc = p->dialed_cap ? p->dialed_cap * 2 : 4;
+            ec_client **g = realloc(p->dialed, nc * sizeof(*g));
+            if (g) { p->dialed = g; p->dialed_cap = nc; }
+        }
+        if (p->dialed_len < p->dialed_cap) { p->dialed[p->dialed_len++] = cl; kept = true; }
+        pthread_mutex_unlock(&p->dialed_lock);
+        if (!kept) { ec_client_close(cl); cl = NULL; *why = "out of memory"; }
+    }
+    return cl;
+}
+
+ec_conn *ec_peer_dial_named(ec_peer *p, const char *peer_id, const char **why)
+{
+    ec_client *c = dial_named_peer(p, peer_id, why);
+    return c ? ec_client_conn(c) : NULL;
+}
+
 static void h_validate_dispatch_outbound(ec_peer *p, const ec_dctx *ctx, ec_outcome *out)
 {
     if (strcmp(ctx->op, "dispatch") != 0) { op501(out, ctx->op); return; }
@@ -2309,6 +2715,10 @@ static void h_validate_dispatch_outbound(ec_peer *p, const ec_dctx *ctx, ec_outc
     }
     if (ec_extract_peer(p->local, target, &target_peer) != EC_OK) { outcome_err(out, 500, "internal_error", NULL); goto done; }
     if (strcmp(target_peer, EC_NO_PEER) == 0) { outcome_err(out, 400, "invalid_path", target); goto done; }
+    /* §4.7 (0.8.4.15): a target naming a peer that is neither this peer nor the caller is
+     * reached by DIALING it, never over the caller's session — decided after the gate. */
+    bool third = strcmp(target_peer, p->local) != 0 &&
+                 !(ctx->conn && ctx->conn->remote_peer_id && strcmp(target_peer, ctx->conn->remote_peer_id) == 0);
     if (strcmp(target_peer, p->local) == 0 && ctx->conn && ctx->conn->remote_peer_id) {
         free(target_peer);
         target_peer = strdup(ctx->conn->remote_peer_id);
@@ -2319,6 +2729,13 @@ static void h_validate_dispatch_outbound(ec_peer *p, const ec_dctx *ctx, ec_outc
         outcome_err(out, 403, "capability_denied", "outbound sub-dispatch not authorized by the handler grant");
         goto done;
     }
+    ec_conn *via = ctx->conn;
+    if (third) {
+        const char *why = NULL;
+        ec_client *cl = dial_named_peer(p, target_peer, &why);
+        if (!cl) { outcome_err(out, 503, "service_unavailable", why); goto done; }
+        via = ec_client_conn(cl);
+    }
     {
         size_t nc = has_cred ? na + ng + ns : 0;
         ec_entity **carried = nc ? calloc(nc, sizeof(*carried)) : NULL;
@@ -2326,13 +2743,16 @@ static void h_validate_dispatch_outbound(ec_peer *p, const ec_dctx *ctx, ec_outc
         for (size_t i = 0; carried && i < na; i++) { carried[k++] = ancestors[i]; }
         for (size_t i = 0; carried && i < ng; i++) { carried[k++] = granters[i]; }
         for (size_t i = 0; carried && i < ns; i++) { carried[k++] = sigs[i]; }
-        resp = outbound_dispatch(p, ctx->conn, target, operation, inner, has_cred ? capability : NULL,
-                                 carried, k, resource);
-        resource = NULL;   /* consumed */
+        /* The outbound EXECUTE carries NO `resource` (as at the M1 peers, 2026-12-10): §3.2
+         * makes it optional and `operation` on `target` names no data path; `resource` above
+         * is this peer's §1.4 gate input, never a claim to the target, whose credential
+         * (scoped to the handler it names) would not cover `system/handler/...`. */
+        resp = outbound_dispatch(p, via, target, operation, inner, has_cred ? capability : NULL,
+                                 carried, k, NULL);
         free(carried);
     }
     if (!resp) {
-        if (!ctx->conn || !ctx->conn->io) {
+        if (!via || !via->io) {
             outcome_err(out, 503, "service_unavailable", "no live section 6.11 reentry connection");
         } else {
             outcome_err(out, 503, "connection_broken", "the section 6.11 reentry connection closed before the response");
@@ -2390,12 +2810,24 @@ static void entity_native_dispatch(ec_peer *p, const char *handler_path, ec_outc
         outcome_err(out, 501, "unsupported_operation", "no runnable body");
         return;
     }
-    char *ap = NULL;
-    if (ec_canonicalize(p->local, expr_path, &ap) != EC_OK) { ap = strdup(expr_path); }
-    ec_entity *expr = ap ? ec_store_get_at(p->store, ap) : NULL;
-    free(ap);
+    ec_entity *expr = bound_expression(p, expr_path);
+    if (!expr) {
+        ec_entity_unref(he);
+        outcome_err(out, 501, "unsupported_operation", "expression_path names nothing");
+        return;
+    }
+    /* core -J (0.8.4.13, §6.1 step 2): run only the expression `register` recorded. Another
+     * hash bound there, or none recorded, is 403 permission_denied, the evaluator not
+     * invoked. BEFORE (until 2026-12-10): whatever was bound at expression_path ran. */
+    size_t rn = 0;
+    const uint8_t *recorded = ec_ent_bytes(he, "expression", &rn);
+    bool runs = recorded && rn == 33 && memcmp(recorded, expr->hash, 33) == 0;
     ec_entity_unref(he);
-    if (!expr) { outcome_err(out, 501, "unsupported_operation", "expression_path names nothing"); return; }
+    if (!runs) {
+        ec_entity_unref(expr);
+        outcome_err(out, 403, "permission_denied", "the expression bound is not the one register recorded");
+        return;
+    }
     if (strcmp(expr->type, "compute/literal") == 0) {
         const ec_value *v = ec_ent_field(expr, "value");
         if (v) {
@@ -2415,6 +2847,18 @@ static void entity_native_dispatch(ec_peer *p, const char *handler_path, ec_outc
     }
     ec_entity_unref(expr);
     outcome_err(out, 501, "unsupported_operation", "unsupported expression kind");
+}
+
+void ec_peer_entity_native_probe(ec_peer *p, const char *handler_path, uint64_t *status,
+                                 char *code, size_t code_len)
+{
+    ec_outcome o;
+    outcome_init(&o);
+    entity_native_dispatch(p, handler_path, &o);
+    *status = o.status;
+    const char *c = (o.status != 200 && o.result) ? ec_ent_text(o.result, "code") : NULL;
+    snprintf(code, code_len, "%s", c ? c : "");
+    outcome_clear(&o);
 }
 
 /* ── §6.5 dispatch chain ─────────────────────────────────────────────────────── */
@@ -2566,6 +3010,7 @@ static void run_chain(ec_peer *p, ec_conn *conn, const ec_envelope *env, const e
     uint64_t status = 0;
     if (v == EC_REQ_AUTHN_FAIL) { status = 401; code = "authentication_failed"; }
     else if (v == EC_REQ_AUTHOR_UNSUPPORTED) { status = 400; code = "unsupported_content_hash_format"; }
+    else if (v == EC_REQ_AUTHOR_UNSUPPORTED_KEY_TYPE) { status = 400; code = "unsupported_key_type"; }
     else if (exv && ec_now_ms() >= exv->as.i.u &&
              (exv->as.i.u > UINT64_MAX - EC_VALIDITY_SKEW_MS || ec_now_ms() >= exv->as.i.u + EC_VALIDITY_SKEW_MS)) {
         status = 403; code = "request_expired";
@@ -2574,6 +3019,7 @@ static void run_chain(ec_peer *p, ec_conn *conn, const ec_envelope *env, const e
     else if (v == EC_REQ_AUTHZ_DENY) { status = 403; code = "capability_denied"; }
     else if (v == EC_REQ_CHAIN_TOO_DEEP) { status = 400; code = "chain_depth_exceeded"; }
     else if (v == EC_REQ_UNSUPPORTED_FORMAT) { status = 400; code = "unsupported_content_hash_format"; }
+    else if (v == EC_REQ_UNSUPPORTED_KEY_TYPE) { status = 400; code = "unsupported_key_type"; }
     else if (v == EC_REQ_EXPIRED) { deferred = "capability_expired"; }
     else if (v == EC_REQ_NOT_YET_VALID) { deferred = "capability_not_yet_valid"; }
     else if (v == EC_REQ_REVOKED) { deferred = "capability_revoked"; }
@@ -2751,6 +3197,7 @@ ec_status ec_peer_create(const uint8_t seed[32], bool open_grants, bool conforma
     if (!p) { return EC_ERR_OOM; }
     p->open_grants = open_grants;
     p->conformance = conformance;
+    pthread_mutex_init(&p->dialed_lock, NULL);
     st = ec_identity_of_seed(seed, &p->identity);
     if (st != EC_OK) { goto fail; }
     st = ec_store_new(&p->store);
@@ -2821,6 +3268,10 @@ fail:
 void ec_peer_free(ec_peer *p)
 {
     if (!p) { return; }
+    /* FIRST: a dialed session's reader dispatches into this peer (its store, identity). */
+    for (size_t i = 0; i < p->dialed_len; i++) { ec_client_close(p->dialed[i]); }
+    free(p->dialed);
+    pthread_mutex_destroy(&p->dialed_lock);
     ec_identity_free(p->identity);
     ec_store_free(p->store);
     free(p->local);

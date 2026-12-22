@@ -57,8 +57,10 @@ def responder_first_frame(identity: Identity, binding: bytes, channel: str) -> E
     return Envelope.of(hello, identity.peer_entity, proof, sig)
 
 
-def authenticate_params(identity: Identity) -> Entity:
-    return Entity.make(AUTH_TYPE, {
+def authenticate_params(identity: Identity, grant_token: bytes | None = None) -> Entity:
+    """``grant_token``: §4.4 *"A serving peer that dials sends `grant`"* — the hash of the
+    token it minted for the responder (the token and its signature ride in ``included``)."""
+    data = {
         "peer_id": identity.peer_id,
         "public_key": bytes(identity.public_key),
         "key_type": KEY_TYPE,
@@ -66,7 +68,10 @@ def authenticate_params(identity: Identity) -> Entity:
         "timestamp": now_ms(),
         "hash_formats": [HASH_FORMAT],
         "key_types": [KEY_TYPE],
-    })
+    }
+    if grant_token is not None:
+        data["grant"] = {"token": bytes(grant_token)}
+    return Entity.make(AUTH_TYPE, data)
 
 
 def proofs_in(included) -> list[Entity]:

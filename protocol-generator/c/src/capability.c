@@ -753,6 +753,17 @@ char *ec_cap_peer_id_of(const ec_entity *peer)
     return pid;
 }
 
+/* §5.2 verifies_key_type, read as the M1 peers read it (go A-GO-0815-1; F368): §1.5 binds the
+ * 400 to "a key_type string", so only a key_type that is TEXT and not one this peer verifies is
+ * refused; an entity naming no key_type string keeps the site's earlier answer (401 / 403).
+ * BEFORE (2026-12-10, same day): judged by the entity's type, as python then did. */
+bool ec_cap_verifies_key_type(const ec_entity *peer)
+{
+    if (!peer) { return true; }
+    const char *kt = ec_text_of(ec_ent_field(peer, "key_type"));
+    return !kt || strcmp(kt, "ed25519") == 0;
+}
+
 const ec_entity *ec_cap_signature_verifies(const uint8_t *target, const uint8_t *signer_id,
                                            size_t signer_len, const ec_entity *signer,
                                            const ec_envelope *env)
@@ -1177,6 +1188,32 @@ static bool carries_minted_under(const ec_entity *link)
     return v && v->kind != EC_NULL;
 }
 
+const char *ec_cap_grants_never_match(const char *local_peer, const ec_value *grants)
+{
+    static const char *const dims[2] = { "handlers", "resources" };
+    static const char *const sides[2] = { "include", "exclude" };
+    for (size_t i = 0; i < arr_len(grants); i++) {
+        const ec_value *g = grants->as.arr.items[i];
+        if (g->kind != EC_MAP) { continue; }
+        for (int d = 0; d < 2; d++) {
+            const ec_value *sc = ec_map_get(g, dims[d]);
+            if (!sc || sc->kind != EC_MAP) { continue; }
+            for (int s = 0; s < 2; s++) {
+                const ec_value *pats = ec_map_get(sc, sides[s]);
+                for (size_t k = 0; k < arr_len(pats); k++) {
+                    const char *pt = arr_text(pats, k);
+                    if (!pt) { continue; }
+                    char *c = ec_canon(local_peer, pt);
+                    bool never = c && strcmp(c, EC_NEVER_MATCH) == 0;
+                    free(c);
+                    if (never) { return pt; }
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
 static bool link_has_unmatchable_path_scope(const char *local_peer, const ec_entity *link)
 {
     const ec_value *gs = token_grants(link);
@@ -1201,17 +1238,28 @@ static bool link_has_unmatchable_path_scope(const char *local_peer, const ec_ent
     return false;
 }
 
-/* Every link is a system/capability/token (-H H1) and carries no unmatchable path-scope
- * pattern (§5.4). */
-static bool chain_structurally_valid(const char *local_peer, const chain *c)
+/* §5.2's FIRST pass over every link (core -K K2, 0.8.4.13): the type (-H H1), M3 (a
+ * multi-granter link's shape, §3.6), and a path-scope pattern that canonicalizes to
+ * NEVER_MATCH (§5.4) — all before the format pass. BEFORE (until 2026-12-10): M3 was
+ * judged at the root-trust step, after the format pass, so a threshold-1 root over a link
+ * under an unrun format answered 400 where 403 is owed. */
+bool ec_cap_chain_structurally_valid(const char *local_peer, ec_entity *const *links, size_t n)
 {
-    for (size_t i = 0; i < c->len; i++) {
-        if (strcmp(c->links[i]->type, "system/capability/token") != 0) { return false; }
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(links[i]->type, "system/capability/token") != 0) { return false; }
     }
-    for (size_t i = 0; i < c->len; i++) {
-        if (link_has_unmatchable_path_scope(local_peer, c->links[i])) { return false; }
+    for (size_t i = 0; i < n; i++) {
+        if (granter_is_multi(links[i]) && !ec_cap_m3_valid(links[i])) { return false; }
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (link_has_unmatchable_path_scope(local_peer, links[i])) { return false; }
     }
     return true;
+}
+
+static bool chain_structurally_valid(const char *local_peer, const chain *c)
+{
+    return ec_cap_chain_structurally_valid(local_peer, c->links, c->len);
 }
 
 static bool hash_field_eq(const ec_entity *a, const char *ka, const ec_entity *b, const char *kb)
@@ -1223,9 +1271,13 @@ static bool hash_field_eq(const ec_entity *a, const char *ka, const ec_entity *b
 
 /* §5.5 per-link verification over a collected chain (leaf..root). `store` NULL resolves
  * only from what the request carries. */
-static ec_req_verdict verify_collected_chain(const char *local_peer, const char *root_peer,
-                                             const chain *c, const ec_envelope *env, ec_store *store)
+ec_req_verdict ec_cap_verify_collected_chain(const char *local_peer, const char *root_peer,
+                                             ec_entity *const *links, size_t n,
+                                             const ec_envelope *env, ec_store *store)
 {
+    if (n == 0) { return EC_REQ_AUTHZ_DENY; }
+    const chain cc = { (ec_entity **)links, n };
+    const chain *c = &cc;
     if (!chain_structurally_valid(local_peer, c)) { return EC_REQ_AUTHZ_DENY; }
     const ec_entity *root = c->links[c->len - 1];
     if (granter_is_multi(root)) {
@@ -1247,8 +1299,17 @@ static ec_req_verdict verify_collected_chain(const char *local_peer, const char 
         const uint8_t *gh = fbytes(current, "granter", &gn);
         if (gh) {
             ec_entity *granter = ec_cap_resolve(env, store, gh, gn);
-            bool ok = granter && gn == 33 && memcmp(granter->hash, gh, 33) == 0 &&
-                      ec_cap_signature_verifies(current->hash, gh, gn, granter, env) != NULL;
+            if (!granter || gn != 33 || memcmp(granter->hash, gh, 33) != 0) {
+                ec_entity_unref(granter);
+                return EC_REQ_AUTHZ_DENY;
+            }
+            /* core -L (0.8.4.14, §5.2 pass 4): a single-sig granter whose key_type this peer
+             * does not verify is 400 unsupported_key_type, named at its link. */
+            if (!ec_cap_verifies_key_type(granter)) {
+                ec_entity_unref(granter);
+                return EC_REQ_UNSUPPORTED_KEY_TYPE;
+            }
+            bool ok = ec_cap_signature_verifies(current->hash, gh, gn, granter, env) != NULL;
             ec_entity_unref(granter);
             if (!ok) { return EC_REQ_AUTHZ_DENY; }
         } else if (!granter_is_multi(current)) {
@@ -1258,7 +1319,9 @@ static ec_req_verdict verify_collected_chain(const char *local_peer, const char 
         if (!grantee) { return EC_REQ_UNRESOLVABLE; }
         ec_entity_unref(grantee);
         if (!ec_cap_temporal_fields_representable(current)) { return EC_REQ_AUTHZ_DENY; }
-        if (!ec_cap_delegation_caveats_readable(current)) { return EC_REQ_AUTHZ_DENY; }
+        /* core -K K1 (0.8.4.13, §5.7): a link's own unreadable caveats do not deny IT; they
+         * deny a link delegated FROM it (read at the parent below). BEFORE (until
+         * 2026-12-10): the carrier itself was denied. */
         if (temporal == EC_REQ_ALLOW) {
             uint64_t cr = 0;
             if (fuint(current, "created_at", &cr) && cr > now + EC_VALIDITY_SKEW_MS) {
@@ -1273,6 +1336,7 @@ static ec_req_verdict verify_collected_chain(const char *local_peer, const char 
             bool cok = link_granter_peer(env, store, local_peer, current, &child_peer);
             bool pok = link_granter_peer(env, store, local_peer, parent, &parent_peer);
             bool ok = cok && pok && hash_field_eq(parent, "grantee", current, "granter") &&
+                      ec_cap_delegation_caveats_readable(parent) &&
                       is_attenuated(local_peer, child_peer, parent_peer, current, parent) &&
                       check_delegation_caveats(parent, current, i, now, as_sender);
             free(child_peer);
@@ -1299,7 +1363,7 @@ ec_req_verdict ec_cap_verify_chain_rooted_at(const char *local_peer, const char 
 {
     chain c;
     if (!collect_chain(cap, env, store, &c)) { return EC_REQ_AUTHZ_DENY; }
-    ec_req_verdict v = verify_collected_chain(local_peer, root_peer, &c, env, store);
+    ec_req_verdict v = ec_cap_verify_collected_chain(local_peer, root_peer, c.links, c.len, env, store);
     chain_free(&c);
     return v;
 }
@@ -1399,7 +1463,12 @@ ec_req_verdict ec_cap_verify_request(const char *local_peer, ec_store *store,
     if (!author_h) { return EC_REQ_AUTHN_FAIL; }
     if (ec_classify_hash(author_h, an) == EC_HASH_UNRUN) { return EC_REQ_AUTHOR_UNSUPPORTED; }
     const ec_entity *author = an == 33 ? ec_env_get(env, author_h) : NULL;
-    if (!author || !ec_cap_signature_verifies(exec->hash, author_h, an, author, env)) {
+    if (!author) { return EC_REQ_AUTHN_FAIL; }
+    /* core -L (0.8.4.14, §1.5, §5.2 the signature step): an author whose key_type this peer
+     * does not verify is 400 unsupported_key_type, before the signature and the deadline.
+     * BEFORE (until 2026-12-10): it failed the signature, 401. */
+    if (!ec_cap_verifies_key_type(author)) { return EC_REQ_AUTHOR_UNSUPPORTED_KEY_TYPE; }
+    if (!ec_cap_signature_verifies(exec->hash, author_h, an, author, env)) {
         return EC_REQ_AUTHN_FAIL;
     }
     size_t cn = 0;
@@ -1424,11 +1493,11 @@ ec_req_verdict ec_cap_verify_request(const char *local_peer, ec_store *store,
     }
     if (!chain_structurally_valid(local_peer, &ch)) { chain_free(&ch); return EC_REQ_AUTHZ_DENY; }
     if (chain_has_unrun_address(&ch)) { chain_free(&ch); return EC_REQ_UNSUPPORTED_FORMAT; }
-    v = verify_collected_chain(local_peer, local_peer, &ch, env, NULL);
+    v = ec_cap_verify_collected_chain(local_peer, local_peer, ch.links, ch.len, env, NULL);
     if (v != EC_REQ_ALLOW) {
         chain_free(&ch);
         if (v == EC_REQ_AUTHZ_DENY || v == EC_REQ_UNRESOLVABLE || v == EC_REQ_EXPIRED ||
-            v == EC_REQ_NOT_YET_VALID) {
+            v == EC_REQ_NOT_YET_VALID || v == EC_REQ_UNSUPPORTED_KEY_TYPE) {
             return v;
         }
         return EC_REQ_AUTHZ_DENY;

@@ -298,8 +298,9 @@ write is additionally checked against the declaring handler's own grant (`own_pu
 sha256 equals the 2026-12-09 core-set entry), turned into Rust declarations by the new
 `tools/gen-typedefs.py`; the peer renders them natively. The tool reads only the vendored text, so
 the floor is text-derived — but by a parser this peer did not write. The committed core corpus is
-now rendered from `0.8.4.13`, where `system/handler` gains `expression`; the unit test pins that
-exactly one type differs.
+now rendered from `0.8.4.13`, where `system/handler` gains `expression`. **Updated 2026-12-10:** the
+floor was regenerated from that corpus at the `0.8.4.15` catch-up (one line moved: `expression`), and
+the unit test now pins that NO type differs (it used to pin exactly that one).
 **Kind:** none against the spec; a corpus note (the committed corpus no longer describes `0.8.4.11`).
 
 ## A-RUST-018: `effective_targets` returns survivors normalized, and a `resource` without `targets` reads as absent
@@ -313,3 +314,53 @@ consumer normalizes. (2) A `resource` map with no `targets` key gets the absent-
 member-type check refuses it with `400` first; in-process sub-dispatch is not established either way.
 **Kind:** a divergence from the text in this peer, not observable on the wire today. It is kept as found and not
 changed ahead of a check (keystone rule).
+
+## A-RUST-019: `verifies_key_type` is read as the text writes it, where `python` exempts a non-`system/peer` entity
+
+**Section:** core `-L` (0.8.4.14): §5.2 step 2 `verifies_key_type(author.data.key_type)`, §5.5 pass 4
+(`granter.data.key_type`), §1.5 *Where this binds*.
+**Text gives:** the test on the entity's `data.key_type`, with no condition on the entity's type.
+**python's port** (`capability.verifies_key_type`) answers true for any entity whose type is not
+`system/peer`, so such an author falls through to its signature and answers `401`. **This peer
+follows the text:** a `key_type` that is not a text string naming a key type it verifies (`ed25519`),
+or none, is `400 unsupported_key_type` at that step, whatever the entity's type. The two answer
+differently only for an author or single-sig granter that is not a `system/peer` (or carries no
+`key_type`); no oracle row at `e76822a4` sends one.
+**Kind:** a disagreement between python's port and the `0.8.4.15` text, reported; not observable today.
+
+## A-RUST-020: the third-peer dial is the M1 peers' contract, and its profile rules come from a text not vendored here
+
+**Section:** §4.7 *A dial names a peer*, §4.4 (*a serving peer that dials sends `grant`*), §3.13's
+`system/peer/transport/{peer_id_hex}/{profile-id}` row; `EXTENSION-NETWORK` §6.5.1a (not in the snapshot).
+**Decided here, as python and the M1 peers do:** `dispatch-outbound` whose target names a peer that is
+neither this peer nor the caller DIALS it (never the caller's session), after the §1.4 gate. Profiles are
+read under `system/peer/transport/{h}/` ({h} = lowercase hex of the identity entity's 33-byte content
+hash); a profile is used only when its type is `system/peer/transport/tcp`, it carries `peer_id
+transport_type endpoint supported_ops freshness nonce_required cap_flow`, `transport_type` is its type's
+suffix, `channel` is absent or `ecs`, and `endpoint.url` is `tcp://host:port`; ordered by `priority`
+(absent: `primary` 0, others 100) then profile-id. Each is dialed expecting the named peer (§4.7's
+initiator checks; an impostor gets no byte). None usable or none established: `503 service_unavailable`.
+The dialer's `authenticate` carries `grant: {token}` (floor ∪ its policy entry, recorded first, token
+and signature in `included`). The dialed session is served and kept open after the answer, never pooled.
+The profile's own `peer_id` member is not compared with the target (python does not either).
+**Kind:** keystone peer convention filling a gap; the profile shape is a second-hand reading of an
+extension text this snapshot does not carry.
+
+## A-RUST-021: the outbound EXECUTE carries no `resource`
+
+**Section:** §3.2 (`resource` optional), §1.4 PD-2, GUIDE-CONFORMANCE §7a.1.
+**Decided here (as the M1 peers and python, 2026-12-10):** the `resource` the §1.4 gate reads
+(`system/handler/{target}`) is this peer's gate input, not a claim sent to the target; the target's
+credential is scoped to the handler it names and would not cover `system/handler/...`. Until 2026-12-10
+this peer sent it.
+**Kind:** guidance.
+
+## A-RUST-022: an oversize prefix on an established session is discarded, and the session continues
+
+**Section:** §4.11 (0.8.4.11): *"Continuing is therefore the only disposition that is conformant on every
+connection."*
+**Built:** `413 payload_too_large` (no `request`), then exactly the declared body is read and discarded in
+64 KiB chunks (`wire::discard_exact`), then the next frame is read at its boundary. A stream that ends
+inside the body ends the session. A truncated frame still ends it after its coded frame. **Before
+establishment unchanged:** a frame refused for its size ends the session with no byte (§4.2).
+**Kind:** none against the spec.

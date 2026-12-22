@@ -47,6 +47,11 @@ def decode_varint(buf: bytes, offset: int = 0) -> tuple[int, int]:
         b = buf[pos]
         pos += 1
         result |= (b & 0x7F) << shift
+        # §7.3 One encoding (0.8.4.11): "a varint ... of more than nine bytes, is malformed".
+        # BEFORE (until 2026-12-10): only the trailing-zero group was refused, so a ten-byte
+        # varint ending in 0x01 decoded (to 2^63) and read as a format the peer does not run.
+        if pos - offset > 9:
+            raise NonCanonicalEcfError("varint: more than nine bytes")
         if b & 0x80 == 0:
             # Minimality: a multi-byte varint whose terminating group is 0x00
             # encodes a value that fits in fewer bytes — non-canonical.

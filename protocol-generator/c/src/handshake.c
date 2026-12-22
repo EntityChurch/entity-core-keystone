@@ -91,6 +91,12 @@ ec_status ec_hs_responder_first_frame(const ec_identity *id, const uint8_t bindi
 
 ec_status ec_hs_authenticate_params(const ec_identity *id, ec_entity **out)
 {
+    return ec_hs_authenticate_params_grant(id, NULL, out);
+}
+
+ec_status ec_hs_authenticate_params_grant(const ec_identity *id, const uint8_t *grant_token,
+                                          ec_entity **out)
+{
     ec_value *m = ec_map();
     if (!m) { return EC_ERR_OOM; }
     bool ok = kv(m, "peer_id", ec_text(id->peer_id)) &&
@@ -100,6 +106,13 @@ ec_status ec_hs_authenticate_params(const ec_identity *id, ec_entity **out)
               kv(m, "timestamp", ec_int_u(ec_now_ms())) &&
               kv(m, "hash_formats", one_text_array(EC_HS_HASH_FORMAT)) &&
               kv(m, "key_types", one_text_array(EC_HS_KEY_TYPE));
+    if (ok && grant_token) {
+        /* §4.4: "A serving peer that dials sends `grant`" — a system/capability/grant
+         * {token}, the token and its signature riding in `included`. */
+        ec_value *g = ec_map();
+        if (!g || !kv(g, "token", ec_bytes(grant_token, 33))) { ec_value_free(g); ok = false; }
+        else { ok = kv(m, "grant", g); }   /* kv frees g on failure */
+    }
     if (!ok) { ec_value_free(m); return EC_ERR_OOM; }
     return ec_entity_make_owning(EC_HS_AUTH_TYPE, m, out);
 }

@@ -22,58 +22,58 @@ decided = "operator, 2026-12-10: pin go e76822a4 for 0.8.4.15; its -N/-M DRAFT 1
 check = "capability.caveat_mint_request_under_no_delegation_refused"
 draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-1"
 fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift", "java"]
+peers = ["go", "haskell", "lean", "ocaml", "swift", "java", "python", "c", "rust"]
 
 [[row]]
 check = "capability.caveat_mint_configure_under_no_delegation_refused"
 draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-2"
 fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift", "java"]
+peers = ["go", "haskell", "lean", "ocaml", "swift", "java", "python", "c", "rust"]
 
 [[row]]
 check = "capability.caveat_mint_request_carries_the_depth_that_remains"
 draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-3"
 fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift", "java"]
+peers = ["go", "haskell", "lean", "ocaml", "swift", "java", "python", "c", "rust"]
 
 [[row]]
 check = "capability.caveat_mint_request_lifetime_within_the_ttl"
 draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-4"
 fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift", "java"]
+peers = ["go", "haskell", "lean", "ocaml", "swift", "java", "python", "c", "rust"]
 
 [[row]]
 check = "capability.caveat_mint_request_depth_from_an_ancestor"
 draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-5"
 fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift", "java"]
+peers = ["go", "haskell", "lean", "ocaml", "swift", "java", "python", "c", "rust"]
 
 [[row]]
 check = "capability.caveat_mint_handshake_under_a_configured_entry_carries_its_depth"
 draft = "core PROPOSAL-POST-0.8.4-N DRAFT 1, row CAVEAT-MINT-6"
 fold_marker = "core `-N`"
-peers = ["go", "haskell", "lean", "ocaml", "swift", "java"]
+peers = ["go", "haskell", "lean", "ocaml", "swift", "java", "python", "c", "rust"]
 
 [[row]]
 check = "security.response_to_another_author_carries_the_responders_identity"
 draft = "core PROPOSAL-POST-0.8.4-M DRAFT 1 M2, row RESP-IDENT-1"
 fold_marker = "core `-M`"
-peers = ["go", "haskell", "lean", "ocaml", "swift"]
+peers = ["go", "haskell", "lean", "ocaml", "swift", "python", "c", "rust"]
 
 [[row]]
 check = "security.refusal_to_another_author_carries_the_responders_identity"
 draft = "core PROPOSAL-POST-0.8.4-M DRAFT 1 M2, row RESP-IDENT-2"
 fold_marker = "core `-M`"
-peers = ["go", "haskell", "lean", "ocaml", "swift"]
+peers = ["go", "haskell", "lean", "ocaml", "swift", "python", "c", "rust"]
 
 [[row]]
 check = "tree_operations.put_removal_answers_zero_hash"
 draft = "core PROPOSAL-POST-0.8.4-M DRAFT 1 M4, row PUT-RESULT-2"
 fold_marker = "core `-M`"
-peers = ["go", "haskell", "lean", "ocaml", "swift", "java"]
+peers = ["go", "haskell", "lean", "ocaml", "swift", "java", "python", "c", "rust"]
 
 [[row]]
 check = "tree_operations.put_answers_the_bound_hash_as_a_system_hash"
 draft = "core PROPOSAL-POST-0.8.4-M DRAFT 1 M4, row PUT-RESULT-1"
 fold_marker = "core `-M`"
-peers = ["go"]
+peers = ["go", "python", "c", "rust"]

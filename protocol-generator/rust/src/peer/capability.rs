@@ -13,6 +13,8 @@
 //! ```text
 //! AuthnFail                -> 401 authentication_failed
 //! AuthorUnsupportedFormat  -> 400 unsupported_content_hash_format (before the deadline)
+//! AuthorUnsupportedKeyType -> 400 unsupported_key_type (before the deadline)
+//! UnsupportedKeyType       -> 400 unsupported_key_type (a granter, at its link)
 //! UnresolvableGrantee      -> 401 unresolvable_grantee
 //! AuthzDeny                -> 403 capability_denied
 //! ChainTooDeep             -> 400 chain_depth_exceeded
@@ -54,6 +56,28 @@ pub enum V {
     NoIssuanceRecord,
     UnsupportedFormat,
     AuthorUnsupportedFormat,
+    /// core `-L` (0.8.4.14, §1.5 *Where this binds*): a single-sig granter in the chain whose
+    /// `key_type` this peer does not verify, named at its link → `400 unsupported_key_type`.
+    UnsupportedKeyType,
+    /// The same for the request's `author`, judged at the signature step (§5.2 step 2),
+    /// before the author's deadline.
+    AuthorUnsupportedKeyType,
+}
+
+/// The key types this peer VERIFIES (§7.3).
+pub const VERIFIED_KEY_TYPES: &[&str] = &["ed25519"];
+
+/// §5.2 / §5.5 `verifies_key_type(entity.data.key_type)`, read as the M1 peers read it (go's
+/// A-GO-0815-1): §1.5 binds the `400 unsupported_key_type` to *"a key_type string"*, so only a
+/// `key_type` that is TEXT and not one this peer verifies is refused. An entity naming no
+/// `key_type` string keeps the site's earlier answer (`401` at the author, `403` at a granter).
+/// BEFORE (2026-12-10, same day): absent was refused 400, the pseudocode's literal reading
+/// (A-RUST-019); the split between the two readings is routed as F368.
+pub fn verifies_key_type(e: &Entity) -> bool {
+    match e.field("key_type") {
+        Some(Value::Text(k)) => VERIFIED_KEY_TYPES.contains(&k.as_str()),
+        _ => true,
+    }
 }
 
 pub fn now_millis() -> u64 {
@@ -920,10 +944,14 @@ fn link_has_unmatchable_path_scope(local_peer: &str, link: &Entity) -> bool {
     })
 }
 
-/// Every link is a `system/capability/token` and carries no unmatchable path-scope
-/// pattern (§5.4).
+/// §5.2's FIRST pass over every link (core `-K` K2, 0.8.4.13, *The order*): the type
+/// (`-H` H1), M3 (a multi-granter link's shape, §3.6), and a path-scope pattern that
+/// canonicalizes to NEVER_MATCH (§5.4) — all before the format pass. BEFORE (until
+/// 2026-12-10): M3 was judged in the link walk, after the format pass, so a threshold-1
+/// root over a link under an unrun format answered 400 where 403 is owed.
 pub fn chain_structurally_valid(local_peer: &str, chain: &[Entity]) -> bool {
     chain.iter().all(|l| l.typ == "system/capability/token")
+        && !chain.iter().any(|l| granter_is_multi(l) && !m3_valid(l))
         && !chain.iter().any(|l| link_has_unmatchable_path_scope(local_peer, l))
 }
 
@@ -964,6 +992,10 @@ pub fn verify_collected_chain(
                 Some(g) if g.hash == gh => {}
                 _ => return V::AuthzDeny,
             }
+            // core -L (§1.5, §5.5 pass 4): named at that link, before its signature.
+            if !granter.as_ref().is_some_and(verifies_key_type) {
+                return V::UnsupportedKeyType;
+            }
             if !signature_verifies(&current.hash, gh, granter.as_ref(), included) {
                 return V::AuthzDeny;
             }
@@ -974,7 +1006,10 @@ pub fn verify_collected_chain(
             Some(geh) if resolve(geh).is_some() => {}
             _ => return V::UnresolvableGrantee,
         }
-        if !temporal_fields_representable(current) || !delegation_caveats_readable(current) {
+        // core -K K1 (§5.7, 0.8.4.13): a link's own unreadable caveats do not deny it; they
+        // are read when a link is delegated FROM it (below). BEFORE (until 2026-12-10): the
+        // carrier itself was denied.
+        if !temporal_fields_representable(current) {
             return V::AuthzDeny;
         }
         if temporal == V::Allow {
@@ -995,6 +1030,7 @@ pub fn verify_collected_chain(
             if pg.is_none()
                 || cg.is_none()
                 || pg != cg
+                || !delegation_caveats_readable(parent)
                 || !is_attenuated(local_peer, &child_peer, &parent_peer, current, parent)
                 || !check_delegation_caveats(parent, current, i, now, as_sender)
             {
@@ -1076,8 +1112,13 @@ pub fn verify_request(local_peer: &str, store: &Store, env: &Envelope) -> V {
     if classify_hash(author_h) == HashClass::Unrun {
         return V::AuthorUnsupportedFormat;
     }
-    let author = included.get(author_h);
-    if author.is_none() || !signature_verifies(&exec.hash, author_h, author, included) {
+    let Some(author) = included.get(author_h) else { return V::AuthnFail };
+    // core -L (§1.5, §5.2 step 2): an author whose key_type this peer does not verify is
+    // `400 unsupported_key_type`, before its signature. BEFORE (until 2026-12-10): `401`.
+    if !verifies_key_type(author) {
+        return V::AuthorUnsupportedKeyType;
+    }
+    if !signature_verifies(&exec.hash, author_h, Some(author), included) {
         return V::AuthnFail;
     }
     let Some(cap_h) = exec.bytes_field("capability") else { return V::AuthzDeny };
@@ -1109,7 +1150,7 @@ pub fn verify_request(local_peer: &str, store: &Store, env: &Envelope) -> V {
     }
     match verify_collected_chain(local_peer, local_peer, &chain, &carried(included), included) {
         V::Allow => {}
-        v @ (V::AuthzDeny | V::UnresolvableGrantee | V::Expired | V::NotYetValid) => return v,
+        v @ (V::AuthzDeny | V::UnresolvableGrantee | V::UnsupportedKeyType | V::Expired | V::NotYetValid) => return v,
         _ => return V::AuthzDeny,
     }
     if chain.iter().any(|l| revocation_marker_exists(local_peer, store, &l.hash)) {

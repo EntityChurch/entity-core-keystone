@@ -51,7 +51,8 @@ def _set_nodelay(sock: socket.socket) -> None:
 class TransportIO:
     """A per-connection IO endpoint shared by server + client."""
 
-    def __init__(self, sock: socket.socket, max_frame_bytes: int = MAX_FRAME, signer=None) -> None:
+    def __init__(self, sock: socket.socket, max_frame_bytes: int = MAX_FRAME, signer=None,
+                 remote_peer_of: Callable[[], "Entity | None"] | None = None) -> None:
         _set_nodelay(sock)
         self.sock = sock
         #: The identity that signs every response this end writes (§3.3).
@@ -65,7 +66,11 @@ class TransportIO:
         self._write_lock = threading.Lock()
         self._cond = threading.Condition()
         self._pending: dict[str, Envelope | None] = {}  # request_id -> response
-        self._waiting: set[str] = set()
+        #: request_id -> the §3.3 name of the envelope this caller wrote under it.
+        self._waiting: dict[str, bytes] = {}
+        #: The session's peer (its `system/peer`), read when a response arrives: §3.3's
+        #: caller test verifies the response's signature under its identity key.
+        self._remote_peer_of = remote_peer_of
         self._closed = False
         #: Admitted EXECUTEs not yet answered (§4.0 *Close*: answer what was admitted).
         self.inflight = 0
@@ -84,12 +89,37 @@ class TransportIO:
 
         self.write_framed(seal_response(env, req_name, self.signer))
 
+    def _accepts(self, env: Envelope, name: bytes) -> bool:
+        """§3.3's caller test (0.8.4.11): accepted only when its signature over the
+        RESPONSE ROOT verifies under the identity key of the session's peer, AND its
+        `request` names the envelope this caller wrote under that `request_id`."""
+        from .identity import verify_signature
+
+        named = env.root.bytes_("request")
+        if named is None or bytes(named) != name:
+            return False
+        remote = self._remote_peer_of() if self._remote_peer_of is not None else None
+        if remote is None:
+            return False
+        for e in env.included.values():
+            if (e.type == "system/signature" and e.bytes_("target") == bytes(env.root.hash)
+                    and e.bytes_("signer") == bytes(remote.hash) and verify_signature(e, remote)):
+                return True
+        return False
+
     def _route_response(self, env: Envelope) -> None:
+        """§3.3: routed by `request_id`, accepted only by :meth:`_accepts`. Anything else
+        is DISCARDED and counted, and the call it claims to answer waits on — a forged
+        response must not end a wait it could not answer. BEFORE (until 2026-12-10): any
+        response under a waiting `request_id` was taken."""
         request_id = env.root.text("request_id") or ""
         with self._cond:
-            if request_id in self._waiting:
-                self._pending[request_id] = env
-                self._cond.notify_all()
+            name = self._waiting.get(request_id)
+            if name is None or request_id in self._pending or not self._accepts(env, name):
+                self.discarded += 1
+                return
+            self._pending[request_id] = env
+            self._cond.notify_all()
 
     def outbound(self, req: Envelope) -> Envelope | None:
         """Send a request envelope and await its correlated EXECUTE_RESPONSE
@@ -98,17 +128,17 @@ class TransportIO:
         with self._cond:
             if self._closed:
                 return None
-            self._waiting.add(request_id)
+            self._waiting[request_id] = req.name()
         try:
             self.write_framed(req)
         except OSError:
             with self._cond:
-                self._waiting.discard(request_id)
+                self._waiting.pop(request_id, None)
             return None
         with self._cond:
             while request_id not in self._pending and not self._closed:
                 self._cond.wait()
-            self._waiting.discard(request_id)
+            self._waiting.pop(request_id, None)
             return self._pending.pop(request_id, None)
 
     def close(self) -> None:
@@ -154,8 +184,8 @@ class TransportIO:
     def read_loop(self, on_execute: Callable[[Envelope], None]) -> None:
         """§6.11 demux: EXECUTE_RESPONSE -> route; EXECUTE -> member types, then
         dispatch on its own thread (§4.8); anything else -> 400 invalid_request."""
-        from .member_types import execute_fields_typed
-        from .wire import envelope_of_frame, framing_refusal, pre_admission_refusal
+        from .member_types import member_types_refusal
+        from .wire import FrameTooLargeError, discard_exact, envelope_of_frame, framing_refusal, pre_admission_refusal
 
         while True:
             try:
@@ -169,11 +199,17 @@ class TransportIO:
                 ):
                     self.no_byte = True
                     return
-                # Oversize / truncated: the stream is desynchronized — the coded frame
-                # (no `request`), then the loop ends.
+                # §4.11 (0.8.4.11): an OVERSIZE frame's prefix COMPLETED, so the stream is still
+                # synchronized: the coded frame, then its declared body is discarded and the
+                # session keeps serving — "Continuing is therefore the only disposition that is
+                # conformant on every connection" (with an admitted request in flight the peer
+                # MUST NOT close). A TRUNCATED frame leaves no next boundary: the coded frame,
+                # then the loop ends. BEFORE (until 2026-12-10): both ended the loop.
                 if framing_refusal(exc):
                     status, code, message = pre_admission_refusal(exc)
                     self._refuse_pre_admission("", status, code, message)
+                    if isinstance(exc, FrameTooLargeError) and discard_exact(self.sock, exc.declared):
+                        continue
                 return
             try:
                 env = envelope_of_frame(payload)
@@ -188,10 +224,11 @@ class TransportIO:
             if rtype == "system/protocol/execute/response":
                 self._route_response(env)
             elif rtype == "system/protocol/execute":
-                if not execute_fields_typed(env.root):
+                code = member_types_refusal(env.root)
+                if code is not None:
                     rid = env.root.field("request_id")
                     self._refuse_pre_admission(rid if isinstance(rid, str) else "", 400,
-                                               "invalid_request", "member types", env.name())
+                                               code, "member types", env.name())
                     continue
                 with self._cond:
                     self.inflight += 1
@@ -305,15 +342,16 @@ class Listener:
                 pass
 
     def _serve_session(self, raw: socket.socket, addr, state: dict, lock) -> None:
-        from .member_types import execute_fields_typed
+        from .member_types import member_types_refusal
         from .wire import NestingError, envelope_of_frame, error_result, pre_admission_refusal
 
         try:
             ch = EcsChannel.accept(raw, in_limit=PRE_ESTABLISHMENT_BYTES)
         except (SessionFailed, OSError):
             return  # closed with no byte
-        tio = TransportIO(ch, self.peer.max_frame_bytes, signer=self.peer.identity)
         cn = Conn()
+        tio = TransportIO(ch, self.peer.max_frame_bytes, signer=self.peer.identity,
+                          remote_peer_of=lambda: cn.remote_peer)
         cn.on_session = True
         cn.binding = ch.binding
         cn.channel = ch.channel
@@ -364,8 +402,9 @@ class Listener:
             req_name = env.name()
             rid = root.field("request_id")
             rid = rid if isinstance(rid, str) else ""
-            if not execute_fields_typed(root):
-                resp = Envelope.of(make_response(rid, 400, error_result("invalid_request", "member types")))
+            mt = member_types_refusal(root)
+            if mt is not None:
+                resp = Envelope.of(make_response(rid, 400, error_result(mt, "member types")))
             else:
                 try:
                     resp = self.peer.dispatch(cn, env)
@@ -540,12 +579,17 @@ class ClientConnection:
             raise HandshakeError("first_frame", 0, "authentication_failed") from exc
         self.remote_peer_id = hello_env.root.text("peer_id") or ""
         self.remote_hello = hello_env.root
-        self._io = TransportIO(self._ch)
+        self._io = TransportIO(self._ch, remote_peer_of=lambda: self.remote_peer)
         self._req_counter = 0
         self.capability: Entity | None = None
         self._granter_peer: Entity | None = None
         self._cap_sig: Entity | None = None
-        threading.Thread(target=self._io.read_loop, args=(lambda env: None,), daemon=True).start()
+        #: Set by a SERVING dialer (§4.1: the session it dialed is served like any other):
+        #: an inbound EXECUTE is handed to it. Unset, an inbound EXECUTE is not served.
+        self.serve: Callable[[Envelope], None] | None = None
+        threading.Thread(target=self._io.read_loop,
+                         args=(lambda env: self.serve(env) if self.serve is not None else None,),
+                         daemon=True).start()
 
     @property
     def binding(self) -> bytes:
@@ -576,16 +620,17 @@ class ClientConnection:
         self._io.close()
 
     # ── initiator handshake (§4.1, §4.6) ─────────────────────────────────────
-    def handshake(self, local: Identity) -> None:
+    def handshake(self, local: Identity, grant: "tuple[Entity, Entity] | None" = None) -> None:
+        """``grant``: (token, its signature) a SERVING dialer minted for the responder (§4.4)."""
         import time as _t
 
         from .handshake import authenticate_params, session_proof
 
-        auth = authenticate_params(local)
+        auth = authenticate_params(local, grant[0].hash if grant is not None else None)
         proof, proof_sig = session_proof(local, "initiator", self._ch.binding, self._ch.channel, auth)
         req = Envelope.of(
             make_execute(self._next_request_id(), _CONNECT, "authenticate", auth),
-            local.peer_entity, proof, proof_sig,
+            local.peer_entity, proof, proof_sig, *(grant if grant is not None else ()),
         )
         try:
             self._ch.settimeout(max(0.01, self._deadline - _t.monotonic()))

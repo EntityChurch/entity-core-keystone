@@ -120,6 +120,7 @@ OVERRIDES = {
                     'resource_limits': {'TypeRef': 'system/resource-limits', 'Optional': True}}},
     'system/handler': {'Name': 'system/handler',
          'Fields': {'constraint_keys': {'Optional': True, 'ArrayOf': {'TypeRef': 'primitive/string'}},
+                    'expression': {'TypeRef': 'system/hash', 'Optional': True},
                     'expression_path': {'TypeRef': 'system/tree/path', 'Optional': True},
                     'interface': {'TypeRef': 'system/tree/path'},
                     'internal_scope': {'Optional': True, 'ArrayOf': {'TypeRef': 'system/capability/grant-entry'}},
@@ -145,6 +146,10 @@ OVERRIDES = {
                     'parent_chain_id': {'TypeRef': 'primitive/string', 'Optional': True},
                     'ttl': {'TypeRef': 'primitive/uint', 'Optional': True},
                     'visited': {'Optional': True, 'ArrayOf': {'TypeRef': 'system/tree/path'}}}},
+    # F354 / -C Am. 5 row 57: `"fields": {}` as NTS §4.9 writes it (the corpus omits it). This
+    # line used to be a hand edit to the generated file, which a regeneration reverted
+    # (found 2026-12-10, when the -J regeneration turned test/typereg.c red on it).
+    'system/deletion-marker': {'Name': 'system/deletion-marker', 'Fields': {}, 'EmptyFieldsPublished': True},
 }
 
 # §3.10's blocks for the type handler's own types (§9.5 conditional class), member for member.
@@ -234,6 +239,8 @@ def type_builder(name, s):
             sub = fspec_expr(fsv, lines)
             lines.append(f"    if (put_v({fm}, {cstr(fn)}, {sub})) goto fail;")
         lines.append(f"    if (put_v(m, \"fields\", {fm})) goto fail;")
+    elif s.get("EmptyFieldsPublished"):
+        lines.append("    if (put_v(m, \"fields\", ec_map())) goto fail;   /* F354: publishes fields: {} */")
     ext = s.get("Extends") or ""
     if ext:
         lines.append(f"    if (put_t(m, \"extends\", {cstr(ext)})) goto fail;")

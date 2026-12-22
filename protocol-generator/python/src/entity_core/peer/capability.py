@@ -54,6 +54,25 @@ REVOKED = "REVOKED"
 NO_ISSUANCE_RECORD = "NO_ISSUANCE_RECORD"
 UNSUPPORTED_FORMAT = "UNSUPPORTED_FORMAT"
 AUTHOR_UNSUPPORTED_FORMAT = "AUTHOR_UNSUPPORTED_FORMAT"
+#: core -L (0.8.4.14, §1.5 *Where this binds*): an author, or a single-sig granter at its
+#: link, whose `key_type` this peer does not verify -> 400 unsupported_key_type.
+UNSUPPORTED_KEY_TYPE = "UNSUPPORTED_KEY_TYPE"
+AUTHOR_UNSUPPORTED_KEY_TYPE = "AUTHOR_UNSUPPORTED_KEY_TYPE"
+
+#: The key types this peer VERIFIES (§7.3). Ed448 is refused whole (OpenSSL's Ed448 is
+#: cofactored and accepted the strict corpus's mixed-order vectors; A-PY strict).
+VERIFIED_KEY_TYPES = frozenset({"ed25519"})
+
+
+def verifies_key_type(peer: Entity) -> bool:
+    """§5.2 `verifies_key_type(author.data.key_type)`, read as the M1 peers read it (go's
+    A-GO-0815-1): §1.5 binds the 400 to *"a key_type string"*, so only a `key_type` that is
+    TEXT and not one this peer verifies is refused; an entity naming no `key_type` string
+    keeps the site's earlier answer (401 at the author, 403 at a granter). The pseudocode
+    alone would refuse it 400 (rust read it so first, A-RUST-019); routed as F368.
+    BEFORE (2026-12-10, same day): judged by the entity's type, not by its `key_type`."""
+    kt = peer.field("key_type")
+    return not isinstance(kt, str) or kt in VERIFIED_KEY_TYPES
 
 Verdict = str
 ResolveFn = Callable[[Any], "Entity | None"]
@@ -852,6 +871,9 @@ def m3_valid(token: Entity) -> bool:
 
 def _multisig_signed(resolve: ResolveFn, root: Entity, signer: bytes, included: dict) -> bool:
     s = resolve(signer)
+    # core -L (§1.5, §5.5 multi-granter): a signer whose key_type this peer does not verify
+    # is not counted, and nothing is refused for it — `signature_verifies` holds only for
+    # an ed25519 signer.
     return s is not None and signature_verifies(root.hash, signer, s, included) is not None
 
 
@@ -894,9 +916,14 @@ def _link_has_unmatchable_path_scope(local_peer: str, link: Entity) -> bool:
 
 
 def chain_structurally_valid(local_peer: str, chain: list[Entity]) -> bool:
-    """Every link is a system/capability/token (-H H1) and carries no unmatchable
-    path-scope pattern (§5.4)."""
+    """§5.2's FIRST pass over every link (core -K K2, 0.8.4.13): the type (-H H1), M3 (a
+    multi-granter link's shape, §3.6), and a path-scope pattern that canonicalizes to
+    NEVER_MATCH (§5.4) — all before the format pass. BEFORE (until 2026-12-10): M3 was
+    judged in the link walk, after the format pass, so a threshold-1 root over a link
+    under an unrun format answered 400 where 403 is owed."""
     if any(link.type != "system/capability/token" for link in chain):
+        return False
+    if any(_granter_is_multi(link) and not m3_valid(link) for link in chain):
         return False
     return not any(_link_has_unmatchable_path_scope(local_peer, link) for link in chain)
 
@@ -929,6 +956,8 @@ def verify_collected_chain(local_peer: str, root_peer: str, chain: list[Entity],
             granter = resolve(gh)
             if granter is None or bytes(granter.hash) != gh:
                 return AUTHZ_DENY
+            if not verifies_key_type(granter):
+                return UNSUPPORTED_KEY_TYPE  # core -L, §5.2 pass 4: named at that link
             if signature_verifies(current.hash, gh, granter, included) is None:
                 return AUTHZ_DENY
         elif not _granter_is_multi(current):
@@ -938,8 +967,8 @@ def verify_collected_chain(local_peer: str, root_peer: str, chain: list[Entity],
             return UNRESOLVABLE_GRANTEE
         if not _temporal_fields_representable(current):
             return AUTHZ_DENY
-        if not delegation_caveats_readable(current):
-            return AUTHZ_DENY
+        # core -K K1 (§5.7): a link's own unreadable caveats do not deny it; they are read
+        # when a link is delegated FROM it (below). BEFORE (until 2026-12-10): the carrier.
         if temporal == ALLOW:
             cr = current.uint("created_at")
             if cr is not None and cr > now + VALIDITY_SKEW_MS:
@@ -954,6 +983,7 @@ def verify_collected_chain(local_peer: str, root_peer: str, chain: list[Entity],
                 return AUTHZ_DENY
             pg, cg = parent.bytes_("grantee"), current.bytes_("granter")
             if (pg is None or cg is None or pg != cg
+                    or not delegation_caveats_readable(parent)
                     or not _is_attenuated(local_peer, child_peer, parent_peer, current, parent)
                     or not _check_delegation_caveats(parent, current, i, now, as_sender)):
                 return AUTHZ_DENY
@@ -1029,7 +1059,11 @@ def verify_request(local_peer: str, store: Store, env) -> Verdict:
     if classify_hash(author_h) == HASH_UNRUN:
         return AUTHOR_UNSUPPORTED_FORMAT
     author = included.get_by_hash(author_h)
-    if author is None or signature_verifies(exec_e.hash, author_h, author, included) is None:
+    if author is None:
+        return AUTHN_FAIL
+    if not verifies_key_type(author):
+        return AUTHOR_UNSUPPORTED_KEY_TYPE  # core -L (§1.5, §5.2 step 2): 400, before the signature
+    if signature_verifies(exec_e.hash, author_h, author, included) is None:
         return AUTHN_FAIL
     cap_h = exec_e.bytes_("capability")
     if cap_h is None:
@@ -1059,7 +1093,7 @@ def verify_request(local_peer: str, store: Store, env) -> Verdict:
     if _chain_has_unrun_address(chain):
         return UNSUPPORTED_FORMAT
     v = verify_collected_chain(local_peer, local_peer, chain, carried_resolve(included), included)
-    if v in (AUTHZ_DENY, UNRESOLVABLE_GRANTEE):
+    if v in (AUTHZ_DENY, UNRESOLVABLE_GRANTEE, UNSUPPORTED_KEY_TYPE):
         return v
     if v in (EXPIRED, NOT_YET_VALID):
         return v

@@ -84,6 +84,9 @@ public final class Session {
     private volatile boolean sentClose;
     private Entity remoteIdentity;
     private String remotePeerId;
+    /** §3.13: this session's `system/connection/{peer_id}/{session}` record, while it lives. */
+    private volatile String recordPath;
+    private static final java.util.concurrent.atomic.AtomicLong SESSION_SEQ = new java.util.concurrent.atomic.AtomicLong();
     private final AtomicInteger admitted = new AtomicInteger();
     private final AtomicLong discarded = new AtomicLong();
     private final ConcurrentHashMap<String, Pending> pending = new ConcurrentHashMap<>();
@@ -298,6 +301,7 @@ public final class Session {
         if (a.outcome().status() == 200) {
             established = true;
             UNAUTHENTICATED.remove(this);
+            record();
             return true;
         }
         // Refused: send CLOSE, then drain, assembling no frame, until a bound ends it (§4.2).
@@ -573,7 +577,43 @@ public final class Session {
         endQuietly();
     }
 
+    /**
+     * §3.13: "A record of a session lives exactly as long as its session [MUST]. It is written
+     * through the emit pathway when the session is established, and removed when the session
+     * closes or fails. It is never persisted"; `parameters`, with `channel`, is required.
+     */
+    private void record() {
+        if (remotePeerId == null || recordPath != null) {
+            return;
+        }
+        String path = "/" + peer.localPeer() + "/system/connection/" + remotePeerId + "/s" + SESSION_SEQ.incrementAndGet();
+        String address = socket.getInetAddress() == null ? "" : socket.getInetAddress().getHostAddress() + ":" + socket.getPort();
+        Entity rec = Entity.make("system/connection", V.obj(
+                "peer_id", remotePeerId,
+                "transport", "tcp",
+                "address", address,
+                "status", "active",
+                "established_at", java.math.BigInteger.valueOf(peer.now()),
+                "parameters", V.obj(
+                        "channel", "ecs",
+                        "suite", "Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256",
+                        "protocol_version", "entity-core/1.0",
+                        "hash_format", "ecfv1-sha256")));
+        peer.store().bind(path, rec);
+        recordPath = path;
+    }
+
+    /** The path of this session's record while it lives, else null. */
+    public String recordPath() {
+        return recordPath;
+    }
+
     private void endQuietly() {
+        String rp = recordPath;
+        if (rp != null) {
+            recordPath = null;
+            peer.store().unbind(rp);  // removed when the session closes or fails (§3.13)
+        }
         ended = true;
         try {
             socket.close();
@@ -768,6 +808,7 @@ public final class Session {
             }
         }
         established = true;
+        record();
         // anything already assembled past the answer is served by the read loop's assembler
         pendingAssembler = asm;
     }

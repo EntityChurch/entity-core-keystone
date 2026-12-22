@@ -5,6 +5,35 @@ All notable changes to this peer. Spec-version tracked literally per keystone li
 
 ## [Unreleased]
 
+### Added — §6.2 *Withdrawal*: naming every unrevoked root granted to an identity
+- `Peer::issued_roots_for(identity_hash) -> RootsNaming`: the roots named through the issuance
+  records, then the roots that stored `minted_under` entries (under `grants/` and `policy/`) rest on,
+  deduplicated, revoked ones omitted, and every record or entry it could not judge reported
+  (`RootsNaming::complete`). The text's MUST is internal (no oracle row can read it). Ported from the
+  keystone `python` peer. 3 unit rows, each red with its fix removed.
+
+### Changed — catch-up to `0.8.4.15` (the five `0.8.4.11` rules step 1 had not built, and `-J`, `-K`, `-L`, §4.7)
+- **§7.3:** a varint of more than nine bytes is malformed (a ten-byte format code is `400
+  invalid_request`, not an unrun format).
+- **§3.2 / §5.2 member types:** `request_id`, `uri`, `operation` and `params` are required on every
+  EXECUTE (connect included); a well-typed `params` under a format this peer does not run is `400
+  unsupported_content_hash_format`, after every member is typed (core `-L`).
+- **§5.4:** a requested grant whose `handlers`/`resources` pattern canonicalizes to NEVER_MATCH is `400
+  invalid_path` at `request` / `delegate`, before the scope test.
+- **§4.11:** an oversize prefix on an established session is answered `413`, its declared body discarded
+  in bounded memory, and the session keeps serving.
+- **core `-J`:** `system/handler` gains `expression` (the §9.5 floor regenerated; no type differs from
+  the core render); `register` records the hash bound at `expression_path`; entity-native dispatch runs
+  only that one, else `403 permission_denied`.
+- **core `-K`:** K1, an unreadable `delegation_caveats` denies links delegated FROM its carrier, not the
+  carrier; K2, M3 is judged in the structural pass, before the format pass.
+- **core `-L`:** an `author`, or a single-sig `granter` at its link, whose `key_type` this peer does not
+  verify is `400 unsupported_key_type`; such a multi-granter signer is not counted.
+- **§4.7:** `dispatch-outbound` to a third peer dials it through its transport profiles, expecting it,
+  sending `grant` (§4.4), serving and keeping the session; `503 service_unavailable` when none
+  establishes. The outbound EXECUTE carries no `resource`.
+- 19 unit rows added, each shown red with its fix removed (21 plants).
+
 ### Fixed — unit coverage the step-1 rewrite deleted
 - **18 unit tests restored** against the `0.8.4.11` API (13 in `capability/tests.rs`, 5 in
   `core.rs`): §3.6 K-of-N accept + M3/M4/M6 flips and the single-sig superset, §5.4 patterns and

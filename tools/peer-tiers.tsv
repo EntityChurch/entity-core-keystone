@@ -61,13 +61,13 @@ swift	M1	e76822a4	0.8.4.15	sharpest string/grapheme instrument; adoption anchor
 common-lisp	M2	78db4a9	0.8.2.31	proven finder (A-CL-009); pure-language full crypto
 csharp	M2	78db4a9	0.8.2.31	major ecosystem
 elixir	M2	78db4a9	0.8.2.31	production BEAM; native agility
-java	M2	e76822a4	0.8.2.31	major ecosystem
+java	M2	e76822a4	0.8.4.15	major ecosystem; built from the 0.8.4.15 text alone (2026-12-10)
 kotlin	M2	78db4a9	0.8.2.31	JVM; sealed-Result + coroutines
-python	M2	227ca862	0.8.2.31	clean-room build; its 0.8.2.31 → 0.8.4.11 catch-up ported from go; large-ecosystem adoption
-rust	M2	227ca862	0.8.2.31	clean-room; compile-enforced store safety
+python	M2	e76822a4	0.8.4.15	clean-room build; caught up 0.8.2.31 → 0.8.4.15 (ported from go and the text); large-ecosystem adoption
+rust	M2	e76822a4	0.8.4.15	clean-room; compile-enforced store safety; caught up 0.8.2.31 → 0.8.4.15
 typescript	M2	78db4a9	0.8.2.31	major ecosystem
 ada	M3	78db4a9	0.8.2.31	structural store-safety via protected objects
-c	M3	227ca862	0.8.2.31	ubiquitous; found A-C-009
+c	M3	e76822a4	0.8.4.15	ubiquitous; found A-C-009; caught up 0.8.2.31 → 0.8.4.15
 cobol	M3	78db4a9	0.8.2.31	FFI-hybrid; 756 · 0F
 cpp	M3	78db4a9	0.8.2.31	reach peer
 crystal	M3	78db4a9	0.8.2.31	CSP fibers; fixed-width int

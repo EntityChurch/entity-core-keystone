@@ -5,7 +5,9 @@
 //! `content_hash` binds it. A member §3.2 does not declare is open content (§2.10).
 //!
 //! It runs on every EXECUTE before signature and authority (§4.7 step 1a on a connect
-//! operation too). A failure is `400 invalid_request`, naming the envelope (§3.3).
+//! operation too). A failure is `400 invalid_request`, naming the envelope (§3.3); a
+//! well-typed `params` under a format this peer does not run is then `400
+//! unsupported_content_hash_format` (core `-L`, 0.8.4.14).
 
 use crate::value::Value;
 
@@ -25,6 +27,11 @@ fn is_uint(v: &Value) -> bool {
 
 fn hash_decodes(v: &Value) -> bool {
     matches!(v, Value::Bytes(b) if classify_hash(b) != HashClass::Malformed)
+}
+
+/// A `system/hash` that decodes, at its format's width where this peer runs the format.
+fn hash_decodes_at_width(v: &Value) -> bool {
+    matches!(v, Value::Bytes(b) if matches!(classify_hash(b), HashClass::Ok | HashClass::Unrun))
 }
 
 fn is_text_list(v: &Value) -> bool {
@@ -71,13 +78,35 @@ fn delivery_spec_typed(v: &Value) -> bool {
     record_typed(v, &[("uri", is_text), ("operation", is_text)], &["uri"])
 }
 
+/// `params` is a `core/entity` whose `content_hash` DECODES (§5.2: "a `content_hash` that
+/// does not decode"; a format this peer runs at the wrong width is malformed, §4.11).
+/// Whether it BINDS is [`params_binding_refusal`]'s, after every member is typed.
 fn params_entity_typed(v: &Value) -> bool {
     record_typed(
         v,
-        &[("type", is_text), ("content_hash", |x| matches!(x, Value::Bytes(_)))],
+        &[("type", is_text), ("content_hash", hash_decodes_at_width)],
         &["type", "data", "content_hash"],
-    ) && model::entity_of_cbor(v).is_ok()
+    )
 }
+
+/// §5.2 *How deep member types goes* (core `-L`, 0.8.4.14): a typed `params` under a format
+/// this peer does not run is `unsupported_content_hash_format`, never a hash that does not
+/// bind; under one it runs, a hash that does not bind is `invalid_request`. BEFORE (until
+/// 2026-12-10): the binding was part of the type test, so an unrun format answered
+/// `invalid_request`.
+fn params_binding_refusal(v: &Value) -> Option<&'static str> {
+    if matches!(model::map_get(v, "content_hash"), Some(Value::Bytes(b)) if classify_hash(b) == HashClass::Unrun) {
+        return Some("unsupported_content_hash_format");
+    }
+    match model::entity_of_cbor(v) {
+        Ok(_) => None,
+        Err(_) => Some("invalid_request"),
+    }
+}
+
+/// §3.2 (0.8.4.11): `request_id`, `uri`, `operation` and `params` are not optional on any
+/// EXECUTE, a connect operation's included; member types judges presence first.
+pub const EXECUTE_REQUIRED_MEMBERS: &[&str] = &["request_id", "uri", "operation", "params"];
 
 const EXECUTE_MEMBER_TYPES: &[(&str, Check)] = &[
     ("request_id", is_non_empty_text), // primitive/string, "any non-empty string"
@@ -97,7 +126,111 @@ pub fn execute_fields_typed(exec: &Entity) -> bool {
     if !matches!(exec.data, Value::Map(_)) {
         return false;
     }
+    // §3.2 / §5.2 (0.8.4.11): an absent required member is `400 invalid_request`. BEFORE
+    // (until 2026-12-10): absent members were not judged here, and an EXECUTE with no
+    // `params` reached dispatch.
+    if EXECUTE_REQUIRED_MEMBERS.iter().any(|k| exec.field(k).is_none()) {
+        return false;
+    }
     EXECUTE_MEMBER_TYPES
         .iter()
         .all(|(k, typed)| exec.field(k).is_none_or(typed))
+}
+
+/// The code member types answers (`400`), or `None`: every member typed first (malformed
+/// wins: `invalid_request`), then `params`' binding ([`params_binding_refusal`]).
+pub fn member_types_refusal(exec: &Entity) -> Option<&'static str> {
+    if !execute_fields_typed(exec) {
+        return Some("invalid_request");
+    }
+    params_binding_refusal(exec.field("params")?)
+}
+
+#[cfg(test)]
+mod tests {
+    //! §3.2 / §5.2 member types at 0.8.4.11 (required members) and 0.8.4.14 (core `-L`:
+    //! `params` under an unrun format). Each rule shown red with its fix removed.
+    use super::*;
+    use crate::value::Key;
+
+    fn exec_with(fields: Vec<(&str, Value)>) -> Entity {
+        Entity::make("system/protocol/execute", model::map(fields))
+    }
+
+    fn params_any() -> Value {
+        Entity::make("primitive/any", Value::Map(vec![])).to_cbor()
+    }
+
+    fn all_present() -> Vec<(&'static str, Value)> {
+        vec![
+            ("request_id", model::text("r1")),
+            ("uri", model::text("system/tree")),
+            ("operation", model::text("get")),
+            ("params", params_any()),
+        ]
+    }
+
+    /// `params` whose content_hash is `hash` (the entity otherwise well-formed).
+    fn params_hashed(hash: Vec<u8>) -> Value {
+        let e = Entity::make("primitive/any", Value::Map(vec![]));
+        Value::Map(vec![
+            (Key::Text("type".into()), model::text(&e.typ)),
+            (Key::Text("data".into()), e.data.clone()),
+            (Key::Text("content_hash".into()), Value::Bytes(hash)),
+        ])
+    }
+
+    fn with(mut f: Vec<(&'static str, Value)>, k: &'static str, v: Value) -> Vec<(&'static str, Value)> {
+        f.retain(|(n, _)| *n != k);
+        f.push((k, v));
+        f
+    }
+
+    #[test]
+    fn control_all_required_members_present() {
+        assert_eq!(member_types_refusal(&exec_with(all_present())), None);
+    }
+
+    /// §3.2 (0.8.4.11): `request_id`, `uri`, `operation` and `params` are not optional.
+    #[test]
+    fn an_absent_required_member_fails_member_types() {
+        for m in EXECUTE_REQUIRED_MEMBERS {
+            let mut f = all_present();
+            f.retain(|(n, _)| n != m);
+            assert_eq!(member_types_refusal(&exec_with(f)), Some("invalid_request"), "absent {m}");
+        }
+    }
+
+    /// core -L (§5.2 *How deep member types goes*): a typed `params` under a format this
+    /// peer does not run is `unsupported_content_hash_format`, never `invalid_request`.
+    #[test]
+    fn params_under_an_unrun_format_is_unsupported_content_hash_format() {
+        let mut unrun = vec![0x11];
+        unrun.extend_from_slice(&[0xAB; 32]);
+        let f = with(all_present(), "params", params_hashed(unrun.clone()));
+        assert_eq!(member_types_refusal(&exec_with(f)), Some("unsupported_content_hash_format"));
+        // Malformed WINS: another member mistyped, the same params, is invalid_request.
+        let f = with(with(all_present(), "params", params_hashed(unrun)), "uri", Value::UInt(7));
+        assert_eq!(member_types_refusal(&exec_with(f)), Some("invalid_request"));
+    }
+
+    /// The other arms of `params`' hash, each `invalid_request`: under the format this peer
+    /// runs and not binding; at the wrong width; not decoding; a ten-byte varint (§7.3).
+    #[test]
+    fn params_hash_malformed_or_not_binding_is_invalid_request() {
+        let mut wrong = vec![0x00];
+        wrong.extend_from_slice(&[0x01; 32]);
+        let mut ten = vec![0x80; 9];
+        ten.push(0x01);
+        ten.extend_from_slice(&[0xAB; 32]);
+        for (why, h) in [
+            ("does not bind", wrong),
+            ("wrong width", vec![0x00; 20]),
+            ("does not decode", vec![0x80]),
+            ("ten-byte varint format code", ten),
+        ] {
+            let f = with(all_present(), "params", params_hashed(h));
+            assert_eq!(member_types_refusal(&exec_with(f)), Some("invalid_request"), "{why}");
+        }
+    }
 }

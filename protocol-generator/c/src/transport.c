@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <time.h>   /* nanosleep — accept() resource-exhaustion backoff */
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdlib.h>
@@ -71,6 +72,8 @@ void ec_conn_destroy(ec_conn *c)
 
 typedef struct demux_slot {
     char *request_id;
+    uint8_t name[33];           /* §3.3: the name of the envelope this caller wrote */
+    bool have_name;
     ec_envelope *response;      /* filled by the reader (+1 ref) */
     bool filled;
     pthread_cond_t cv;
@@ -87,6 +90,12 @@ struct ec_io {
     bool closed;
     int out_counter;
     pthread_mutex_t out_lock;
+    /* The connection this io serves (borrowed; its remote_peer is the session's peer,
+     * recorded at authenticate before any response can be awaited): §3.3's caller test
+     * verifies a response's signature under that identity. */
+    const ec_conn *conn;
+    /* Responses discarded by §3.3's caller test, or answering nothing awaited. */
+    atomic_ulong discarded;
 };
 
 ec_status ec_io_new(int fd, ec_io **out)
@@ -175,6 +184,7 @@ static ec_status read_n_p(ec_io *io, uint8_t *buf, size_t n, bool *partial)
  * EC_ERR_SESSION_DEAD: §4.0 ends that session with no byte); EC_ERR_SESSION_DEAD. */
 static ec_status read_frame(ec_io *io, uint8_t **out, size_t *out_len)
 {
+    *out_len = 0;
     uint8_t hdr[4];
     bool partial = false;
     ec_status st = read_n_p(io, hdr, 4, &partial);
@@ -190,8 +200,10 @@ static ec_status read_frame(ec_io *io, uint8_t **out, size_t *out_len)
     }
     uint32_t len = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
                    ((uint32_t)hdr[2] << 8) | (uint32_t)hdr[3];
-    /* §4.10(a): bound the payload BEFORE buffering the body. */
+    /* §4.10(a): bound the payload BEFORE buffering the body. The prefix COMPLETED, so
+     * *out_len carries the declared length: the body can be discarded (§4.11). */
     if (len > EC_MAX_FRAME) {
+        *out_len = len;
         return EC_ERR_PAYLOAD_TOO_LARGE;
     }
     uint8_t *buf = malloc(len ? len : 1);
@@ -211,6 +223,21 @@ static ec_status read_frame(ec_io *io, uint8_t **out, size_t *out_len)
     }
     *out = buf;
     *out_len = len;
+    return EC_OK;
+}
+
+/* Read and DISCARD exactly n bytes of a refused frame's body, holding at most one chunk
+ * (§4.10(a)'s allocation bound still binds a body already refused). EC_OK, or the
+ * read_n_p status of a stream that ended first. */
+static ec_status discard_n(ec_io *io, size_t n)
+{
+    uint8_t chunk[16384];
+    while (n > 0) {
+        size_t k = n < sizeof chunk ? n : sizeof chunk;
+        ec_status st = read_n_p(io, chunk, k, NULL);
+        if (st != EC_OK) { return st; }
+        n -= k;
+    }
     return EC_OK;
 }
 
@@ -341,12 +368,13 @@ static ec_status write_response(ec_io *io, const ec_envelope *env, const uint8_t
 
 /* ── demux: register / route / wait ──────────────────────────────────────────── */
 
-static demux_slot *demux_register(ec_io *io, const char *request_id)
+static demux_slot *demux_register(ec_io *io, const char *request_id, const uint8_t *name)
 {
     demux_slot *s = calloc(1, sizeof(*s));
     if (!s) {
         return NULL;
     }
+    if (name) { memcpy(s->name, name, 33); s->have_name = true; }
     s->request_id = strdup(request_id ? request_id : "");
     pthread_cond_init(&s->cv, NULL);
     pthread_mutex_lock(&io->demux_lock);
@@ -374,7 +402,24 @@ static void demux_remove(ec_io *io, demux_slot *slot)
     free(slot);
 }
 
-/* Route a response envelope to its awaiting slot (takes ownership of env). */
+/* §3.3's caller test (0.8.4.11): a response is accepted only when a signature over its ROOT
+ * verifies under the identity key of the session's peer, AND its `request` names the
+ * envelope this caller wrote under that `request_id`. */
+static bool response_accepted(const ec_io *io, const ec_envelope *env, const uint8_t name[33])
+{
+    size_t n = 0;
+    const uint8_t *named = ec_ent_bytes(env->root, "request", &n);
+    if (!named || n != 33 || memcmp(named, name, 33) != 0) { return false; }
+    const ec_entity *remote = io->conn ? io->conn->remote_peer : NULL;
+    if (!remote) { return false; }
+    return ec_cap_signature_verifies(env->root->hash, remote->hash, 33, remote, env) != NULL;
+}
+
+/* Route a response envelope to its awaiting slot (takes ownership of env). §3.3: routed by
+ * `request_id`, accepted only by response_accepted; anything else is DISCARDED and counted,
+ * and the call it claims to answer waits on — a forged response must not end a wait it
+ * could not answer. BEFORE (until 2026-12-10): any response under a waiting request_id was
+ * taken. */
 static void demux_route(ec_io *io, ec_envelope *env)
 {
     const char *rid = ec_ent_text(env->root, "request_id");
@@ -382,6 +427,7 @@ static void demux_route(ec_io *io, ec_envelope *env)
     pthread_mutex_lock(&io->demux_lock);
     for (demux_slot *s = io->slots; s; s = s->next) {
         if (strcmp(s->request_id, rid) == 0 && !s->filled) {
+            if (!s->have_name || !response_accepted(io, env, s->name)) { break; }
             s->response = env;
             s->filled = true;
             pthread_cond_signal(&s->cv);
@@ -390,7 +436,8 @@ static void demux_route(ec_io *io, ec_envelope *env)
         }
     }
     pthread_mutex_unlock(&io->demux_lock);
-    ec_env_free(env);            /* no waiter: drop */
+    atomic_fetch_add(&io->discarded, 1);
+    ec_env_free(env);            /* failed acceptance, or no waiter: discard */
 }
 
 /* Wait for a slot to fill or the connection to close. Returns the response (+1 ref,
@@ -411,7 +458,8 @@ static ec_envelope *demux_wait(ec_io *io, demux_slot *slot)
 static ec_envelope *io_outbound(ec_io *io, ec_envelope *request)
 {
     const char *rid = ec_ent_text(request->root, "request_id");
-    demux_slot *slot = demux_register(io, rid);
+    uint8_t name[33];
+    demux_slot *slot = ec_env_name(request, name) == EC_OK ? demux_register(io, rid, name) : NULL;
     if (!slot) {
         return NULL;
     }
@@ -589,15 +637,15 @@ static void refuse_pre_admission(ec_io *io, const char *request_id, ec_status ca
     ec_entity_unref(err);
 }
 
-/* A coded 400 invalid_request refusal for a frame that PASSED the boundary: it names the
- * envelope by `request` (§4.11). */
-static void refuse_named(ec_io *io, const ec_envelope *env, const char *message)
+/* A coded 400 refusal (`code`) for a frame that PASSED the boundary: it names the envelope
+ * by `request` (§4.11). */
+static void refuse_named(ec_io *io, const ec_envelope *env, const char *code, const char *message)
 {
     uint8_t name[33];
     const char *rid = ec_text_of(ec_ent_field(env->root, "request_id"));
     ec_entity *err = NULL, *root = NULL;
     ec_envelope *out = NULL;
-    if (ec_env_name(env, name) == EC_OK && ec_error_result("invalid_request", message, &err) == EC_OK &&
+    if (ec_env_name(env, name) == EC_OK && ec_error_result(code, message, &err) == EC_OK &&
         ec_make_response(rid ? rid : "", 400, err, &root) == EC_OK && ec_env_new(root, &out) == EC_OK) {
         write_response(io, out, name);
     }
@@ -623,6 +671,7 @@ static void refuse_frame(ec_io *io, const uint8_t *payload, size_t plen, ec_stat
  * when the session ended on a rule that sends no byte (§4.0). */
 static bool established_loop(reader_args *ra)
 {
+    const char *mt_code = NULL;
     for (;;) {
         uint8_t *payload = NULL;
         size_t plen = 0;
@@ -631,10 +680,22 @@ static bool established_loop(reader_args *ra)
             return true;
         }
         if (st != EC_OK) {
-            /* §4.11: oversize / truncated — the stream is desynchronized, so the coded
-             * frame goes out (no `request`) and THEN the loop ends. */
+            /* §4.11 (0.8.4.11): an OVERSIZE frame's prefix COMPLETED, so the stream is still
+             * synchronized: the coded frame, then its declared body is discarded and the
+             * session keeps serving — "Continuing is therefore the only disposition that is
+             * conformant on every connection" (with an admitted request in flight the peer
+             * MUST NOT close). A TRUNCATED frame leaves no next boundary: the coded frame,
+             * then the loop ends. BEFORE (until 2026-12-10): both ended the loop. */
             if (framing_refusal(st)) {
                 refuse_pre_admission(ra->io, "", st);
+                if (st == EC_ERR_PAYLOAD_TOO_LARGE) {
+                    ec_status ds = discard_n(ra->io, plen);
+                    if (ds == EC_OK) { continue; }
+                    if (ds == EC_ERR_SESSION_DEAD ||
+                        (ds == EC_ERR_TRUNCATED && ecs_close_received(ra->io->ch))) {
+                        return true;
+                    }
+                }
             }
             return false;
         }
@@ -653,10 +714,10 @@ static bool established_loop(reader_args *ra)
         if (strcmp(env->root->type, "system/protocol/execute/response") == 0) {
             demux_route(ra->io, env);   /* takes ownership */
         } else if (strcmp(env->root->type, "system/protocol/execute") != 0) {
-            refuse_named(ra->io, env, "root entity is neither EXECUTE nor EXECUTE_RESPONSE");
+            refuse_named(ra->io, env, "invalid_request", "root entity is neither EXECUTE nor EXECUTE_RESPONSE");
             ec_env_free(env);
-        } else if (!ec_execute_fields_typed(env->root)) {
-            refuse_named(ra->io, env, "member types");   /* §5.2 step 1a */
+        } else if ((mt_code = ec_member_types_refusal(env->root)) != NULL) {
+            refuse_named(ra->io, env, mt_code, "member types");   /* §5.2 step 1a */
             ec_env_free(env);
         } else {
             /* §4.8: dispatch the inbound EXECUTE on its OWN thread so the reader keeps
@@ -863,12 +924,13 @@ static void *serve_thread(void *arg)
             goto end;
         }
         have_name = ec_env_name(env, req_name) == EC_OK;
-        if (!ec_execute_fields_typed(root)) {
+        const char *mt = ec_member_types_refusal(root);
+        if (mt) {
             /* §4.7 step 1a: every member but uri and operation judged here; refused as
              * this section refuses an `authenticate`. */
             const char *rid = ec_text_of(ec_ent_field(root, "request_id"));
             ec_entity *err = NULL, *rr = NULL;
-            if (ec_error_result("invalid_request", "member types", &err) == EC_OK &&
+            if (ec_error_result(mt, "member types", &err) == EC_OK &&
                 ec_make_response(rid ? rid : "", 400, err, &rr) == EC_OK) {
                 (void)ec_env_new(rr, &resp);
             }
@@ -988,6 +1050,7 @@ static void *accept_loop(void *arg)
         ec_conn_init(&ss->conn);
         inflight_init(&ss->busy);
         ss->io->signer = ec_peer_identity(l->peer);
+        ss->io->conn = &ss->conn;
         ss->conn.io = ss->io;    /* §6.13(b) reentry seam: this is the inbound connection */
         reader_args *ra = malloc(sizeof(*ra));
         serve_state **box = malloc(sizeof(*box));
@@ -1125,6 +1188,7 @@ ec_entity *ec_response_result(const ec_envelope *resp)
 
 const char *ec_client_remote_peer(const ec_client *s) { return s->remote_peer_id; }
 bool ec_client_has_capability(const ec_client *s) { return s->capability != NULL; }
+ec_conn *ec_client_conn(ec_client *s) { return &s->conn; }
 
 /* Build, sign, send an authenticated EXECUTE; await the correlated response. */
 ec_status ec_client_execute(ec_client *s, const char *uri, const char *operation,
@@ -1189,13 +1253,16 @@ static ec_envelope *read_envelope_sync(ec_io *io)
 /* The initiator's half above the channel: the responder's first frame checked (§4.7),
  * then `authenticate` (§4.6), then the §4.4 grant parsed. Synchronous, under the
  * channel's one dial deadline (§4.10 (i)); nothing is pipelined behind it. */
-static ec_status handshake(ec_client *s)
+static ec_status handshake(ec_client *s, const char *dialed_pid, ec_entity *grant_token,
+                           ec_entity *grant_sig)
 {
     const ec_identity *local = s->local;
     ec_envelope *first = read_envelope_sync(s->io);
     if (!first) { return EC_ERR_VERIFY_FAILED; }
     ec_entity *remote_peer = NULL;
-    bool ok = ec_hs_check_first_frame(first, s->conn.binding, ECS_CHANNEL, NULL, &remote_peer);
+    /* §4.7: a dial that names a peer checks the responder proves THAT identity; any
+     * failure ends the session with no byte. NULL is a discovery dial. */
+    bool ok = ec_hs_check_first_frame(first, s->conn.binding, ECS_CHANNEL, dialed_pid, &remote_peer);
     const char *rpid = ok ? ec_ent_text(first->root, "peer_id") : NULL;
     if (ok && rpid) {
         s->remote_peer_id = strdup(rpid);
@@ -1211,7 +1278,7 @@ static ec_status handshake(ec_client *s)
 
     ec_entity *auth = NULL, *proof = NULL, *proof_sig = NULL, *exec = NULL;
     ec_envelope *env = NULL;
-    ec_status st = ec_hs_authenticate_params(local, &auth);
+    ec_status st = ec_hs_authenticate_params_grant(local, grant_token ? grant_token->hash : NULL, &auth);
     if (st == EC_OK) {
         st = ec_hs_session_proof(local, "initiator", s->conn.binding, ECS_CHANNEL, auth,
                                  &proof, &proof_sig);
@@ -1227,6 +1294,10 @@ static ec_status handshake(ec_client *s)
         ec_env_add(env, (ec_entity *)local->peer_entity);
         ec_env_add(env, proof);
         ec_env_add(env, proof_sig);
+        if (grant_token && grant_sig) {     /* §4.4: the grant's token and signature */
+            ec_env_add(env, grant_token);
+            ec_env_add(env, grant_sig);
+        }
         st = write_envelope(s->io, env);
     }
     ec_entity_unref(auth);
@@ -1280,20 +1351,48 @@ static ec_status handshake(ec_client *s)
     return EC_OK;
 }
 
+/* A connected TCP socket to host:port (a numeric address or a name the resolver knows),
+ * or -1. */
+static int connect_host(const char *host, int port)
+{
+    if (!host || port <= 0 || port > 65535) { return -1; }
+    char hbuf[256], pbuf[8];
+    size_t hl = strlen(host);
+    if (hl >= sizeof hbuf) { return -1; }
+    if (hl >= 2 && host[0] == '[' && host[hl - 1] == ']') {   /* [v6]:port */
+        memcpy(hbuf, host + 1, hl - 2);
+        hbuf[hl - 2] = 0;
+    } else {
+        memcpy(hbuf, host, hl + 1);
+    }
+    snprintf(pbuf, sizeof pbuf, "%d", port);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(hbuf, pbuf, &hints, &res) != 0) { return -1; }
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai && fd < 0; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) { continue; }
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) < 0) { close(fd); fd = -1; }
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
 ec_status ec_client_dial(ec_peer *initiator, const char *host, int port, ec_client **out)
 {
+    return ec_client_dial_named(initiator, host, port, NULL, NULL, NULL, out);
+}
+
+ec_status ec_client_dial_named(ec_peer *initiator, const char *host, int port,
+                               const char *dialed_pid, ec_entity *grant_token,
+                               ec_entity *grant_sig, ec_client **out)
+{
     uint64_t deadline = ec_mono_ms() + DIAL_DEADLINE_MS;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = connect_host(host, port);
     if (fd < 0) {
-        return EC_ERR_CRYPTO;
-    }
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1 ||
-        connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(fd);
         return EC_ERR_CRYPTO;
     }
     ec_client *s = calloc(1, sizeof(*s));
@@ -1315,6 +1414,7 @@ ec_status ec_client_dial(ec_peer *initiator, const char *host, int port, ec_clie
         return st;
     }
     s->conn.io = s->io;
+    s->io->conn = &s->conn;
     s->io->signer = s->local;
     s->conn.on_session = true;
     s->conn.channel = ECS_CHANNEL;
@@ -1324,7 +1424,7 @@ ec_status ec_client_dial(ec_peer *initiator, const char *host, int port, ec_clie
     }
     memcpy(s->conn.binding, ecs_binding(s->io->ch), 32);
     s->conn.have_binding = true;
-    st = handshake(s);
+    st = handshake(s, dialed_pid, grant_token, grant_sig);
     if (st != EC_OK) {
         ec_client_close(s);
         return st;
@@ -1374,3 +1474,43 @@ void ec_client_close(ec_client *s)
     ec_conn_destroy(&s->conn);
     free(s);
 }
+
+/* ── unit-gate seams (test/catchup_0815.c) ───────────────────────────────────── */
+
+ec_io_wait *ec_io_expect(ec_io *io, const ec_envelope *request)
+{
+    uint8_t name[33];
+    if (ec_env_name(request, name) != EC_OK) { return NULL; }
+    return demux_register(io, ec_ent_text(request->root, "request_id"), name);
+}
+
+void ec_io_route(ec_io *io, ec_envelope *env) { demux_route(io, env); }
+
+bool ec_io_answered(ec_io *io, ec_io_wait *w)
+{
+    pthread_mutex_lock(&io->demux_lock);
+    bool f = w->filled;
+    pthread_mutex_unlock(&io->demux_lock);
+    return f;
+}
+
+void ec_io_unexpect(ec_io *io, ec_io_wait *w) { demux_remove(io, w); }
+
+unsigned long ec_io_discarded(ec_io *io) { return atomic_load(&io->discarded); }
+
+void ec_io_set_conn(ec_io *io, const ec_conn *c) { io->conn = c; }
+
+ec_status ec_client_send_raw(ec_client *s, uint32_t declared, size_t n)
+{
+    uint8_t hdr[4] = { (uint8_t)(declared >> 24), (uint8_t)(declared >> 16),
+                       (uint8_t)(declared >> 8), (uint8_t)declared };
+    uint8_t *body = calloc(1, n ? n : 1);
+    if (!body) { return EC_ERR_OOM; }
+    pthread_mutex_lock(&s->io->write_lock);
+    bool ok = s->io->ch && ecs_send(s->io->ch, hdr, 4, body, n) == 0;
+    pthread_mutex_unlock(&s->io->write_lock);
+    free(body);
+    return ok ? EC_OK : EC_ERR_TRUNCATED;
+}
+
+unsigned long ec_client_discarded(ec_client *s) { return ec_io_discarded(s->io); }

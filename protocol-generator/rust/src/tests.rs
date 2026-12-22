@@ -153,7 +153,8 @@ fn indefinite_length_rejected() {
 
 #[test]
 fn n1_varint_roundtrip() {
-    for v in [0u64, 1, 127, 128, 255, 300, 16384, u64::MAX] {
+    // Every value nine bytes can carry round-trips (2^63 - 1 is the largest).
+    for v in [0u64, 1, 127, 128, 255, 300, 16384, (1u64 << 63) - 1] {
         let enc = varint::encode(v);
         let (dec, n) = varint::decode(&enc).unwrap();
         assert_eq!(dec, v);
@@ -161,6 +162,12 @@ fn n1_varint_roundtrip() {
     }
     // 128 is the first 2-byte varint: 0x80 0x01.
     assert_eq!(varint::encode(128), h("8001"));
+    // §7.3 (0.8.4.11): a varint of more than nine bytes is malformed. u64::MAX and 2^63 are
+    // ten bytes; this assertion used to be a round-trip of u64::MAX, which the text refuses.
+    for v in [1u64 << 63, u64::MAX] {
+        assert_eq!(varint::encode(v).len(), 10);
+        assert_eq!(varint::decode(&varint::encode(v)), Err(CodecError::Malformed));
+    }
 }
 
 // ── content_hash (varint || SHA-256(ECF({type,data}))) ──

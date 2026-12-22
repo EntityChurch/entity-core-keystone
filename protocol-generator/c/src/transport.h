@@ -48,7 +48,17 @@ typedef struct ec_client ec_client;
  * authenticate (§4.6), start the reader thread. Free with ec_client_close (which sends
  * CLOSE). *out set on EC_OK. */
 ec_status ec_client_dial(ec_peer *initiator, const char *host, int port, ec_client **out);
+/* A dial that NAMES a peer (§4.7): the responder must prove `dialed_pid` (NULL = a discovery
+ * dial, as ec_client_dial). `grant_token`/`grant_sig` (both or neither; borrowed) are the
+ * capability a SERVING dialer minted for the responder (§4.4), sent as authenticate's
+ * `grant` with both in `included`. `host` is numeric or a resolvable name. */
+ec_status ec_client_dial_named(ec_peer *initiator, const char *host, int port,
+                               const char *dialed_pid, ec_entity *grant_token,
+                               ec_entity *grant_sig, ec_client **out);
 void ec_client_close(ec_client *s);
+/* The session's per-connection state (borrowed): its peer, and the reentry seam a dialed
+ * session is SERVED through (an inbound EXECUTE on it dispatches like any other). */
+ec_conn *ec_client_conn(ec_client *s);
 
 const char *ec_client_remote_peer(const ec_client *s);   /* borrow */
 bool ec_client_has_capability(const ec_client *s);
@@ -65,5 +75,21 @@ ec_status ec_client_execute(ec_client *s, const char *uri, const char *operation
 /* response helpers */
 uint64_t ec_response_status(const ec_envelope *resp);
 ec_entity *ec_response_result(const ec_envelope *resp);     /* +1 ref or NULL */
+
+/* ── unit-gate seams (test/catchup_0815.c) — not used by the peer itself ───────── */
+typedef struct demux_slot ec_io_wait;
+/* Await `request`'s response by its request_id and §3.3 name (as an outbound does). */
+ec_io_wait *ec_io_expect(ec_io *io, const ec_envelope *request);
+/* Hand a received response to the demux (takes ownership), as the reader does. */
+void ec_io_route(ec_io *io, ec_envelope *env);
+bool ec_io_answered(ec_io *io, ec_io_wait *w);
+void ec_io_unexpect(ec_io *io, ec_io_wait *w);
+/* Responses §3.3's caller test discarded, or that answered nothing awaited. */
+unsigned long ec_io_discarded(ec_io *io);
+void ec_io_set_conn(ec_io *io, const ec_conn *c);
+/* Write a raw frame on a dialed session: the 4-byte prefix declares `declared`, then `n`
+ * body bytes (all zero). */
+ec_status ec_client_send_raw(ec_client *s, uint32_t declared, size_t n);
+unsigned long ec_client_discarded(ec_client *s);
 
 #endif /* EC_TRANSPORT_H */

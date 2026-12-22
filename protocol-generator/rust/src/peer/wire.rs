@@ -8,9 +8,10 @@
 //! §4.10(a)'s "SHOULD … and otherwise MAY close after a best-effort coded frame"
 //! became a MUST, because the over-size condition is detected at the length prefix
 //! with the connection intact and nothing spent. §4.11 is the emission shape for the
-//! whole pre-admission class; the transport still closes afterwards (the body was
-//! never drained, so the framing is lost), but the close is now IN ADDITION TO the
-//! frame rather than instead of it. The reader/writer threading lives in
+//! whole pre-admission class. On an established session the declared body is then
+//! DISCARDED ([`discard_exact`]) and the session keeps serving (§4.11, 0.8.4.11: the
+//! prefix completed, so the stream is still synchronized); before establishment a frame
+//! refused for its size ends the session with no byte (§4.2). The reader/writer threading lives in
 //! [`super::transport`]; this module is framing + the message-entity builders.
 
 use std::io::{Read, Write};
@@ -40,7 +41,9 @@ pub enum WireError {
     /// direction would answer a 400 to every peer that simply hangs up.
     Truncated,
     /// Length prefix exceeded the connection's bound → maps to `413 payload_too_large`.
-    PayloadTooLarge,
+    /// Carries the prefix's declared length: the prefix COMPLETED, so the stream is still
+    /// synchronized and the body can be discarded (§4.11, [`discard_exact`]).
+    PayloadTooLarge(usize),
     /// Underlying I/O failure.
     Io(std::io::Error),
 }
@@ -94,7 +97,7 @@ pub fn read_frame_limit(stream: &mut impl Read, max_frame_bytes: usize) -> Resul
     read_exact(stream, &mut hdr, true)?;
     let len = u32::from_be_bytes(hdr) as usize;
     if len > max_frame_bytes {
-        return Err(WireError::PayloadTooLarge);
+        return Err(WireError::PayloadTooLarge(len));
     }
     // A ZERO-LENGTH frame is COMPLETE, not truncated: the body read touches no bytes and
     // the empty payload reaches the decoder, which refuses it as bytes that never become
@@ -104,13 +107,31 @@ pub fn read_frame_limit(stream: &mut impl Read, max_frame_bytes: usize) -> Resul
     Ok(payload)
 }
 
+/// Read and DISCARD `n` bytes of a refused frame's body, holding at most one 64 KiB chunk
+/// (§4.10(a)'s allocation bound still binds a body already refused). `false` when the
+/// stream ended or failed first.
+pub fn discard_exact(stream: &mut impl Read, n: usize) -> bool {
+    let mut chunk = vec![0u8; n.min(64 * 1024)];
+    let mut left = n;
+    while left > 0 {
+        let want = left.min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => return false,
+            Ok(k) => left -= k,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 // ── §4.11 pre-admission refusal classification (0.8.2.25) ────────────────────
 
 /// Whether a [`read_frame_limit`] failure is a REFUSAL owed a coded frame (§4.11) rather
 /// than an ordinary end of connection. A closed or reset socket is not a refusal of
 /// anything and there is nobody left to answer.
 pub fn framing_refusal(e: &WireError) -> bool {
-    matches!(e, WireError::PayloadTooLarge | WireError::Truncated)
+    matches!(e, WireError::PayloadTooLarge(_) | WireError::Truncated)
 }
 
 /// The `(status, code, message)` §4.11 assigns a pre-admission failure's CAUSE.
@@ -145,7 +166,7 @@ pub fn framing_refusal(e: &WireError) -> bool {
 /// byte in an encoded string), and nothing here echoes attacker-supplied bytes back.
 pub fn pre_admission_refusal(e: &WireError) -> (u64, &'static str, &'static str) {
     match e {
-        WireError::PayloadTooLarge => (
+        WireError::PayloadTooLarge(_) => (
             413,
             "payload_too_large",
             "inbound frame exceeds the configured maximum size",
@@ -355,7 +376,7 @@ mod tests {
             "partial length prefix");
         assert!(matches!(read_all(&[0x00, 0x00, 0x10, 0x00, 0xa1]), Err(WireError::Truncated)),
             "prefix declares more than is sent");
-        assert!(matches!(read_all(&[0x02, 0x00, 0x00, 0x00]), Err(WireError::PayloadTooLarge)),
+        assert!(matches!(read_all(&[0x02, 0x00, 0x00, 0x00]), Err(WireError::PayloadTooLarge(0x0200_0000))),
             "length prefix above the bound");
         // A zero-length frame is COMPLETE, not truncated: it reaches the decoder and is
         // refused there as bytes that never become an Envelope.
@@ -367,8 +388,8 @@ mod tests {
     #[test]
     fn pre_admission_code_is_the_causes() {
         // §4.10(a), mood raised to MUST at 0.8.2.25 (N14).
-        assert_eq!(pre_admission_refusal(&WireError::PayloadTooLarge).0, 413);
-        assert_eq!(pre_admission_refusal(&WireError::PayloadTooLarge).1, "payload_too_large");
+        assert_eq!(pre_admission_refusal(&WireError::PayloadTooLarge(1)).0, 413);
+        assert_eq!(pre_admission_refusal(&WireError::PayloadTooLarge(1)).1, "payload_too_large");
         // §4.7 / §4.11 framing arm: bytes that never become an Envelope.
         assert_eq!(pre_admission_refusal(&WireError::Truncated).1, "invalid_request");
 
@@ -387,7 +408,7 @@ mod tests {
         assert!(matches!(decode_frame(&[0xBF, 0xFF]), Err(Boundary::NonCanonical(_))),
             "an indefinite-length map is well-formed and not ECF");
 
-        assert!(framing_refusal(&WireError::PayloadTooLarge));
+        assert!(framing_refusal(&WireError::PayloadTooLarge(1)));
         assert!(framing_refusal(&WireError::Truncated));
         assert!(!framing_refusal(&WireError::Closed));
         assert!(!framing_refusal(&WireError::Io(std::io::Error::other("x"))));

@@ -234,4 +234,45 @@ ec_status ec_peer_dispatch(ec_peer *p, ec_conn *conn, const ec_envelope *env,
 /* This peer's connect handler in any §1.4 spelling. */
 bool ec_peer_is_connect_uri(ec_peer *p, const char *uri);
 
+/* §4.7 a dial that names a peer: the `tcp`-over-`ecs` transport profiles this peer holds
+ * for `peer_id` under system/peer/transport/{h}/, usable and ordered (priority asc, then
+ * profile-id). Free with ec_peer_transport_profiles_free. */
+typedef struct ec_tprofile { char *segment; uint64_t priority; char *host; int port; } ec_tprofile;
+ec_status ec_peer_transport_profiles(ec_peer *p, const char *peer_id, ec_tprofile **out, size_t *out_n);
+void ec_peer_transport_profiles_free(ec_tprofile *v, size_t n);
+/* Dial `peer_id` through those profiles, expecting it (§4.7), sending this peer's grant
+ * (§4.4); the session is served and kept open (closed at ec_peer_free). Its conn, or NULL
+ * and *why. dispatch-outbound's third-peer arm; also the unit gate's seam. */
+ec_conn *ec_peer_dial_named(ec_peer *p, const char *peer_id, const char **why);
+
+/* Unit-gate seam (test/catchup_0815.c): entity-native dispatch (§6.13(a), §6.1) of the
+ * handler entity at `handler_path`, reporting the status and (borrowed, static) code. */
+void ec_peer_entity_native_probe(ec_peer *p, const char *handler_path, uint64_t *status,
+                                 char *code, size_t code_len);
+
+/* Unit-gate seam (test/catchup_0815.c): authenticate's / renew's mint (§4.4 / §6.9a) for
+ * `remote_peer`, its issuance record written. +1 refs out. */
+ec_status ec_peer_mint_handshake_probe(ec_peer *p, const ec_entity *remote_peer, const char *remote_peer_id,
+                                       ec_entity **token, ec_entity **sig);
+
+/* §6.2 *Withdrawal*: the unrevoked roots this peer holds whose grantee is an identity,
+ * named through the issuance records and through the chains stored `minted_under` entries
+ * (under system/capability/grants/ and .../policy/, any depth) rest on, deduplicated by hash;
+ * and every record or stored entry it could not judge (`unjudged`, owned paths). Internal:
+ * not exposed on the wire. A withdrawal is complete only when ec_roots_naming_complete()
+ * and every root is revoked. Free with ec_roots_naming_free. */
+typedef struct ec_roots_naming {
+    ec_entity **roots;          /* +1 refs */
+    size_t roots_len;
+    char **unjudged;            /* owned paths */
+    size_t unjudged_len;
+    bool oom;                   /* an allocation failed: the naming is not complete */
+} ec_roots_naming;
+ec_status ec_peer_issued_roots_for(ec_peer *p, const uint8_t identity_hash[33], ec_roots_naming *out);
+void ec_roots_naming_free(ec_roots_naming *n);
+static inline bool ec_roots_naming_complete(const ec_roots_naming *n)
+{
+    return n->unjudged_len == 0 && !n->oom;
+}
+
 #endif /* EC_PEER_INTERNAL_H */

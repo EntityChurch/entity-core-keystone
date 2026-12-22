@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "wire.h"
+#include "capability.h"   /* ec_classify_hash_value */
 
 #include <stdlib.h>
 #include <string.h>
@@ -221,17 +222,36 @@ static bool mt_delivery(const ec_value *v)
     return mt_record(v, f, 2, req, 1);
 }
 
-static bool mt_any_bytes(const ec_value *v) { return v && v->kind == EC_BYTES; }
+/* a content_hash that DECODES: a format this peer runs at its width, or a format it does
+ * not run (§5.2: "a `content_hash` that does not decode"; a run format at the wrong width
+ * is malformed, §4.11). Whether it BINDS is params_binding_refusal's, after every member
+ * is typed. */
+static bool mt_decoding_hash(const ec_value *v)
+{
+    ec_hash_class c = ec_classify_hash_value(v);
+    return c == EC_HASH_OK || c == EC_HASH_UNRUN;
+}
 
 static bool mt_params(const ec_value *v)
 {
-    static const mt_field f[] = { { "type", mt_text }, { "content_hash", mt_any_bytes } };
+    static const mt_field f[] = { { "type", mt_text }, { "content_hash", mt_decoding_hash } };
     static const char *const req[] = { "type", "data", "content_hash" };
-    if (!mt_record(v, f, 2, req, 3)) { return false; }
+    return mt_record(v, f, 2, req, 3);
+}
+
+/* §5.2 *How deep member types goes* (core -L L1, 0.8.4.14): a typed `params` under a format
+ * this peer does not run is unsupported_content_hash_format, never a hash that does not
+ * bind; under one it runs, a hash that does not bind is invalid_request. BEFORE (until
+ * 2026-12-10): both were invalid_request, judged inside the member's type test. */
+static const char *params_binding_refusal(const ec_value *v)
+{
+    if (ec_classify_hash_value(ec_map_get(v, "content_hash")) == EC_HASH_UNRUN) {
+        return "unsupported_content_hash_format";
+    }
     ec_entity *e = NULL;
-    if (ec_entity_of_cbor(v, &e) != EC_OK) { return false; }
+    if (ec_entity_of_cbor(v, &e) != EC_OK) { return "invalid_request"; }
     ec_entity_unref(e);
-    return true;
+    return NULL;
 }
 
 static bool mt_non_empty_text(const ec_value *v) { return mt_text(v) && v->as.bytes.len > 0; }
@@ -251,7 +271,18 @@ bool ec_execute_fields_typed(const ec_entity *exec)
         { "audience", mt_text },               /* system/peer-id */
         { "expires_at", mt_uint },             /* primitive/uint */
     };
+    /* §3.2 (0.8.4.11): request_id, uri, operation and params are not optional; member types
+     * judges presence first (§5.2, the order's first step). BEFORE (until 2026-12-10): an
+     * absent one was not refused here, and the request ran on (200, 404, 501). */
+    static const char *const required[] = { "request_id", "uri", "operation", "params" };
     const ec_value *d = exec ? exec->data : NULL;
     if (!d || d->kind != EC_MAP) { return false; }
-    return mt_record(d, members, sizeof members / sizeof members[0], NULL, 0);
+    return mt_record(d, members, sizeof members / sizeof members[0], required,
+                     sizeof required / sizeof required[0]);
+}
+
+const char *ec_member_types_refusal(const ec_entity *exec)
+{
+    if (!ec_execute_fields_typed(exec)) { return "invalid_request"; }
+    return params_binding_refusal(ec_map_get(exec->data, "params"));
 }

@@ -419,7 +419,10 @@ impl Peer {
         let Some(grants) = req_grants else {
             return err_out(400, "invalid_request", Some("grants: absent or not an array"));
         };
-        if let Some(bad) = mint_readability_refusal(grants).or_else(|| mint_peers_refusal(grants)) {
+        if let Some(bad) = mint_readability_refusal(grants)
+            .or_else(|| mint_peers_refusal(grants))
+            .or_else(|| mint_never_match_refusal(&self.local_peer, grants))
+        {
             return bad;
         }
         if ctx.caller_cap.is_none() || !within(grants) {
@@ -698,6 +701,12 @@ impl Peer {
         let mut hdata = vec![("interface", model::text(&interface_rel))];
         if let Some(Value::Text(ep)) = mget("expression_path") {
             hdata.push(("expression_path", model::text(ep)));
+            // core -J (0.8.4.13, §6.2 process_registration): the hash of the expression bound
+            // at expression_path WHEN register ran; absent when nothing is bound there.
+            let at = cap::canonicalize(local, ep).unwrap_or_else(|| ep.clone());
+            if let Some(h) = self.store.hash_at(&at) {
+                hdata.push(("expression", Value::Bytes(h)));
+            }
         }
         if let Some(is) = mget("internal_scope") {
             hdata.push(("internal_scope", is.clone()));
@@ -850,18 +859,36 @@ impl Peer {
         ) {
             return err_out(403, "capability_denied", Some("outbound sub-dispatch not authorized by the handler grant"));
         }
-        let Some(out_fn) = ctx.conn.outbound.clone() else {
+        // §4.7 (0.8.4.15): a target naming a peer that is neither this peer nor the caller is
+        // reached by DIALING it (`Peer::dial_named_peer`), never over the caller's session.
+        // Decided after the gate: an unauthorized dispatch is 403 whatever is reachable.
+        // BEFORE (until 2026-12-10): every target went down the caller's session.
+        let dialed = if target_peer != self.local_peer && target_peer != ctx.conn.remote_peer_id {
+            match self.dial_named_peer(&target_peer) {
+                Ok(c) => Some(c),
+                Err(why) => return err_out(503, "service_unavailable", Some(&why)),
+            }
+        } else {
+            None
+        };
+        let via: &Conn = dialed.as_deref().unwrap_or(ctx.conn);
+        let Some(out_fn) = via.outbound.clone() else {
             return err_out(503, "service_unavailable", Some("no live section 6.11 reentry connection"));
         };
-        let rid = format!("out-{}", ctx.conn.out_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
-        let audience = (!ctx.conn.remote_peer_id.is_empty()).then(|| ctx.conn.remote_peer_id.clone());
+        let rid = format!("out-{}", via.out_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+        let audience = (!via.remote_peer_id.is_empty()).then(|| via.remote_peer_id.clone());
         let cap_hash = if has_cred { capability.as_ref().map(|c| c.hash.clone()) } else { None };
+        // The outbound EXECUTE carries NO `resource` (as at the M1 peers, 2026-12-10): §3.2
+        // makes it optional and `operation` on `target` names no data path; `resource` above
+        // is this peer's §1.4 gate input, never a claim to the target, whose credential
+        // (scoped to the handler it names) would not cover `system/handler/...`. BEFORE
+        // (until 2026-12-10): the gate's resource was sent.
         let exec = wire::make_execute(wire::ExecuteFields {
             request_id: &rid,
             uri: &target,
             operation: &operation,
             params: inner,
-            resource: Some(resource),
+            resource: None,
             author: Some(&self.identity.identity_hash),
             capability: cap_hash.as_deref(),
             audience: audience.as_deref(),
@@ -939,6 +966,31 @@ fn mint_readability_refusal(grants: &Value) -> Option<Outcome> {
     None
 }
 
+/// §5.4 (0.8.4.11): a requested grant any of whose `handlers` or `resources` patterns,
+/// include or exclude, canonicalizes to NEVER_MATCH is INVALID, refused `400 invalid_path`
+/// at an authoring surface (§6.2 `request` / `delegate`), before the scope test. BEFORE
+/// (until 2026-12-10): such a grant reached the scope test and answered `403
+/// scope_exceeds_authority`, or was minted.
+fn mint_never_match_refusal(local: &str, grants: &Value) -> Option<Outcome> {
+    let Value::Array(gs) = grants else { return None };
+    for g in gs {
+        for dim in ["handlers", "resources"] {
+            let Some(sc @ Value::Map(_)) = model::map_get(g, dim) else { continue };
+            for side in ["include", "exclude"] {
+                let Some(Value::Array(vs)) = model::map_get(sc, side) else { continue };
+                for v in vs {
+                    if let Value::Text(p) = v {
+                        if cap::canon(local, p) == cap::NEVER_MATCH {
+                            return Some(err_out(400, "invalid_path", Some(&format!("{dim}: {p} canonicalizes to NEVER_MATCH"))));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// A `peers` value that is not `*` and not a canonical peer-id: 400
 /// `unsupported_key_type` when it decodes in a form §1.5 does not admit, else 400
 /// `invalid_request`.
@@ -990,5 +1042,63 @@ fn grants_within_capability(
     match cap::link_granter_peer(resolve, local, c) {
         Some(frame) => grants_within_framed(local, &frame, grants, &cap::grants_of_token(c)),
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! §5.4 at an authoring surface (0.8.4.11): a requested grant pattern that canonicalizes
+    //! to NEVER_MATCH is `400 invalid_path`, before the scope test. Shown red with the fix
+    //! removed.
+    use super::*;
+    use crate::peer::core::CreateOptions;
+
+    fn scope(v: &str) -> Value {
+        model::map(vec![("include", model::text_array(&[v]))])
+    }
+
+    fn grant(handlers: Value, resources: Value) -> Value {
+        model::map(vec![("handlers", handlers), ("resources", resources), ("operations", scope("*"))])
+    }
+
+    /// `request` of `grants`, by the local peer under a token granting everything.
+    fn request(p: &Peer, grants: Vec<Value>) -> Outcome {
+        let all = model::map(vec![("handlers", scope("*")), ("resources", scope("*")), ("operations", scope("*"))]);
+        let caller = p.mint(&p.identity.identity_hash, vec![all], None, now_ms(), None, true).token;
+        let params = Entity::make("system/capability/request", model::map(vec![("grants", Value::Array(grants))]));
+        let exec = wire::make_execute(wire::ExecuteFields {
+            request_id: "nm",
+            uri: "system/capability",
+            operation: "request",
+            params,
+            resource: None,
+            author: Some(&p.identity.identity_hash),
+            capability: Some(&caller.hash),
+            audience: None,
+            expires_at: None,
+        });
+        let env = Envelope::new(exec.clone());
+        let conn = Conn::new();
+        let ctx = Ctx { exec: &exec, env: &env, conn: &conn, caller_cap: Some(&caller), pattern: "system/capability".into(), handler_grant: None };
+        p.builtin(&ctx).unwrap()
+    }
+
+    fn code(o: &Outcome) -> Option<&str> {
+        o.result.text_field("code")
+    }
+
+    #[test]
+    fn a_never_match_pattern_is_400_invalid_path_at_request() {
+        let p = Peer::create(CreateOptions { seed: [0x51; 32], ..Default::default() });
+        // Control: matchable patterns are minted.
+        let ok = request(&p, vec![grant(scope("app/*"), scope("app/*"))]);
+        assert_eq!(ok.status, 200, "control: {:?}", ok.result);
+        for (dim, side) in [("handlers", "include"), ("handlers", "exclude"), ("resources", "include"), ("resources", "exclude")] {
+            let bad = |s: &str| model::map(vec![("include", model::text_array(&["app/*"])), (s, model::text_array(&["../x"]))]);
+            let sc = if side == "include" { scope("*/x") } else { bad("exclude") };
+            let g = if dim == "handlers" { grant(sc, scope("app/*")) } else { grant(scope("app/*"), sc) };
+            let out = request(&p, vec![g]);
+            assert_eq!((out.status, code(&out)), (400, Some("invalid_path")), "{dim}.{side}");
+        }
     }
 }

@@ -257,6 +257,7 @@ def _core_type_defs() -> list[dict]:
             ("constraint_keys", _opt(_farray(_sp_string))),
             ("interface", _fref("system/tree/path")),
             ("expression_path", _opt(_fref("system/tree/path"))),
+            ("expression", _opt(_fref("system/hash"))),  # core -J (0.8.4.13)
             ("internal_scope", _opt(_farray(_sp_grant_entry))),
             ("max_scope", _opt(_farray(_sp_grant_entry))),
         ]),

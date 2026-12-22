@@ -771,7 +771,7 @@ public final class Caps {
                 if (g == null) {
                     return DENY_403;
                 }
-                if (!PeerIds.verifiesKeyType(g.text("key_type"))) {
+                if (g.text("key_type") != null && !PeerIds.verifiesKeyType(g.text("key_type"))) {  // F368
                     return deny(400, "unsupported_key_type");
                 }
                 if (!crypto.signatureVerifies(current.rawHash(), gb.octets(), g, included)) {

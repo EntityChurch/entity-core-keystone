@@ -52,7 +52,7 @@ FLOOR_TYPE_HASHES = {
     "system/capability/policy-entry": "37895a0df581ee2058eb3e5343376e1cb3894c1d397891c4f95a90290e97516c",
     "system/capability/token": "a2e9d1c469303a0e8feab99971dee3287e1ca3d2b87401702798aa873a4fd960",
     "system/capability/multi-granter": "3b9cd006790e7ed5d8188c4382855e7e02712c7354afcc7da84f1a90c8304079",
-    "system/handler": "ff85b74c69279650e303b920b324fc3828e54ac0594ec58341e60a6884641719",
+    "system/handler": "580b25a301788f341c39355fe73bc437b75f6969aca52271f622cbc4e12c7c25",  # core -J (0.8.4.13): + expression
     "system/handler/interface": "a8b9f03f9692f9b39a1040dd2139afcf8a49b3746719ae5681a1dbd32f7e621a",
     "system/handler/manifest": "c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9",
     "system/handler/operation-spec": "60c6ae4d8e3291c0eba09b50a14c4679d6ed6204893fbedc4b6b0127a74dc32d",

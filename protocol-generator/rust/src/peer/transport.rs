@@ -265,11 +265,21 @@ pub fn read_loop(peer: Arc<Peer>, conn: Arc<Conn>, io: Arc<Io>, mut reader: EcsR
                     io.no_byte.store(true, Ordering::SeqCst);
                     break;
                 }
-                // Oversize / truncated: the stream is desynchronized — the coded frame
-                // (no `request`), then the loop ends.
+                // §4.11 (0.8.4.11): an OVERSIZE frame's prefix COMPLETED, so the stream is
+                // still synchronized: the coded frame, then its declared body is discarded
+                // (bounded memory) and the session keeps serving — "Continuing is therefore
+                // the only disposition that is conformant on every connection" (with an
+                // admitted request in flight the peer MUST NOT close). A TRUNCATED frame
+                // leaves no next boundary: the coded frame, then the loop ends. BEFORE
+                // (until 2026-12-10): both ended the loop.
                 if wire::framing_refusal(&e) {
                     let (status, code, message) = wire::pre_admission_refusal(&e);
                     io.refuse("", status, code, message, None);
+                    if let WireError::PayloadTooLarge(declared) = e {
+                        if wire::discard_exact(&mut reader, declared) {
+                            continue;
+                        }
+                    }
                 }
                 break;
             }
@@ -293,8 +303,8 @@ pub fn read_loop(peer: Arc<Peer>, conn: Arc<Conn>, io: Arc<Io>, mut reader: EcsR
         match env.root.typ.as_str() {
             RESPONSE => io.route_response(env),
             EXECUTE => {
-                if !member_types::execute_fields_typed(&env.root) {
-                    io.refuse(&rid, 400, "invalid_request", "member types", Some(&name));
+                if let Some(code) = member_types::member_types_refusal(&env.root) {
+                    io.refuse(&rid, 400, code, "member types", Some(&name));
                     continue;
                 }
                 io.admit();
@@ -397,6 +407,7 @@ static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Serve one accepted connection to completion on the calling thread (the responder
 /// side spawns this per accept).
 pub fn serve_connection(peer: Arc<Peer>, stream: TcpStream) {
+    peer.remember_self();
     set_no_delay(&stream);
     let addr = stream.peer_addr().ok();
     let deadline = Deadline::start(stream.try_clone().ok(), AUTHENTICATE_DEADLINE);
@@ -456,8 +467,8 @@ pub fn serve_connection(peer: Arc<Peer>, stream: TcpStream) {
                 return;
             }
             let rid = root.text_field("request_id").unwrap_or("").to_string();
-            let resp = if !member_types::execute_fields_typed(root) {
-                let result = wire::error_result("invalid_request", Some("member types"));
+            let resp = if let Some(code) = member_types::member_types_refusal(root) {
+                let result = wire::error_result(code, Some("member types"));
                 wire::response_envelope(&rid, 400, &result)
             } else {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -587,6 +598,25 @@ pub struct Session {
 /// then `authenticate` (§4.6). With `expect` the responder must prove that identity;
 /// without it the dial is a discovery dial and the caller accepts the received peer.
 pub fn dial(local: Arc<Peer>, host: &str, port: u16, expect: Option<&str>) -> Result<Session, DialError> {
+    dial_inner(local, host, port, expect, false)
+}
+
+/// [`dial`] by a SERVING peer: its `authenticate` carries `grant` (§4.4 *"A serving peer
+/// that dials sends `grant` with at least its floor"*), the token this peer mints for the
+/// responder under the one rule both ends grant by — floor ∪ its policy entry for that
+/// identity — recorded before it leaves (§5.1), token and signature in `included`.
+pub fn dial_serving(local: Arc<Peer>, host: &str, port: u16, expect: &str) -> Result<Session, DialError> {
+    dial_inner(local, host, port, Some(expect), true)
+}
+
+fn dial_inner(
+    local: Arc<Peer>,
+    host: &str,
+    port: u16,
+    expect: Option<&str>,
+    send_grant: bool,
+) -> Result<Session, DialError> {
+    local.remember_self();
     let start = Instant::now();
     let deadline = start + DIAL_DEADLINE;
     let addr = (host, port)
@@ -636,7 +666,8 @@ pub fn dial(local: Arc<Peer>, host: &str, port: u16, expect: Option<&str>) -> Re
     }
 
     let id = &local.identity;
-    let auth = session::authenticate_params(id);
+    let grant = send_grant.then(|| local.mint_handshake_token(&remote_peer, &remote_peer_id));
+    let auth = session::authenticate_params_granting(id, grant.as_ref().map(|g| g.token.hash.as_slice()));
     let (proof, proof_sig) = session::session_proof(id, "initiator", &binding, ecs::CHANNEL, &auth);
     let exec = wire::make_execute(wire::ExecuteFields {
         request_id: "req-0",
@@ -649,7 +680,12 @@ pub fn dial(local: Arc<Peer>, host: &str, port: u16, expect: Option<&str>) -> Re
         audience: None,
         expires_at: None,
     });
-    let env = Envelope::with_included(exec, vec![id.peer_entity.clone(), proof, proof_sig]);
+    let mut carried = vec![id.peer_entity.clone(), proof, proof_sig];
+    if let Some(g) = grant {
+        carried.push(g.token);
+        carried.push(g.signature);
+    }
+    let env = Envelope::with_included(exec, carried);
     let fail = |io: &Io, d: DialError| {
         io.shutdown();
         d
@@ -761,6 +797,107 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+// ── §4.7 a dial that names a peer: dispatch-outbound to a THIRD peer ─────────────
+//
+// The contract the five M1 peers share (keystone, 2026-12-10): a target naming a peer P
+// that is neither this peer nor the caller is reached by DIALING P through P's transport
+// profiles in THIS peer's tree, `system/peer/transport/{h}/` ({h}: lowercase hex of P's
+// identity entity's content hash, §3.13's table), ordered (`priority` ascending, then
+// profile-id), each dialed expecting P until one establishes; §4.7's initiator checks run in
+// the dial, so a listener answering as another peer is refused with no byte. None usable,
+// or none established: `503 service_unavailable`. The dialed session is SERVED by this
+// peer (it answers EXECUTEs arriving on it, signed) and stays open after the answer.
+
+/// The members a transport profile carries without `optional` (EXTENSION-NETWORK §6.5.1a,
+/// as the M1 peers read it).
+const PROFILE_REQUIRED: &[&str] = &[
+    "peer_id",
+    "transport_type",
+    "endpoint",
+    "supported_ops",
+    "freshness",
+    "nonce_required",
+    "cap_flow",
+];
+
+/// One dialable profile: `(profile-id, priority, host, port)`.
+pub type TransportProfile = (String, u64, String, u16);
+
+impl Peer {
+    /// The `tcp` profiles this peer can dial for `peer_id`, in dial order.
+    pub fn transport_profiles_of(&self, peer_id: &str) -> Vec<TransportProfile> {
+        let Ok(parts) = crate::peer_id::parse(peer_id) else { return vec![] };
+        if parts.key_type != 0x01 || parts.hash_type != 0x00 || parts.digest.len() != 32 {
+            return vec![];
+        }
+        let h = super::model::hex(&identity::peer_entity_of_pubkey(&parts.digest).hash);
+        let base = format!("/{}/system/peer/transport/{h}", self.local_peer);
+        let mut out = vec![];
+        for row in self.store.listing(&base) {
+            if row.hash.is_none() {
+                continue;
+            }
+            let Some(e) = self.store.get_at(&format!("{base}/{}", row.seg)) else { continue };
+            let Some(suffix) = e.typ.strip_prefix("system/peer/transport/") else { continue };
+            // A profile missing a required member, or whose transport_type is not its type's
+            // suffix, is rejected (§6.5.1a D5).
+            if PROFILE_REQUIRED.iter().any(|k| e.field(k).is_none())
+                || e.text_field("transport_type") != Some(suffix)
+            {
+                continue;
+            }
+            // The one transport and binding this peer dials.
+            let channel_ok = match e.field("channel") {
+                None => true,
+                Some(v) => matches!(v, crate::value::Value::Text(c) if c == ecs::CHANNEL),
+            };
+            if suffix != "tcp" || !channel_ok {
+                continue;
+            }
+            let url = e.field("endpoint").and_then(|ep| super::model::map_get(ep, "url"));
+            let Some(crate::value::Value::Text(url)) = url else { continue };
+            let Some((host, port)) = url.strip_prefix("tcp://").and_then(|r| r.rsplit_once(':')) else {
+                continue;
+            };
+            let Ok(port) = port.parse::<u16>() else { continue };
+            if host.is_empty() {
+                continue;
+            }
+            let priority = match e.field("priority") {
+                None => if row.seg == "primary" { 0 } else { 100 },
+                Some(crate::value::Value::UInt(p)) => *p,
+                Some(_) => continue,
+            };
+            out.push((row.seg.clone(), priority, host.to_string(), port));
+        }
+        out.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+        out
+    }
+
+    /// Establish a SERVED session with `peer_id` through its profiles, or say why not.
+    pub(crate) fn dial_named_peer(&self, peer_id: &str) -> Result<Arc<Conn>, String> {
+        let Some(me) = self.self_ref.read().unwrap().upgrade() else {
+            return Err("this peer is not serving: it has no session to dial from".into());
+        };
+        let profiles = self.transport_profiles_of(peer_id);
+        if profiles.is_empty() {
+            return Err(format!("no usable transport profile for {peer_id} under system/peer/transport/"));
+        }
+        let mut why = vec![];
+        for (pid, _, host, port) in profiles {
+            match dial_serving(me.clone(), &host, port, peer_id) {
+                Ok(session) => {
+                    let conn = session.conn.clone();
+                    self.dialed.lock().unwrap().push(session);
+                    return Ok(conn);
+                }
+                Err(e) => why.push(format!("{pid}: {} {}", e.step, e.code)),
+            }
+        }
+        Err(format!("no session with {peer_id} established ({})", why.join("; ")))
     }
 }
 

@@ -34,6 +34,7 @@ from .capability import (
     check_path_permission,
     extract_peer,
     NO_PEER,
+    NEVER_MATCH,
     grant_path_for,
     is_peer_id,
     matches_pattern,
@@ -694,6 +695,25 @@ def _mint_readability_refusal(grants: Any) -> Outcome | None:
     return None
 
 
+def _mint_never_match_refusal(local_peer: str, grants: Any) -> Outcome | None:
+    """§5.4 (0.8.4.11): a capability any of whose ``handlers`` or ``resources`` scope patterns
+    canonicalizes to NEVER_MATCH is INVALID, refused ``400 invalid_path`` at an authoring
+    surface (§6.2 ``request`` / ``delegate``)."""
+    for g in grants if isinstance(grants, list) else []:
+        if not isinstance(g, dict):
+            continue
+        for dim in ("handlers", "resources"):
+            sc = g.get(dim)
+            if not isinstance(sc, dict):
+                continue
+            for side in ("include", "exclude"):
+                vs = sc.get(side)
+                for v in vs if isinstance(vs, list) else []:
+                    if isinstance(v, str) and _canon(local_peer, v) == NEVER_MATCH:
+                        return Outcome.err(400, "invalid_path", f"{dim}: {v} canonicalizes to NEVER_MATCH")
+    return None
+
+
 def _mint_peers_refusal(grants: Any) -> Outcome | None:
     """A ``peers`` value that is not ``*`` and not a canonical peer-id: 400
     unsupported_key_type when it decodes in a form §1.5 does not admit, else 400
@@ -784,7 +804,8 @@ class CapabilityHandler:
         clamp the expiry to MIN_DEFINED of every defined term; refuse an already-empty
         interval on a root (403 capability_expired); record a root."""
         p = self.p
-        bad = _mint_readability_refusal(req_grants) or _mint_peers_refusal(req_grants)
+        bad = (_mint_readability_refusal(req_grants) or _mint_peers_refusal(req_grants)
+               or _mint_never_match_refusal(p.local_peer, req_grants))
         if bad is not None:
             return bad
         if not ctx.has_cap or not within(req_grants):
@@ -1034,6 +1055,11 @@ class HandlersHandler:
         handler_data: dict[str, Any] = {"interface": interface_rel}
         if isinstance(expr_path, str):
             handler_data["expression_path"] = expr_path
+            # core -J (§6.2 process_registration): the hash of the expression bound at
+            # expression_path WHEN register ran; absent when nothing is bound there.
+            bound = p.store.get_at(canonicalize(p.local_peer, expr_path) or expr_path)
+            if bound is not None:
+                handler_data["expression"] = bytes(bound.hash)
         if has_internal:
             handler_data["internal_scope"] = internal_scope
         if isinstance(max_scope, list):
@@ -1213,12 +1239,25 @@ class DispatchOutboundHandler:
             # disagree about what the same gate decided.
             return Outcome.err(403, "capability_denied",
                                "outbound sub-dispatch not authorized by the handler grant")
+        # §4.7 (0.8.4.15): a target naming a peer that is neither this peer nor the caller is
+        # reached by DIALING it (Peer.dial_named_peer), never over the caller's session.
+        # Decided after the gate: an unauthorized dispatch is 403 whatever is reachable.
+        via = ctx.conn
+        if target_peer not in (p.local_peer, ctx.conn.remote_peer_id):
+            dialed, why = p.dial_named_peer(target_peer)
+            if dialed is None:
+                return Outcome.err(503, "service_unavailable", why)
+            via = dialed
+        # The outbound EXECUTE carries NO `resource` (as at the M1 peers, 2026-12-10): §3.2
+        # makes it optional and `operation` on `target` names no data path; `resource` above
+        # is this peer's §1.4 gate input, never a claim to the target, whose credential
+        # (scoped to the handler it names) would not cover `system/handler/...`.
         env = p.outbound_dispatch(
-            ctx.conn, target, operation, inner, capability,
-            [*ancestors, *granter_peers] if has_cred else [], cap_sigs if has_cred else [], resource,
+            via, target, operation, inner, capability,
+            [*ancestors, *granter_peers] if has_cred else [], cap_sigs if has_cred else [], None,
         )
         if env is None:
-            if getattr(ctx.conn, "outbound", None) is None:
+            if getattr(via, "outbound", None) is None:
                 return Outcome.err(503, "service_unavailable", "no live section 6.11 reentry connection")
             return Outcome.err(503, "connection_broken", "the section 6.11 reentry connection closed before the response")
         status = env.root.uint("status")

@@ -43,4 +43,9 @@ ec_status ec_resource_target(const char *target, ec_value **out);
  * its declared type. */
 bool ec_execute_fields_typed(const ec_entity *exec);
 
+/* The code member types answers (400), or NULL: every member typed first (malformed wins,
+ * "invalid_request"), then params' binding ("unsupported_content_hash_format" under a
+ * format this peer does not run, else "invalid_request" for a hash that does not bind). */
+const char *ec_member_types_refusal(const ec_entity *exec);
+
 #endif /* EC_WIRE_H */

@@ -32,7 +32,8 @@ static const struct { const char *name, *digest; } OVERRIDES[] = {
     { "system/protocol/connect/authenticate", "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371" },
     { "system/protocol/connect/session-proof", "2a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd" },
     { "system/signature", "7f2fdbed6e49e3fc43fa9081f8305fa9245028d769a5fba629b514d9d262001c" },
-    { "system/handler", "ff85b74c69279650e303b920b324fc3828e54ac0594ec58341e60a6884641719" },
+    /* core -J (0.8.4.13): `expression` (system/hash, optional); ff85b74c… -> 580b25a3…, the shared core corpus. */
+    { "system/handler", "580b25a301788f341c39355fe73bc437b75f6969aca52271f622cbc4e12c7c25" },
     { "system/handler/manifest", "c4b837b77021974766bf7b96b554a553919816ecc431b71914927df577e971e9" },
     { "system/bounds", "af53b40263acc7eb6ec66237cc7bfc3a82da24ba18e11443e1a43fba836af05e" },
     /* F354 / -C Am. 5 row 57: "fields": {} as NTS §4.9 writes it; the corpus carries 2a887a7e… (omitted). */

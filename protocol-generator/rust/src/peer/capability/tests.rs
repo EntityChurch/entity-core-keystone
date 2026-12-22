@@ -549,3 +549,228 @@ fn pd2_peer_relative_of_and_grant_path() {
         grant_path_for(p, "system/validate/echo")
     );
 }
+
+// ════════════════════════════════════════════════════════════════════════════
+// 0.8.4.12 – 0.8.4.15 (2026-12-10): core -L key types, -K K1 / K2. Each rule was shown red
+// here with its fix removed (a plant) before it was kept; every case has a positive control.
+// ════════════════════════════════════════════════════════════════════════════
+
+/// A `system/peer` DECLARING `key_type` over `id`'s real Ed25519 key, and a signer for it
+/// whose signatures VERIFY under Ed25519 — so only the key-type test refuses them.
+fn as_key_type<'a>(id: &'a Identity, key_type: &str) -> (Entity, impl Fn(&Entity) -> Entity + 'a) {
+    let pe = Entity::make(
+        "system/peer",
+        model::map(vec![("public_key", model::bytes(&id.public_key)), ("key_type", model::text(key_type))]),
+    );
+    let h = pe.hash.clone();
+    let sign = move |target: &Entity| {
+        let real = id.sign_entity(target);
+        Entity::make(
+            "system/signature",
+            model::map(vec![
+                ("target", model::bytes(&target.hash)),
+                ("signer", model::bytes(&h)),
+                ("signature", real.field("signature").cloned().unwrap()),
+            ]),
+        )
+    };
+    (pe, sign)
+}
+
+fn all_grants() -> Vec<Value> {
+    let s = |v: &str| model::map(vec![("include", model::text_array(&[v]))]);
+    vec![model::map(vec![("handlers", s("*")), ("resources", s("*")), ("operations", s("*"))])]
+}
+
+#[test]
+fn verifies_key_type_reads_the_entitys_key_type() {
+    let i = Identity::of_seed([0x61; 32]);
+    assert!(verifies_key_type(&i.peer_entity), "control: ed25519");
+    assert!(!verifies_key_type(&as_key_type(&i, "ml-dsa-65").0));
+    assert!(!verifies_key_type(&as_key_type(&i, "ed448").0));
+    let no_key_type = Entity::make("system/peer", model::map(vec![("public_key", model::bytes(&i.public_key))]));
+    assert!(verifies_key_type(&no_key_type), "no key_type string: not a key-type question (A-GO-0815-1), the site's earlier answer stands");
+}
+
+/// core -L (§1.5, §5.5 multi-granter): a signer whose key_type this peer does not verify
+/// is NOT COUNTED toward the threshold, and nothing is refused for it.
+#[test]
+fn multigranter_signer_of_an_unverified_key_type_is_not_counted() {
+    let local = Identity::of_seed([0x01; 32]);
+    let s2 = Identity::of_seed([0x02; 32]);
+    let s3 = Identity::of_seed([0x03; 32]);
+    let grantee = Identity::of_seed([0x04; 32]);
+    let (fake, fake_sign) = as_key_type(&s2, "ml-dsa-65");
+    let run = |second: &Entity, sign_second: &dyn Fn(&Entity) -> Entity, threshold: u64| {
+        let signers = vec![local.identity_hash.clone(), second.hash.clone(), s3.identity_hash.clone()];
+        let mut cap = mk_multi_cap(&grantee.identity_hash, &signers, threshold, None);
+        if let Value::Map(kvs) = &mut cap.data {
+            kvs.retain(|(k, _)| !matches!(k, Key::Text(t) if t == "grants"));
+            kvs.push((Key::Text("grants".into()), Value::Array(all_grants())));
+        }
+        let cap = Entity::make(&cap.typ, cap.data.clone());
+        let extra = vec![
+            local.peer_entity.clone(),
+            second.clone(),
+            s3.peer_entity.clone(),
+            grantee.peer_entity.clone(),
+            local.sign_entity(&cap),
+            sign_second(&cap),
+        ];
+        verify_local(&local.peer_id, &cap, &extra)
+    };
+    let real_sign = |e: &Entity| s2.sign_entity(e);
+    assert_eq!(run(&s2.peer_entity, &real_sign, 2), V::Allow, "control: both signers ed25519");
+    assert_eq!(run(&fake, &fake_sign, 2), V::AuthzDeny, "the ml-dsa-65 signer does not count: 1 of 2");
+    // ... and NOTHING is refused for it: no unsupported_key_type, the threshold decides.
+    assert_ne!(run(&fake, &fake_sign, 2), V::UnsupportedKeyType);
+}
+
+/// root (local → mid) and leaf (mid → leaf_grantee): `(chain leaf..root, included)`.
+fn two_link(
+    local: &Identity,
+    mid_pe: &Entity,
+    mid_sign: &dyn Fn(&Entity) -> Entity,
+    leaf_grantee: &Identity,
+    caveats: Option<Value>,
+) -> (Vec<Entity>, Included) {
+    // Absolute patterns: a link's scope is framed at its granter's peer.
+    let here = format!("/{}/*", local.peer_id);
+    let s = |v: &str| model::map(vec![("include", model::text_array(&[v]))]);
+    let grants = vec![model::map(vec![("handlers", s(&here)), ("resources", s(&here)), ("operations", s("*"))])];
+    let mut root_f = vec![
+        ("granter", model::bytes(&local.identity_hash)),
+        ("grantee", model::bytes(&mid_pe.hash)),
+        ("grants", Value::Array(grants.clone())),
+        ("created_at", Value::UInt(1_000)),
+    ];
+    if let Some(c) = caveats {
+        root_f.push(("delegation_caveats", c));
+    }
+    let root = token(root_f);
+    let leaf = token(vec![
+        ("granter", model::bytes(&mid_pe.hash)),
+        ("grantee", model::bytes(&leaf_grantee.identity_hash)),
+        ("grants", Value::Array(grants)),
+        ("created_at", Value::UInt(1_000)),
+        ("parent", model::bytes(&root.hash)),
+    ]);
+    let inc = included_of(
+        &leaf,
+        &[
+            local.peer_entity.clone(),
+            mid_pe.clone(),
+            leaf_grantee.peer_entity.clone(),
+            root.clone(),
+            local.sign_entity(&root),
+            mid_sign(&leaf),
+        ],
+    );
+    (vec![leaf, root], inc)
+}
+
+/// core -L (§1.5, §5.5 pass 4): a single-sig granter whose key_type this peer does not
+/// verify is `400 unsupported_key_type`, named at its link.
+#[test]
+fn single_sig_granter_of_an_unverified_key_type_is_named_at_its_link() {
+    let (local, mid, leafg) = (Identity::of_seed([0x11; 32]), Identity::of_seed([0x12; 32]), Identity::of_seed([0x13; 32]));
+    let sign_mid = |e: &Entity| mid.sign_entity(e);
+    let (chain, inc) = two_link(&local, &mid.peer_entity, &sign_mid, &leafg, None);
+    assert_eq!(verify_collected_chain(&local.peer_id, &local.peer_id, &chain, &carried(&inc), &inc), V::Allow, "control");
+    let (pe, sign) = as_key_type(&mid, "ml-dsa-65");
+    let (chain, inc) = two_link(&local, &pe, &sign, &leafg, None);
+    assert_eq!(
+        verify_collected_chain(&local.peer_id, &local.peer_id, &chain, &carried(&inc), &inc),
+        V::UnsupportedKeyType
+    );
+}
+
+/// core -L (§1.5, §5.2 step 2): a request whose `author` is of a key type this peer does
+/// not verify is `400 unsupported_key_type` at the signature step — never `401`.
+#[test]
+fn author_of_an_unverified_key_type_is_400_before_the_signature() {
+    let local = Identity::of_seed([0x14; 32]);
+    let author = Identity::of_seed([0x15; 32]);
+    let req = |author_pe: &Entity, sign: &dyn Fn(&Entity) -> Entity| {
+        let exec = Entity::make(
+            "system/protocol/execute",
+            model::map(vec![
+                ("request_id", model::text("r")),
+                ("uri", model::text("system/tree")),
+                ("operation", model::text("get")),
+                ("author", model::bytes(&author_pe.hash)),
+            ]),
+        );
+        let sig = sign(&exec);
+        verify_request(&local.peer_id, &Store::new(), &Envelope::with_included(exec, vec![author_pe.clone(), sig]))
+    };
+    let real = |e: &Entity| author.sign_entity(e);
+    // Control: an ed25519 author gets past the signature (and is denied later, for want
+    // of a capability) — not 400 unsupported_key_type, not 401.
+    assert_eq!(req(&author.peer_entity, &real), V::AuthzDeny);
+    let (pe, sign) = as_key_type(&author, "ed448");
+    assert_eq!(req(&pe, &sign), V::AuthorUnsupportedKeyType);
+}
+
+/// core -K K1 (§5.7): an unreadable `delegation_caveats` denies every link delegated FROM
+/// its carrier; the carrier itself is admitted.
+#[test]
+fn k1_an_unreadable_caveat_denies_the_child_not_the_carrier() {
+    let (local, mid, leafg) = (Identity::of_seed([0x21; 32]), Identity::of_seed([0x22; 32]), Identity::of_seed([0x23; 32]));
+    let sign_mid = |e: &Entity| mid.sign_entity(e);
+    for caveats in [
+        model::map(vec![("unknown", Value::UInt(1))]),
+        Value::UInt(5),
+        model::map(vec![("no_delegation", Value::UInt(1))]),
+    ] {
+        let (chain, inc) = two_link(&local, &mid.peer_entity, &sign_mid, &leafg, Some(caveats.clone()));
+        let root = chain[1].clone();
+        assert_eq!(
+            verify_collected_chain(&local.peer_id, &local.peer_id, &[root], &carried(&inc), &inc),
+            V::Allow,
+            "the carrier presented alone is admitted ({caveats:?})"
+        );
+        assert_eq!(
+            verify_collected_chain(&local.peer_id, &local.peer_id, &chain, &carried(&inc), &inc),
+            V::AuthzDeny,
+            "a link delegated from it is denied ({caveats:?})"
+        );
+    }
+    // Control: no caveats, the two-link chain is allowed.
+    let (chain, inc) = two_link(&local, &mid.peer_entity, &sign_mid, &leafg, None);
+    assert_eq!(verify_collected_chain(&local.peer_id, &local.peer_id, &chain, &carried(&inc), &inc), V::Allow);
+}
+
+/// core -K K2 (§5.2 *The order*): M3 is part of the structural pass over every link, so a
+/// malformed multi-granter is `403` even when another link's address is under a format this
+/// peer does not run (pass 2 would answer `400`).
+#[test]
+fn k2_m3_is_structural_and_precedes_the_format_pass() {
+    let local = Identity::of_seed([0x31; 32]);
+    let s2 = Identity::of_seed([0x32; 32]);
+    let signers = vec![local.identity_hash.clone(), s2.identity_hash.clone()];
+    let m3_bad = mk_multi_cap(&s2.identity_hash, &signers, 1, None);
+    let m3_ok = mk_multi_cap(&s2.identity_hash, &signers, 2, None);
+    assert!(!chain_structurally_valid(&local.peer_id, &[m3_bad.clone()]));
+    assert!(chain_structurally_valid(&local.peer_id, &[m3_ok.clone()]), "control");
+
+    // Over the wire's order: a leaf whose GRANTER is under an unrun format (pass 2), its
+    // parent a threshold-1 root (pass 1). The structural pass answers first: 403.
+    let unrun = {
+        let mut h = vec![0x11];
+        h.extend_from_slice(&[0xAB; 32]);
+        h
+    };
+    let chain_of = |root: &Entity| {
+        let leaf = token(vec![
+            ("granter", model::bytes(&unrun)),
+            ("grantee", model::bytes(&s2.identity_hash)),
+            ("grants", Value::Array(vec![])),
+            ("parent", model::bytes(&root.hash)),
+        ]);
+        vec![leaf, root.clone()]
+    };
+    assert!(!chain_structurally_valid(&local.peer_id, &chain_of(&m3_bad)), "pass 1 refuses (403)");
+    assert!(chain_structurally_valid(&local.peer_id, &chain_of(&m3_ok)), "control: pass 1 passes ...");
+    assert!(chain_has_unrun_address(&chain_of(&m3_ok)), "... and pass 2 would refuse (400)");
+}

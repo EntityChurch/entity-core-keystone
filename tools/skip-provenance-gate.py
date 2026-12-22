@@ -96,6 +96,73 @@ ALLOWLIST = {
     ("ocaml", "security", "renew_of_an_empty_assembly_is_an_empty_grant"),
     ("swift", "security", "renew_of_an_empty_assembly_is_an_empty_grant"),
     #
+    # ---- python, the 19 NOT-APPLICABLE rows of its report at the 0.8.4.15 pin, added 2026-12-10 ----
+    # As java's below: no `system/signature:keep` handler (conditional, SUITE §2) and RENEW-EMPTY-1. THE DISCLOSURE:
+    # python's row in CONFORMANCE-MATRIX.md. REMOVE as java's are removed.
+    ("python", "security", "chain_signature_kept_at_responder_not_carried_403"),
+    ("python", "security", "multisig_signature_kept_at_responder_not_carried_403"),
+    ("python", "security", "renew_of_an_empty_assembly_is_an_empty_grant"),
+    ("python", "security", "signature_keep_core_retention_ends_at_removal_or_replacement"),
+    ("python", "security", "signature_keep_core_retention_ends_at_unregister_or_replacement"),
+    ("python", "security", "signature_keep_held_is_visible_retention"),
+    ("python", "security", "signature_keep_held_when_its_authority_is_rebound"),
+    ("python", "security", "signature_keep_is_authorized_by_the_operation"),
+    ("python", "security", "signature_keep_is_decided_by_the_request"),
+    ("python", "security", "signature_keep_refusals_are_ordered"),
+    ("python", "security", "signature_keep_released_at_its_end_event"),
+    ("python", "security", "signature_keep_released_when_its_authority_is_replaced"),
+    ("python", "security", "signature_keep_released_when_its_binding_is_removed"),
+    ("python", "security", "signature_keep_repairs_junk_and_leaves_a_genuine_signature"),
+    ("python", "security", "signature_keep_self_chained_refused_after_the_first"),
+    ("python", "security", "signature_keep_stores_what_verifies"),
+    ("python", "security", "signature_keep_strict_verification_exact_set"),
+    ("python", "security", "signature_keep_types_are_published"),
+    ("python", "security", "signature_keep_unverifiable_key_type"),
+    #
+    # ---- c, the 19 NOT-APPLICABLE rows of its report at the 0.8.4.15 pin, added 2026-12-10 ----
+    # As java's below (no `system/signature:keep`; RENEW-EMPTY-1). THE DISCLOSURE: its row in CONFORMANCE-MATRIX.md.
+    ("c", "security", "chain_signature_kept_at_responder_not_carried_403"),
+    ("c", "security", "multisig_signature_kept_at_responder_not_carried_403"),
+    ("c", "security", "renew_of_an_empty_assembly_is_an_empty_grant"),
+    ("c", "security", "signature_keep_core_retention_ends_at_removal_or_replacement"),
+    ("c", "security", "signature_keep_core_retention_ends_at_unregister_or_replacement"),
+    ("c", "security", "signature_keep_held_is_visible_retention"),
+    ("c", "security", "signature_keep_held_when_its_authority_is_rebound"),
+    ("c", "security", "signature_keep_is_authorized_by_the_operation"),
+    ("c", "security", "signature_keep_is_decided_by_the_request"),
+    ("c", "security", "signature_keep_refusals_are_ordered"),
+    ("c", "security", "signature_keep_released_at_its_end_event"),
+    ("c", "security", "signature_keep_released_when_its_authority_is_replaced"),
+    ("c", "security", "signature_keep_released_when_its_binding_is_removed"),
+    ("c", "security", "signature_keep_repairs_junk_and_leaves_a_genuine_signature"),
+    ("c", "security", "signature_keep_self_chained_refused_after_the_first"),
+    ("c", "security", "signature_keep_stores_what_verifies"),
+    ("c", "security", "signature_keep_strict_verification_exact_set"),
+    ("c", "security", "signature_keep_types_are_published"),
+    ("c", "security", "signature_keep_unverifiable_key_type"),
+    #
+    # ---- rust, the 19 NOT-APPLICABLE rows of its report at the 0.8.4.15 pin, added 2026-12-10 ----
+    # As java's below (no `system/signature:keep`; RENEW-EMPTY-1). THE DISCLOSURE: its row in CONFORMANCE-MATRIX.md.
+    ("rust", "security", "chain_signature_kept_at_responder_not_carried_403"),
+    ("rust", "security", "multisig_signature_kept_at_responder_not_carried_403"),
+    ("rust", "security", "renew_of_an_empty_assembly_is_an_empty_grant"),
+    ("rust", "security", "signature_keep_core_retention_ends_at_removal_or_replacement"),
+    ("rust", "security", "signature_keep_core_retention_ends_at_unregister_or_replacement"),
+    ("rust", "security", "signature_keep_held_is_visible_retention"),
+    ("rust", "security", "signature_keep_held_when_its_authority_is_rebound"),
+    ("rust", "security", "signature_keep_is_authorized_by_the_operation"),
+    ("rust", "security", "signature_keep_is_decided_by_the_request"),
+    ("rust", "security", "signature_keep_refusals_are_ordered"),
+    ("rust", "security", "signature_keep_released_at_its_end_event"),
+    ("rust", "security", "signature_keep_released_when_its_authority_is_replaced"),
+    ("rust", "security", "signature_keep_released_when_its_binding_is_removed"),
+    ("rust", "security", "signature_keep_repairs_junk_and_leaves_a_genuine_signature"),
+    ("rust", "security", "signature_keep_self_chained_refused_after_the_first"),
+    ("rust", "security", "signature_keep_stores_what_verifies"),
+    ("rust", "security", "signature_keep_strict_verification_exact_set"),
+    ("rust", "security", "signature_keep_types_are_published"),
+    ("rust", "security", "signature_keep_unverifiable_key_type"),
+    #
     # ---- java, the 19 NOT-APPLICABLE rows of its first report at the 0.8.4.15 pin, added 2026-12-10 ----
     # 18 are `system/signature:keep` rows: java does not host that handler, a conditional one, so the oracle establishes
     # not-applicable by `404 handler_not_found` (core SUITE §2, -38-B Am. 1 B2). The 19th is RENEW-EMPTY-1, as at the

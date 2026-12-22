@@ -162,9 +162,10 @@ mod tests {
 
     /// Every published type's content hash equals the shared core render
     /// (`type-registry-core-vectors.cbor`, rendered from the specification's blocks).
-    /// That corpus is now rendered from `0.8.4.13`, where exactly one type moved —
-    /// `system/handler` gains `expression` (its CHANGELOG, 2026-12-09 later) — so this
-    /// peer, built to `0.8.4.11`, must differ there and only there. A missing corpus FAILS.
+    /// That corpus is rendered from `0.8.4.15` (byte-identical to `0.8.4.13`'s render, its
+    /// CHANGELOG), and this peer is built to `0.8.4.15`: `system/handler` carries
+    /// `expression` (core `-J`), so NO type may differ. (At `0.8.4.11` this test admitted
+    /// exactly that one difference.) A missing corpus FAILS.
     #[test]
     fn type_floor_equals_the_core_render() {
         use super::super::model::{hex, map_get};
@@ -192,6 +193,6 @@ mod tests {
                 differs.push(td.name);
             }
         }
-        assert_eq!(differs, vec!["system/handler"], "only the 0.8.4.11 → 0.8.4.13 delta may differ");
+        assert!(differs.is_empty(), "types differing from the core render: {differs:?}");
     }
 }

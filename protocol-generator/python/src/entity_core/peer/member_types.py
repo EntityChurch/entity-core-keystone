@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from .model import HASH_MALFORMED, BadEntityError, Entity, classify_hash, entity_of_cbor
+from .model import HASH_MALFORMED, HASH_OK, HASH_UNRUN, BadEntityError, Entity, classify_hash, entity_of_cbor
 
 UINT64_MAX = (1 << 64) - 1
 
@@ -65,15 +65,28 @@ def _delivery_spec_typed(v: Any) -> bool:
 
 
 def _params_entity_typed(v: Any) -> bool:
-    if not _record_typed(v, {"type": _is_text, "content_hash": lambda x: isinstance(x, (bytes, bytearray))},
-                         "type", "data", "content_hash"):
-        return False
+    """`params` is a core/entity whose `content_hash` DECODES (§5.2: "a `content_hash` that
+    does not decode included"; a format this peer runs at the wrong width is malformed,
+    §4.11). Whether it BINDS is :func:`params_binding_refusal`'s, after every member typed."""
+    return _record_typed(v, {"type": _is_text,
+                             "content_hash": lambda x: classify_hash(x) in (HASH_OK, HASH_UNRUN)},
+                         "type", "data", "content_hash")
+
+
+def params_binding_refusal(v: Any) -> str | None:
+    """§5.2 *How deep member types goes* (core -L L1, 0.8.4.14): a typed `params` under a
+    format this peer does not run is `unsupported_content_hash_format`, never a hash that
+    does not bind; under one it runs, a hash that does not bind is `invalid_request`."""
+    if classify_hash(v["content_hash"]) == HASH_UNRUN:
+        return "unsupported_content_hash_format"
     try:
         entity_of_cbor(v)
     except BadEntityError:
-        return False
-    return True
+        return "invalid_request"
+    return None
 
+
+EXECUTE_REQUIRED_MEMBERS = ("request_id", "uri", "operation", "params")
 
 EXECUTE_MEMBER_TYPES: dict[str, Callable[[Any], bool]] = {
     "request_id": _is_non_empty_text,      # primitive/string, "any non-empty string"
@@ -94,4 +107,16 @@ def execute_fields_typed(exec_e: Entity) -> bool:
     d = exec_e.data
     if not isinstance(d, dict):
         return False
+    # §3.2 (0.8.4.11): request_id, uri, operation and params are not optional; member types
+    # judges presence first (§5.2, the order's first step). An absent one is 400 invalid_request.
+    if any(k not in d for k in EXECUTE_REQUIRED_MEMBERS):
+        return False
     return all(typed(d[k]) for k, typed in EXECUTE_MEMBER_TYPES.items() if k in d)
+
+
+def member_types_refusal(exec_e: Entity) -> str | None:
+    """The code member types answers, or ``None``: every member typed first (malformed
+    wins, `invalid_request`), then `params`' binding (:func:`params_binding_refusal`)."""
+    if not execute_fields_typed(exec_e):
+        return "invalid_request"
+    return params_binding_refusal(exec_e.data["params"])

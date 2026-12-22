@@ -167,6 +167,12 @@ pub struct Peer {
     /// H7 — the fallback evaluator for entity-native bodies.
     evaluator: RwLock<Option<Arc<dyn ExpressionEvaluator>>>,
     local_dispatch_counter: AtomicU64,
+    /// This peer's own `Arc`, recorded by the transport the first time it serves or dials
+    /// (a dial needs one: the dialed session is SERVED by this peer, §4.1).
+    pub(crate) self_ref: RwLock<std::sync::Weak<Peer>>,
+    /// Sessions this peer dialed for `dispatch-outbound` (§4.7), kept open and served after
+    /// the answer; never pooled for reuse.
+    pub(crate) dialed: std::sync::Mutex<Vec<super::transport::Session>>,
 }
 
 /// Builder options for [`Peer::create`].
@@ -293,6 +299,8 @@ impl Peer {
             registration_generation: AtomicU64::new(0),
             evaluator: RwLock::new(None),
             local_dispatch_counter: AtomicU64::new(0),
+            self_ref: RwLock::new(std::sync::Weak::new()),
+            dialed: std::sync::Mutex::new(Vec::new()),
         };
 
         // local identity entity in the store (root-granter resolution + §3.13 self).
@@ -357,6 +365,15 @@ impl Peer {
     }
 
     // ── host contract surface (H1, H3, H6, H7) ─────────────────────────────────
+
+    /// Record this peer's own `Arc` (idempotent). The transport calls it on every serve and
+    /// dial, so a handler holding only `&Peer` can dial a third peer (§4.7).
+    pub fn remember_self(self: &Arc<Self>) {
+        let mut w = self.self_ref.write().unwrap();
+        if w.upgrade().is_none() {
+            *w = Arc::downgrade(self);
+        }
+    }
 
     /// The §6.9a seed policy this peer materialized at init.
     pub fn seed_policy(&self) -> &SeedPolicy {
@@ -781,6 +798,7 @@ impl Peer {
             cap::V::AuthorUnsupportedFormat => {
                 return err_out(400, "unsupported_content_hash_format", Some("author"))
             }
+            cap::V::AuthorUnsupportedKeyType => return err_out(400, "unsupported_key_type", Some("author")),
             _ => {}
         }
         if expires_at.is_some_and(|x| (now_ms() as u128) >= x as u128 + cap::VALIDITY_SKEW_MS as u128) {
@@ -791,6 +809,9 @@ impl Peer {
             cap::V::AuthzDeny => return err_out(403, "capability_denied", None),
             cap::V::ChainTooDeep => return err_out(400, "chain_depth_exceeded", None),
             cap::V::UnsupportedFormat => return err_out(400, "unsupported_content_hash_format", None),
+            cap::V::UnsupportedKeyType => {
+                return err_out(400, "unsupported_key_type", Some("a granter in the chain"))
+            }
             cap::V::Expired => Some(err_out(403, "capability_expired", None)),
             cap::V::NotYetValid => Some(err_out(403, "capability_not_yet_valid", None)),
             cap::V::Revoked => Some(err_out(403, "capability_revoked", None)),
@@ -1369,7 +1390,7 @@ impl Peer {
     /// entry's grants, carrying the matched entry's lifetime
     /// (`MIN_DEFINED(created_at + ttl_ms, a live entry's expires_at)`), recorded before it
     /// is returned (§5.1). A mint revokes nothing.
-    fn mint_handshake_token(&self, remote_peer: &Entity, remote_peer_id: &str) -> Minted {
+    pub(crate) fn mint_handshake_token(&self, remote_peer: &Entity, remote_peer_id: &str) -> Minted {
         let (entry, matched) = self.matched_policy_entry(&remote_peer.hash, remote_peer_id);
         let grants = self.derive_seed_grants(&remote_peer.hash, remote_peer_id);
         let created_at = now_ms();
@@ -1382,6 +1403,112 @@ impl Peer {
             expires_at = terms.into_iter().flatten().min();
         }
         self.mint(&remote_peer.hash, grants, None, created_at, expires_at, true)
+    }
+
+    // ── §6.2 *Withdrawal*: naming every root granted to an identity ─────────────
+
+    /// §6.2 *Withdrawal* (normative): *"an implementation MUST be able to name every
+    /// unrevoked root whose grantee is a given remote identity and which it holds, through its
+    /// issuance record or as a link of a chain a stored entry carrying `minted_under`
+    /// persisted, whatever the state of that chain's other links."* Ported from the keystone
+    /// `python` peer (itself from the M1 peers' naming): roots deduplicated by hash, and every
+    /// record or stored entry it could not judge reported, so the naming is never read as
+    /// complete when it is not. Only the ROOT is judged (its grantee, unrevoked).
+    pub fn issued_roots_for(&self, identity_hash: &[u8]) -> RootsNaming {
+        let mut n = RootsNaming::default();
+        let mut seen = std::collections::HashSet::new();
+        let mut name = |n: &mut RootsNaming, root: Entity, at: &str| {
+            let Some(g) = root.bytes_field("grantee") else {
+                n.unjudged.push(at.to_string());
+                return;
+            };
+            if g != identity_hash || cap::revocation_marker_exists(&self.local_peer, &self.store, &root.hash) {
+                return;
+            }
+            if seen.insert(root.hash.clone()) {
+                n.roots.push(root);
+            }
+        };
+        // (a) the issuance records.
+        let prefix = format!("/{}/system/capability/issued/", self.local_peer);
+        for row in self.store.listing(&prefix) {
+            if row.hash.is_none() {
+                continue;
+            }
+            let path = format!("{prefix}{}", row.seg);
+            match self.store.get_at(&path) {
+                // bound and not held, or a record binding another root
+                Some(e) if hex(&e.hash) == row.seg => name(&mut n, e, &path),
+                _ => n.unjudged.push(path),
+            }
+        }
+        // (b) the roots stored `minted_under` entries rest on.
+        let empty = cap::Included::new();
+        let resolve = cap::resolver(&empty, &self.store);
+        for base in ["system/capability/grants/", "system/capability/policy/"] {
+            let (entries, unheld) = self.bound_under(&format!("/{}/{base}", self.local_peer));
+            n.unjudged.extend(unheld);
+            for (path, e) in entries {
+                let decodes = Self::policy_entry_decodes(Some(&e))
+                    && (base != "system/capability/grants/" || e.typ == "system/capability/token");
+                match Self::stored_hop(&e) {
+                    Ok(None) => {
+                        // minted by the peer's own act: a root, named through (a)
+                        if !decodes {
+                            n.unjudged.push(path);
+                        }
+                        continue;
+                    }
+                    Ok(Some(_)) | Err(()) => {}
+                }
+                let Some(root) = Self::stored_chain_root(&e, &resolve) else {
+                    n.unjudged.push(path); // a hop that does not decode, unresolvable, cycles
+                    continue;
+                };
+                if !decodes {
+                    n.unjudged.push(path.clone());
+                }
+                name(&mut n, root, &path);
+            }
+        }
+        n
+    }
+
+    /// Every entity bound under `prefix`, at any depth, and the paths bound and not held.
+    fn bound_under(&self, prefix: &str) -> (Vec<(String, Entity)>, Vec<String>) {
+        let (mut out, mut unheld) = (vec![], vec![]);
+        for row in self.store.listing(prefix) {
+            let path = format!("{}{}", prefix, row.seg);
+            if row.hash.is_some() {
+                match self.store.get_at(&path) {
+                    Some(e) => out.push((path.clone(), e)),
+                    None => unheld.push(path.clone()),
+                }
+            }
+            if row.has_children {
+                let (o, u) = self.bound_under(&format!("{path}/"));
+                out.extend(o);
+                unheld.extend(u);
+            }
+        }
+        (out, unheld)
+    }
+
+    /// The root a stored entry's `minted_under`/`parent` chain rests on; `None` when a hop
+    /// does not decode, does not resolve, or cycles.
+    fn stored_chain_root(e: &Entity, resolve: &dyn Fn(&[u8]) -> Option<Entity>) -> Option<Entity> {
+        let mut visited = std::collections::HashSet::new();
+        let mut current = e.clone();
+        loop {
+            if !visited.insert(current.hash.clone()) {
+                return None;
+            }
+            match Self::stored_hop(&current) {
+                Err(()) => return None,
+                Ok(None) => return Some(current),
+                Ok(Some(h)) => current = resolve(&h)?,
+            }
+        }
     }
 
     /// §5.1: the issuance record of a root this peer granted, at
@@ -1521,6 +1648,13 @@ impl Peer {
         let Some(expr) = self.store.get_at(&expr_path) else {
             return err_out(501, "unsupported_operation", Some("expression_path names nothing"));
         };
+        // core -J (0.8.4.13, §6.1 step 2): run only the expression `register` recorded. A
+        // binding with another hash, or one where `register` recorded none, is `403
+        // permission_denied`, the evaluator not invoked. BEFORE (until 2026-12-10): whatever
+        // was bound at expression_path ran.
+        if he.bytes_field("expression") != Some(expr.hash.as_slice()) {
+            return err_out(403, "permission_denied", Some("the expression bound is not the one register recorded"));
+        }
         if expr.typ == "compute/literal" {
             let Some(value) = expr.field("value").cloned() else {
                 return err_out(400, "unexpected_params", Some("compute/literal missing value"));
@@ -1549,6 +1683,21 @@ impl Peer {
 }
 
 // ── free helpers ────────────────────────────────────────────────────────────────
+
+/// §6.2 *Withdrawal*'s answer ([`Peer::issued_roots_for`]): the roots judged, and the paths
+/// it could not judge. A withdrawal is complete only when [`RootsNaming::complete`] and every
+/// root is revoked.
+#[derive(Clone, Debug, Default)]
+pub struct RootsNaming {
+    pub roots: Vec<Entity>,
+    pub unjudged: Vec<String>,
+}
+
+impl RootsNaming {
+    pub fn complete(&self) -> bool {
+        self.unjudged.is_empty()
+    }
+}
 
 /// §4.7 step 4 on the EXECUTE's own members: a connect operation is the session's own
 /// and carries no `author`, `capability`, `audience` or `expires_at`.
@@ -1946,4 +2095,154 @@ mod tests {
         assert!(model::map_get(entries, "a").is_some(), "the covered entry survives");
         assert!(model::map_get(entries, "b").is_none(), "an entry the caller's capability excludes MUST be omitted");
     }
+    // ════════════════════════════════════════════════════════════════════════
+    // core -J (0.8.4.13): `register` records the hash of the expression bound at
+    // `expression_path` when it ran; entity-native dispatch runs only that one, else `403
+    // permission_denied` (§6.1 step 2). Each half shown red with its fix removed.
+    // ════════════════════════════════════════════════════════════════════════
+
+    fn all_grants() -> Vec<Value> {
+        let s = |v: &str| model::map(vec![("include", model::text_array(&[v]))]);
+        vec![model::map(vec![("handlers", s("*")), ("resources", s("*")), ("operations", s("*"))])]
+    }
+
+    /// Wire `register` of an entity-native handler at `pattern` whose body is at `body_rel`.
+    fn register_entity_native(p: &Peer, pattern: &str, body_rel: &str) -> Outcome {
+        let caller = p.mint(&p.identity.identity_hash, all_grants(), None, now_ms(), None, true).token;
+        let req = Entity::make(
+            "system/handler/register-request",
+            model::map(vec![(
+                "manifest",
+                model::map(vec![("name", model::text(pattern)), ("expression_path", model::text(body_rel))]),
+            )]),
+        );
+        let exec = wire::make_execute(wire::ExecuteFields {
+            request_id: "reg",
+            uri: "system/handler",
+            operation: "register",
+            params: req,
+            resource: Some(model::map(vec![("targets", model::text_array(&[&format!("system/handler/{pattern}")]))])),
+            author: Some(&p.identity.identity_hash),
+            capability: Some(&caller.hash),
+            audience: None,
+            expires_at: None,
+        });
+        let env = Envelope::new(exec.clone());
+        let conn = Conn::new();
+        let handler_grant = p.validate_own_grant(&format!("/{}/system/handler", p.local_peer)).unwrap();
+        let ctx = super::super::builtins::Ctx {
+            exec: &exec,
+            env: &env,
+            conn: &conn,
+            caller_cap: Some(&caller),
+            pattern: "system/handler".into(),
+            handler_grant,
+        };
+        p.builtin(&ctx).unwrap()
+    }
+
+    fn run_entity_native(p: &Peer, pattern: &str) -> Outcome {
+        let path = format!("/{}/{pattern}", p.local_peer);
+        let exec = tree_exec("run", None);
+        let env = Envelope::new(exec.clone());
+        let conn = Conn::new();
+        let ctx = p.handler_context(&conn, &env, &exec, &path, &path, pattern, None, None, 0);
+        p.entity_native_dispatch(&path, &ctx)
+    }
+
+    #[test]
+    fn j_register_records_the_bound_expression_and_dispatch_runs_only_it() {
+        let p = Peer::create(CreateOptions { seed: [0x41; 32], ..Default::default() });
+        let at = |rel: &str| format!("/{}/{rel}", p.local_peer);
+        let expr = Entity::make("compute/literal", model::map(vec![("value", Value::UInt(7))]));
+        let other = Entity::make("compute/literal", model::map(vec![("value", Value::UInt(8))]));
+        p.store.bind(&at("app/expr"), &expr);
+        let out = register_entity_native(&p, "app/h", "app/expr");
+        assert_eq!(out.status, 200, "{:?}", out.result);
+        let he = p.store.get_at(&at("app/h")).unwrap();
+        assert_eq!(he.bytes_field("expression"), Some(expr.hash.as_slice()), "register recorded the bound hash");
+        // Control: the recorded expression runs.
+        let ran = run_entity_native(&p, "app/h");
+        assert_eq!((ran.status, ran.result.field("value")), (200, Some(&Value::UInt(7))));
+        // Another expression rebound at the path is refused, the evaluator not invoked.
+        p.store.bind(&at("app/expr"), &other);
+        let out = run_entity_native(&p, "app/h");
+        assert_eq!((out.status, out_code(&out)), (403, Some("permission_denied")));
+    }
+
+    #[test]
+    fn j_nothing_bound_at_register_records_nothing_and_a_later_binding_is_refused() {
+        let p = Peer::create(CreateOptions { seed: [0x42; 32], ..Default::default() });
+        let at = |rel: &str| format!("/{}/{rel}", p.local_peer);
+        assert_eq!(register_entity_native(&p, "app/h", "app/expr").status, 200);
+        assert!(p.store.get_at(&at("app/h")).unwrap().field("expression").is_none(), "absent when none is bound");
+        // Unbound: section 6.1's No runnable body, unchanged.
+        assert_eq!(run_entity_native(&p, "app/h").status, 501);
+        // Bound after register: register recorded none, so 403.
+        p.store.bind(&at("app/expr"), &Entity::make("compute/literal", model::map(vec![("value", Value::UInt(1))])));
+        let out = run_entity_native(&p, "app/h");
+        assert_eq!((out.status, out_code(&out)), (403, Some("permission_denied")));
+    }
+    // ════════════════════════════════════════════════════════════════════════
+    // §6.2 *Withdrawal* (2026-12-10): naming every unrevoked root granted to an identity.
+    // Ported from python (040e01a8); each rule shown red with its fix removed.
+    // ════════════════════════════════════════════════════════════════════════
+
+    fn hashes(n: &RootsNaming) -> Vec<Vec<u8>> {
+        n.roots.iter().map(|e| e.hash.clone()).collect()
+    }
+
+    #[test]
+    fn withdrawal_names_every_unrevoked_root_of_an_identity() {
+        let p = Peer::create(CreateOptions { seed: [0x71; 32], ..Default::default() });
+        let (y, x) = (Identity::of_seed([0x72; 32]), Identity::of_seed([0x73; 32]));
+        let r1 = p.mint_handshake_token(&y.peer_entity, &y.peer_id).token;
+        let r2 = p.mint_handshake_token(&y.peer_entity, &y.peer_id).token;
+        let rx = p.mint_handshake_token(&x.peer_entity, &x.peer_id).token;
+        let n = p.issued_roots_for(&y.identity_hash);
+        assert!(n.complete(), "{:?}", n.unjudged);
+        assert!(hashes(&n).contains(&r1.hash) && hashes(&n).contains(&r2.hash));
+        assert!(!hashes(&n).contains(&rx.hash), "another identity's root");
+        // A revoked root is not named.
+        p.store.bind(&cap::revocation_marker_path(&p.local_peer, &r1.hash), &Entity::make("primitive/any", Value::Map(vec![])));
+        assert!(!hashes(&p.issued_roots_for(&y.identity_hash)).contains(&r1.hash));
+    }
+
+    #[test]
+    fn withdrawal_reaches_a_root_through_a_stored_minted_under_chain() {
+        let p = Peer::create(CreateOptions { seed: [0x74; 32], ..Default::default() });
+        let y = Identity::of_seed([0x75; 32]);
+        let root = p.mint_handshake_token(&y.peer_entity, &y.peer_id).token;
+        // The issuance record is gone; a stored grant still rests on the root.
+        p.store.unbind(&format!("/{}/system/capability/issued/{}", p.local_peer, hex(&root.hash)));
+        p.store.put_entity(&root);
+        let grant = Entity::make(
+            "system/capability/token",
+            model::map(vec![
+                ("granter", model::bytes(&p.identity.identity_hash)),
+                ("grantee", model::bytes(&p.identity.identity_hash)),
+                ("grants", Value::Array(vec![])),
+                ("created_at", Value::UInt(1)),
+                ("minted_under", model::bytes(&root.hash)),
+            ]),
+        );
+        p.store.bind(&format!("/{}/system/capability/grants/app/h", p.local_peer), &grant);
+        assert!(hashes(&p.issued_roots_for(&y.identity_hash)).contains(&root.hash));
+    }
+
+    #[test]
+    fn withdrawal_reports_what_it_could_not_judge() {
+        let p = Peer::create(CreateOptions { seed: [0x76; 32], ..Default::default() });
+        let y = Identity::of_seed([0x77; 32]);
+        assert!(p.issued_roots_for(&y.identity_hash).complete(), "control: a fresh peer judges everything");
+        let bad = Entity::make(
+            "system/capability/token",
+            model::map(vec![("grantee", model::bytes(&y.identity_hash)), ("minted_under", model::text("x"))]),
+        );
+        p.store.bind(&format!("/{}/system/capability/grants/app/bad", p.local_peer), &bad);
+        let n = p.issued_roots_for(&y.identity_hash);
+        assert!(!n.complete() && n.unjudged.iter().any(|u| u.ends_with("/app/bad")), "{:?}", n.unjudged);
+    }
 }
+
+

@@ -34,8 +34,18 @@ typedef enum ec_req_verdict {
     EC_REQ_REVOKED,
     EC_REQ_NO_ISSUANCE,
     EC_REQ_UNSUPPORTED_FORMAT,
-    EC_REQ_AUTHOR_UNSUPPORTED
+    EC_REQ_AUTHOR_UNSUPPORTED,
+    /* core -L (0.8.4.14, §1.5 *Where this binds*, §5.2): a single-sig granter (named at its
+     * link, pass 4) or the author (the signature step, before the deadline) whose
+     * `key_type` this peer does not verify -> 400 unsupported_key_type. */
+    EC_REQ_UNSUPPORTED_KEY_TYPE,
+    EC_REQ_AUTHOR_UNSUPPORTED_KEY_TYPE
 } ec_req_verdict;
+
+/* §5.2 verifies_key_type: a `system/peer` whose `key_type` this peer verifies (ed25519
+ * alone, §7.3). A non-peer entity is not a key-type question: it fails as a signature
+ * that does not verify. */
+bool ec_cap_verifies_key_type(const ec_entity *peer);
 
 uint64_t ec_now_ms(void);
 
@@ -79,6 +89,10 @@ bool ec_patterns_overlap(const char *a, const char *b);
 const char *ec_text_of(const ec_value *v);
 
 /* ── grants and scopes ──────────────────────────────────────────────────────── */
+/* §5.4 (0.8.4.11): the first `handlers`/`resources` include or exclude pattern of any grant
+ * that canonicalizes to NEVER_MATCH (borrowed text), or NULL. A capability carrying one is
+ * invalid, refused 400 invalid_path at an authoring surface (§6.2 request / delegate). */
+const char *ec_cap_grants_never_match(const char *local_peer, const ec_value *grants);
 bool ec_cap_grant_readable(const ec_value *grant);
 bool ec_cap_peers_scope_readable(const ec_value *scope);
 /* a scope map with an `include` text array and an `exclude` text array, null or absent */
@@ -148,6 +162,14 @@ ec_req_verdict ec_cap_validity_verdict(const ec_entity *e, uint64_t f);
 bool ec_cap_temporal_fields_representable(const ec_entity *cap);
 bool ec_cap_delegation_caveats_readable(const ec_entity *link);
 bool ec_cap_m3_valid(const ec_entity *token);
+/* §5.2 the chain step's FIRST pass over every link (core -K K2): the type, M3, NEVER_MATCH.
+ * `links` is leaf..root. Exposed for the unit gate. */
+bool ec_cap_chain_structurally_valid(const char *local_peer, ec_entity *const *links, size_t n);
+/* §5.5 per-link verification (passes 3 and 4) over a collected chain leaf..root, resolving
+ * only from `env` when `store` is NULL. Exposed for the unit gate. */
+ec_req_verdict ec_cap_verify_collected_chain(const char *local_peer, const char *root_peer,
+                                             ec_entity *const *links, size_t n,
+                                             const ec_envelope *env, ec_store *store);
 /* Walk cap to its root via parent hashes (included-first, then store). +1 refs in a
  * malloc'd array; EC_ERR_BAD_INPUT on over-depth or an unreachable parent. */
 ec_status ec_cap_collect_chain(const ec_entity *cap, const ec_envelope *env, ec_store *store,

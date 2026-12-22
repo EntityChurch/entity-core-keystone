@@ -42,7 +42,7 @@ pub mod type_defs;
 mod type_floor;
 pub mod wire;
 
-pub use core::{Conn, CreateOptions, Peer, PeerConfig};
+pub use core::{Conn, CreateOptions, Peer, PeerConfig, RootsNaming};
 pub use handler::{
     ExpressionEvaluator, ExpressionRequest, FnHandler, Handler, HandlerContext, HandlerHandle,
     HandlerResult, HandlerSpec, LocalExecute, OperationSpec, RegisterError,
