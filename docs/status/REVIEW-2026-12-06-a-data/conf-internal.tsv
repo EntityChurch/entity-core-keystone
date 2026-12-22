@@ -1,0 +1,153 @@
+start_line	end_line	words	part	verdict	proposed_form	detail
+146	150	18	INTERNAL	GUIDE	KEEP-IN-GUIDE	display/log format for hashes; harmless, never on wire
+159	160	251	INTERNAL	OUTCOME	Every content hash a peer authors for its own content is under its home format whichever connection caused the write; its system/peer entity is under 0x00.	storage-substrate wording hides an observable: same content served at two hashes
+165	169	72	CONF	PROFILE	keep in §1.2a as tier definition	tg~0; conformant-vs-floor-conformant for omitting SHA-256/Ed25519; MAY list of format choices
+262	263	90	INTERNAL	OUTCOME	Any operation on a path /{other_peer}/... acts on that namespace and never on the local one.	'none may assume local id' is the observable; rest is RAT
+293	294	43	INTERNAL	GUIDE	DROP	index storage layout; outcome already covered by §5.4 canonicalization
+295	296	159	INTERNAL	OUTCOME	An absolute path naming another peer passes through every operation unchanged: no response ever contains /{local}//{other}/...	names double-segment bug and conformance category (PROV/CONF)
+320	321	29	INTERNAL	GUIDE	DROP	no strip op; dup of 3461
+328	332	128	INTERNAL	GUIDE	DROP (rationale)	explains where Dimension 4 does work; normative content lives in §6.5 address gate and §1.4 PD-2
+575	576	18	INTERNAL	OUTCOME	A received entity is stored and served byte-identical under the content_hash it was received with.	'MUST NOT recompute from internal structures' = entity fidelity §1.8
+577	577	11	INTERNAL	OUTCOME	as 575 (entity fidelity)	store original indexed by trusted hash
+785	795	129	CONF	PROFILE	keep §2.11; reconcile with §9.2/§9.5	tg~0; type levels 0-2+. TENSION: Level 1 (populate system/type/*) is SHOULD (§9.2) and Level 0 'fully functional', yet §9.5 makes publishing 54 types a MUST for --profile core. 'every level types EXECUTE members' restates §5.2
+941	941	22	INTERNAL	GUIDE	KEEP-IN-GUIDE	SHOULD count discarded responses: ops metric
+958	959	248	INTERNAL	OUTCOME	A request with no resource and one whose targets are all self-excluded get different answers (broad answer vs 400 path_required), over the wire and via in-process sub-dispatch alike.	prescribes two internal mechanisms (raw pair / shape); outcome is §3.3's two-empties
+968	968	101	INTERNAL	OUTCOME	A store read/write failure is answered 500 storage_error, never 404 and never as a listing silently missing entries.	io_error vs storage_error split is internal and undrivable (995); the 'never 404' half is observable under fault
+990	996	192	CONF	TEST-GUIDE	move to conformance-suite doc	tg~170; which status rows a check can drive; declared SKIP for catch-all; 500 by source audit. Only peer-facing nugget: a catch-all peer is conformant (PROFILE, ~20w)
+1001	1002	182	INTERNAL	OUTCOME	An EXECUTE a peer forwards or originates for a handler carries every included entry the handler supplied; a continuation sees the same included map whether triggered over the wire or in-process.	forwarding half is WIRE; names Go hctx.Included
+1198	1199	157	INTERNAL	MISCLASSIFIED	MODEL/WIRE: M3 invalid cap anywhere in a chain -> 403 capability_denied, before signature check	only the MUST/SHOULD/MAY-per-layer and 'response shaper' sentences (~40w) are internal: DROP them
+1766	1767	108	INTERNAL	OUTCOME	system/peer/status is written only on lifecycle transitions (no write per retry) and carries failing_since, never attempt/next_attempt_at.	entity shape observable via tree get/subscription
+1823	1824	202	INTERNAL	MISCLASSIFIED	MODEL: system/connection entries exist exactly for live sessions, none after restart; parameters.channel required	only 'written through the emit pathway' is internal; schema-vs-validator note is PROV
+1840	1841	43	CONF	PROFILE	keep (one sentence)	tg~0; not populating system/peer/self is still core-conformant
+1909	1910	85	CONF	SOLE-RULE	keep in §4.0 (it is the home; mis-tagged CONF)	tg~0; QUOTE: 'a peer that publishes any address publishes at least one whose binding is `ecs`' [MUST·reach]; 'a dialer whose connection over a secure binding fails never redials over one that is not'. Restated only at §9.1 5705
+1911	1912	65	CONF	SOLE-RULE	keep in §4.0 (home; mis-tagged CONF)	tg~0; QUOTE: 'A listening peer accepts `ecs` over TCP [MUST · reach]'; browser peer conformant-not-floor-conformant as listener (PROFILE)
+2231	2232	52	INTERNAL	SAFETY	normative outcome: after a discovery dial a peer sends no EXECUTE until the received peer_id is accepted	TOFU; caller acceptance is local API; visible to counterpart only as silence
+2287	2288	101	CONF	TEST-GUIDE	drop check-design sentence; keep 1-line pointer to §4.5a	tg~35; 'A conformance check MUST NOT treat it as a handshake obligation' binds the suite, not a peer; remainder RESTATES §4.5a items 1a/1b and §4.7 steps 1/4
+2316	2317	183	INTERNAL	SAFETY	normative outcome (no crash/corruption under concurrent dispatch) + mechanism list to guide	data race/use-after-free only observable as crash under load; already §4.9 no-crash
+2327	2327	34	INTERNAL	OUTCOME	After sustained load or repeated connect-request-close churn the peer still accepts and answers, and its memory/fd use returns to baseline.	soak-observable, not wire-observable per request
+2334	2334	119	CONF	TEST-GUIDE	keep first 3 sentences (scope of §4.9) ; move probe/category text	tg~65; outcome-not-performance scope is PROFILE (~55w); ratio probes, T2.1/T2.2, concurrency category are suite mechanics
+2344	2344	87	INTERNAL	OUTCOME	A dispatch to a peer whose establishment does not complete fails within the dialer's declared bound, with every dispatch waiting on that establishment.	caller-side; observable via outbound seam
+2418	2419	48	CONF	RESTATE-RULE	replace with pointer	tg~15; multiplexed arm MUST NOT cost the in-flight request its response = §4.9(c); 'every member drivable' is suite talk
+2471	2472	82	INTERNAL	GUIDE	DROP	ctx.entity_tree.get internal API; names illustrative
+2490	2490	48	INTERNAL	OUTCOME	When several steps fail, the code is that of the earliest failing step in §5.2's order, however the steps are packaged.	clarifies an existing observable rule
+2790	2802	121	INTERNAL	SAFETY	normative outcome: a resource target is authorized identically whether the request arrives over the wire or by in-process sub-dispatch	confused-deputy bypass of register install-path auth; visible only via a sub-dispatching handler
+2803	2818	165	INTERNAL	SAFETY	normative outcome: a sub-dispatch with no handler grant and no explicit capability is refused 403; Option<Capability> warning to guide	three-valued authority is representation advice around a security outcome
+2819	2826	98	INTERNAL	SAFETY	normative outcome: a sub-dispatch naming no resource is treated as naming none	inheritance would let a caller steer register's install path
+2943	2947	32	INTERNAL	OUTCOME	The subject a handler acts on is always within the effective_targets the authorization check approved.	'one function' is code organization; home §5.2 / §9.1 row
+3142	3144	56	INTERNAL	GUIDE	DROP	verify_ctx vs handler ctx distinction; text says 'conceptual'
+3145	3157	62	INTERNAL	GUIDE	KEEP as algorithm parameter list (arguably MODEL)	inputs verification depends on: this request's included only, session security, clock, skew
+3158	3160	94	INTERNAL	GUIDE	DROP	MAY share one struct
+3235	3236	34	CONF	TEST-GUIDE	move to suite doc	tg~34; names validate-peer categories and AUTHZ-* vectors pinning §3.3 rows
+3377	3381	54	INTERNAL	OUTCOME	An unmatchable pattern never matches and an exclude containing one denies, on every route to the decision.	control-flow obligation; observable via EXCLUDE-UNMATCHABLE
+3436	3443	97	INTERNAL	SAFETY	normative outcome: a malformed path in any request field is answered 400 invalid_path and never kills the connection or peer	remote DoS; observable under attack
+3446	3447	13	INTERNAL	GUIDE	DROP	'a comment is not an enforcement point': review advice
+3461	3462	92	INTERNAL	OUTCOME	An operation on /{A}/x never reads or writes /{B}/x; first sentence (no strip op) is MODEL.	trie-key trimming advice to guide
+3586	3587	36	INTERNAL	OUTCOME	A chain is refused if any link up to the root fails, even when a lower link already matched.	'single shared walker' is code organization: drop
+3822	3823	28	INTERNAL	OUTCOME	A refused request writes nothing to the peer's tree or store.	local-state rule; storage-pollution angle
+3824	3825	29	INTERNAL	GUIDE	DROP	SHOULD share one implementation
+3848	3849	103	INTERNAL	GUIDE	KEEP-IN-GUIDE (client/tooling advice)	minting helpers must use explicit cross-peer form; binds test fixtures/clients, not peer behaviour
+3852	3852	21	CONF	OTHER	keep surface definition; drop gate name	tg~6; defines dispatch-boundary surface (MODEL); 'Conformance gate: V2(a) ...' is a vector id
+3854	3854	99	INTERNAL	OUTCOME	A handler's params-path re-check reads peer-relative patterns in a capability relative to its granter, exactly as dispatch does.	iterate-all vs grant-indexed architecture discussion to drop
+4121	4122	95	CONF	TEST-GUIDE	move to suite doc / registry methodology	tg~95; '(normative)' conformance topology: provenance verified only by a non-issuing third party = how to construct the verifier, not a peer obligation
+4159	4160	93	INTERNAL	OUTCOME	All links' temporal checks in one verdict use one instant t.	practically unobservable; best stated as t being an algorithm parameter (MODEL)
+4163	4164	190	INTERNAL	SAFETY	move to security considerations / deployment guidance	declared revocation_propagation_bound has no wire field; 'MUST NOT advertise reason-about-able revocation' is operator-facing
+4169	4170	76	INTERNAL	GUIDE	DROP	SHOULD expose Layer 1 as distinct function
+4185	4186	50	INTERNAL	GUIDE	DROP (§9.4 already says index is impl-defined)	in-memory dispatch index MAY be a cache
+4196	4196	22	INTERNAL	GUIDE	DROP	evaluator invocation mechanism impl-defined
+4314	4315	61	CONF	RESTATE-RULE	fold into §6.2 as plain rule: register/unregister are required operations	tg~15; home §6.2 (4267 'MUST provide ... handlers handler'; 4312 unregister) and §6.13(a). Obligation otherwise lives only in conformance-framed text (4314, 5416, 5800)
+4710	4711	76	INTERNAL	SAFETY	normative outcome: no authority check admits on the handlers dimension without a named handler	permissive default at a call site; observable only where a frame is missing
+4916	4923	98	INTERNAL	OUTCOME	same outcome as 958 (two empties)	DUP 958 in pseudocode
+4966	4968	80	INTERNAL	SAFETY	normative outcome: of a request's included entities a peer retains only what a stored authority needs	included-stuffing / storage poisoning; observable via tree contents
+4969	4970	195	INTERNAL	OUTCOME	A peer's tree holds no signature taken from a request's envelope or a response; signatures over its own handler grants and seed capability stay at their invariant pointers until the grant is gone.	retention policy across core/extensions/callers; extension half belongs to each extension
+4996	4999	22	INTERNAL	GUIDE	DROP	dispatch index MAY; third occurrence
+5036	5037	86	INTERNAL	GUIDE	DROP	performance; 'rebuild index on change' covered by 5038 outcome
+5038	5039	151	INTERNAL	OUTCOME	A handler registered via register is reachable by every dispatch path (wire, sub-dispatch, SDK) exactly as a compiled one, from the next request.	compiled-only registry non-conformant
+5040	5041	110	INTERNAL	OUTCOME	Compiled and entity-native handlers get identical status codes, delivery, bounds and authorization.	MUST NOT branch wrappers on handler shape
+5042	5043	90	INTERNAL	OUTCOME	same as 5040	DUP 5040; names is_compute()/is_native()
+5044	5045	88	INTERNAL	GUIDE	DROP	permits unobservable resolution-time fork
+5079	5079	59	INTERNAL	SAFETY	normative outcome: a handler's tree access never exceeds its grant	full dispatch vs view trees are mechanisms
+5083	5084	26	INTERNAL	GUIDE	DROP	dispatcher hands grant to handler
+5097	5098	129	INTERNAL	GUIDE	KEEP-IN-GUIDE	info list available to handlers; 'sub-requests use own grant' is MODEL already in §6.8
+5108	5109	102	INTERNAL	GUIDE	KEEP-IN-GUIDE	admin writes bypass dispatch; attribution informational
+5114	5122	143	INTERNAL	GUIDE	KEEP-IN-GUIDE	context propagation SHOULDs; feeds extension attribution
+5123	5124	92	INTERNAL	SAFETY	normative outcome: a sub-dispatch the handler's grant does not permit is refused, whatever the caller's capability	confused deputy
+5125	5128	132	INTERNAL	SAFETY	normative outcome: an access serving a live caller is authorized against the caller's capability (handler serve bound as ceiling); an access on the handler's own behalf against its grant	text says same value on the wire
+5141	5142	178	INTERNAL	SAFETY	security considerations + the 5123 outcome	text itself: 'the defect is wire-invisible'
+5178	5194	99	INTERNAL	GUIDE	KEEP-IN-GUIDE	informative bootstrap order; lists 3 manifests vs 5233's '4'
+5195	5196	11	INTERNAL	OUTCOME	The state observable after initialization is normative; the order is not.	already outcome-form
+5208	5209	78	INTERNAL	OUTCOME	The authority authenticate grants an identity is exactly what the declared seed policy gives it; changing the policy changes the grant.	initialGrants()/openGrants() code-shape rule is unobservable
+5216	5217	80	INTERNAL	GUIDE	KEEP-IN-GUIDE	tree-as-trust-root artifact shape; impl-private per 5220
+5218	5219	64	INTERNAL	GUIDE	KEEP-IN-GUIDE; lift one WIRE clause	'for cross-peer relay the detached-signature shape is required' is observable
+5220	5221	95	CONF	TEST-GUIDE	keep outcome sentence in §6.9a.2; move harness rule	tg~60; 'validator harness MUST NOT enumerate artifact paths' binds the harness; outcome restates §6.9a.2 (5295); PROV 'inverse of permissive->convergent ruling'
+5231	5232	17	INTERNAL	OUTCOME	After startup a tree get finds the identity entity, core handler manifests, the 54 types, seed policy entries and their issuance records.	L0 write-set intro
+5233	5237	81	INTERNAL	OUTCOME	as 5231	'4 bootstrap handler manifests' contradicts §6.9's three
+5238	5239	17	INTERNAL	GUIDE	DROP	L0 vs L1
+5285	5286	43	INTERNAL	GUIDE	DROP	canonicalization timing impl-defined
+5299	5300	31	INTERNAL	GUIDE	DROP	in-process peers; DUP 5222
+5303	5304	86	CONF	PROFILE	keep, fix dangling '(4)'	tg~15; conformance is peer-as-shipped incl. SDK binding layer; '(4)' references a list not present
+5307	5315	160	INTERNAL	GUIDE	KEEP-IN-GUIDE	per-handler self-grants vs self-owner entry; outcome = self-owner entry present after startup (5231)
+5316	5317	111	INTERNAL	OUTCOME	as 5208	DUP 5208; SDK builder names
+5322	5323	117	INTERNAL	GUIDE	KEEP in an extension-host interface doc (in-process API, not wire)	emit primitive: Store/Bind events
+5324	5333	125	INTERNAL	GUIDE	extension-host interface doc	tree-change event fields; context impl-defined
+5334	5339	31	INTERNAL	GUIDE	extension-host interface doc	event_type derivation
+5340	5341	75	INTERNAL	GUIDE	extension-host interface doc; fix citation	marker bind fires modified; cites a §6.3 listing-filter marker convention that §6.3 does not contain
+5342	5343	32	INTERNAL	GUIDE	DROP	field-name vocabulary impl-defined
+5344	5345	40	INTERNAL	GUIDE	extension-host interface doc	content-store event shape
+5350	5351	40	INTERNAL	GUIDE	DROP	consumer list informative
+5358	5359	38	INTERNAL	GUIDE	DROP (merge into §6.13(b))	handlers MAY originate via hctx.Execute
+5360	5361	14	INTERNAL	SAFETY	normative outcome (with 5362)	reentrant dispatch without serialization
+5362	5363	36	INTERNAL	SAFETY	normative outcome: two peers each dispatching back to the other from inside a handler, N at a time, all complete	deadlock; observable only under symmetric concurrent load
+5368	5369	56	INTERNAL	OUTCOME	One request's deadline expiring never fails another request in flight on the same connection.	names net.Conn.SetDeadline
+5370	5376	87	INTERNAL	GUIDE	KEEP-IN-GUIDE	reader-task / dial-per-dispatch mechanisms; text says unobservable
+5379	5380	57	INTERNAL	OUTCOME	On connection loss every in-flight outbound request completes with connection_broken.	SHOULD; caller-local
+5383	5384	95	CONF	RESTATE-RULE	pointer to §6.13(b)/§6.11	tg~35; MUST expose outbound seam restates §6.13(b); origination-category test limit is suite talk (dup 5684)
+5391	5392	32	INTERNAL	MISCLASSIFIED	MODEL: caller-side outcome vocabulary	error shape recorded by extensions (continuation chain-error markers)
+5393	5398	188	INTERNAL	MISCLASSIFIED	MODEL: caller-side outcome codes recv_timeout/connection_broken/protocol_error	cross-impl vocabulary persisted by extensions; drop the connection-wide-deadline MUST NOT (dup 5368)
+5412	5415	57	CONF	SOLE-RULE	keep §6.13 as outcome: hooks reachable at runtime	tg~15; QUOTE: 'A conformant peer MUST keep three extensibility hooks present and reachable, even when no consumer or caller invokes them ... they MUST NOT be stubbed.' Only general statement of hook presence; 'v7.74 pins ... so a conformance check can verify it' is PROV/suite
+5416	5417	136	CONF	RESTATE-RULE	pointer to §6.2	tg~20; five writes + unregister semantics restate §6.2 (4312-4314); '501 on register/unregister non-conformant' follows from 4267; DUP 4314
+5418	5419	108	INTERNAL	OUTCOME	A handler registered at runtime can originate an EXECUTE to another peer and receive its response.	reader-task + correlation map + closure are mechanism
+5420	5421	79	INTERNAL	GUIDE	extension-host interface doc	emit hook live with zero consumers; in-process
+5424	5425	39	CONF	TEST-GUIDE	move to suite doc	tg~39; describes three validate-peer additions and coreProfileCategories linking
+5498	5498	81	INTERNAL	GUIDE	DROP to one clause ('Ed25519 per RFC 8032')	text itself: not observable, no conformance row
+5667	5667	64	CONF	PROFILE	keep	tg~0; core profile definition: 54 types, core handlers, core ops only
+5668	5669	39	CONF	PROFILE	keep	tg~0; full profile definition
+5670	5671	54	CONF	PROFILE	keep	tg~0; profile is a publication contract, not architecture
+5672	5679	178	CONF	TEST-GUIDE	move to suite doc	tg~178; oracle-side category list, matched-if-present scoring, isProvisionalType precedent, per-check carve-outs
+5680	5681	44	CONF	TEST-GUIDE	move (dup §9.4 5836)	tg~44; how a peer signals profile is the oracle's concern
+5682	5683	29	CONF	PROFILE	keep	tg~0; §9.1 floor applies under both profiles
+5684	5685	76	CONF	PROFILE	keep floor sentence; move origination-category text	tg~40; §4.8/§6.11 in floor under both profiles (restates §6.13(b)); category-skip is test-harness limit; DUP 5383
+5686	5687	116	CONF	PROFILE	keep floor sentence; move category/scoring text	tg~70; §4.8-§4.10 in floor under both; concurrency/resource_bounds categories, WARN scoring are suite mechanics
+5703	5703	62	CONF	RESTATE-RULE	pointer to §3.3	tg~25; check set: two authors same request_id
+5704	5704	131	CONF	TEST-GUIDE	pointer to §3.1; vectors to suite	tg~110; 5-case check set for closed wrapper; '{root}' case = 819 'included null/empty written absent'
+5705	5705	126	CONF	RESTATE-RULE	pointer to §4.0/§4.0a	tg~60; satisfaction-mode / host-seam / outbound-seam drive instructions
+5707	5707	206	CONF	TEST-GUIDE	pointer to §4.2a; vectors to suite	tg~170; ~10-vector check set; 'replayed carried request executes again' homed at §1.12 Not-provided (649) + §4.2a (1980) + §9.4 (5848)
+5708	5708	75	CONF	RESTATE-RULE	pointer to §4.2a	tg~30; resend under new request_id; drive via outbound seam
+5709	5709	316	CONF	TEST-GUIDE	pointer to §3.3; vectors to suite	tg~280; long check set + 'broken copy' / 'carried' cases; request_id-in-refusal homed at 939, discard rules 1976, chain-from-included §5.8
+5710	5710	149	CONF	RESTATE-RULE	pointer to ENTITY-CBOR-ENCODING §5.3 / §4.11	tg~30; KAT + refusal arms; integer operation -> named 400 homed at 2482 (member types)
+5711	5711	95	CONF	RESTATE-RULE	pointer to §5.2	tg~15; request-order arms; host-seam drive note
+5720	5720	501	CONF	RESTATE-RULE	pointer to §1.4 PD-2; check-set to suite	tg~210; ~250w restatement of PD-2 + ~200w check set; 'A check set MUST discriminate a COMPOSE from a BYPASS' binds the suite; inbox-delivery vector is an example
+5727	5732	214	CONF	RESTATE-RULE	pointer to §5.2 patterns_overlap; bullets to suite	tg~150; MAY-overlap-more/MUST-NOT-disjoint-more restates §5.2; 5 vector bullets
+5786	5796	199	CONF	TEST-GUIDE	pointer to §5.1/§5.5; vectors to suite	tg~185; 9-vector restart/issuance check set; every arm homed at 2428-2434, 3776, 5348 (207 halt)
+5798	5798	636	CONF	RESTATE-RULE	pointer to §4.11	tg~60; arm-by-arm restatement of §4.11 + PROV; arm(6) restates §4.9(c)
+5811	5811	17	INTERNAL	OUTCOME	Once revoke has answered, every later request presenting the revoked token is refused.	negative-cache invalidation is a caching strategy
+5813	5813	23	INTERNAL	GUIDE	extension-host interface doc or DROP	check_grant_covers helper API
+5827	5833	65	CONF	PROFILE	keep	tg~0; MAY list
+5834	5836	39	CONF	TEST-GUIDE	drop (dup 5680)	tg~39; profile-claim mechanism is oracle-defined
+5837	5849	155	INTERNAL	GUIDE	KEEP short; keep only items that are observable degrees of freedom	impl-defined list; bounds defaults, request ID format, duplicate in-flight request_id are wire-visible freedoms, the rest is noise
+5850	5853	47	CONF	PROFILE	keep; ONLY-IN-§9	tg~0; QUOTE: 'A peer claiming --profile core MUST publish exactly the following 54 types ... SHOULD NOT publish any others.' Legitimate conformance-section obligation but stated nowhere in §1-§8
+5854	5918	135	CONF	PROFILE	keep (list)	tg~0; 54-type list; ONLY-IN-§9
+5919	5924	80	CONF	PROFILE	keep, strip version stamps	tg~0; membership rulings for 3 edge types
+5925	5926	77	CONF	PROFILE	keep	tg~0; full-peer publication
+5927	5928	17	CONF	TEST-GUIDE	drop (dup 5675)	tg~17; oracle scoring
+5929	5930	102	CONF	OTHER	move 'publish' definition to §6.2; fix contradiction	tg~0; defines publish = tree-bound at system/type/{name} (MODEL). Claims bootstrap handlers' register calls bind types, contradicting §6.9/§6.9a L0 bootstrap writes
+5931	5934	39	CONF	PROFILE	keep only if vectors stay normative; else make §9.5a informative	tg~15; the device that makes a test-vector table normative ('MUST pass the following vectors')
+5935	5939	87	CONF	TEST-GUIDE	suite doc	tg~87; PUT-1, PUT-CAS-1/2 restate §6.3/§3.9 (1569, 4596)
+5940	5940	35	CONF	SOLE-RULE	decide in §6.3 or delete vector; CONTRADICTS type-system spec	tg~0; QUOTE CORE-TREE-DELETE-1: 'system/tree:put of system/deletion-marker at a bound path -> 200; subsequent get returns the marker; listing omits the path under the §6.3 filter convention.' §6.3's listing filter has no marker rule (only capability filtering); ENTITY-NATIVE-TYPE-SYSTEM §4.9 says markers MUST NOT be bound in the live index and the tree layer does not interpret types. ONLY-IN-§9 table row. 5340 cites the nonexistent convention
+5941	5941	58	CONF	TEST-GUIDE	suite doc	tg~58; LISTING-1 restates §6.3 listing filter (4716)
+5942	5942	76	CONF	TEST-GUIDE	suite doc	tg~76; PATH-FLEX restates §1.4 (372) and §6.5 admission
+5943	5943	157	CONF	TEST-GUIDE	suite doc	tg~157; RESOURCE-EFFECTIVE restates §3.3/§5.2; witness-field and seed-policy setup are harness instructions
+5944	5944	101	CONF	TEST-GUIDE	suite doc	tg~101; EXCLUDE-UNMATCHABLE restates §5.4 (3387-3391 incl. mint refusal 400 invalid_path)
+5945	5946	144	CONF	TEST-GUIDE	suite doc	tg~144; PARAMS-PATH-TOTAL restates §5.4 boundary (3436-3443); its subject (extract/merge) is an EXTENSION-TREE op, so no core subject (5950)
+5947	5947	418	CONF	TEST-GUIDE	suite doc	tg~418; PREADMISSION 6 arms restate §4.11; scoring-separately rules bind the suite; DUP 5798
+5948	5948	446	CONF	TEST-GUIDE	suite doc	tg~446; TWO-EMPTIES restates §3.3 (954-959); per-result-type assertion forms, not-yet-drivable arm, 'drive MUST cross a socket' are all harness rules
+5949	5951	74	CONF	TEST-GUIDE	suite doc	tg~74; vectors are required reading for oracles; core skips

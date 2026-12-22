@@ -10,6 +10,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
+- A BLIND CONTROL GIVEN A FILE LIST INSTEAD OF THE SNAPSHOT MEASURES THE LIST — GIVE IT THE DIRECTORY THE MANIFEST ENUMERATES, AND CHECK THE MANIFEST AGAINST WHAT IT READ
 - A WIRE PROBE FAILS IN THE DIRECTION OF THE ANSWER IT IS LOOKING FOR — so a probe without a CONTROL is not a measurement, it is a rumour with a number attached
 - A §4.11 TEST WITH NO READ DEADLINE HANGS ON THE PLANT INSTEAD OF FAILING — because the non-conformant behaviour IS "no response"
 - A GATE'S OWN TIGHTENING CAN GO BLIND, IN THE DIRECTION NOBODY RE-CHECKS — DIFF THE HIT LIST ACROSS EVERY CHANGE TO A DETECTOR
@@ -37,6 +38,18 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A FIXTURE THAT SATISFIES A NEW RULE FOR EVERY OLD TEST BLINDS THE OLD SUITE TO THE RULE'S ABSENCE
 
 ---
+
+- **A BLIND CONTROL GIVEN A FILE LIST INSTEAD OF THE SNAPSHOT MEASURES THE LIST — GIVE IT THE DIRECTORY THE MANIFEST ENUMERATES, AND CHECK THE MANIFEST AGAINST WHAT IT READ.** 2026-12-06, the derivability pre-control (`docs/status/REVIEW-2026-12-06-a`). The blind reader was
+  handed five named files from `spec-data/v0.8.4/`, written from a top-level `ls *.md`; the snapshot's three
+  `channels/` documents — the mandatory secure channel — were not among them. Its headline was *"a core peer
+  cannot be built from these inputs: the `ecs` binding is not defined"*, and it estimated **0%**. That was the
+  setup, not the spec: the snapshot's own `MANIFEST.md` lists the channel documents, and the reader said so. A
+  second reader was given them. **Mechanism:** a control's allowed set is a claim about what an implementer
+  receives; a hand-written list of it is a restatement, and it drifts exactly like one. **Enforcement (a habit
+  until the control is scripted):** give a blind reader the snapshot DIRECTORY plus the named corpora, never a
+  file list, and before reading its verdict diff the `MANIFEST.md` file list against the files it actually opened.
+  A blind reader that names an input it was not given has found the setup's defect first; read that line before
+  its estimate.
 
 - **`make lint` RUN BEFORE `git add` CANNOT SEE A NEW FILE — four gates scan `git ls-files`, so a red tip
   reads green** (2026-11-01, self-inflicted). The `ed448-strict` commit added `tools/vectors/ed448-libdiff/run.sh`

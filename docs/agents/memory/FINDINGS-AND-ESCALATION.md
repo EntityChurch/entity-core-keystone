@@ -886,3 +886,29 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   and *whether and when the transport ends* is output, not internal. Raised as K-02e-1 in ours `-02-e`. **Also on the
   line, kept as a reading:** *received before the responder's first frame* (only a non-conformant initiator sees it).
   **Enforcement:** none; a candidate until the line is crossed a second time.
+
+- **Verifying a counterpart's cleanup: measure the CLASS, not the TOKEN it counted; and a copy that says *"only"* is
+  not NARROWER (2026-12-06, lanes 2 and 3a of core `-0.8.4-B`, ours `-06-d`).** Arch reported lane 2 done as *"version
+  tokens 1,071 → 13"*. True, and blind to history written as prose: nine passages (*"An earlier wording …"*,
+  *"Narrowed, and why"*, *"This has now happened three times"*) carry no token and survived. What found them: (1) re-count
+  our own class at the same line ranges, which their line-count rule kept valid; (2) grep history PHRASING, not stamps;
+  (3) read the past-tense sentences left inside each history unit. **Second lesson, our error:** our classifier filed
+  seven restatements NARROWER that arch's replacement then quietly widened (L4284's *"only on `request`, `configure`,
+  `delegate`"* now reaches `register`). A copy with *"only"* contradicts its home in a corner. So our 52 NARROWER are
+  weaker evidence than the label, and a narrower copy replaced by a reference is a named behaviour move for a peer
+  written from the copy (F319). **Also confirmed:** an independent all-lines token diff (rule keywords, status codes,
+  code spans, § refs, per line, before vs after) is a cheap second check on a hygiene gate. It found 33 unacked
+  losses, every one explained (intended citation fixes, or keywords inside quotation marks, which arch's gate exempts
+  by design). **Second occurrence, different shape (2026-12-06, lane 1 at `0.8.4.3`, ours `-06-e`, F323): a row
+  classed *"the home decides"* can itself be a ruling.** `-0.8.4-C` row 40 gives `keep`'s trailing `/` the code
+  `400 malformed_resource`, but the home it cites (§3.3) gives that code only to a pattern entry, so no home decided
+  it and the move was unlisted. Row 46 moved a *sender's* obligation, which a receiver-side reading of "the answer"
+  misses. **So for each class-A row, QUOTE the home sentence that yields the new answer.** If there is none, the row
+  is a ruling and its move goes in the changelog. Ask, too, whether the row changes what a peer *emits*, not only
+  what it answers. **Two more checks from the same round.** A ruling on an ORDER (row 6, *"before the clock
+  comparisons"*) must be read against every ordering MUST at that step; L3546's `created_at` rule already ordered
+  it. A ruling scoped *"its own session"* (row 37) must be read against what the state is actually keyed by; the
+  token is keyed by identity and may be reused across sessions. **Enforcement:** `tools/spec-wdiff.py`, promoted at
+  this second occurrence. It prints every changed word run between two revisions, numbered, so each run is mapped to
+  a row and the unclaimed runs are counted (173 at `f64486f`, all claimed). The quote-the-home step is a reading
+  discipline with no gate. It stays a candidate until a third round shows whether it can be checked.
