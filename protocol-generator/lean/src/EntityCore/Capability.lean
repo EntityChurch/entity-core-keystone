@@ -1241,10 +1241,20 @@ by caller-controlled input: a caller who excludes the one target its capability 
 not cover removes that target from `checkPermission`'s view entirely, and a handler
 that then acts on it has authorized nothing.
 
-THREE DIMENSIONS, NOT FOUR. `peers` is not consulted here — the path is local by
-construction at this point (§1.4's inbound rule refuses a foreign namespace at §6.5
-step 3, before any handler runs), and §6.3's signature names only `handlers`,
-`operations` and `resources`.
+FOUR DIMENSIONS, ONE GRANT (core -G G1, post-0.8.4, DRAFT 1). `peers` is matched against
+`local_peer_id` in the same grant as `handlers`, `operations` and `resources`, after
+`operations` and before `resources`, by the same matcher `checkPermission` uses
+(`peersMatch`: readability, canonical peer-id, id-scope match); absent is the default
+`{include: [local_peer_id]}`, not a skip (§3.6). A path check touches THIS peer's tree, so
+the peer under test is the local peer on every dispatch class (a path under a foreign
+peer-id prefix is local namespace, *Peers vs resources*), and §6.8's Dimension-4
+relaxation is outbound-only and never reaches here.
+BEFORE (until 2026-12-07): THREE DIMENSIONS, NOT FOUR — `peers` was not consulted, read as
+"the path is local by construction" — so a grant scoped to another peer (`peers: {include:
+[Q]}`) authorized this peer's paths whenever a sibling grant passed dispatch: listed, and
+read or written with `resource` omitted (-G §1). Every path decision in this peer calls this
+function (`checkCallerPath`, the listing filter via `entryVisible`, row 2 via `ownWriteOk`,
+the serve bound as `checkCallerPath`'s ceiling), so each inherits G1 through the call.
 
 THE TARGET PATH IS IN THE LOCAL FRAME; A PRINCIPAL'S `grant.resources` ARE IN ITS
 GRANTER'S (post-0.8.3.25 rev 14 §5, F93 — superseding the reading this note used to give,
@@ -1285,6 +1295,8 @@ def checkPathPermission (localPeer operation path : String) (token : Entity)
     && constraintsDeclared declaredKeys g
     && matchesScope localPeer handlerPattern g.handlers .path
     && matchesScope localPeer operation g.operations .id
+    -- -G G1: `peers` against the LOCAL peer, the same grant, `checkPermission`'s matcher.
+    && peersMatch localPeer localPeer (g.peers.getD { incl := [localPeer], excl := [] })
     && (!excludeUnmatchable rf g.resources.excl
         && covered localPeer rf path g.resources.incl
         && !covered localPeer rf path g.resources.excl))

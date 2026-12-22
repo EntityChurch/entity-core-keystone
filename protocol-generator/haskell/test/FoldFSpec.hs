@@ -27,7 +27,12 @@
 -- Plants (named in the commit and the agent report): put the record re-read back at one
 -- reader; drop the stored-entry walk from 'issuedRootsFor'; put the F1 marker back in
 -- 'mintGrantFor'.
-module FoldFSpec (spec) where
+module FoldFSpec
+  ( spec
+    -- helpers shared with FoldGSpec (-G G1, -F Amendment 2)
+  , anyP, treeGet, registerG, configureG, hexI, d, q, answer, tokenOf, callD, runAppD, revokeD
+  , issuedRel, markerAt, withPolicy, handshake, namesFor, hashes
+  ) where
 
 import Data.Either (isLeft)
 import Data.IORef (readIORef)

@@ -773,10 +773,23 @@ let effective_targets ~local_peer (exec : Model.entity) : string list * bool =
    capability does not cover removes that target from [check_permission]'s view
    entirely, and a handler that then acts on it has authorized nothing.
 
-   THREE DIMENSIONS, NOT FOUR. [peers] is not consulted here -- the path is local
-   by construction at this point (§1.4's inbound rule refuses a foreign namespace
-   at §6.5 step 3, before any handler runs), and §6.3's signature names only
-   handlers, operations and resources.
+   FOUR DIMENSIONS, ON ONE GRANT (core -G G1, PROPOSAL-POST-0.8.4-G-A DRAFT 1 §4). After
+   `operations` and before `resources`, each grant's `peers` (absent: {include:
+   [local_peer_id]}) is matched against [local_peer] by [peers_match] -- the SAME matcher
+   [check_permission] runs (readability -> canonical peer-id -> id-scope match). A path
+   check touches THIS peer's tree, so the peer under test is the local peer on every
+   dispatch class (a path under a foreign peer-id prefix is still local namespace, §6.3
+   "Peers vs resources"); §6.8's Dimension-4 relaxation is outbound-only and never reaches
+   here. Every site that decides a path from a grant calls this function --
+   [check_path_permission], [check_caller_path] (both of its calls), Peer.caller_path_allowed
+   (tree get/put/listing filter, entries AND count, and signature keep's step g),
+   Peer.own_tree_access (row 2) and the capability handler's revoke / configure path tests --
+   so G1 reaches all of them through this one conjunct.
+   BEFORE (until 2026-12-07): "THREE DIMENSIONS, NOT FOUR. [peers] is not consulted here
+   -- the path is local by construction ..." -- so a grant scoped to another peer Q,
+   beside a sibling grant that passed dispatch, listed, served and wrote a local path when
+   `resource` was omitted (-G §1). PLANT P-G1 (drop the conjunct) -> m1_roundg "G-4" and
+   "G-1".."G-3" rows red.
 
    THE FRAME (superseded 2026-10-12 by revision 14 section 5, F93). This used to read the
    grant's resources in [local_peer] for every authority, citing section 6.3's block
@@ -819,6 +832,8 @@ let check_path_permission_in ~local_peer ~(frame : string) ~(operation : string)
       constraints_declared ~constraint_keys:[] g
       && matches_scope ~local_peer ~kind:Path_scope handler_pattern g.handlers
       && matches_scope ~local_peer ~kind:Id_scope operation g.operations
+      (* -G G1: `peers` against the local peer, absent = {include: [local_peer_id]} *)
+      && peers_match ~local_peer local_peer (Option.value ~default:{ incl = [ local_peer ]; excl = [] } g.peers)
       && matches_scope ~local_peer:frame ~kind:Path_scope cp g.resources)
     (grants_of_token token)
 

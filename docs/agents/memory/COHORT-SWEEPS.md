@@ -23,6 +23,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A BUILDER BRIEF'S EXAMPLE IS A CLAIM ABOUT THE TEXT — AND WHEN IT IS WRONG, THE SPLIT IT CAUSES READS EXACTLY LIKE ONE THE TEXT CAUSED
 - RATIFIED, SECOND OCCURRENCE — A BRIEF THAT DICTATES A MECHANISM ACROSS TWO CODE SITES SPLITS EACH PEER FROM ITSELF; BRIEF THE INVARIANT THAT TIES THE SITES
 - A FUNCTION THE SPEC GIVES AS PSEUDOCODE DRIFTS IN EVERY GENERATED PEER AT ONCE, AND A 0F CENSUS CANNOT SEE IT — the oracle's rows drive the inputs its author pictured, and the handler's re-check masks the rest
+- WHERE THE TEXT NAMES THE FUNCTION TO CALL, A PEER CALLING ITS NEAR-TWIN IS CONFORMANT ONLY UNTIL THE TWO DIVERGE — and nothing watches the day they do
 
 - **A FUNCTION THE SPEC GIVES AS PSEUDOCODE DRIFTS IN EVERY GENERATED PEER AT ONCE, AND A 0F CENSUS CANNOT SEE IT — the oracle's rows drive the inputs its author pictured, and the handler's re-check masks the rest.** CANDIDATE 2026-10-20 (first occurrence). **What happened:** the K-34 probe split one input,
   `targets: ["/not-a-peer-id/x"]` — `404` at lean and ocaml, `403` at go, haskell, swift and go's reference.
@@ -53,6 +54,21 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ---
 
+
+- **WHERE THE TEXT NAMES THE FUNCTION TO CALL, A PEER CALLING ITS NEAR-TWIN IS CONFORMANT ONLY UNTIL
+  THE TWO DIVERGE — and nothing watches the day they do.** CANDIDATE 2026-12-07 (first occurrence).
+  Core §6.2 (0.8.3.42) authorizes `revoke`'s marker path and `configure`'s policy path with
+  **`check_grant_covers`** (§5.2), which matches `peers`. haskell, ocaml and swift implemented it with
+  `check_path_permission_in`, which until core `-G` G1 read three dimensions and not `peers`; go built
+  a probe EXECUTE and ran `check_permission` (equivalent to the named function). So at three of five,
+  a principal whose only covering grant was scoped to another peer could revoke and configure here —
+  with every census row green, because no row scopes a grant away and then revokes. **G1 closed it by
+  accident** (it made the twin read `peers` too); the builders found it only because the brief asked
+  for every site that calls the path check. **Mechanism:** two functions with the same inner loop are
+  interchangeable on every input a test author pictures, and the dimension one of them skips is by
+  construction the one nobody pictured. **Enforcement point owed:** alignment item A1 (2026-12-07
+  handoff) — every peer calls the function the text names, with a row whose input separates the two
+  (a grant the twin admits and the named function refuses). Until then this is prose.
 - **CURRENT STATE 2026-08-21 — the `c1b0708` re-pin IS landed; M1 is 5/5 at 0-FAIL.** Both anchors
   moved (oracle `de8f807 → c1b0708`, spec snapshot `v0.8.0 → v0.8.2`), `--tier M1` initially came
   back **0 of 5**, and all five were then fixed to **`755 · 0F — 312P/337W/0F/106S`**, identical

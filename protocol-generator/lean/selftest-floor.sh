@@ -556,7 +556,13 @@
 #         F-8 x2); (ii) F3's stored-entry walk removed -> 9 (F3-c x3, F3-w x2, F-8 x4);
 #         (iii) B1's replace-revoke put back in currentGrant -> 28 (KD-B1→F1 x2, F38-P x5,
 #         F1-a/b x7, F3-a's antecedent, and 13 rows elsewhere that re-authenticate).
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2588}"
+#   2635 = 2588 + 47 (2026-12-07, core -G DRAFT 1 G1 + -F Amendment 2 F9/F7, `gCases`): G-1/G-2r/
+#         G-2p/G-3p/G-2/G-3 named/G-3 omitted x3 arms 27 · G-4 9 · F-10 5 · F-9 6. INVERTED in place,
+#         not counted: F3-c's unresolvable-minted_under row (skipped -> an error, F9). PLANTED red,
+#         one at a time (2026-12-07): (a) the G1 `peers` condition deleted -> 6 (G-1, G-2r, G-2p,
+#         G-3p, G-4, G-4 row 2; the named G-2/G-3 stay green: dispatch refuses them either way);
+#         (b) F9's skip put back (`storedAuthorityVerdict` in issuedRootsFor) -> 2 (F-10, F3-c).
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2635}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

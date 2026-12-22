@@ -659,15 +659,18 @@ sweepIssuedRecords p t = do
 --       one this names): the root of its persisted
 --       chain ('storedWalk': @minted_under@ first, then each token's @parent@, to the
 --       link with neither), named if its grantee is the identity, it is unexpired and
---       unrevoked. An entry the shared stored-authority predicate already refuses
---       ('storedAuthorityLive': expired, revoked, a link that does not resolve) is
---       skipped: dispatch and resolution already refuse it. No issuer check (§5.5
---       Root trust admitted every stored root when it was persisted).
+--       unrevoked. -F F9 (Amendment 2 §11.3): "whatever the state of that chain's
+--       other links" — an entry its readers refuse ('storedAuthorityLive': an
+--       expired or revoked interior link) is NOT skipped; only the root is filtered.
+--       An entry whose chain does not resolve is an error (fails closed), not a skip.
+--       No issuer check (§5.5 Root trust admitted every stored root when it was
+--       persisted).
 --
 -- Expiry is §5.5's end test: at or past @expires_at + S@ is expired. It FAILS CLOSED
 -- ('Left'): a listing whose read fails, a record or stored entry that is listed but
 -- unreadable, a record that binds a root other than the one its path names, a root
--- with no grantee, or a marker that cannot be read is an error, never a skip — a
+-- with no grantee, a stored entry whose persisted chain does not resolve, or a root's
+-- marker that cannot be read is an error, never a skip — a
 -- withdrawal that silently missed one would leave a token live without saying so.
 issuedRootsFor :: Peer -> ByteString -> Word64 -> IO (Either Text [Entity])
 issuedRootsFor p identityHash now = do
@@ -706,14 +709,15 @@ issuedRootsFor p identityHash now = do
           | isNothing (bytesField e "minted_under")
               && not (legacyParent && isJust (bytesField e "parent")) ->
               Right Nothing
+          -- -F F9 (Amendment 2 §11.3): the walk to the root, "whatever the state of
+          -- that chain's other links"; only the ROOT is judged ('judge': grantee,
+          -- unexpired, unrevoked). A chain that does not resolve fails closed.
+          -- BEFORE (2026-12-07, Amendment 1): an entry 'storedAuthorityLive' refused
+          -- (an expired or revoked interior link, an unresolved link) was SKIPPED, so a
+          -- withdrawal missed the root of an entry refused today and live tomorrow.
           | otherwise -> case storedWalk resolve e of
-              Nothing -> Right Nothing -- unresolvable: the shared predicate refuses it
-              Just walk -> do
-                mapM_ (markerRead . entHash) walk -- every marker the predicate reads is readable
-                let revoked h = either (const True) id (markerRead h)
-                if not (storedAuthorityLive resolve revoked now e)
-                  then Right Nothing
-                  else judge ("the root under " <> path) (last walk)
+              Nothing -> Left ("issued roots: the chain of the stored entry at " <> path <> " does not resolve")
+              Just walk -> judge ("the root under " <> path) (last walk)
       dedup = go' []
         where
           go' _ [] = []

@@ -347,6 +347,8 @@ kat() {
 #  3000 = 2918 + 82 (2026-12-07, core -F DRAFT 1 + Amendment 1, -E DRAFT 2 Am. 2, -A R8, from
 #         the go pilot; test/m1_roundf.ml 79, m1_fold39 +1 (the "P" rows inverted to "F1"),
 #         m1_d41 +2 (F9's record row inverted to F6)). Re-pointed: m1_fix11 F1 ttl 0, m1_k2 SWEEP.
+#  3043 = 3000 + 43 (2026-12-07, core -G G1 + -F Amendment 2 F9; test/m1_roundg.ml 42, m1_v24
+#         +1 (V3a's foreign-X row re-pointed by G1)). Inverted: m1_roundf F3W unresolvable link.
 #  2918 = 2857 + 61 (2026-12-02, PROPOSAL-POST-0.8.3.42-A DRAFT 6: K-02c-1's count by the unit
 #         a binding reads whole, (f) met at the decision, the drain's closed list of ends,
 #         P7-a, at ecs, tls13 and plain; test/m1_d6.ml). 6 red before (F4 x3 bindings x2);
@@ -368,7 +370,7 @@ kat() {
 #         Re-pointed, count unchanged: fixtures that leaned on the store for a chain's
 #         identities (G7), a granter-less caller cap at configure (F2), an unrun-format
 #         "non-matching" expected_hash (Z2), and ZT (Z-h: 200).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3000}"
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-3043}"
 
 core() {
   local out

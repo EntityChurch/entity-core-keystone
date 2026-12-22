@@ -79,6 +79,16 @@ invisible unless the reports are compared. So every parallel brief carries, and 
    is evidence, not an assumption. The split also goes upstream as a finding: the alignment is M1's reading, not
    the text's.
 
+Two more things every parallel brief states outright, because each was learned by a builder deviating
+from a brief that did not:
+
+- **Workers get source edits and their own compile/test runs only** — `--security-opt label=disable`,
+  no `:Z`/`:z` on any mount. Every `run-s*.sh`, probe, sweep and census mounts the repo `:Z` and is run
+  by the overseer, serially, after the workers stop.
+- **A plant is restored from a copy of the worker's own green file, never by `git checkout`.** The
+  worker's change is uncommitted, so a checkout reverts the change along with the plant (2026-12-07: a
+  brief said `git checkout`; all five builders saw the trap and restored from scratch copies).
+
 ## The per-stage gates (advance only when the gate is green)
 
 | Stage | Sub-agent produces | Gate the overseer checks before advancing |

@@ -346,8 +346,9 @@ let stored_link ?(legacy_parent = false) (e : Model.entity) : [ `None | `Link of
    request" rule 3 at the reader, 0.8.3.26), the ONE function every reader of a stored
    entry carrying `minted_under` calls: the handler-grant dispatch ([own_grant_verdict],
    with [~legacy_parent:true]) and policy-entry resolution ([entry_usable]: configure's
-   entries, read at authenticate, renew and request), and -F F3's naming
-   ([issued_roots_for]) to skip what dispatch already refuses. An entry with no link is
+   entries, read at authenticate, renew and request). -F F9 (Amendment 2 §11.3): -F F3's
+   naming ([issued_roots_for]) does NOT call it -- it reads no reader's verdict (until
+   2026-12-07 it called this to skip what dispatch refuses). An entry with no link is
    live here (its own validity is its reader's). An entry with a link is LIVE when the link
    resolves from DURABLE state (register and configure persisted every link,
    [retain_authority]), and the chain it heads -- the one the minting peer KEPT -- is re-read
@@ -503,16 +504,29 @@ let maybe_sweep_issued (t : t) : unit =
          token's `parent` to its root (the link with neither), named when its grantee is
          [identity], it is unexpired and it is unrevoked. This is what reaches a root whose
          record was DROPPED (F6: what was built under it outlives the record).
-   An entry the shared stored-authority predicate ([minted_under_live]) refuses -- expired,
-   revoked, an unresolvable or malformed link -- is skipped: dispatch already refuses it.
+   -F F9 (Amendment 2 §11.3, "whatever the state of that chain's other links"): the walk
+   reads NO reader's verdict. An entry its readers refuse -- an interior link revoked,
+   expired or not yet valid -- is still walked to its root, and the filter is on the ROOT
+   alone (grantee, unexpired, unrevoked). A refusal is a reading at one moment against one
+   clock; a second, clock-dependent filter on the links between would let two peers name
+   two lists for one store. The hops walked are exactly the readers' ([stored_link]:
+   `minted_under`, or the legacy `parent` on a handler grant only; then each token's
+   `parent`, [Capability.collect_chain]).
+   BEFORE (2026-12-07, Amendment 1 build): "An entry the shared stored-authority predicate
+   ([minted_under_live]) refuses -- expired, revoked, an unresolvable or malformed link --
+   is skipped: dispatch already refuses it." So revoking an interior link L, then dropping
+   the root's record, hid the root from a withdrawal (-F F-10). PLANT P-F9 (the skip
+   restored) -> m1_roundg "F-10" row red.
    No issuer check (§5.5 *Root trust* admitted every stored root at its mint).
    Expiry is §5.5's end test: at or past expires_at + S is expired ([Capability.request_expired]).
 
    FAILS CLOSED: a path that is listed but unreadable (a store read that raises, or a binding
    whose entity is not held), a record that does not bind the root its path names, a root
-   with no grantee, and a chain the predicate admitted that then does not reach a root are
-   each an [Error], never a skip -- a withdrawal that silently missed one would leave a token
-   live without saying so.
+   with no grantee, a link that does not decode (not bytes), and a chain that does not
+   resolve to a root (a link or a `parent` not held) are each an [Error], never a skip -- a
+   withdrawal that silently missed one would leave a token live without saying so. Since F9
+   that includes entries the readers refuse BECAUSE their chain does not resolve: they were
+   skipped until 2026-12-07.
    PLANT (measured 2026-12-07): drop (b) -> 9 m1_roundf rows red (F3W, F-8; its header). *)
 let issued_roots_for ?now (t : t) ~(identity : string) () : (Model.entity list, string) result =
   let now = match now with Some n -> n | None -> now_ms () in
@@ -569,8 +583,8 @@ let issued_roots_for ?now (t : t) ~(identity : string) () : (Model.entity list, 
         (fun (path, (e : Model.entity)) ->
           match stored_link ~legacy_parent e with
           | `None -> ()
-          | (`Malformed | `Link _) when not (minted_under_live ~legacy_parent t e) -> ()
-          | `Malformed -> ()
+          (* -F F9: no reader's verdict is read; a link that does not decode fails closed *)
+          | `Malformed -> fail "issued roots: the link of %s does not decode" path
           | `Link lh -> (
               let under =
                 match Store.get_by_hash t.store lh with

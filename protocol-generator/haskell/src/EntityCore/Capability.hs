@@ -237,8 +237,9 @@ parseGrant c =
 --   * @constraints@ / @allowances@ absent, @null@ or a map (0.8.3.24).
 --
 -- R6: the peers clause sits HERE and not only inside 'peersMatch', because
--- @check_path_permission@ (the listing filter, §6.3) never consults @peers@ — a
--- grant with an unreadable @peers@ used to admit listing entries there.
+-- @check_path_permission@ (the listing filter, §6.3) did not consult @peers@ until
+-- -G G1 (2026-12-07) — a grant with an unreadable @peers@ used to admit listing
+-- entries there. It now does, through 'peersMatch'; the clause stays here too.
 grantReadable :: Value -> Bool
 grantReadable c@(VMap _) =
   all (maybe False scopeWellTyped . mapGet c) ["handlers", "resources", "operations"]
@@ -857,10 +858,17 @@ effectiveTargets localPeer exec =
 -- capability does not cover removes that target from 'checkPermission''s view
 -- entirely, and a handler that then acts on it has authorized nothing.
 --
--- THREE DIMENSIONS, NOT FOUR. @peers@ is not consulted here — the path is local by
--- construction at this point (§1.4's inbound rule refuses a foreign namespace at
--- §6.5 step 3, before any handler runs), and §6.3's signature names only
--- @handlers@, @operations@ and @resources@.
+-- FOUR DIMENSIONS, ONE GRANT (-G G1, core PROPOSAL-POST-0.8.4-G DRAFT 1 §4):
+-- @handlers@, @operations@, @peers@ (against @local_peer_id@: the path is in this
+-- peer's tree) and @resources@, every one from the same grant entry. Every path
+-- decision in this peer — 'checkCallerPath' (both halves), the listing filter and its
+-- @count@ ('EntityCore.Peer.entryVisible'), the serve bound, a built-in's own-grant
+-- writes ('EntityCore.Peer.ownCovers', row 2), @revoke@'s marker and @configure@'s
+-- policy path — CALLS this function; none re-implements the loop.
+-- BEFORE (until 2026-12-07): THREE DIMENSIONS. @peers@ was not consulted ("the path
+-- is local by construction"), so a grant scoped to another peer, beside a sibling
+-- grant that passed dispatch, authorized this peer's paths when @resource@ was
+-- omitted and admitted its entries to a listing (-G §1).
 --
 -- THE FRAME. Landed §6.3's block reads
 -- @matches_scope(canonical_path, grant.resources, "path-scope", local_peer_id)@,
@@ -903,6 +911,15 @@ checkPathPermissionIn localPeer frame operation path token handlerPattern =
           && constraintsDeclared [] g
           && matchesScope localPeer handlerPattern (grHandlers g) PathScope
           && matchesScope localPeer operation (grOperations g) IdScope
+          -- -G G1 (core PROPOSAL-POST-0.8.4-G §4): `peers`, in the SAME grant, after
+          -- `operations` and before `resources`. A path check touches THIS peer's
+          -- tree, so the peer under test is local_peer_id on every dispatch class
+          -- (a path under a foreign peer-id prefix is local namespace). Absent is the
+          -- default {include:[local_peer_id]}, not a skip (§3.6); the matcher is
+          -- 'checkPermission''s ('peersMatch': readability, canonical peer-id, the
+          -- id-scope match). §6.8's Dimension-4 relaxation is outbound and never
+          -- reaches here.
+          && peersMatch localPeer localPeer (fromMaybe (Scope [localPeer] []) (grPeers g))
           && matchesScope frame cp (grResources g) PathScope
    in -- R-n (0.8.3.17): "if authority is null or not decodable as a capability:
       -- return DENY". A null authority carries no grants; an entity that is not a

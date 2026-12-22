@@ -302,6 +302,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   *(Both were then planted — revert the context at the write site, reassert — and each plant
   reddened exactly its own test while leaving the companion control green. Two plants on disjoint
   checks is what says the arms are independently measured rather than one carrying the other.)*
+  **HELD, 2026-12-07 (`-G` G1 at swift):** `ScopeAlgebraTests.local` was a non-canonical fake peer-id
+  (`12D3KooWLocalPeerIdExample…`). G1 added a canonical-peer-id test to the path check, the fixture's
+  local id stopped authorizing anything, and every deny row in the file would have kept passing on
+  that alone — **`testAcceptValidatesTheFixture`, the accept assertion this entry demands, was the one
+  row that went red.** Fixture now a real `Identity`'s `peerID`. A fake identifier in a fixture is
+  a latent deny-everything the day a check starts validating it.
 
 - **A GATE THAT PROVES EVERY WRITE AND NEVER READS BACK THROUGH THE SURFACE UNDER TEST HAS MEASURED
   HALF A FEATURE — and the missing half is the half the feature is FOR.** RATIFIED 2026-09-09 (F62),

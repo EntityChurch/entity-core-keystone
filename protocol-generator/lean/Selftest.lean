@@ -12870,7 +12870,10 @@ def fF3ClosedCases : IO (List (String × Bool × Bool)) := do
   EntityCore.Store.injectFaults p.store { readFail := ["/" ++ p.localPeer ++ "/system/capability/policy/"] }
   let e6 ← EntityCore.Peer.issuedRootsFor p id now
   EntityCore.Store.injectFaults p.store {}
-  -- a stored entry the shared predicate refuses (its link does not resolve) is SKIPPED
+  -- a stored entry whose minted_under link does not resolve is an ERROR (-F Am. 2 F9, §11.3:
+  -- "an entry ... whose chain does not resolve, still fails the naming closed").
+  -- BEFORE (Amendment 1 build, until 2026-12-07): the shared predicate refused it and the
+  -- naming SKIPPED it — this row asserted "skipped, not an error" and named `a` beside it.
   let dangling := make "system/capability/token" (.map [(.text "minted_under", .bytes (k32H0 32 0x3d)), (.text "created_at", .uint 7)])
   EntityCore.Store.bind p.store (grantPathFor p.localPeer "app/f3d") dangling
   let s7 ← EntityCore.Peer.issuedRootsFor p id now
@@ -12882,8 +12885,8 @@ def fF3ClosedCases : IO (List (String × Bool × Bool)) := do
     ("F3-c a stored minted_under entry whose root names no grantee -> an error (§10.2)", fIsErr e4, true),
     ("F3-c a stored handler grant that cannot be read -> an error (§10.2)", fIsErr e5, true),
     ("F3-c a stored policy entry that cannot be read -> an error (§10.2)", fIsErr e6, true),
-    ("F3-c a stored entry the shared predicate refuses (unresolvable link) is skipped, not an error",
-      !fIsErr s7 && fNames s7 a.hash, true) ]
+    ("F3-c a stored entry whose minted_under does not resolve -> an error, not a skip (F9; INVERTED)",
+      fIsErr s7, true) ]
 
 /-- F3 widened (§10.2) and F6 (§10.1): R registers a handler and configures an entry under T1;
 T1's record is dropped; T1 is still named, through the stored chains, and both readers of a
@@ -12917,7 +12920,7 @@ def fF3WCases : IO (List (String × Bool × Bool)) := do
     ("F3-w record held AND an entry rests on T1 -> T1 named exactly once (deduplicated by root hash)",
       fCount nE0 tE.hash == 1, true),
     ("F3-w T1's record dropped, an entry configured under it -> T1 still named", fNames nE tE.hash, true),
-    ("F3-w control: T1 revoked -> no longer named, and no error (the predicate refuses the entry)",
+    ("F3-w control: T1 revoked -> no longer named, and no error (the ROOT filter refuses it, F9)",
       !fIsErr nEr && !fNames nEr tE.hash, true) ]
   -- (3) F6: both readers of a stored minted_under entry, on one dropped root record.
   let pA ← EntityCore.Peer.create (openGrants := true) (conformance := true)
@@ -13082,6 +13085,247 @@ def fCases : IO (List (String × Bool × Bool)) := do
     ++ (← fF8Cases) ++ (← fRoundCases))
 
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- core -G DRAFT 1 G1 (PROPOSAL-POST-0.8.4-G, 2026-12-07) and -F Amendment 2 (§11: F8 verified,
+-- F9 built), in process through raw dispatch and the real connect handler.
+--
+--   G1 (§4) `checkPathPermission` matches `peers` (absent: {include: [local]}) against the
+--      LOCAL peer, in the same grant, after `operations` and before `resources`, by
+--      `peersMatch`. Every path decision here calls it: `checkCallerPath` (row 1, principal and
+--      serve-bound ceiling), the listing filter (`entryVisible` → `callerPathAllowed`, entries
+--      AND `count`), row 2 (`ownWriteOk`). → G-1, G-2, G-3, G-4
+--   G-2/G-3 AS WRITTEN (a `get`/`put` of app/secret with `resource` OMITTED) HAVE NO ADDRESS
+--      HERE: EXTENSION-TREE §2.2a makes `get` with `resource` absent the ROOT LISTING and `put`
+--      resource-REQUIRED (400 path_required), and this tree handler reads no URI suffix. So the
+--      omitted form is driven as the root listing of a token whose B covers a ROOT-LEVEL entry
+--      (G-2r), the named forms are driven through dispatch (403 at check_permission, both
+--      readings), and the check that would be the sole enforcement is driven at the handler's
+--      own call (`callerPathAllowed`, row 1 with the serve bound) for get and put (G-2p, G-3p).
+--   F9 (§11.3) `issuedRootsFor` walks every stored `minted_under` entry to its root whatever
+--      the state of its chain's other links; an unresolvable one is an ERROR. → F-10, and the
+--      inverted F3-c row above.
+--   F7 (§11.1) a withdrawal of a delegate ends nothing a delegator's root carries. → F-9
+-- PLANTS (2026-12-07), one at a time, each restored; unplanted 2635 / 0 fail:
+--   (a) the G1 condition deleted from checkPathPermission → 6 fail: G-1, G-2r, G-2p, G-3p (the
+--       B-peers-Q arm), G-4 at checkPathPermission, G-4 at ownWriteOk. The named G-2/G-3 rows
+--       stay green under it: check_permission refuses them at dispatch on either reading.
+--   (b) F9's skip put back (`storedAuthorityVerdict` in issuedRootsFor) → 2 fail: F-10's
+--       "L revoked ... still includes T1", and F3-c's inverted unresolvable-entry row.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- Q: a canonical peer-id other than the local peer's. -/
+def gQ : String := zSelf.peerId
+
+/-- A token `byK` makes for `to` under `parent` — a §5.5 delegation link, signed by `byK`. -/
+def gChild (byK : EntityCore.Identity.Self) (to parent : ByteArray) (grants : List Value)
+    (now : UInt64) : Entity × Entity :=
+  let t := make "system/capability/token" (.map [(.text "granter", .bytes byK.identityHash),
+    (.text "grantee", .bytes to), (.text "grants", .array grants), (.text "created_at", .uint now),
+    (.text "parent", .bytes parent)])
+  (t, EntityCore.Identity.signEntity byK t)
+
+/-- A `system/tree` grant over `res` minus `resEx`, `ops`, `peers` absent when `none`. -/
+def gGrant (res resEx : List String) (peers : Option (List String))
+    (ops : List String := ["get", "put"]) : Value :=
+  .map ([(.text "handlers", scopeV ["system/tree"] []), (.text "resources", scopeV res resEx),
+         (.text "operations", scopeV ops [])]
+        ++ (match peers with | some p => [(.text "peers", scopeV p [])] | none => []))
+
+/-- §1's token, built by delegation: a recorded root this peer issued to `clientSelf` whose
+`peers` is `*` (it covers Q), and `clientSelf`'s self-delegated child carrying `grants`. -/
+def gToken (p : EntityCore.Peer.Peer) (grants : List Value) :
+    IO (Entity × List (ByteArray × Entity)) := do
+  let (root, rootSig) ← EntityCore.Peer.mintToken p clientSelf.identityHash none
+    [EntityCore.Peer.grantV ["system/tree"] ["/*/*"] ["get", "put"] (some ["*"])]
+  let _ ← EntityCore.Peer.recordIssuance p root
+  let (child, childSig) := gChild clientSelf clientSelf.identityHash root.hash grants (← EntityCore.Net.nowMs ())
+  pure (child, [(root.hash, root), (rootSig.hash, rootSig), (childSig.hash, childSig),
+    (p.identity.identityHash, p.identity.peerEntity)])
+
+def gCountOf (r : Option Envelope) : Option Nat :=
+  r.bind (fun e => (field e.root "result").bind ofCbor |>.bind (fun x => uintField x "count") |>.map (·.toNat))
+
+def gEntriesOf (r : Option Envelope) : List String := match r with | some e => p41Entries e | none => []
+
+def gNote (n : Nat) : Entity := make "app/note" (.map [(.text "n", .uint (UInt64.ofNat n))])
+
+def gPutParams (x : Entity) : Entity :=
+  make "system/tree/put-request" (.map [(.text "entity", .map [(.text "type", .text x.typ),
+    (.text "data", x.data), (.text "content_hash", .bytes x.hash)])])
+
+/-- One arm of G-1..G-3: B's `peers` = `bPeers`. -/
+def gArm (bPeers : Option (List String)) :
+    IO ((Nat × String) × List String × Option Nat × (Nat × String) × Bool × Bool × (Nat × String) × Bool
+        × (Nat × String) × List String × Option Nat × (Nat × String)) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let P := "/" ++ p.localPeer
+  EntityCore.Store.bind p.store (P ++ "/app/secret") (gNote 1)
+  EntityCore.Store.bind p.store (P ++ "/app/open") (gNote 2)
+  EntityCore.Store.bind p.store (P ++ "/secret") (gNote 3)
+  -- §1's token: A = app and under it minus app/secret, peers absent; B = app/secret only.
+  let (t1, inc1) ← gToken p [gGrant [P ++ "/app", P ++ "/app/*"] [P ++ "/app/secret"] none,
+                             gGrant [P ++ "/app/secret"] [] bPeers]
+  let (lA, lR) ← fSend p clientSelf t1 inc1 "system/tree" "get" EntityCore.Wire.emptyParams (some (targetsV ["app/"]))
+  let (gN, _) ← fSend p clientSelf t1 inc1 "system/tree" "get" EntityCore.Wire.emptyParams (some (targetsV ["app/secret"]))
+  -- the handler's own path check (row 1: principal + serve bound), the call that is the sole
+  -- enforcement when `resource` is omitted
+  let ctx : EntityCore.Peer.DispatchCtx :=
+    { exec := tExec "g" (P ++ "/system/tree") "get" EntityCore.Wire.emptyParams clientSelf.identityHash (some t1.hash),
+      callerCap := some t1, pattern := "system/tree", granterPeer := some clientSelf.peerId }
+  let pg ← EntityCore.Peer.callerPathAllowed p ctx "get" (P ++ "/app/secret")
+  let pp ← EntityCore.Peer.callerPathAllowed p ctx "put" (P ++ "/app/secret")
+  let h0 ← EntityCore.Store.hashAt p.store (P ++ "/app/secret")
+  let (pN, _) ← fSend p clientSelf t1 inc1 "system/tree" "put" (gPutParams (gNote 9)) (some (targetsV ["app/secret"]))
+  let h1 ← EntityCore.Store.hashAt p.store (P ++ "/app/secret")
+  let unchanged := match h0, h1 with | some a, some b => baEq a b | _, _ => false
+  let (pO, _) ← fSend p clientSelf t1 inc1 "system/tree" "put" (gPutParams (gNote 8)) none
+  -- G-2r: the ROOT listing (`resource` omitted) of a token whose B covers a root-level entry
+  let (t2, inc2) ← gToken p [gGrant ["/*/*"] [P ++ "/secret"] none, gGrant [P ++ "/secret"] [] bPeers]
+  let (rA, rR) ← fSend p clientSelf t2 inc2 "system/tree" "get" EntityCore.Wire.emptyParams none
+  pure (lA, gEntriesOf lR, gCountOf lR, gN, pg, pp, pN, unchanged, pO, gEntriesOf rR, gCountOf rR, rA)
+
+def gG13Cases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  for (lbl, bp, denied) in [("B peers {include:[Q]}", some [gQ], true), ("control: B peers absent", none, false),
+                             ("control: B peers {include:[\"*\"]}", some ["*"], false)] do
+    let (lA, ents, cnt, gN, pg, pp, pN, unchanged, pO, rEnts, rCnt, rA) ← gArm bp
+    let listedOk := lA.1 == 200 && cnt == some ents.length && ents.contains "open"
+    let rootOk := rA.1 == 200 && rCnt == some rEnts.length && rEnts.contains "app"
+    rows := rows ++ [
+      (s!"G-1 {lbl}: listing of app -> 200, `open` listed, count = the entries shown (got {lA} {ents} count {cnt})", listedOk, true),
+      (s!"G-1 {lbl}: ... `secret` listed", ents.contains "secret", !denied),
+      (s!"G-2r {lbl}: get with resource OMITTED (the root listing) -> 200, count = the entries shown (got {rA} {rEnts} count {rCnt})", rootOk, true),
+      (s!"G-2r {lbl}: ... the root-level `secret` listed", rEnts.contains "secret", !denied),
+      (s!"G-2p {lbl}: the tree's path check (check_caller_path) on get of app/secret allows", pg, !denied),
+      (s!"G-3p {lbl}: the tree's path check (check_caller_path) on put of app/secret allows", pp, !denied),
+      (s!"G-2 {lbl}: get of app/secret, resource named -> {if denied then "403 capability_denied" else "200"} (got {gN})",
+        if denied then kdIs gN 403 "capability_denied" else gN.1 == 200, true),
+      (s!"G-3 {lbl}: put to app/secret, resource named -> {if denied then "403 capability_denied, binding unchanged" else "200, written"} (got {pN})",
+        if denied then kdIs pN 403 "capability_denied" && unchanged else pN.1 == 200 && !unchanged, true),
+      (s!"G-3 {lbl}: put with resource omitted -> 400 path_required (put is resource-REQUIRED here: no path is addressed) (got {pO})",
+        kdIs pO 400 "path_required", true) ]
+  pure rows
+
+/-- G-4: row 2, in process — a handler grant whose only grant covering the path has
+`peers: {include: [Q]}` → DENY; at `checkPathPermission` and at the row-2 site (`ownWriteOk`). -/
+def gG4Cases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let P := "/" ++ p.localPeer
+  let path := P ++ "/app/g4/x"
+  let tok (bp : Option (List String)) : Entity :=
+    make "system/capability/token" (.map [(.text "granter", .bytes p.identity.identityHash),
+      (.text "grants", .array [gGrant [P ++ "/other/*"] [] none ["put"], gGrant [P ++ "/app/g4/*"] [] bp ["put"]])])
+  let own (bp : Option (List String)) : IO Bool := do
+    EntityCore.Store.bind p.store (grantPathFor p.localPeer "app/g4h") (tok bp)
+    EntityCore.Peer.ownWriteOk p "app/g4h" path
+  let oQ ← own (some [gQ])
+  let oA ← own none
+  let oS ← own (some ["*"])
+  let oL ← own (some [p.localPeer])
+  pure [
+    ("G-4 check_path_permission: the only covering grant has peers {include:[Q]} -> DENY",
+      checkPathPermission p.localPeer "put" path (tok (some [gQ])) "system/tree", false),
+    ("G-4 control: peers absent -> ALLOW", checkPathPermission p.localPeer "put" path (tok none) "system/tree", true),
+    ("G-4 control: peers {include:[\"*\"]} -> ALLOW", checkPathPermission p.localPeer "put" path (tok (some ["*"])) "system/tree", true),
+    ("G-4 control: peers {include:[local]} -> ALLOW", checkPathPermission p.localPeer "put" path (tok (some [p.localPeer])) "system/tree", true),
+    ("G-4 control: peers {include:[\"garbage\"]} -> DENY (unreadable, §3.6)",
+      checkPathPermission p.localPeer "put" path (tok (some ["garbage"])) "system/tree", false),
+    ("G-4 row 2 (ownWriteOk, the handler's own grant): peers {include:[Q]} -> DENY", oQ, false),
+    ("G-4 row 2 control: peers absent -> ALLOW", oA, true),
+    ("G-4 row 2 control: peers {include:[\"*\"]} -> ALLOW", oS, true),
+    ("G-4 row 2 control: peers {include:[local]} -> ALLOW", oL, true) ]
+
+/-- F-10 (§11.4): R holds T1; R delegates L from T1 to Z; Z registers a handler under L; T1's
+record is dropped; L is revoked (the entry is refused by its readers); the naming for R still
+includes T1. Controls: named before the revoke of L; not named after a revoke of T1. -/
+def gF10Cases : IO (List (String × Bool × Bool)) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let (o1, t1?, _) ← fAuth p clientSelf "f10-r"
+  let some t1 := t1? | return [("F-10 antecedent: authenticate delivers a token", false, true)]
+  let (l, lSig) := gChild clientSelf zSelf.identityHash t1.hash EntityCore.Peer.openGrantsScope (← EntityCore.Net.nowMs ())
+  let incZ := o1.included ++ [(l.hash, l), (lSig.hash, lSig), (clientSelf.identityHash, clientSelf.peerEntity)]
+  let rg ← fRegister p zSelf l incZ "app/f10"
+  let pat := localAbs p "app/f10"
+  let liveOf : IO Bool := do
+    match ← EntityCore.Peer.validateOwnGrantAt p pat (← EntityCore.Net.nowMs ()) with
+    | .ok (some _) => pure true
+    | _ => pure false
+  let live0 ← liveOf
+  EntityCore.Store.unbind p.store (kdIssued p t1.hash)
+  let n0 ← EntityCore.Peer.issuedRootsFor p clientSelf.identityHash (← EntityCore.Net.nowMs ())
+  fMark p l.hash
+  let live1 ← liveOf
+  let n1 ← EntityCore.Peer.issuedRootsFor p clientSelf.identityHash (← EntityCore.Net.nowMs ())
+  fMark p t1.hash
+  let n2 ← EntityCore.Peer.issuedRootsFor p clientSelf.identityHash (← EntityCore.Net.nowMs ())
+  pure [
+    (s!"F-10 antecedent: Z registers a handler under L (R's delegation from T1) -> 200, and its grant is live (got {rg})",
+      rg.1 == 200 && live0, true),
+    ("F-10 control: T1's record dropped, L unrevoked -> T1 named (the stored chain entry -> L -> T1)", fNames n0 t1.hash, true),
+    ("F-10 antecedent: L revoked -> the handler grant's reader refuses it", live1, false),
+    ("F-10 L revoked, T1's record dropped -> the naming for R still includes T1, no error (F9)",
+      !fIsErr n1 && fNames n1 t1.hash, true),
+    ("F-10 control: T1 itself revoked -> T1 no longer named, and no error", !fIsErr n2 && !fNames n2 t1.hash, true) ]
+
+/-- F-9 (§11.4, F7), in process: S holds T_S and delegates L to R; R registers a handler under
+L. A withdrawal of R leaves the handler served; a `revoke` of L, or a withdrawal of S, ends it.
+S = clientSelf, R = zSelf, the operator O = aSelf (the open `default` entry covers it). -/
+def gF9Setup : IO (Option (EntityCore.Peer.Peer × Entity × Entity × List (ByteArray × Entity) × Nat × (Nat × String))) := do
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let (oS, tS?, _) ← fAuth p clientSelf "f9-s"
+  let some tS := tS? | return none
+  let (l, lSig) := gChild clientSelf zSelf.identityHash tS.hash EntityCore.Peer.openGrantsScope (← EntityCore.Net.nowMs ())
+  let incR := oS.included ++ [(l.hash, l), (lSig.hash, lSig), (clientSelf.identityHash, clientSelf.peerEntity)]
+  let rg ← fRegister p zSelf l incR "app/f9"
+  let (oO, tO?, _) ← fAuth p aSelf "f9-o"
+  let some tO := tO? | return none
+  let (d0, _) ← fSend p aSelf tO oO.included "app/f9" "run"
+  pure (some (p, tS, l, oO.included ++ [(tO.hash, tO)], rg.1, d0))
+
+/-- The withdrawal of `who`: the policy write (its entry empty), then `revoke` of every root the
+peer names for it (`issuedRootsFor`, F3). Answers (write, named, every revoke 200). -/
+def gWithdraw (p : EntityCore.Peer.Peer) (tO : Entity) (incO : List (ByteArray × Entity))
+    (who : EntityCore.Identity.Self) : IO ((Nat × String) × Except String (List Entity) × Bool) := do
+  let wr ← fConfigure p aSelf tO incO who.peerId []
+  let named ← EntityCore.Peer.issuedRootsFor p who.identityHash (← EntityCore.Net.nowMs ())
+  let mut all := true
+  for r in (match named with | .ok l => l | .error _ => []) do
+    if (← fRevoke p aSelf tO incO r.hash).1 != 200 then all := false
+  pure (wr, named, all)
+
+def gF9Cases : IO (List (String × Bool × Bool)) := do
+  let tOf (inc : List (ByteArray × Entity)) : Option Entity := inc.getLast?.map (·.2)
+  -- the row: a withdrawal of R
+  let some (p, tS, _, incO, rg, d0) ← gF9Setup | return [("F-9 antecedent: authenticate delivers a token", false, true)]
+  let some tO := tOf incO | return [("F-9 antecedent: the operator's token", false, true)]
+  let (wr, named, all) ← gWithdraw p tO incO zSelf
+  let (d1, _) ← fSend p aSelf tO incO "app/f9" "run"
+  -- control 1: a revoke of L
+  let some (p2, _, l2, incO2, _, d02) ← gF9Setup | return [("F-9 antecedent (control 1)", false, true)]
+  let some tO2 := tOf incO2 | return [("F-9 antecedent: the operator's token (control 1)", false, true)]
+  let rv ← fRevoke p2 aSelf tO2 incO2 l2.hash
+  let (d2, _) ← fSend p2 aSelf tO2 incO2 "app/f9" "run"
+  -- control 2: a withdrawal of S
+  let some (p3, tS3, _, incO3, _, d03) ← gF9Setup | return [("F-9 antecedent (control 2)", false, true)]
+  let some tO3 := tOf incO3 | return [("F-9 antecedent: the operator's token (control 2)", false, true)]
+  let (wr3, named3, all3) ← gWithdraw p3 tO3 incO3 clientSelf
+  let (d3, _) ← fSend p3 aSelf tO3 incO3 "app/f9" "run"
+  pure [
+    (s!"F-9 antecedent: R registers a handler under L (S's delegation from T_S) -> 200, served -> 200 (got {rg}, {d0}, {d02}, {d03})",
+      rg == 200 && d0.1 == 200 && d02.1 == 200 && d03.1 == 200, true),
+    (s!"F-9 the withdrawal of R: the policy write -> 200, the naming succeeds, every named root revoked (got {wr})",
+      wr.1 == 200 && !fIsErr named && all, true),
+    ("F-9 ... the naming for R does not name T_S (its grantee is S)", fNames named tS.hash, false),
+    (s!"F-9 the dispatch through R's handler after R's withdrawal -> SERVED 200 (got {d1})", d1.1 == 200, true),
+    (s!"F-9 control: revoke of L -> 200, then the dispatch -> 403 permission_denied (got {rv} / {d2})",
+      rv.1 == 200 && kdIs d2 403 "permission_denied", true),
+    (s!"F-9 control: the withdrawal of S names T_S, revokes every root, then the dispatch -> 403 permission_denied (got {wr3} / {d3})",
+      wr3.1 == 200 && fNames named3 tS3.hash && all3 && kdIs d3 403 "permission_denied", true) ]
+
+def gCases : IO (List (String × Bool × Bool)) := do
+  pure ((← gG13Cases) ++ (← gG4Cases) ++ (← gF10Cases) ++ (← gF9Cases))
+
+
 def main : IO Unit := do
   let peer ← tCreate (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -13102,7 +13346,7 @@ def main : IO Unit := do
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
     ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← p4Cases) ++ (← d5Cases) ++ (← d6Cases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases) ++ (← x2Cases) ++ (← x12Cases) ++ (← kdCases)
-    ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases) ++ (← fCases)
+    ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases) ++ (← fCases) ++ (← gCases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

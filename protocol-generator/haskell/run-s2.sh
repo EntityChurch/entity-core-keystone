@@ -373,7 +373,10 @@ run() {
 #         inverted as F1a-F1d). Inverted in place: Rev15Spec (F9r), M1Rev11Spec's ttl_ms 0
 #         row (R8); re-pointed: KDraft2Spec (W3); TypeRegistrySpec pins system/handler and
 #         system/handler/manifest ahead of the corpus (E2a).
-FLOOR="${HS_TEST_FLOOR:-1215}"
+#   1226 = 2026-12-07, core -G G1 + -F Amendment 2 (F7 row, F9): + FoldGSpec 11 (G-4 x2, G-1,
+#         G-2 x2, G-3 x2, F-10, F9 fail-closed, F-9 + its control); plants: G1 out -> 7 G rows
+#         red, F9 skip back -> F-10 and F9 fail-closed red.
+FLOOR="${HS_TEST_FLOOR:-1226}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

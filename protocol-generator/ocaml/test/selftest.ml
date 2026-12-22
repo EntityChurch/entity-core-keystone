@@ -827,6 +827,9 @@ let () =
      Am. 2 (E2a/E2b, E3, E7), -A R8, ported from the go pilot (test/m1_roundf.ml). F1 is
      m1_fold39's inverted "F1" rows. *)
   M1_roundf.roundf ~check;
+  (* 2026-12-07: core -G G1 (rows G-1..G-4) and core -F Amendment 2 (F9; rows F-9 and F-10)
+     (test/m1_roundg.ml). *)
+  M1_roundg.roundg ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1063,6 +1066,11 @@ let () =
        two red). Re-derived from §2.10, count unchanged (`once` left the core at .40): 17 rows
        that asserted withdrawn `once` behaviour, in m1_draft7 O1/O6/O10, m1_align AL2a/AL2b/AL7,
        m1_fold D1/D2, m1_amend2 D1/D7. See run-s2.sh.
+     3043 = 3000 + 43 (2026-12-07, core -G G1 and -F Amendment 2 F9: test/m1_roundg.ml 42 --
+       G-4 7, G-1 6, G-2/G-3 7, F-10 10, F-9 12 -- and m1_v24 +1 (V3a's foreign-X row
+       re-pointed to DENY by G1, its readability antecedent moved to the local id)). Inverted
+       in place, count unchanged: m1_roundf's F3W unresolvable-link row (skip -> error, F9).
+       Plants P-G1 / P-F9 in m1_roundg's header.
      3000 = 2918 + 82 (2026-12-07, core -F DRAFT 1 + Amendment 1, -E DRAFT 2 Am. 2, -A R8,
        ported from the go pilot; test/m1_roundf.ml 79: F3 5, F3 CLOSED 5, F3W 18, F6 8, F-7 12,
        F-8 10, E2 5, E3 4, E7 7, R8 5), + m1_fold39 1 (the -P/B1 "P" rows inverted in place to
@@ -1091,7 +1099,7 @@ let () =
        "non-matching" expected_hash that is an unrun format (Z2: C6, PUT, PUT-H, KC15), and
        ZT re-derived to Z-h (200). Plants in m1_d41's header. See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 3000 in
+  let floor = 3043 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

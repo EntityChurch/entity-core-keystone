@@ -11,8 +11,10 @@
             (F1, a mint revokes nothing, is m1_fold39's inverted "F1" rows.)
      F3W    Amendment 1 §10.2: the naming also walks the chains stored entries carrying
             `minted_under` persisted, so a root whose RECORD WAS DROPPED is still named when
-            a handler or a policy entry rests on it; an entry the stored-authority predicate
-            refuses is skipped; a listed path it cannot read is an error.
+            a handler or a policy entry rests on it; a listed path it cannot read is an error.
+            (Until -F Amendment 2 F9, 2026-12-07, an entry the stored-authority predicate
+            refused was skipped; F9 walks it, and an unresolvable one is now an error --
+            the inverted row; F9's own rows are in test/m1_roundg.ml.)
      F6     Amendment 1 §10.1: both readers of a stored `minted_under` entry -- the
             handler-grant dispatch and policy-entry resolution -- ignore the root's record,
             and agree.
@@ -239,15 +241,19 @@ let f3w ~check =
     (names_at (Int64.add ex (Int64.sub Capability.skew_ms 1L)));
   rowb ~check "F3W-X ... not named at expires_at + S"
     (not (names_at (Int64.add ex Capability.skew_ms)));
-  (* an entry the predicate refuses (its link resolves nowhere) is skipped, not an error *)
+  (* -F F9 (Amendment 2 §11.3): an entry whose chain does not resolve FAILS THE NAMING
+     CLOSED, though its readers refuse it too. BEFORE (Amendment 1 build, until 2026-12-07):
+     "F3W an entry the stored-authority predicate refuses (unresolvable link) is skipped, not
+     an error" -- the naming read the readers' verdict and skipped the entry. Inverted. *)
   let p = b.p in
   let orphan, sg =
     Peer.mint_token p ~grantee_hash:(h p.Peer.identity) ~minted_under:(String.make 1 '\x00' ^ String.make 32 '\x5c') ~grants:[] ()
   in
   Store.bind p.Peer.store ~path:(Capability.grant_path_for ~local_peer:p.Peer.local_peer "app/rf/orphan") orphan;
   Store.bind p.Peer.store ~path:(abs p ("system/signature/" ^ Model.hex orphan.Model.hash)) sg;
-  rowb ~check "F3W an entry the stored-authority predicate refuses (unresolvable link) is skipped, not an error"
-    (names p b.r (fst b.t1));
+  rowb ~check "F3W (F9) an entry whose link resolves nowhere (its readers refuse it) fails the naming closed, never a skip"
+    (fails_closed p b.r);
+  Store.unbind p.Peer.store ~path:(Capability.grant_path_for ~local_peer:p.Peer.local_peer "app/rf/orphan");
   (* fail closed: a listed stored entry whose read fails *)
   fail_at p [ `Read ] "/system/capability/grants/app/rf/" (Store.Storage_error "injected");
   let r = fails_closed p b.r in

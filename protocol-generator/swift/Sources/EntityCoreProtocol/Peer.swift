@@ -1076,11 +1076,19 @@ public actor Peer {
     ///
     /// It FAILS CLOSED: a record or entry that is listed and cannot be read, a record that does
     /// not bind the root its path names, a root with no grantee, a persisted chain that does not
-    /// resolve or runs past the depth bound is an ERROR, never a skip. A stored entry that
-    /// `storedAuthorityHolds` already refuses (expired, revoked, a link that does not resolve) is
-    /// skipped: dispatch and resolution refuse it already. No issuer check (§5.5 *Root trust*
-    /// admitted every stored root when it was persisted). Expiry is §5.5's end test: at or past
-    /// `expires_at + S` is expired.
+    /// resolve or runs past the depth bound is an ERROR, never a skip. No issuer check (§5.5 *Root
+    /// trust* admitted every stored root when it was persisted). Expiry is §5.5's end test: at or
+    /// past `expires_at + S` is expired.
+    ///
+    /// -F F9 (Amendment 2 §11.3): THE NAMING READS NO READER'S VERDICT. A stored entry counts
+    /// "whatever the state of that chain's other links": it is walked to its root whether or not
+    /// `storedAuthorityHolds` refuses it now (an interior link revoked, expired or not yet valid),
+    /// and the only filter is on the ROOT (grantee, unexpired, unrevoked — `rootNamed`). A
+    /// refusal is a reading against one clock; a second filter on the links between would let
+    /// two peers return two lists for one store. BEFORE (2026-12-07, Amendment 1 build): an
+    /// entry `storedAuthorityHolds` refused was SKIPPED — so a root whose record was dropped and
+    /// whose only stored entry ran through a revoked interior link was named by nobody, and an
+    /// entry whose chain did not resolve was skipped where it now fails the naming closed.
     func issuedRootsFor(_ identityHash: [UInt8], now: UInt64) async throws(IssuedRootsError) -> [Entity] {
         var roots: [Entity] = []
         var seen = Set<HashKey>()
@@ -1111,7 +1119,7 @@ public actor Peer {
                 guard let head = e.data.bytesAt("minted_under") else {
                     continue   // not minted at a caller's request: rests on no remote's root
                 }
-                guard await storedAuthorityHolds(e, mintedUnder: head, now: now) else { continue }
+                // -F F9: no `storedAuthorityHolds` gate here — see the doc comment.
                 var h = head
                 var reached: Entity? = nil
                 for _ in 0...64 {

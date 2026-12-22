@@ -72,6 +72,7 @@ import qualified Draft5P4Spec
 import qualified Draft6Spec
 import qualified TypeRegistrySpec
 import qualified FoldFSpec
+import qualified FoldGSpec
 import qualified RoundESpec
 
 main :: IO ()
@@ -146,4 +147,5 @@ main = hspec $ do
   Draft5P4Spec.spec
   Draft6Spec.spec
   FoldFSpec.spec
+  FoldGSpec.spec
   RoundESpec.spec

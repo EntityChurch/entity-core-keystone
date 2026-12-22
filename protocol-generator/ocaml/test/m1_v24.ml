@@ -180,7 +180,13 @@ let v3 ~check (p : Peer.t) port =
       ("[Ed25519 33-byte]", [ ed_long ], false);
       ("[Ed25519 SHA-256 form]", [ sha256_form x ], false);
       ("[*] (ANTECEDENT)", [ "*" ], true);
-      ("[X canonical] (ANTECEDENT)", [ xi ], true) ];
+      (* RE-POINTED by core -G G1 (2026-12-07): the path check matches `peers` against the
+         LOCAL peer, so a readable canonical id naming a FOREIGN peer X denies. BEFORE: "[X
+         canonical] (ANTECEDENT)" -> ALLOW, which asserted the three-dimension reading -G
+         withdraws (the fixture, not G1, was wrong). The readability antecedent moves to
+         the local peer's canonical id. *)
+      ("[X canonical, foreign] (-G G1: the peer under test is local)", [ xi ], false);
+      ("[local canonical] (ANTECEDENT)", [ (fresh ()).Peer.local_peer ], true) ];
   (* V3b -- delegation: child peers {include:["garbage"]} under a parent ["*"] *)
   let parent = gr ~set:[ ("resources", scope [ "/*/*" ]); ("peers", scope [ "*" ]) ] () in
   let child incl = gr ~set:[ ("resources", scope [ "/*/*" ]); ("peers", scope incl) ] () in

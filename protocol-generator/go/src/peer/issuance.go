@@ -117,16 +117,23 @@ func (p *Peer) SweepIssuanceRecords(now uint64) int {
 // (§5.1), so a handler R registered under T1 outlives T1's dropped record, and a naming
 // through the records alone could not name T1 — a complete withdrawal of R would leave
 // what R built live. A complete withdrawal is the policy write, then `revoke` of every
-// root this names. An entry storedAuthorityVerdict already refuses is skipped: dispatch
-// and policy resolution refuse it, so no root of it needs naming. No issuer test is
-// asked of a (b) root: §5.5 *Root trust* admitted every link when the chain was persisted.
+// root this names. Branch (b) reads NO reader's verdict (-F Am. 2 F9, §11.3: "whatever
+// the state of that chain's other links"): an entry storedAuthorityVerdict refuses — an
+// interior link revoked, expired or not yet valid — is still walked to its root, and only
+// the root is filtered. A refusal is a reading at one moment against one clock; naming a
+// root its entry no longer uses costs one `revoke` of a root of the identity being
+// withdrawn. No issuer test is asked of a (b) root: §5.5 *Root trust* admitted every link
+// when the chain was persisted.
 //
 // It FAILS CLOSED: a record or stored entry that is listed but cannot be read, a record
 // that does not bind the root its path names, a root (from either branch) that names no
-// grantee, or an admitted entry's chain that no longer resolves, is an error, never a
-// skip — a withdrawal that silently missed one would leave a token live without saying
-// so. Expiry is §5.5's end test: at or past expires_at + S is expired.
-// BEFORE (-F DRAFT 1, 2026-12-07): branch (a) only.
+// grantee, or a stored entry's chain that does not resolve (or cycles) — INCLUDING one
+// its readers refuse for exactly that reason — is an error, never a skip: a withdrawal
+// that silently missed one would leave a token live without saying so. Expiry is §5.5's
+// end test: at or past expires_at + S is expired.
+// BEFORE (-F DRAFT 1, 2026-12-07): branch (a) only. BEFORE (Am. 1 build, 2026-12-07): an
+// entry storedAuthorityVerdict refused was skipped, its root unnamed and an unresolvable
+// chain read as "nothing to name" rather than an error.
 func (p *Peer) IssuedRootsFor(identityHash []byte, now uint64) ([]Entity, error) {
 	var roots []Entity
 	seen := map[string]bool{}
@@ -180,9 +187,13 @@ func (p *Peer) IssuedRootsFor(identityHash []byte, now uint64) ([]Entity, error)
 			if _, ok := storedHop(se.e); !ok {
 				continue // minted by the peer's own act: a root, recorded (branch a) if presentable
 			}
-			if p.storedAuthorityVerdict(se.e) != VerdictAllow {
-				continue // refused at every reader already
-			}
+			// -F Am. 2 F9: NO reader's verdict is read here. An entry storedAuthorityVerdict
+			// refuses today (an interior link revoked, expired, not yet valid) is walked to
+			// its root like any other; only the ROOT is filtered (name: grantee, unrevoked,
+			// unexpired). BEFORE (2026-12-07, Am. 1 build): `if storedAuthorityVerdict(se.e)
+			// != VerdictAllow { continue }` — a clock-dependent second filter, so a withdrawal
+			// after a link was refused did not name the root, and two peers could return two
+			// lists for one store.
 			root, err := p.storedChainRoot(se.e, se.path)
 			if err != nil {
 				return nil, err
@@ -226,8 +237,11 @@ func (p *Peer) boundUnder(prefix string) ([]boundEntry, error) {
 
 // storedChainRoot walks e's persisted chain (storedHop, resolved from durable state as
 // storedAuthorityVerdict resolves it) to the link carrying neither `minted_under` nor
-// `parent`. An unresolvable link or a cycle is an error: the caller asks it only of an
-// entry storedAuthorityVerdict admitted, whose chain resolved a moment ago.
+// `parent`. An unresolvable link or a cycle is an error, whatever storedAuthorityVerdict
+// says of the entry: since -F Am. 2 F9 the caller asks it of EVERY stored `minted_under`
+// entry, admitted or refused, and a chain that cannot be walked is one the naming cannot
+// judge, so the naming fails closed. (BEFORE, Am. 1 build: asked only of an entry
+// storedAuthorityVerdict admitted, whose chain had resolved a moment ago.)
 func (p *Peer) storedChainRoot(e Entity, where string) (Entity, error) {
 	resolve := capResolve(nil, p.store)
 	visited := map[string]bool{}

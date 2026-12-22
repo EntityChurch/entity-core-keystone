@@ -324,11 +324,33 @@ final class FoldFTests: XCTestCase {
         await p.store.bind(path: lp + "system/capability/policy/" + q.peerID, entry.entity)
         do { _ = try await p.issuedRootsFor(r.identityHash, now: now); XCTFail("F3: a stored chain whose root names no grantee was skipped") }
         catch {}
-        // …and one the stored-authority predicate refuses (its root revoked) is skipped, as
-        // dispatch refuses it.
+        // -F F9 (Am. 2 §11.3): the naming reads no reader's verdict. BEFORE (Amendment 1 build):
+        // this entry, once its root was revoked, was one `storedAuthorityHolds` refuses, and the
+        // naming SKIPPED it ("a refused stored entry is skipped", names0.count == 2). INVERTED:
+        // the entry is walked to its root whatever its readers say, and a root naming no grantee
+        // cannot be judged — an error, revoked or not.
         try await mark(p, odd.hash)
+        do { _ = try await p.issuedRootsFor(r.identityHash, now: now); XCTFail("F9: a refused entry whose root names no grantee was skipped") }
+        catch {}
+        // …and an entry whose chain does not resolve (its readers refuse it too) fails closed.
+        // BEFORE: skipped, by the same reader-verdict gate.
+        let dangling = try Model.make(type: "system/capability/policy-entry", fields: [
+            ("grants", .array([])), ("peer_pattern", .text(q.peerID)),
+            ("minted_under", .bytes(Array(repeating: UInt8(0xAB), count: 32)))])
+        await p.store.bind(path: lp + "system/capability/policy/" + q.peerID, dangling.entity)
+        let refused = await p.entryIsLive(dangling.entity)
+        XCTAssertFalse(refused, "antecedent: the readers refuse an entry whose chain does not resolve")
+        do { _ = try await p.issuedRootsFor(r.identityHash, now: now); XCTFail("F9: an entry whose chain does not resolve was skipped") }
+        catch {}
+        // Control: a well-formed revoked root, under a refused entry, is judged and not named.
+        let gone = try token([("grantee", .bytes(r.identityHash))])
+        await p.store.putEntity(gone.entity)
+        try await mark(p, gone.hash)
+        let onGone = try Model.make(type: "system/capability/policy-entry", fields: [
+            ("grants", .array([])), ("peer_pattern", .text(q.peerID)), ("minted_under", .bytes(gone.hash))])
+        await p.store.bind(path: lp + "system/capability/policy/" + q.peerID, onGone.entity)
         names0 = try await p.issuedRootsFor(r.identityHash, now: now)
-        XCTAssertEqual(names0.count, 2, "a refused stored entry is skipped")
+        XCTAssertEqual(names0.count, 2, "control: a revoked root is judged, and not named")
     }
 
     /// Amendment 1 §10.2: R registers a handler under T1 and configures an entry under T2; the

@@ -294,7 +294,11 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        root a stored `minted_under` entry rests on; fails closed on stored entries), F6 (both
 #        minted_under readers agree on a dropped root record), F-7, F-8 — each planted red.
 #        The floor was not raised with core -F DRAFT 1's four (441 at that tip, by subtraction).
-FLOOR="${GO_TEST_FLOOR:-446}"
+#  452 = core -G G1 and -F Amendment 2 (2026-12-07): + four in fold_g_test.go (G-4 row 2 and
+#        the serve bound; G-1 through runChain; G-2/G-3 at the tree handler's entry) and + two
+#        in fold_f_test.go (F-10, F-9) — G1 and F9 each planted red. Inverted in place, not
+#        added: TestF3WidenedFailsClosedOnStoredEntries' unresolvable-chain tail (skip → error).
+FLOOR="${GO_TEST_FLOOR:-452}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

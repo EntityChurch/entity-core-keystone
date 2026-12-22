@@ -719,8 +719,10 @@ def ownWriteRefusal (path : String) : Outcome :=
 /-- The ONE stored-authority predicate: what every reader of a stored entry carrying
 `minted_under` asks (§6.2 0.8.3.26 *Mints at a caller's request* rule 3) — a handler grant at
 dispatch (`validateOwnGrantAt`) and a policy entry wherever it is resolved (`policyEntryLive`:
-`authenticate`, `renew`, `request`), and the withdrawal's naming (`issuedRootsFor`) to skip
-what both already refuse. One function, so the readers cannot split (-F F6).
+`authenticate`, `renew`, `request`). One function, so the readers cannot split (-F F6), and it
+judges validity and revocation at EVERY link of the chain (-F Amendment 2 F8). The withdrawal's
+naming (`issuedRootsFor`) does NOT ask it (Amendment 2 F9; until 2026-12-07 it did, to skip what
+both readers refuse).
 
 `ph` (the entry's `minted_under`: the presented capability's content hash, recorded by
 `register` or `configure`) is resolved through DURABLE state, then the chain the minting peer
@@ -793,9 +795,13 @@ persisted (§5.5 *Root trust*).
 It FAILS CLOSED (`.error`): a record or stored entry that is listed and cannot be read, a record
 that does not bind the root its path names, a root with no grantee, a marker read that fails —
 never a skip, since a withdrawal that silently missed one would leave a token live without saying
-so. A stored entry the shared predicate (`storedAuthorityVerdict`) already refuses — expired,
-revoked, a link that does not resolve — is skipped: dispatch and policy resolution already refuse
-it. Expiry is §5.5's end test: at or past `expires_at + S` is expired. -/
+so. A stored entry is walked to its root WHATEVER THE STATE OF ITS CHAIN'S OTHER LINKS (-F
+Amendment 2 F9, §11.3): an entry its readers refuse because an interior link is expired or revoked
+still names its root; one whose `minted_under` or chain does not resolve is an ERROR, like any
+entry that cannot be judged. The only filter is the root's (grantee, unexpired, unrevoked).
+BEFORE (until 2026-12-07, Amendment 1): an entry the shared predicate (`storedAuthorityVerdict`)
+refused — expired, revoked, a link that does not resolve — was skipped.
+Expiry is §5.5's end test: at or past `expires_at + S` is expired. -/
 def issuedRootsFor (peer : Peer) (identityHash : ByteArray) (now : UInt64) :
     IO (Except String (List Entity)) := do
   let base := "/" ++ peer.localPeer ++ "/system/capability/"
@@ -834,10 +840,20 @@ def issuedRootsFor (peer : Peer) (identityHash : ByteArray) (now : UInt64) :
         -- read `minted_under` alone, so a root reached through a legacy `parent` is one a
         -- `revoke` would not end there, and naming it would claim a withdrawal that is not.
         let some ph := bytesField e "minted_under" | continue
-        match ← storedAuthorityVerdict peer ph now with
-        | .refused => continue
-        | .readError c => return .error s!"issued roots: the chain under {path} could not be read ({c})"
-        | .live chain =>
+        -- -F Amendment 2 F9 (§11.3): the naming reads NO reader's verdict. The chain is walked
+        -- to its root WHATEVER THE STATE OF ITS OTHER LINKS — an interior link expired, not yet
+        -- valid or revoked still names the root — and the only filter is the root's own
+        -- (grantee, unexpired, unrevoked, below). What cannot be judged fails closed: a
+        -- `minted_under` that does not resolve, or a chain that does not, is an error.
+        -- BEFORE (2026-12-07, Amendment 1 build): the entry went through
+        -- `storedAuthorityVerdict`, and an entry it refused (an interior link revoked or
+        -- expired, or a chain that did not resolve) was SKIPPED — so revoking a link L between
+        -- the entry and T1, then dropping T1's record, left T1 unnamed.
+        let some p ← EntityCore.Store.getByHash peer.store ph
+          | return .error s!"issued roots: the minted_under link under {path} does not resolve"
+        match ← collectChain peer durableEnv p with
+        | .error _ => return .error s!"issued roots: the chain under {path} does not resolve"
+        | .ok chain =>
           let some root := chain.getLast?
             | return .error s!"issued roots: the chain under {path} has no root"
           let some grantee := bytesField root "grantee"

@@ -583,10 +583,25 @@ DRAFT 6 (§2's §4.0, §4.2, §4.10(f)/(g) edits; §2a's three binding rows), on
   handler grant / policy entry carrying `minted_under` (legacy `parent` on a grant), fail-closed.
 - **E2a/E2b, E3, E7, R8:** as the pilot (type hashes `ff85b74c…`, `c4b837b7…`).
 
-### A-LEAN-F-1 — a root held as a link of a stored chain whose OTHER link is dead → **NOTE (built: not named)**
+### A-LEAN-F-1 — a root held as a link of a stored chain whose OTHER link is dead → **RESOLVED by -F Amendment 2 F9: named**
 §10.2's F3 names every unexpired, unrevoked root *"which it holds … as a link of a chain a stored entry carrying
-`minted_under` persisted"*. Read literally, a root whose stored chain has an expired or revoked interior link is still
-*held as a link* and is itself unexpired and unrevoked, so it would be named. **Built (the keystone's decided reading):**
-an entry the shared predicate refuses is skipped, so its root is not named through it. Nothing stays live by this:
-the entry is already refused at every reader, and the root, if its record was dropped, is refused when presented.
-The text could say whether *"holds"* means any persisted chain or a chain that still grants.
+`minted_under` persisted"*; Amendment 2 §11.3 adds *"whatever the state of that chain's other links"*. **Built
+(2026-12-07):** `issuedRootsFor` walks every stored entry's chain to its root with no reader verdict, filters on the
+root only, and fails closed (an error) on a `minted_under` or chain that does not resolve. **This entry used to
+say** the opposite was built: an entry the shared predicate refused was skipped, so its root went unnamed (F3-c's
+unresolvable-entry row asserted the skip; it is inverted in place).
+
+## 2026-12-07 — core `-G` DRAFT 1 G1 (not yet folded): a grant scoped away from this peer authorizes none of its paths
+
+**Built to** `PROPOSAL-POST-0.8.4-G-A-GRANT-SCOPED-AWAY-FROM-THIS-PEER-AUTHORIZES-NONE-OF-ITS-PATHS` §4 G1:
+`checkPathPermission` matches `peers` (absent: `{include: [local]}`) against the local peer by `peersMatch`, in the
+same grant, after `operations`, before `resources`. Every path decision here calls it (`checkCallerPath` for
+principal and serve bound, `entryVisible`'s listing filter, `ownWriteOk` for row 2); nothing re-implements it.
+
+### A-LEAN-G-1 — G-2/G-3's omitted-`resource` input has no address at this tree handler → **NOTE**
+§6's G-2/G-3 drive a `get`/`put` of `app/secret` *with `resource` omitted*. Here EXTENSION-TREE §2.2a's
+declarations decide that request: `get` with `resource` absent is the root listing (BROAD-RESULT), `put` is
+resource-REQUIRED (`400 path_required`), and the handler reads no URI suffix, so no request without `resource`
+names `app/secret`. The omitted form is driven as the root listing of a token whose B covers a root-level entry
+(G-2r), and the handler's own row-1 check on `app/secret` is driven directly (G-2p/G-3p). The named forms are
+refused at `check_permission` on either reading.

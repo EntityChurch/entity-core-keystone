@@ -322,7 +322,12 @@ final class FoldReadabilityTests: XCTestCase {
     func testV3ListingAndSubsetCallTheOnePredicate() throws {
         var f: [String] = []
         check(&f, "V3a", "check_path_permission peers {include:[garbage]}", pathOK(put(listGrant, "peers", scope(["garbage"]))), false)
-        check(&f, "V3a", "check_path_permission peers {include:[canonical]} (control)", pathOK(put(listGrant, "peers", scope([other.peerID]))), true)
+        // -G G1 (2026-12-07): `check_path_permission` now MATCHES `peers` against the local peer,
+        // so a readable scope naming only another peer denies; the control keeps a canonical
+        // foreign id (readability is what V3a asks) beside the local one. BEFORE: `[other]` alone,
+        // allowed because the function never read `peers` — the fixture, not G1, was wrong.
+        check(&f, "V3a", "check_path_permission peers {include:[canonical other, local]} (control)", pathOK(put(listGrant, "peers", scope([other.peerID, local.peerID]))), true)
+        check(&f, "V3a", "check_path_permission peers {include:[canonical other]} (-G G1: scoped away)", pathOK(put(listGrant, "peers", scope([other.peerID]))), false)
         let parent = put(echoGrant, "peers", scope(["*"]))
         check(&f, "V3b", "chain parent [*], child peers {include:[garbage]}",
               try verify(parent: [parent], child: [put(echoGrant, "peers", scope(["garbage"]))]) == .allow, false)

@@ -35,6 +35,26 @@ package peer
 //     TestPost41F9RootRecordReread (6).
 //   - remove IssuedRootsFor's stored-entry branch (b) → RED: TestF3WidenedNamesTheRoot…,
 //     TestF3WidenedFailsClosed…, TestF8… (3). F-7 stays green by design: it needs no naming.
+//
+// Amendment 2 (2026-12-07, -F §11):
+//
+//	F9 (§11.3) the naming reads no reader's verdict: a stored entry its readers refuse (an
+//	   interior link revoked) is still walked to its root, and only the root is filtered;
+//	   an entry whose chain does not resolve fails the naming closed (error), even though
+//	   its readers refuse it. → TestF10NamingCountsAnEntryItsReadersRefuse (F-10, in
+//	   process), and TestF3WidenedFailsClosedOnStoredEntries' tail, INVERTED (skip → error).
+//	F7 (§11.1) a withdrawal of a delegate ends what this peer issued to it, not what its
+//	   delegator delegated. Nothing moves at the peer; the row pins it.
+//	   → TestF9WithdrawalOfADelegateLeavesWhatItsDelegatorDelegated (F-9, in process).
+//	F8 (§11.2) every link's validity and revocation at both minted_under readers: already
+//	   storedAuthorityVerdict's (validityVerdict and isRevoked at every link of the walk),
+//	   the one predicate validateOwnGrantCode and policyEntryLive share. Nothing changed.
+//
+// Amendment 2's plant (run 2026-12-07 on the working tree over 95c2d8ab, restored green):
+//   - put back IssuedRootsFor's `if p.storedAuthorityVerdict(se.e) != VerdictAllow
+//     { continue }` → RED: TestF10…, TestF3WidenedFailsClosedOnStoredEntries (2).
+//     F-9 has no plant: F7 changes no code, and its controls (revoke of L, withdrawal of S
+//     → 403 permission_denied) prove the input reaches the handler-grant check.
 
 import (
 	"testing"
@@ -316,8 +336,9 @@ func TestF3WidenedNamesTheRootAStoredEntryRestsOn(t *testing.T) {
 	})
 }
 
-// F3 widened fails closed on the stored branch: a listed entry it cannot read, and a root
-// that names no grantee, are errors; an entry dispatch already refuses is skipped.
+// F3 widened fails closed on the stored branch: a listed entry it cannot read, a root that
+// names no grantee, and (-F Am. 2 F9) an entry whose chain does not resolve — even though
+// every reader already refuses it for exactly that reason — are errors.
 func TestF3WidenedFailsClosedOnStoredEntries(t *testing.T) {
 	withoutFixtureRecords(func() {
 		f := newKFix(t, 0xDC)
@@ -353,7 +374,11 @@ func TestF3WidenedFailsClosedOnStoredEntries(t *testing.T) {
 			t.Error("F3 widened: a listed handler grant that cannot be read was skipped, not an error")
 		}
 		f.p.store.Unbind(path)
-		// An entry the reader already refuses (its minted_under resolves to nothing): skipped.
+		// An entry the reader already refuses (its minted_under resolves to nothing): an ERROR
+		// since -F Am. 2 F9 — the naming reads no reader's verdict, and a chain it cannot walk
+		// is one it cannot judge. BEFORE (Am. 1 build, until 2026-12-07): asserted SKIPPED
+		// (err == nil), because IssuedRootsFor skipped every entry storedAuthorityVerdict
+		// refused before walking it.
 		dead := mustEntity("system/capability/token", cbor.NewMap(
 			cbor.Entry("granter", cbor.Bytes(f.p.identity.IdentityHash())), cbor.Entry("grants", valList()),
 			cbor.Entry("minted_under", cbor.Bytes(append([]byte{0}, make([]byte, 32)...)))))
@@ -361,8 +386,8 @@ func TestF3WidenedFailsClosedOnStoredEntries(t *testing.T) {
 		if f.p.storedAuthorityVerdict(dead) == VerdictAllow {
 			t.Fatal("antecedent: an unresolvable minted_under is admitted")
 		}
-		if _, err := f.p.IssuedRootsFor(f.x.IdentityHash(), nowMillis()); err != nil {
-			t.Errorf("F3 widened: an entry every reader refuses is an error, want it skipped: %v", err)
+		if _, err := f.p.IssuedRootsFor(f.x.IdentityHash(), nowMillis()); err == nil {
+			t.Error("F9: an entry whose chain does not resolve was skipped, not an error (the naming must not read the reader's verdict)")
 		}
 	})
 }
@@ -436,5 +461,144 @@ func TestF8WithdrawalReachesWhatADroppedRecordLeaves(t *testing.T) {
 		r4Expect(t, r14Call(f.p, f.q, qtok.Hash, "h", qinc), 403, "permission_denied", "F-8: after the withdrawal, the dispatch through R's handler")
 		qtok2, _ := f.qAuth()
 		f.expectFloorOnly(qtok2, "F-8: after the withdrawal")
+	})
+}
+
+// ── Amendment 2: F9 (F-10), F7 (F-9) ─────────────────────────────────────────────────
+
+// delegateLink builds a link `from` delegates to `to` under parent (all of parent's open
+// grant), signed by `from`, and adds it, its signature and both system/peers to inc.
+func delegateLink(t *testing.T, from, to Identity, parent Entity, inc Included) Entity {
+	t.Helper()
+	l, err := MakeEntity("system/capability/token", cbor.NewMap(
+		cbor.Entry("granter", cbor.Bytes(from.IdentityHash())),
+		cbor.Entry("grantee", cbor.Bytes(to.IdentityHash())),
+		cbor.Entry("grants", grantsCbor(openGrantsScope()...)),
+		cbor.Entry("parent", cbor.Bytes(parent.Hash)),
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inc.Add(l)
+	inc.Add(from.SignEntity(l))
+	inc.Add(from.PeerEntity())
+	inc.Add(to.PeerEntity())
+	return l
+}
+
+// F-10 (-F Am. 2 §11.4, F9): R holds T1; R delegates L from T1 to Z; Z registers a handler
+// under L, so the stored chain is grant → L → T1. With T1's record dropped, the naming
+// for R names T1 before L's revoke (control) AND after it, when every reader refuses the
+// grant (the row); after a revoke of T1 itself it does not.
+func TestF10NamingCountsAnEntryItsReadersRefuse(t *testing.T) {
+	withoutFixtureRecords(func() {
+		k := newKFix(t, 0xF0)
+		f := f7Fix{kFix: k}
+		z, _ := MakeIdentity(fixedSeed(0xF3))
+		inc := r11Copy(f.inc)
+		l := delegateLink(t, f.x, z, f.tok, inc)
+		run := r11Grant([]string{"app/hz"}, []string{"/" + f.p.localPeer + "/app/*"}, []string{"run"})
+		r4Expect(t, r14Register(f.p, z, l.Hash, "hz", &run, inc), 200, "", "antecedent: Z registers app/hz under L (L → T1)")
+		if _, code := f.p.validateOwnGrantCode("app/hz"); code != "" {
+			t.Fatalf("antecedent: Z's handler grant does not validate: %s", code)
+		}
+		f.drop()
+		if !f.named(f.p.IssuedRootsFor(f.x.IdentityHash(), nowMillis())) {
+			t.Error("F-10 control: before L's revoke, T1 (record dropped) is not named for R")
+		}
+
+		f.revoke(l.Hash)
+		if _, code := f.p.validateOwnGrantCode("app/hz"); code != "permission_denied" {
+			t.Fatalf("antecedent: L revoked, dispatch's reader answers %q for Z's grant, want permission_denied", code)
+		}
+		if v := f.p.storedAuthorityVerdict(r14GrantAt(t, f.p, "app/hz")); v == VerdictAllow {
+			t.Fatal("antecedent: L revoked, storedAuthorityVerdict still admits Z's grant")
+		}
+		if !f.named(f.p.IssuedRootsFor(f.x.IdentityHash(), nowMillis())) {
+			t.Error("F-10: L revoked and T1's record dropped, the naming for R does not include T1 (it read the reader's verdict)")
+		}
+
+		f.revoke(f.tok.Hash)
+		if f.named(f.p.IssuedRootsFor(f.x.IdentityHash(), nowMillis())) {
+			t.Error("F-10 control: T1 revoked, T1 is still named")
+		}
+	})
+}
+
+// f9Fix: S (= kFix's X) holds T_S from the peer and delegates L to R; R registers app/hr
+// under L (stored chain grant → L → T_S). R and Q have each authenticated; Q holds an open
+// handshake token and is the caller of app/hr throughout.
+type f9Fix struct {
+	f7Fix
+	r, q Identity
+	l    Entity
+	qtok Entity
+	qinc Included
+}
+
+func newF9(t *testing.T, seed byte) f9Fix {
+	t.Helper()
+	f := f7Fix{kFix: newKFix(t, seed)}
+	r, _ := MakeIdentity(fixedSeed(seed + 2))
+	q, _ := MakeIdentity(fixedSeed(seed + 3))
+	establishIn(t, f.p, r)
+	inc := r11Copy(f.inc)
+	l := delegateLink(t, f.x, r, f.tok, inc)
+	run := r11Grant([]string{"app/hr"}, []string{"/" + f.p.localPeer + "/app/*"}, []string{"run"})
+	r4Expect(t, r14Register(f.p, r, l.Hash, "hr", &run, inc), 200, "", "antecedent: R registers app/hr under L (L → T_S)")
+	_, o := establishIn(t, f.p, q)
+	qtok, ok := r11Token(o)
+	if !ok {
+		t.Fatal("Q's authenticate returned no token")
+	}
+	g := f9Fix{f7Fix: f, r: r, q: q, l: l, qtok: qtok, qinc: kInc(o.included...)}
+	g.call(501, "unsupported_operation", "antecedent: the dispatch through R's handler is served")
+	return g
+}
+
+func (g f9Fix) call(status uint64, code, why string) {
+	g.t.Helper()
+	r4Expect(g.t, r14Call(g.p, g.q, g.qtok.Hash, "hr", g.qinc), status, code, why)
+}
+
+// withdraw is F-5's complete withdrawal of id: the policy write (id's entry, empty), then
+// `revoke` of every root IssuedRootsFor names for it. Answers how many it revoked.
+func (g f9Fix) withdraw(id Identity) int {
+	g.t.Helper()
+	r4Expect(g.t, g.ownAct("configure", mustEntity("system/capability/policy-entry", cbor.NewMap(
+		cbor.Entry("peer_pattern", cbor.Text(id.PeerID())), cbor.Entry("grants", valList())))),
+		200, "", "the policy write — the withdrawn identity's entry, empty")
+	roots, err := g.p.IssuedRootsFor(id.IdentityHash(), nowMillis())
+	if err != nil {
+		g.t.Fatalf("IssuedRootsFor: %v", err)
+	}
+	for _, r := range roots {
+		g.revoke(r.Hash)
+	}
+	return len(roots)
+}
+
+// F-9 (-F Am. 2 §11.4, F7): a withdrawal of R ends what this peer issued to R, not what S
+// delegated to it — the dispatch through R's handler (grant → L → T_S) is still served.
+// Controls: a `revoke` of L → 403 permission_denied; separately, a withdrawal of S → 403
+// permission_denied.
+func TestF9WithdrawalOfADelegateLeavesWhatItsDelegatorDelegated(t *testing.T) {
+	withoutFixtureRecords(func() {
+		g := newF9(t, 0xF4)
+		if n := g.withdraw(g.r); n == 0 {
+			t.Error("antecedent: the withdrawal of R revoked nothing (R's own handshake root was not named)")
+		}
+		if revocationMarkerExists(g.p.localPeer, g.p.store, g.tok.Hash) || revocationMarkerExists(g.p.localPeer, g.p.store, g.l.Hash) {
+			t.Error("F-9: the withdrawal of R revoked T_S or L — authority S delegated")
+		}
+		g.call(501, "unsupported_operation", "F-9: R withdrawn, the dispatch through R's handler (under L → T_S)")
+
+		c := newF9(t, 0xF8)
+		c.revoke(c.l.Hash)
+		c.call(403, "permission_denied", "F-9 control: L revoked")
+
+		s := newF9(t, 0xFA)
+		s.withdraw(s.x)
+		s.call(403, "permission_denied", "F-9 control: S withdrawn")
 	})
 }

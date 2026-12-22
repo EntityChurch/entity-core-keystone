@@ -15,9 +15,13 @@ import Glibc
 
 final class ScopeAlgebraTests: XCTestCase {
 
-    // A syntactically valid peer_id (>= 46 Base58 chars) so `canonicalize` and
-    // `isPeerID` behave as they do on the wire.
-    let local = "12D3KooWLocalPeerIdExampleAAAAAAAAAAAAAAAAAAAA"
+    // A CANONICAL peer_id (a real Ed25519 identity's), so `canonicalize`, `isPeerID` and
+    // `isCanonicalPeerID` behave as they do on the wire. BEFORE (until 2026-12-07, core -G G1):
+    // the literal "12D3KooWLocalPeerIdExampleAAAAAAAAAAAAAAAAAAAA" — Base58 of the right length,
+    // and no peer's id. Once `check_path_permission` matches `peers` against the local peer by
+    // the id-scope matcher (canonical peer-id first), a local id that is not one authorizes no
+    // path, and the accept case below went red: the fixture was wrong, not G1.
+    let local = try! Identity(seed: Array(repeating: UInt8(0x5A), count: 32)).peerID
 
     func scope(_ include: [String], exclude: [String] = []) -> Capability.Scope {
         Capability.Scope(include: include, exclude: exclude)

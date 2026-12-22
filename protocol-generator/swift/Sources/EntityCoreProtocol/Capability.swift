@@ -724,10 +724,19 @@ public enum Capability {
     /// capability does not cover removes that target from `checkPermission`'s view
     /// entirely, and a handler that then acts on it has authorized nothing.
     ///
-    /// THREE DIMENSIONS, NOT FOUR. `peers` is not consulted here — the path is local by
-    /// construction at this point (§1.4's inbound rule refuses a foreign namespace at
-    /// §6.5 step 3, before any handler runs), and §6.3's signature names only handlers,
-    /// operations and resources.
+    /// FOUR DIMENSIONS, ONE GRANT (core -G G1, DRAFT 1, 2026-12-07). Each grant must also
+    /// match `peers` (absent: `{include: [local_peer_id]}`) against `local_peer_id`, after
+    /// `operations` and before `resources`, by the SAME matcher `checkPermission` uses
+    /// (`peersMatch`: readability → canonical peer-id → id-scope match). A path check touches
+    /// THIS peer's tree, so the peer under test is the local peer on every dispatch class (a
+    /// path under a foreign peer-id prefix is still local namespace); §6.8's Dimension-4
+    /// relaxation is outbound-only and never reaches here. BEFORE (until 2026-12-07): three
+    /// dimensions — `peers` unread — so a grant scoped to another peer authorized this peer's
+    /// paths whenever a sibling grant passed dispatch: a listing showed the entry, and every
+    /// row-1 / row-2 caller of this function (`checkCallerPath`, the listing filter,
+    /// `ownGrantPermits`, revoke's and configure's path checks, signature keep's
+    /// `callerMayGet`) inherited the gap. They inherit G1 through the call: this is the one
+    /// path-check loop in the peer.
     ///
     /// THE SUBJECT'S FRAME IS `localPeerID`: §6.3's block reads
     /// `matches_scope(canonical_path, grant.resources, "path-scope", local_peer_id)`, and
@@ -772,6 +781,10 @@ public enum Capability {
             if !g.constraintKeysDeclared(by: []) { continue }
             if !matchesScope(handlerPattern, g.handlers, frame: localPeerID, kind: .path) { continue }
             if !matchesScope(operation, g.operations, frame: localPeerID, kind: .id) { continue }
+            // -G G1: `peers` against the local peer, in the same grant (absent is the default,
+            // not a skip, §3.6).
+            let peersScope = g.peers ?? Scope(include: [localPeerID])
+            if !peersMatch(localPeerID, peersScope, localPeerID: localPeerID) { continue }
             if !matchesScope(canonicalPath, g.resources, frame: resourceFrame ?? localPeerID, kind: .path) { continue }
             return true
         }

@@ -28,6 +28,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 640 -> 646 (2026-12-07, core -G DRAFT 1 G1 + -F Amendment 2 F7/F9): FoldGTests, 6 cases — G-1
+# (listing, through dispatch), G-2/G-3 (at the tree handler: no omitted-resource route reaches a path
+# here), G-4 (row 2), F-9, F-10. Changed in place: FoldFTests.testF3IssuedRootsForFailsClosed (F9:
+# a refused entry is no longer skipped — inverted to an error). Plants in FoldGTests' header.
 # RAISED 633 -> 640 (2026-12-07, core -F DRAFT 1 + Amendment 1, -E DRAFT 2 Am. 2, -A R8, ported from the
 # go pilot): FoldFTests, 10 cases — F1 x2 (a mint revokes nothing; the inversions of Fold0838Tests' .38/.41
 # rows, which are REMOVED: -3), F3 x2 (every root named; fail closed), F3 widened (the roots stored
@@ -401,7 +405,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-640}"
+FLOOR="${SWIFT_TEST_FLOOR:-646}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

@@ -1951,10 +1951,17 @@ func effectiveSurvivors(localPeer string, targets, callerExcl []string) []string
 // its capability does not cover removes that target from `check_permission`'s
 // view entirely, and a handler that then acts on it has authorized nothing.
 //
-// THREE DIMENSIONS, NOT FOUR. `peers` is not consulted here — the path is local
-// by construction at this point (§1.4's inbound rule refuses a foreign namespace
-// at §6.5 step 3, before any handler runs), and §6.3's signature names only
-// handlers, operations and resources.
+// FOUR DIMENSIONS, ON ONE GRANT (core -G G1, 2026-12-07): handlers, operations, peers
+// (against local_peer_id — a path check touches this peer's tree) and resources. This
+// comment used to read "THREE DIMENSIONS, NOT FOUR. `peers` is not consulted here —
+// the path is local by construction" — true of the path, and beside the point: a
+// grant's `peers` says WHERE the grant may be exercised, and a token whose grants
+// split the dimensions (A passes dispatch, B covers the path but is scoped to Q)
+// assembled an authority no granter signed. EVERY path decision in this peer reaches
+// this loop: checkPathPermission (row 2, ownPut), checkCallerPathIn (row 1 and the
+// serve bound — the tree handler's callerPathAllowed, the listing filter's
+// entryVisible and so its `count`, signature_handler's callerMayGet). There is no
+// precompiled view and no second implementation of the loop.
 //
 // THE FRAME FOR grant.resources IS THE PRINCIPAL CAPABILITY'S GRANTER (revision 14
 // §5, F93; checkPathPermissionIn). This comment used to say the frame is
@@ -2014,6 +2021,23 @@ func checkPathPermissionIn(localPeer, grantFrame, operation, path string, token 
 			continue
 		}
 		if !matchesScope(localPeer, operation, g.operations, kindID) {
+			continue
+		}
+		// core -G G1 (§6.3, after `operations`, before `resources`): `peers` is matched
+		// against local_peer_id, in THIS grant. A path check touches this peer's tree, so
+		// the peer under test is the local peer on every dispatch class (a path under a
+		// foreign peer-id prefix is local namespace, §6.3 *Peers vs resources*). Absent is
+		// the default {include: [local_peer_id]}, not a skip (§3.6); §6.8's relaxation of
+		// Dimension 4 is outbound-only and never reaches here. The SAME matcher as
+		// checkPermission (peersMatch: readability, canonical peer-id, id-scope match).
+		// BEFORE (until 2026-12-07): `peers` unread here, so a grant scoped to another peer
+		// authorized this peer's paths beside a sibling grant that passed dispatch — listed,
+		// read and written with `resource` omitted (-G §1).
+		peers := scope{incl: []string{localPeer}}
+		if g.peers != nil {
+			peers = *g.peers
+		}
+		if !peersMatch(localPeer, localPeer, peers) {
 			continue
 		}
 		if !matchesScope(grantFrame, cp, g.resources, kindPath) {
